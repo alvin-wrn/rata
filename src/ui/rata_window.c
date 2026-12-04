@@ -47,6 +47,8 @@ typedef struct RataWinState {
     RECT           r_modal_ok;
 
     /* Hitboxes */
+    RECT           r_tb_buf;
+    RECT           r_tb_mode;
     RECT           r_tb_theme;
     RECT           r_tb_min;
     RECT           r_tb_max;
@@ -153,6 +155,29 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuAction act) {
             cfg->show_grid = !cfg->show_grid;
             rata_config_save(cfg);
             break;
+        case RATA_ACT_BUF_32:   case RATA_ACT_BUF_64:  case RATA_ACT_BUF_128:
+        case RATA_ACT_BUF_256:  case RATA_ACT_BUF_512: case RATA_ACT_BUF_1024: {
+            static const uint32_t kBufs[6] = { 32u, 64u, 128u, 256u, 512u, 1024u };
+            int idx = (int)(act - RATA_ACT_BUF_32);
+            if (idx >= 0 && idx < 6) {
+                cfg->buffer_samples = kBufs[idx];
+                wchar_t msg[48];
+                swprintf(msg, 48, L"Buffer: %u samples", (unsigned)cfg->buffer_samples);
+                set_toast(ws, msg, 1400);
+                rata_config_save(cfg);
+            }
+            break;
+        }
+        case RATA_ACT_MODE_SHARED:
+            cfg->audio_mode = RATA_MODE_SHARED;
+            set_toast(ws, L"Mode: Shared", 1400);
+            rata_config_save(cfg);
+            break;
+        case RATA_ACT_MODE_EXCLUSIVE:
+            cfg->audio_mode = RATA_MODE_EXCLUSIVE;
+            set_toast(ws, L"Mode: Exclusive", 1400);
+            rata_config_save(cfg);
+            break;
         default:
             break;
     }
@@ -184,8 +209,26 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     rata_fill_rect(s, tb, th->bg_chrome, 1.0f);
     rata_fill_rect(s, (RECT){ 0, RATA_TB_H - 1, ws->w, RATA_TB_H }, th->border, 0.9f);
 
-    /* Left: RATA Logo + Title */
+    /* Left: RATA Logo + Title + Buffer & Mode dropdown pills */
     draw_tb_logo(s, 10, (RATA_TB_H - RATA_TB_LOGO_SIZE) / 2);
+
+    ws->r_tb_buf  = (RECT){ 96,  4, 198, RATA_TB_H - 5 };
+    ws->r_tb_mode = (RECT){ 206, 4, 330, RATA_TB_H - 5 };
+
+    bool h_buf   = PtInRect(&ws->r_tb_buf,  mpt) || (ws->menu.open && ws->menu.root_group == RATA_GRP_BUFFER);
+    bool h_mode  = PtInRect(&ws->r_tb_mode, mpt) || (ws->menu.open && ws->menu.root_group == RATA_GRP_MODE);
+
+    rata_fill_round_rect(s, ws->r_tb_buf, 6.0f, h_buf ? th->accent_soft : th->bg_surface,
+                         h_buf ? th->accent : th->border, h_buf ? 0.85f : 0.70f);
+    rata_fill_round_rect(s, ws->r_tb_mode, 6.0f, h_mode ? th->accent_soft : th->bg_surface,
+                         h_mode ? th->accent : th->border, h_mode ? 0.85f : 0.70f);
+
+    rata_draw_svg_icon(s, RATA_ICON_CHEVRON_DOWN,
+                       (RECT){ ws->r_tb_buf.right - 20, ws->r_tb_buf.top, ws->r_tb_buf.right - 4, ws->r_tb_buf.bottom },
+                       12.0f, h_buf ? th->accent_hi : th->text_muted, 1.0f);
+    rata_draw_svg_icon(s, RATA_ICON_CHEVRON_DOWN,
+                       (RECT){ ws->r_tb_mode.right - 20, ws->r_tb_mode.top, ws->r_tb_mode.right - 4, ws->r_tb_mode.bottom },
+                       12.0f, h_mode ? th->accent_hi : th->text_muted, 1.0f);
 
     /* Right: Theme toggle + Min / Max / Close */
     int bw = 38;
@@ -216,8 +259,16 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     rata_draw_svg_icon(s, RATA_ICON_CLOSE, ws->r_tb_close, 14.0f,
                        h_close ? RGB(255, 255, 255) : th->text_muted, 1.0f);
 
+    wchar_t btxt[32], mtxt[32];
+    swprintf(btxt, 32, L"Buffer: %u", (unsigned)ws->app->cfg.buffer_samples);
+    swprintf(mtxt, 32, L"Mode: %ls", (ws->app->cfg.audio_mode == RATA_MODE_EXCLUSIVE) ? L"Exclusive" : L"Shared");
+
     GdiFlush();
-    rata_draw_text(s->hdc, (RECT){ 40, 0, 140, RATA_TB_H }, L"RATA", th->text, ws->f_title, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ 40, 0, 92, RATA_TB_H }, L"RATA", th->text, ws->f_title, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ ws->r_tb_buf.left + 9, ws->r_tb_buf.top, ws->r_tb_buf.right - 18, ws->r_tb_buf.bottom },
+                   btxt, h_buf ? th->accent_hi : th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ ws->r_tb_mode.left + 9, ws->r_tb_mode.top, ws->r_tb_mode.right - 18, ws->r_tb_mode.bottom },
+                   mtxt, h_mode ? th->accent_hi : th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
     GdiFlush();
 }
 
@@ -354,26 +405,20 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetTimer(hwnd, RATA_TIMER_ANIM, 16, NULL);
             return 0;
         }
-        case WM_NCCALCSIZE: {
-            if (wp == TRUE) {
-                NCCALCSIZE_PARAMS* np = (NCCALCSIZE_PARAMS*)lp;
-                if (IsZoomed(hwnd)) {
-                    HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    MONITORINFO mi;
-                    memset(&mi, 0, sizeof(mi));
-                    mi.cbSize = sizeof(mi);
-                    if (GetMonitorInfoW(hm, &mi)) {
-                        np->rgrc[0] = mi.rcWork;
-                    }
-                }
-                return 0;
-            }
-            break;
-        }
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = (MINMAXINFO*)lp;
             mmi->ptMinTrackSize.x = 640;
             mmi->ptMinTrackSize.y = 420;
+            HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi;
+            memset(&mi, 0, sizeof(mi));
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hm, &mi)) {
+                mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi->ptMaxPosition.y = mi.rcWork.top  - mi.rcMonitor.top;
+                mmi->ptMaxSize.x     = mi.rcWork.right  - mi.rcWork.left;
+                mmi->ptMaxSize.y     = mi.rcWork.bottom - mi.rcWork.top;
+            }
             return 0;
         }
         case WM_NCHITTEST: {
@@ -399,7 +444,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             POINT cpt = spt;
             ScreenToClient(hwnd, &cpt);
             if (cpt.y >= 0 && cpt.y < RATA_TB_H) {
-                if (!PtInRect(&ws->r_tb_theme, cpt) &&
+                if (!PtInRect(&ws->r_tb_buf,   cpt) &&
+                    !PtInRect(&ws->r_tb_mode,  cpt) &&
+                    !PtInRect(&ws->r_tb_theme, cpt) &&
                     !PtInRect(&ws->r_tb_min,   cpt) &&
                     !PtInRect(&ws->r_tb_max,   cpt) &&
                     !PtInRect(&ws->r_tb_close, cpt)) {
@@ -478,14 +525,40 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             if (ws->menu.open) {
+                int prev_grp = ws->menu.root_group;
                 bool consumed = false;
                 RataMenuAction act = rata_menu_on_click(&ws->menu, x, y, &consumed);
                 if (act != RATA_ACT_NONE) {
                     apply_menu_action(hwnd, ws, act);
                     return 0;
                 }
+                if (PtInRect(&ws->r_tb_buf, pt)) {
+                    if (prev_grp != RATA_GRP_BUFFER) {
+                        rata_menu_open_dropdown(&ws->menu, RATA_GRP_BUFFER, ws->r_tb_buf, ws->w, ws->h - RATA_SB_H);
+                    }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_tb_mode, pt)) {
+                    if (prev_grp != RATA_GRP_MODE) {
+                        rata_menu_open_dropdown(&ws->menu, RATA_GRP_MODE, ws->r_tb_mode, ws->w, ws->h - RATA_SB_H);
+                    }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 InvalidateRect(hwnd, NULL, FALSE);
                 if (consumed) return 0;
+            }
+
+            if (PtInRect(&ws->r_tb_buf, pt)) {
+                rata_menu_open_dropdown(&ws->menu, RATA_GRP_BUFFER, ws->r_tb_buf, ws->w, ws->h - RATA_SB_H);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (PtInRect(&ws->r_tb_mode, pt)) {
+                rata_menu_open_dropdown(&ws->menu, RATA_GRP_MODE, ws->r_tb_mode, ws->w, ws->h - RATA_SB_H);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
             }
 
             if (PtInRect(&ws->r_tb_close, pt)) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
@@ -664,7 +737,7 @@ int rata_run_app(RataAppState* state, HINSTANCE hinst, int nCmdShow) {
         0,
         L"RataMainWndClass",
         L"RATA",
-        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+        WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
         x, y, w, h,
         NULL, NULL, hinst, ws
     );

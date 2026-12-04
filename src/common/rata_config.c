@@ -9,21 +9,26 @@
 void rata_config_init_defaults(RataViewConfig* cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->theme         = RATA_THEME_DARK;
-    cfg->zoom          = 1.00f;
-    cfg->pan_x         = 0.0f;
-    cfg->pan_y         = 0.0f;
-    cfg->show_dots     = true;
-    cfg->show_grid     = false;
-    cfg->win_w         = 1200;
-    cfg->win_h         = 760;
-    cfg->win_max       = false;
-    cfg->win_pos_valid = false;
+    cfg->theme          = RATA_THEME_DARK;
+    cfg->buffer_samples = 64u;
+    cfg->audio_mode     = RATA_MODE_SHARED;
+    cfg->zoom           = 1.00f;
+    cfg->pan_x          = 0.0f;
+    cfg->pan_y          = 0.0f;
+    cfg->show_dots      = true;
+    cfg->show_grid      = false;
+    cfg->win_w          = 1200;
+    cfg->win_h          = 760;
+    cfg->win_max        = false;
+    cfg->win_pos_valid  = false;
 }
 
 void rata_config_clamp(RataViewConfig* cfg) {
     if (!cfg) return;
     if (cfg->theme != RATA_THEME_LIGHT) cfg->theme = RATA_THEME_DARK;
+    if (cfg->audio_mode != RATA_MODE_EXCLUSIVE) cfg->audio_mode = RATA_MODE_SHARED;
+    if (cfg->buffer_samples < 32u)   cfg->buffer_samples = 64u;
+    if (cfg->buffer_samples > 2048u) cfg->buffer_samples = 2048u;
     if (!isfinite(cfg->zoom) || cfg->zoom < RATA_ZOOM_MIN) cfg->zoom = RATA_ZOOM_MIN;
     if (cfg->zoom > RATA_ZOOM_MAX) cfg->zoom = RATA_ZOOM_MAX;
     if (!isfinite(cfg->pan_x)) cfg->pan_x = 0.0f;
@@ -67,8 +72,10 @@ void rata_config_load(RataViewConfig* cfg) {
         const char* k = line;
         const char* v = eq + 1;
 
-        if (strcmp(k, "theme") == 0)          cfg->theme = (atoi(v) == 1) ? RATA_THEME_LIGHT : RATA_THEME_DARK;
-        else if (strcmp(k, "zoom") == 0)      cfg->zoom  = (float)atof(v);
+        if (strcmp(k, "theme") == 0)               cfg->theme = (atoi(v) == 1) ? RATA_THEME_LIGHT : RATA_THEME_DARK;
+        else if (strcmp(k, "buffer_samples") == 0) cfg->buffer_samples = (uint32_t)atoi(v);
+        else if (strcmp(k, "audio_mode") == 0)     cfg->audio_mode = (atoi(v) == 1) ? RATA_MODE_EXCLUSIVE : RATA_MODE_SHARED;
+        else if (strcmp(k, "zoom") == 0)           cfg->zoom  = (float)atof(v);
         else if (strcmp(k, "pan_x") == 0)     cfg->pan_x = (float)atof(v);
         else if (strcmp(k, "pan_y") == 0)     cfg->pan_y = (float)atof(v);
         else if (strcmp(k, "show_dots") == 0) cfg->show_dots = (atoi(v) != 0);
@@ -91,8 +98,10 @@ void rata_config_save(const RataViewConfig* cfg) {
     FILE* f = _wfopen(path, L"wb");
     if (!f) return;
 
-    fprintf(f, "theme=%d\n",     (int)cfg->theme);
-    fprintf(f, "zoom=%.4f\n",    cfg->zoom);
+    fprintf(f, "theme=%d\n",          (int)cfg->theme);
+    fprintf(f, "buffer_samples=%u\n", (unsigned)cfg->buffer_samples);
+    fprintf(f, "audio_mode=%d\n",     (int)cfg->audio_mode);
+    fprintf(f, "zoom=%.4f\n",         cfg->zoom);
     fprintf(f, "pan_x=%.2f\n",   cfg->pan_x);
     fprintf(f, "pan_y=%.2f\n",   cfg->pan_y);
     fprintf(f, "show_dots=%d\n", cfg->show_dots ? 1 : 0);

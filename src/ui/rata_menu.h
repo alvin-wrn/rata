@@ -24,7 +24,15 @@ typedef enum RataMenuAction {
     RATA_ACT_LOCATE_TOP,
     RATA_ACT_LOCATE_BOTTOM,
     RATA_ACT_VIEW_DOTS,
-    RATA_ACT_VIEW_GRID
+    RATA_ACT_VIEW_GRID,
+    RATA_ACT_BUF_32,
+    RATA_ACT_BUF_64,
+    RATA_ACT_BUF_128,
+    RATA_ACT_BUF_256,
+    RATA_ACT_BUF_512,
+    RATA_ACT_BUF_1024,
+    RATA_ACT_MODE_SHARED,
+    RATA_ACT_MODE_EXCLUSIVE
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -32,17 +40,20 @@ typedef enum RataMenuGroup {
     RATA_GRP_ORG,
     RATA_GRP_ZOOM,
     RATA_GRP_LOCATE,
-    RATA_GRP_VIEW
+    RATA_GRP_VIEW,
+    RATA_GRP_BUFFER,
+    RATA_GRP_MODE
 } RataMenuGroup;
 
 typedef struct RataMenuState {
     bool open;
+    int  root_group;
     int  anchor_x;
     int  anchor_y;
     int  client_w;
     int  client_h;
 
-    /* Active cascading path: level 0 = Root, level 1 = Org, level 2 = Leaf submenu */
+    /* Active cascading path: level 0 = Root/Dropdown, level 1 = Org, level 2 = Leaf submenu */
     int  hov_row[3];
     int  open_sub[2]; /* submenu opened by level 0 / level 1 (-1 if none) */
     RECT panel_rc[3];
@@ -50,6 +61,7 @@ typedef struct RataMenuState {
 } RataMenuState;
 
 void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h);
+void rata_menu_open_dropdown(RataMenuState* m, int group, RECT anchor, int client_w, int client_h);
 void rata_menu_close(RataMenuState* m);
 bool rata_menu_on_move(RataMenuState* m, int x, int y);
 RataMenuAction rata_menu_on_click(RataMenuState* m, int x, int y, bool* out_consumed);

@@ -346,6 +346,8 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     { "M5.5 12.5 L10 17 L18.5 7.5", 2.15f, false },
     /* RATA_ICON_CHEVRON_RIGHT */
     { "M9.5 6.5 L15 12 L9.5 17.5", 1.9f, false },
+    /* RATA_ICON_CHEVRON_DOWN */
+    { "M6.5 9.5 L12 15 L17.5 9.5", 1.9f, false },
     /* RATA_ICON_LAYERS */
     { "M12 3 L20 7.5 L12 12 L4 7.5 Z M4 12 L12 16.5 L20 12 M4 16.5 L12 21 L20 16.5", 1.7f, false },
     /* RATA_ICON_ZOOM */
