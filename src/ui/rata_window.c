@@ -140,7 +140,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuAction act) {
             else if (act == RATA_ACT_LOCATE_BOTTOM) tgt = RATA_LOCATE_BOTTOM;
             bool had_nodes = rata_canvas_locate(cfg, &ws->anim, ws->app->nodes, RATA_MAX_NODES, tgt);
             if (!had_nodes) {
-                set_toast(ws, L"Sin nodos en el mapa \u2014 centrando origen (0, 0)", 2200);
+                set_toast(ws, L"No nodes on map \u2014 centering origin (0, 0)", 2200);
             }
             rata_config_save(cfg);
             break;
@@ -246,7 +246,7 @@ static void render_statusbar(RataWinState* ws, const RataTheme* th) {
         wcsncpy(left_msg, ws->toast, 127);
         left_msg[127] = L'\0';
     } else {
-        swprintf(left_msg, 128, L"Arrastrar: mover mapa  \u00B7  Rueda: zoom  \u00B7  Click derecho: organizaci\u00F3n");
+        swprintf(left_msg, 128, L"Drag: pan map  \u00B7  Wheel: zoom  \u00B7  Right-click: options");
     }
 
     RECT vp = get_canvas_vp(ws);
@@ -303,14 +303,14 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
 
     GdiFlush();
     rata_draw_text(s->hdc, (RECT){ mx + 18, my + 14, mx + mw - 18, my + 38 },
-                   L"Reescalar mapa (20% \u2013 200%)", th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
+                   L"Scale map (20% \u2013 200%)", th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
 
     wchar_t ibuf[32];
     MultiByteToWideChar(CP_UTF8, 0, ws->modal_buf, -1, ibuf, 24);
     wcscat(ibuf, L"%");
     rata_draw_text(s->hdc, ws->r_modal_input, ibuf, th->text, ws->f_bold, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->r_modal_cancel, L"Cancelar", th->text_soft, ws->f_reg, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->r_modal_ok,     L"Aplicar",  th->accent_text, ws->f_bold, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_modal_cancel, L"Cancel", th->text_soft, ws->f_reg, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_modal_ok,     L"Apply",  th->accent_text, ws->f_bold, DT_CENTER | DT_VCENTER);
     GdiFlush();
 }
 

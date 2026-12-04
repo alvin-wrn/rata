@@ -15,13 +15,13 @@ typedef struct MenuItemDef {
 } MenuItemDef;
 
 static const MenuItemDef kRootItems[] = {
-    { L"Organizaci\u00F3n", RATA_ICON_LAYERS, true, false, RATA_GRP_ORG, RATA_ACT_NONE, 0 }
+    { L"Organization", RATA_ICON_LAYERS, true, false, RATA_GRP_ORG, RATA_ACT_NONE, 0 }
 };
 
 static const MenuItemDef kOrgItems[] = {
-    { L"Reescalar", RATA_ICON_ZOOM,   true, false, RATA_GRP_ZOOM,   RATA_ACT_NONE, 0 },
-    { L"Ubicar",    RATA_ICON_LOCATE, true, false, RATA_GRP_LOCATE, RATA_ACT_NONE, 0 },
-    { L"Ver",       RATA_ICON_DOTS,   true, false, RATA_GRP_VIEW,   RATA_ACT_NONE, 0 }
+    { L"Scale",  RATA_ICON_ZOOM,   true, false, RATA_GRP_ZOOM,   RATA_ACT_NONE, 0 },
+    { L"Locate", RATA_ICON_LOCATE, true, false, RATA_GRP_LOCATE, RATA_ACT_NONE, 0 },
+    { L"View",   RATA_ICON_DOTS,   true, false, RATA_GRP_VIEW,   RATA_ACT_NONE, 0 }
 };
 
 static const MenuItemDef kZoomItems[] = {
@@ -40,16 +40,16 @@ static const MenuItemDef kZoomItems[] = {
 };
 
 static const MenuItemDef kLocateItems[] = {
-    { L"Centro",    0, false, false, -1, RATA_ACT_LOCATE_CENTER, 0 },
-    { L"Izquierda", 0, false, false, -1, RATA_ACT_LOCATE_LEFT,   0 },
-    { L"Derecha",   0, false, false, -1, RATA_ACT_LOCATE_RIGHT,  0 },
-    { L"Arriba",    0, false, false, -1, RATA_ACT_LOCATE_TOP,    0 },
-    { L"Abajo",     0, false, false, -1, RATA_ACT_LOCATE_BOTTOM, 0 }
+    { L"Center", 0, false, false, -1, RATA_ACT_LOCATE_CENTER, 0 },
+    { L"Left",   0, false, false, -1, RATA_ACT_LOCATE_LEFT,   0 },
+    { L"Right",  0, false, false, -1, RATA_ACT_LOCATE_RIGHT,  0 },
+    { L"Top",    0, false, false, -1, RATA_ACT_LOCATE_TOP,    0 },
+    { L"Bottom", 0, false, false, -1, RATA_ACT_LOCATE_BOTTOM, 0 }
 };
 
 static const MenuItemDef kViewItems[] = {
-    { L"Puntos",     RATA_ICON_DOTS, true, false, -1, RATA_ACT_VIEW_DOTS, 0 },
-    { L"Cuadr\u00EDcula", RATA_ICON_GRID, true, false, -1, RATA_ACT_VIEW_GRID, 0 }
+    { L"Dots", RATA_ICON_DOTS, true, false, -1, RATA_ACT_VIEW_DOTS, 0 },
+    { L"Grid", RATA_ICON_GRID, true, false, -1, RATA_ACT_VIEW_GRID, 0 }
 };
 
 static void get_group_items(int grp, const MenuItemDef** out_items, int* out_cnt, int* out_w) {
