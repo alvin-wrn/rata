@@ -136,6 +136,70 @@ bool rata_canvas_locate(RataViewConfig* cfg, RataCanvasAnim* anim, const RataNod
     return true;
 }
 
+bool rata_canvas_organize_selected(RataAppState* st, const bool* sel_nodes, RataLocateTarget dir) {
+    if (!st || !sel_nodes) return false;
+
+    float sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
+    float ux0 = 0.0f, uy0 = 0.0f, ux1 = 0.0f, uy1 = 0.0f;
+    int s_cnt = 0, u_cnt = 0;
+
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used) continue;
+        float x0 = nd->x, y0 = nd->y, x1 = nd->x + nd->w, y1 = nd->y + nd->h;
+        if (sel_nodes[i]) {
+            if (s_cnt == 0) { sx0 = x0; sy0 = y0; sx1 = x1; sy1 = y1; }
+            else {
+                if (x0 < sx0) sx0 = x0;
+                if (y0 < sy0) sy0 = y0;
+                if (x1 > sx1) sx1 = x1;
+                if (y1 > sy1) sy1 = y1;
+            }
+            s_cnt++;
+        } else {
+            if (u_cnt == 0) { ux0 = x0; uy0 = y0; ux1 = x1; uy1 = y1; }
+            else {
+                if (x0 < ux0) ux0 = x0;
+                if (y0 < uy0) uy0 = y0;
+                if (x1 > ux1) ux1 = x1;
+                if (y1 > uy1) uy1 = y1;
+            }
+            u_cnt++;
+        }
+    }
+    if (s_cnt == 0) return false;
+
+    float scx = 0.5f * (sx0 + sx1);
+    float scy = 0.5f * (sy0 + sy1);
+    float dx = 0.0f, dy = 0.0f;
+
+    if (u_cnt == 0) {
+        /* All nodes are selected: every direction rigidly centers the group in view. */
+        dx = st->cfg.pan_x - scx;
+        dy = st->cfg.pan_y - scy;
+    } else {
+        const float gap = 40.0f;
+        float ucx = 0.5f * (ux0 + ux1);
+        float ucy = 0.5f * (uy0 + uy1);
+        switch (dir) {
+            case RATA_LOCATE_LEFT:   dx = (ux0 - gap) - sx1; dy = ucy - scy; break;
+            case RATA_LOCATE_RIGHT:  dx = (ux1 + gap) - sx0; dy = ucy - scy; break;
+            case RATA_LOCATE_TOP:    dx = ucx - scx;         dy = (uy0 - gap) - sy1; break;
+            case RATA_LOCATE_BOTTOM: dx = ucx - scx;         dy = (uy1 + gap) - sy0; break;
+            case RATA_LOCATE_CENTER:
+            default:                 dx = ucx - scx;         dy = ucy - scy; break;
+        }
+    }
+
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (st->nodes[i].used && sel_nodes[i]) {
+            st->nodes[i].x += dx;
+            st->nodes[i].y += dy;
+        }
+    }
+    return true;
+}
+
 static const RataBus* find_bus_by_id(const RataAppState* st, uint32_t bus_id) {
     if (!st) return NULL;
     for (int i = 0; i < RATA_MAX_BUSES; ++i) {
@@ -512,8 +576,8 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         rata_draw_soft_shadow(s, rc, rad, 11.0f * z + 3.0f, 3.0f * z, is_dark ? 0.38f : 0.14f);
         rata_fill_round_rect(s, rc, rad,
                              sel ? th->accent_soft : th->bg_surface,
-                             sel ? th->accent : th->border_strong,
-                             sel ? 0.95f : 0.85f);
+                             nd->muted ? (sel ? th->danger : th->border_strong) : (sel ? th->accent : th->border_strong),
+                             sel ? 0.95f : (nd->muted ? 0.65f : 0.85f));
 
         RataIconId ic = RATA_ICON_MIC;
         COLORREF kind_col = is_dark ? RGB(74, 222, 128) : RGB(22, 163, 74);
@@ -533,6 +597,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             kind_col = is_dark ? RGB(251, 146, 60) : RGB(234, 88, 12);
             kind_lbl = "OUTPUT";
         }
+        if (nd->muted) kind_col = th->text_muted;
 
         int cw = rc.right - rc.left;
         int ch = rc.bottom - rc.top;
@@ -542,15 +607,23 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             int isz = (int)roundf(18.0f * z);
             if (isz < 11) isz = 11;
             RECT ir = { rc.left + pad, rc.top + pad, rc.left + pad + isz + 4, rc.top + pad + isz + 4 };
-            rata_draw_svg_icon(s, ic, ir, (float)isz, kind_col, 1.0f);
+            rata_draw_svg_icon(s, ic, ir, (float)isz, kind_col, nd->muted ? 0.60f : 1.0f);
 
             GdiFlush();
             if (z >= 0.45f) {
-                RECT tr_kind = { ir.right + 4, rc.top + pad - 1, rc.right - pad, rc.top + pad + isz + 2 };
+                int lbl_r = nd->muted ? (rc.right - pad - 42) : (rc.right - pad);
+                RECT tr_kind = { ir.right + 4, rc.top + pad - 1, lbl_r, rc.top + pad + isz + 2 };
                 rata_draw_text_utf8(s->hdc, tr_kind, kind_lbl, kind_col, f_sm, DT_LEFT | DT_VCENTER);
 
+                if (nd->muted && cw >= 100) {
+                    RECT mr = { rc.right - pad - 38, rc.top + pad, rc.right - pad, rc.top + pad + 16 };
+                    rata_fill_round_rect(s, mr, 4.0f, th->danger, th->danger, 0.0f);
+                    GdiFlush();
+                    rata_draw_text(s->hdc, mr, L"MUTE", RGB(255, 255, 255), f_sm, DT_CENTER | DT_VCENTER);
+                }
+
                 RECT tr_name = { rc.left + pad, rc.top + ch / 2, rc.right - pad, rc.bottom - pad + 2 };
-                rata_draw_text_utf8(s->hdc, tr_name, nd->name, th->text, f_bold, DT_LEFT | DT_VCENTER);
+                rata_draw_text_utf8(s->hdc, tr_name, nd->name, nd->muted ? th->text_muted : th->text, f_bold, DT_LEFT | DT_VCENTER);
             }
             GdiFlush();
         }

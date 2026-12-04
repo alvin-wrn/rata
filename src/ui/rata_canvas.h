@@ -40,6 +40,7 @@ void rata_canvas_animate_to(RataViewConfig* cfg, RataCanvasAnim* anim, float tar
 bool rata_canvas_tick_anim(RataViewConfig* cfg, RataCanvasAnim* anim);
 
 bool rata_canvas_locate(RataViewConfig* cfg, RataCanvasAnim* anim, const RataNode* nodes, int max_nodes, RataLocateTarget target);
+bool rata_canvas_organize_selected(RataAppState* st, const bool* sel_nodes, RataLocateTarget dir);
 
 void rata_canvas_node_pin_counts(const RataAppState* st, int node_idx, int* out_in_cnt, int* out_out_cnt);
 bool rata_canvas_get_pin_pos(const RataAppState* st, RECT vp, int node_idx, bool is_in, int pin_idx, float* out_sx, float* out_sy);

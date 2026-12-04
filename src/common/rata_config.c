@@ -46,9 +46,10 @@ void rata_state_init_defaults(RataAppState* st) {
     st->buses[0].used       = true;
     st->buses[0].id         = 0u;
     snprintf(st->buses[0].name, sizeof(st->buses[0].name), "RATA Default");
-    st->buses[0].routing    = RATA_ROUTING_STEREO;
+        st->buses[0].routing    = RATA_ROUTING_STEREO;
     st->buses[0].registered = false;
     st->next_bus_id         = 1u;
+    st->seq                 = 1u;
 }
 
 static void rata_get_ini_path(wchar_t* out, size_t cap) {
@@ -143,6 +144,7 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "name") == 0)   snprintf(nd->name, sizeof(nd->name), "%s", v);
             else if (strcmp(k, "dev_id") == 0) MultiByteToWideChar(CP_UTF8, 0, v, -1, nd->dev_id, 256);
             else if (strcmp(k, "bus_id") == 0) nd->bus_id = (uint32_t)atoi(v);
+            else if (strcmp(k, "muted") == 0)  nd->muted  = (atoi(v) != 0);
             else if (strcmp(k, "x") == 0)      nd->x = (float)atof(v);
             else if (strcmp(k, "y") == 0)      nd->y = (float)atof(v);
             else if (strcmp(k, "w") == 0)      { float w = (float)atof(v); if (w >= 80.0f) nd->w = w; }
@@ -218,8 +220,8 @@ void rata_config_save(const RataAppState* st) {
         if (!nd->used) continue;
         char dev_u8[512] = "";
         WideCharToMultiByte(CP_UTF8, 0, nd->dev_id, -1, dev_u8, sizeof(dev_u8), NULL, NULL);
-        fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
-                i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->x, nd->y, nd->w, nd->h);
+        fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
+                i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h);
     }
 
     for (int i = 0; i < RATA_MAX_WIRES; ++i) {

@@ -74,6 +74,7 @@ typedef struct RataNode {
     char         name[64];
     wchar_t      dev_id[256];
     uint32_t     bus_id;        /* Used when kind == RATA_NODE_BUS */
+    bool         muted;
     float        x;
     float        y;
     float        w;
@@ -108,12 +109,13 @@ typedef struct RataViewConfig {
 } RataViewConfig;
 
 typedef struct RataAppState {
-    RataViewConfig cfg;
-    RataBus        buses[RATA_MAX_BUSES];
-    uint32_t       next_bus_id;
-    RataNode       nodes[RATA_MAX_NODES];
-    RataWire       wires[RATA_MAX_WIRES];
-    RataDeviceList devs;
+    volatile uint32_t seq;
+    RataViewConfig    cfg;
+    RataBus           buses[RATA_MAX_BUSES];
+    uint32_t          next_bus_id;
+    RataNode          nodes[RATA_MAX_NODES];
+    RataWire          wires[RATA_MAX_WIRES];
+    RataDeviceList    devs;
 } RataAppState;
 
 #endif

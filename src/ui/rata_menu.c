@@ -249,6 +249,26 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
         }
 
+        case RATA_GRP_SEL_CTX: {
+            *out_w = 152;
+            bool has_nodes   = m ? m->sel_has_nodes : false;
+            bool any_unmuted = m ? m->sel_any_unmuted : true;
+            add_item(out, out_cnt, L"Organize", RATA_ICON_LAYERS, true, RATA_GRP_SEL_ORG, RATA_ACT_NONE, 0);
+            if (!has_nodes) out[*out_cnt - 1].disabled = true;
+            add_item(out, out_cnt, any_unmuted ? L"Mute" : L"Unmute", RATA_ICON_CLOSE, true, -1, RATA_ACT_SEL_MUTE, 0);
+            add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
+            break;
+        }
+
+        case RATA_GRP_SEL_ORG:
+            *out_w = 136;
+            add_item(out, out_cnt, L"Center", RATA_ICON_LOCATE, true, -1, RATA_ACT_SEL_ORG_CENTER, 0);
+            add_item(out, out_cnt, L"Left",   0,                false, -1, RATA_ACT_SEL_ORG_LEFT,   0);
+            add_item(out, out_cnt, L"Right",  0,                false, -1, RATA_ACT_SEL_ORG_RIGHT,  0);
+            add_item(out, out_cnt, L"Top",    0,                false, -1, RATA_ACT_SEL_ORG_TOP,    0);
+            add_item(out, out_cnt, L"Bottom", 0,                false, -1, RATA_ACT_SEL_ORG_BOTTOM, 0);
+            break;
+
         default:
             break;
     }
@@ -408,6 +428,26 @@ void rata_menu_open_ctx(RataMenuState* m, int group, int target_idx, int x, int 
     m->hov_row[2] = -1;
     m->open_sub[0]= (group == RATA_GRP_BUS_CTX) ? RATA_GRP_BUS_MANAGE : -1;
     m->open_sub[1]= -1;
+    relayout_panels(m, st);
+}
+
+void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, int x, int y, int client_w, int client_h, const RataAppState* st) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+    m->open            = true;
+    m->root_group      = RATA_GRP_SEL_CTX;
+    m->anchor_x        = x;
+    m->anchor_y        = y;
+    m->client_w        = client_w;
+    m->client_h        = client_h;
+    m->target_idx      = -1;
+    m->sel_has_nodes   = has_nodes;
+    m->sel_any_unmuted = any_unmuted;
+    m->hov_row[0]      = -1;
+    m->hov_row[1]      = -1;
+    m->hov_row[2]      = -1;
+    m->open_sub[0]     = -1;
+    m->open_sub[1]     = -1;
     relayout_panels(m, st);
 }
 

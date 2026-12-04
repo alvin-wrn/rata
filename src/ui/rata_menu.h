@@ -47,7 +47,14 @@ typedef enum RataMenuAction {
     RATA_ACT_BUS_DELETE,
     RATA_ACT_WIRE_MUTE,
     RATA_ACT_WIRE_DELETE,
-    RATA_ACT_NODE_DELETE
+    RATA_ACT_NODE_DELETE,
+    RATA_ACT_SEL_ORG_CENTER,
+    RATA_ACT_SEL_ORG_LEFT,
+    RATA_ACT_SEL_ORG_RIGHT,
+    RATA_ACT_SEL_ORG_TOP,
+    RATA_ACT_SEL_ORG_BOTTOM,
+    RATA_ACT_SEL_MUTE,
+    RATA_ACT_SEL_DELETE
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -67,7 +74,9 @@ typedef enum RataMenuGroup {
     RATA_GRP_BUS_MANAGE,
     RATA_GRP_BUS_ROUTING,
     RATA_GRP_NODE_CTX,
-    RATA_GRP_WIRE_CTX
+    RATA_GRP_WIRE_CTX,
+    RATA_GRP_SEL_CTX,
+    RATA_GRP_SEL_ORG
 } RataMenuGroup;
 
 typedef struct RataMenuResult {
@@ -83,6 +92,8 @@ typedef struct RataMenuState {
     int  client_w;
     int  client_h;
     int  target_idx; /* target bus index or node index for contextual menus */
+    bool sel_has_nodes;
+    bool sel_any_unmuted;
 
     /* Active cascading path: up to 3 open levels */
     int  hov_row[3];
@@ -94,6 +105,7 @@ typedef struct RataMenuState {
 void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_dropdown(RataMenuState* m, int group, RECT anchor, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_ctx(RataMenuState* m, int group, int target_idx, int x, int y, int client_w, int client_h, const RataAppState* st);
+void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_close(RataMenuState* m);
 
 bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st);
