@@ -87,9 +87,62 @@ typedef struct RataAsioDriver {
 
     HANDLE           thread;
     volatile LONG    stop_req;
+    volatile LONG    alive_refs;
     uint64_t         sample_pos;
     uint32_t         dbl_idx;
+
+    double           rs_to_phase;
+    float            rs_to_hist[(2048 * 4 + 16) * 2];
+    uint32_t         rs_to_hist_len;
+
+    double           rs_fr_phase;
+    float            rs_fr_hist[(2048 + 16) * 2];
+    uint32_t         rs_fr_hist_len;
+
+    uint32_t         rs_last_sr;
+    uint32_t         rs_last_shm_sr;
 } RataAsioDriver;
+
+static void rs_reset_state(RataAsioDriver* d, uint32_t sr, uint32_t shm_sr)
+{
+    d->rs_to_phase    = 0.0;
+    d->rs_to_hist[0]  = 0.0f;
+    d->rs_to_hist[1]  = 0.0f;
+    d->rs_to_hist_len = 1u;
+
+    d->rs_fr_phase    = 0.0;
+    d->rs_fr_hist[0]  = 0.0f;
+    d->rs_fr_hist[1]  = 0.0f;
+    d->rs_fr_hist_len = 1u;
+
+    d->rs_last_sr     = sr;
+    d->rs_last_shm_sr = shm_sr;
+}
+
+static void driver_free_buffers(RataAsioDriver* d)
+{
+    for (int ch = 0; ch < RATA_ASIO_MAX_CH; ++ch) {
+        for (int b = 0; b < 2; ++b) {
+            free(d->in_bufs[ch][b]);  d->in_bufs[ch][b]  = NULL;
+            free(d->out_bufs[ch][b]); d->out_bufs[ch][b] = NULL;
+        }
+        d->in_active[ch]  = ASIOFalse;
+        d->out_active[ch] = ASIOFalse;
+    }
+    d->buffers_created = false;
+}
+
+static void driver_destroy(RataAsioDriver* d)
+{
+    driver_free_buffers(d);
+    if (d->shm) {
+        InterlockedDecrement(&d->shm->app_active);
+        rata_shm_close(d->shm, d->shm_h);
+        d->shm = NULL;
+    }
+    free(d);
+    InterlockedDecrement(&g_obj_count);
+}
 
 static DWORD WINAPI driver_clock_proc(LPVOID param)
 {
@@ -102,7 +155,6 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
 
     float to_lr[2048 * 2];
     float fr_lr[2048 * 2];
-    float rs_in[2048 * 4];
     float rs_out[2048 * 4];
 
     LARGE_INTEGER freq, prev, now;
@@ -117,6 +169,9 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
         if (d->shm) {
             LONG s_sr = InterlockedCompareExchange(&d->shm->sample_rate, 0, 0);
             if (s_sr >= 8000) shm_sr = (uint32_t)s_sr;
+        }
+        if (sr != d->rs_last_sr || shm_sr != d->rs_last_shm_sr) {
+            rs_reset_state(d, sr, shm_sr);
         }
 
         QueryPerformanceCounter(&now);
@@ -134,19 +189,41 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
                 if (sr == shm_sr) {
                     rata_shm_read_ring(&d->shm->to_wp, &d->shm->to_rp, d->shm->to_ring, to_lr, bsz);
                 } else {
-                    uint32_t src_n = (uint32_t)(((uint64_t)bsz * shm_sr + sr / 2u) / sr);
-                    if (src_n < 1u) src_n = 1u;
-                    if (src_n > 2048u * 2u) src_n = 2048u * 2u;
-                    rata_shm_read_ring(&d->shm->to_wp, &d->shm->to_rp, d->shm->to_ring, rs_in, src_n);
-                    double ratio = (double)src_n / (double)bsz;
+                    /* Fractional-phase-preserving resampling: shm_sr -> sr */
+                    double step_in   = (double)shm_sr / (double)sr;
+                    double end_phase = d->rs_to_phase + (double)bsz * step_in;
+                    uint32_t adv     = (uint32_t)floor(end_phase);
+                    uint32_t max_k0  = (uint32_t)floor(d->rs_to_phase + (double)(bsz - 1u) * step_in);
+                    uint32_t need    = max_k0 + 2u;
+                    if (adv + 1u > need) need = adv + 1u;
+                    uint32_t hist_cap = 2048u * 4u + 16u;
+                    if (need > hist_cap) need = hist_cap;
+
+                    if (d->rs_to_hist_len < need) {
+                        uint32_t fetch = need - d->rs_to_hist_len;
+                        rata_shm_read_ring(&d->shm->to_wp, &d->shm->to_rp, d->shm->to_ring,
+                                           d->rs_to_hist + d->rs_to_hist_len * 2u, fetch);
+                        d->rs_to_hist_len += fetch;
+                    }
+
                     for (uint32_t i = 0; i < bsz; ++i) {
-                        double p = i * ratio;
+                        double p = d->rs_to_phase + (double)i * step_in;
                         uint32_t k0 = (uint32_t)p;
-                        if (k0 >= src_n) k0 = src_n - 1u;
-                        uint32_t k1 = (k0 + 1u < src_n) ? (k0 + 1u) : k0;
+                        if (k0 + 1u >= d->rs_to_hist_len) {
+                            k0 = (d->rs_to_hist_len >= 2u) ? (d->rs_to_hist_len - 2u) : 0u;
+                        }
+                        uint32_t k1 = (k0 + 1u < d->rs_to_hist_len) ? (k0 + 1u) : k0;
                         float tf = (float)(p - (double)k0);
-                        to_lr[i * 2u]      = rs_in[k0 * 2u]      + (rs_in[k1 * 2u]      - rs_in[k0 * 2u])      * tf;
-                        to_lr[i * 2u + 1u] = rs_in[k0 * 2u + 1u] + (rs_in[k1 * 2u + 1u] - rs_in[k0 * 2u + 1u]) * tf;
+                        to_lr[i * 2u]      = d->rs_to_hist[k0 * 2u]      + (d->rs_to_hist[k1 * 2u]      - d->rs_to_hist[k0 * 2u])      * tf;
+                        to_lr[i * 2u + 1u] = d->rs_to_hist[k0 * 2u + 1u] + (d->rs_to_hist[k1 * 2u + 1u] - d->rs_to_hist[k0 * 2u + 1u]) * tf;
+                    }
+
+                    if (adv > d->rs_to_hist_len) adv = d->rs_to_hist_len;
+                    d->rs_to_phase = end_phase - (double)adv;
+                    if (d->rs_to_phase < 0.0) d->rs_to_phase = 0.0;
+                    d->rs_to_hist_len -= adv;
+                    if (d->rs_to_hist_len > 0u) {
+                        memmove(d->rs_to_hist, d->rs_to_hist + adv * 2u, d->rs_to_hist_len * 2u * sizeof(float));
                     }
                 }
             } else {
@@ -193,20 +270,40 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
                 if (sr == shm_sr) {
                     rata_shm_write_ring(&d->shm->fr_wp, &d->shm->fr_rp, d->shm->fr_ring, fr_lr, bsz);
                 } else {
-                    uint32_t dst_n = (uint32_t)(((uint64_t)bsz * shm_sr + sr / 2u) / sr);
-                    if (dst_n < 1u) dst_n = 1u;
-                    if (dst_n > 2048u * 2u) dst_n = 2048u * 2u;
-                    double ratio = (double)bsz / (double)dst_n;
-                    for (uint32_t i = 0; i < dst_n; ++i) {
-                        double p = i * ratio;
-                        uint32_t k0 = (uint32_t)p;
-                        if (k0 >= bsz) k0 = bsz - 1u;
-                        uint32_t k1 = (k0 + 1u < bsz) ? (k0 + 1u) : k0;
-                        float tf = (float)(p - (double)k0);
-                        rs_out[i * 2u]      = fr_lr[k0 * 2u]      + (fr_lr[k1 * 2u]      - fr_lr[k0 * 2u])      * tf;
-                        rs_out[i * 2u + 1u] = fr_lr[k0 * 2u + 1u] + (fr_lr[k1 * 2u + 1u] - fr_lr[k0 * 2u + 1u]) * tf;
+                    /* Fractional-phase-preserving resampling: sr -> shm_sr */
+                    uint32_t fr_cap = 2048u + 16u;
+                    uint32_t take = bsz;
+                    if (d->rs_fr_hist_len + take > fr_cap) {
+                        d->rs_fr_hist_len = (fr_cap > take) ? (fr_cap - take) : 0u;
+                        if (d->rs_fr_phase >= (double)d->rs_fr_hist_len) d->rs_fr_phase = 0.0;
                     }
-                    rata_shm_write_ring(&d->shm->fr_wp, &d->shm->fr_rp, d->shm->fr_ring, rs_out, dst_n);
+                    memcpy(d->rs_fr_hist + d->rs_fr_hist_len * 2u, fr_lr, take * 2u * sizeof(float));
+                    d->rs_fr_hist_len += take;
+
+                    double step_in = (double)sr / (double)shm_sr;
+                    uint32_t dst_n = 0u;
+                    while (d->rs_fr_hist_len >= 2u &&
+                           d->rs_fr_phase < (double)(d->rs_fr_hist_len - 1u) &&
+                           dst_n < 2048u * 4u) {
+                        uint32_t k0 = (uint32_t)d->rs_fr_phase;
+                        float tf = (float)(d->rs_fr_phase - (double)k0);
+                        rs_out[dst_n * 2u]      = d->rs_fr_hist[k0 * 2u]      + (d->rs_fr_hist[(k0 + 1u) * 2u]      - d->rs_fr_hist[k0 * 2u])      * tf;
+                        rs_out[dst_n * 2u + 1u] = d->rs_fr_hist[k0 * 2u + 1u] + (d->rs_fr_hist[(k0 + 1u) * 2u + 1u] - d->rs_fr_hist[k0 * 2u + 1u]) * tf;
+                        dst_n++;
+                        d->rs_fr_phase += step_in;
+                    }
+                    if (dst_n > 0u) {
+                        rata_shm_write_ring(&d->shm->fr_wp, &d->shm->fr_rp, d->shm->fr_ring, rs_out, dst_n);
+                    }
+
+                    uint32_t drop = (uint32_t)floor(d->rs_fr_phase);
+                    if (drop > d->rs_fr_hist_len) drop = d->rs_fr_hist_len;
+                    d->rs_fr_phase -= (double)drop;
+                    if (d->rs_fr_phase < 0.0) d->rs_fr_phase = 0.0;
+                    d->rs_fr_hist_len -= drop;
+                    if (d->rs_fr_hist_len > 0u) {
+                        memmove(d->rs_fr_hist, d->rs_fr_hist + drop * 2u, d->rs_fr_hist_len * 2u * sizeof(float));
+                    }
                 }
                 InterlockedExchange(&d->shm->app_hb_tick, (LONG)GetTickCount());
             }
@@ -231,6 +328,9 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
 
     if (timer) CloseHandle(timer);
     if (avrt) AvRevertMmThreadCharacteristics(avrt);
+    if (InterlockedDecrement(&d->alive_refs) == 0) {
+        driver_destroy(d);
+    }
     return 0;
 }
 
@@ -262,15 +362,10 @@ static ULONG STDMETHODCALLTYPE drv_Release(void* This)
     RataAsioDriver* d = (RataAsioDriver*)This;
     ULONG r = (ULONG)InterlockedDecrement(&d->ref_count);
     if (r == 0) {
-        if (d->started) drv_stop(This);
-        if (d->buffers_created) drv_disposeBuffers(This);
-        if (d->shm) {
-            InterlockedDecrement(&d->shm->app_active);
-            rata_shm_close(d->shm, d->shm_h);
-            d->shm = NULL;
+        if (d->started || d->thread) drv_stop(This);
+        if (InterlockedDecrement(&d->alive_refs) == 0) {
+            driver_destroy(d);
         }
-        free(d);
-        InterlockedDecrement(&g_obj_count);
     }
     return r;
 }
@@ -438,16 +533,10 @@ static ASIOError ASIO_METHOD drv_getChannelInfo(void* This, ASIOChannelInfo* inf
 static ASIOError ASIO_METHOD drv_disposeBuffers(void* This)
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
-    if (d->started) drv_stop(This);
-    for (int ch = 0; ch < RATA_ASIO_MAX_CH; ++ch) {
-        for (int b = 0; b < 2; ++b) {
-            free(d->in_bufs[ch][b]);  d->in_bufs[ch][b]  = NULL;
-            free(d->out_bufs[ch][b]); d->out_bufs[ch][b] = NULL;
-        }
-        d->in_active[ch]  = ASIOFalse;
-        d->out_active[ch] = ASIOFalse;
+    if (d->started) {
+        if (drv_stop(This) != ASE_OK) return ASE_InvalidMode;
     }
-    d->buffers_created = false;
+    driver_free_buffers(d);
     return ASE_OK;
 }
 
@@ -498,12 +587,16 @@ static ASIOError ASIO_METHOD drv_start(void* This)
     d->sample_pos = 0;
     d->dbl_idx    = 0;
     d->started    = true;
+    rs_reset_state(d, (d->sr > 1000.0) ? (uint32_t)(d->sr + 0.5) : 48000u,
+                   (d->shm && d->shm->sample_rate >= 8000) ? (uint32_t)d->shm->sample_rate : 48000u);
     InterlockedExchange(&d->stop_req, 0);
     if (d->shm) {
         InterlockedExchange(&d->shm->app_hb_tick, (LONG)GetTickCount());
     }
+    InterlockedIncrement(&d->alive_refs);
     d->thread = CreateThread(NULL, 0, driver_clock_proc, d, 0, NULL);
     if (!d->thread) {
+        InterlockedDecrement(&d->alive_refs);
         d->started = false;
         snprintf(d->err_msg, sizeof(d->err_msg), "Failed to start ASIO clock thread");
         return ASE_HWMalfunction;
@@ -517,9 +610,12 @@ static ASIOError ASIO_METHOD drv_stop(void* This)
     d->started = false;
     InterlockedExchange(&d->stop_req, 1);
     if (d->thread) {
-        WaitForSingleObject(d->thread, 3000);
+        DWORD wr = WaitForSingleObject(d->thread, 3000);
         CloseHandle(d->thread);
         d->thread = NULL;
+        if (wr != WAIT_OBJECT_0) {
+            return ASE_HWMalfunction;
+        }
     }
     return ASE_OK;
 }
@@ -618,9 +714,10 @@ static HRESULT STDMETHODCALLTYPE cf_CreateInstance(IClassFactory* This, IUnknown
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     RataAsioDriver* d = (RataAsioDriver*)calloc(1, sizeof(RataAsioDriver));
     if (!d) return E_OUTOFMEMORY;
-    d->lpVtbl    = &kRataAsioVtbl;
-    d->ref_count = 1;
-    d->clsid     = f->clsid;
+    d->lpVtbl     = &kRataAsioVtbl;
+    d->ref_count  = 1;
+    d->alive_refs = 1;
+    d->clsid      = f->clsid;
     d->bus_id    = f->bus_id;
     d->sr        = 48000.0;
     d->buf_size  = 64;

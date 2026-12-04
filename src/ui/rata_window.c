@@ -2683,6 +2683,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
                 /* 1) Tuner */
                 if (PtInRect(&ws->r_insp_tuner_btn, pt)) {
+                    if (!nd->tuner_on) rata_audio_prepare_node(ws->audio, sni, false, false, true);
                     nd->tuner_on = !nd->tuner_on;
                     rata_audio_sync(ws->audio);
                     rata_config_save(ws->app);
@@ -2692,6 +2693,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
                 /* 2) Auto-Tune */
                 if (PtInRect(&ws->r_insp_at_btn, pt)) {
+                    if (!nd->at_on) rata_audio_prepare_node(ws->audio, sni, true, false, false);
                     nd->at_on = !nd->at_on;
                     rata_audio_sync(ws->audio);
                     rata_config_save(ws->app);
@@ -2733,6 +2735,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
                 /* 3) Pitch */
                 if (PtInRect(&ws->r_insp_pitch_btn, pt)) {
+                    if (!nd->pitch_on) rata_audio_prepare_node(ws->audio, sni, false, true, false);
                     nd->pitch_on = !nd->pitch_on;
                     rata_audio_sync(ws->audio);
                     rata_config_save(ws->app);

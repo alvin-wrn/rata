@@ -27,6 +27,7 @@ struct RataAutotune {
     float       det_midi;
     bool        voiced;
     float       cur_st;
+    bool        r_needs_reset;
 
     RataPitch*  pitch_l;
     RataPitch*  pitch_r;
@@ -102,12 +103,13 @@ float rata_autotune_quantize_midi(float midi, RataAtMode mode, int key, RataAtSc
 void rata_autotune_reset(RataAutotune* at) {
     if (!at) return;
     memset(at->mono, 0, sizeof(at->mono));
-    at->wp         = 0;
-    at->hop_cnt    = 0;
-    at->det_period = at->sr / 220.0f;
-    at->det_midi   = 57.0f;
-    at->voiced     = false;
-    at->cur_st     = 0.0f;
+    at->wp            = 0;
+    at->hop_cnt       = 0;
+    at->det_period    = at->sr / 220.0f;
+    at->det_midi      = 57.0f;
+    at->voiced        = false;
+    at->cur_st        = 0.0f;
+    at->r_needs_reset = false;
     if (at->pitch_l) rata_pitch_reset(at->pitch_l);
     if (at->pitch_r) rata_pitch_reset(at->pitch_r);
 }
@@ -122,8 +124,9 @@ RataAutotune* rata_autotune_create(uint32_t sample_rate) {
     at->scale      = RATA_SCALE_IONIAN;
     at->strictness = 0.80f;
     at->pitch_l    = rata_pitch_create(sr_u);
-    if (!at->pitch_l) {
-        free(at);
+    at->pitch_r    = rata_pitch_create(sr_u);
+    if (!at->pitch_l || !at->pitch_r) {
+        rata_autotune_destroy(at);
         return NULL;
     }
     rata_autotune_reset(at);
@@ -279,7 +282,7 @@ void rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames) 
         uint32_t rem = frames - done;
         uint32_t chunk = (rem < until_hop) ? rem : until_hop;
 
-        bool same_lr = (at->pitch_r == NULL);
+        bool same_lr = true;
         for (uint32_t f = 0; f < chunk; ++f) {
             float xl = lr[(done + f) * 2u];
             float xr = lr[(done + f) * 2u + 1u];
@@ -288,10 +291,6 @@ void rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames) 
             in_r[f] = xr;
             at->mono[at->wp & RATA_AT_MASK] = 0.5f * (xl + xr);
             at->wp++;
-        }
-
-        if (!same_lr && !at->pitch_r) {
-            at->pitch_r = rata_pitch_create((uint32_t)(at->sr + 0.5f));
         }
 
         float target_st = 0.0f;
@@ -310,7 +309,11 @@ void rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames) 
         rata_pitch_set_params(at->pitch_l, at->cur_st, false);
         rata_pitch_process(at->pitch_l, in_l, out_l, chunk);
 
-        if (at->pitch_r) {
+        if (!same_lr && at->pitch_r) {
+            if (at->r_needs_reset) {
+                rata_pitch_reset(at->pitch_r);
+                at->r_needs_reset = false;
+            }
             rata_pitch_set_params(at->pitch_r, at->cur_st, false);
             rata_pitch_process(at->pitch_r, in_r, out_r, chunk);
             for (uint32_t f = 0; f < chunk; ++f) {
@@ -318,6 +321,7 @@ void rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames) 
                 lr[(done + f) * 2u + 1u] = out_r[f];
             }
         } else {
+            at->r_needs_reset = true;
             for (uint32_t f = 0; f < chunk; ++f) {
                 lr[(done + f) * 2u]      = out_l[f];
                 lr[(done + f) * 2u + 1u] = out_l[f];
