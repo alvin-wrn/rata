@@ -50,5 +50,18 @@ if not "%BUILD_ERR%"=="0" (
     exit /b 1
 )
 
+echo [RATA] Building bin\RataAsio64.dll...
+"%GCC%" -std=c99 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -I src -shared ^
+    src\asio\rata_asio_dll.c ^
+    src\common\rata_asio_reg.c ^
+    src\asio\rata_asio64.def ^
+    -o bin\RataAsio64.dll ^
+    -ladvapi32 -lshell32 -lavrt -luser32 -lole32 -luuid
+if errorlevel 1 (
+    echo [ERROR] Failed to build bin\RataAsio64.dll
+    exit /b 1
+)
+
 echo [RATA] Build succeeded!
 echo   - bin\rata.exe
+echo   - bin\RataAsio64.dll

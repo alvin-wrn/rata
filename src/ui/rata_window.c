@@ -1572,6 +1572,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
+        case WM_NCACTIVATE:
+            return TRUE;
         case WM_NCHITTEST: {
             if (!ws) break;
             POINT spt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -2658,7 +2660,7 @@ int rata_run_app(RataAppState* state, HINSTANCE hinst, int nCmdShow) {
         0,
         L"RataMainWndClass",
         L"RATA",
-        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+        WS_OVERLAPPEDWINDOW,
         x, y, w, h,
         NULL, NULL, hinst, ws
     );

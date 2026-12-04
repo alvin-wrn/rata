@@ -16,6 +16,7 @@
 
 #include "rata_audio.h"
 #include "rata_eq.h"
+#include "../common/rata_asio_ipc.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -215,6 +216,12 @@ struct RataAudioEngine {
     RataNodeDsp     dsp[RATA_MAX_NODES];
     float           node_buf[RATA_MAX_NODES][RATA_MAX_STEP * 2u];
     float           ren_tmp[RATA_MAX_STEP * 8u];
+
+    RataAsioBusShm* shm_bus[RATA_MAX_BUSES];
+    HANDLE          shm_h[RATA_MAX_BUSES];
+    uint32_t        shm_bus_id[RATA_MAX_BUSES];
+    float           bus_to_app[RATA_MAX_BUSES][RATA_MAX_STEP * 2u];
+    float           bus_from_app[RATA_MAX_BUSES][RATA_MAX_STEP * 2u];
 
     /* Cached snapshot so mute/wire edits do not restart open streams. */
     uint32_t        last_seq;
@@ -696,16 +703,6 @@ static void push_render_resampled(RataStreamSlot* s, const float* in_lr, uint32_
     IAudioRenderClient_ReleaseBuffer(s->ren, out_frames, 0);
 }
 
-static bool bus_is_mono(const RataAudioEngine* eng, uint32_t bus_id)
-{
-    for (int i = 0; i < RATA_MAX_BUSES; i++) {
-        if (eng->buses_snap[i].used && eng->buses_snap[i].id == bus_id) {
-            return eng->buses_snap[i].routing == RATA_ROUTING_MONO;
-        }
-    }
-    return false;
-}
-
 static void update_node_eq_biquads(RataNodeDsp* d, const RataEqCurve* c)
 {
     if (!d) return;
@@ -974,6 +971,16 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
     }
 }
 
+static int find_bus_slot_by_id(const RataAudioEngine* eng, uint32_t bus_id)
+{
+    for (int b = 0; b < RATA_MAX_BUSES; b++) {
+        if (eng->buses_snap[b].used && eng->buses_snap[b].id == bus_id) {
+            return b;
+        }
+    }
+    return -1;
+}
+
 static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
 {
     /* 1. Fill capture / loopback source buffers & apply node DSP */
@@ -988,63 +995,74 @@ static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
         }
     }
 
-    /* 2. Propagate signals across BUS nodes in topological passes (loop-safe). */
-    bool bus_ready[RATA_MAX_NODES];
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        bus_ready[i] = eng->nodes_snap[i].used &&
-                       (eng->nodes_snap[i].kind == RATA_NODE_INPUT ||
-                        eng->nodes_snap[i].kind == RATA_NODE_LOOPBACK);
+    /* 2. Read return audio FROM external ASIO apps into BUS node outputs (strictly NO internal bypass!) */
+    DWORD now_tick = GetTickCount();
+    for (int b = 0; b < RATA_MAX_BUSES; b++) {
+        memset(eng->bus_to_app[b], 0, step * 2u * sizeof(float));
+        RataAsioBusShm* sh = eng->shm_bus[b];
+        if (sh && eng->buses_snap[b].used &&
+            InterlockedCompareExchange(&sh->app_active, 0, 0) > 0 &&
+            (uint32_t)(now_tick - (uint32_t)InterlockedCompareExchange(&sh->app_hb_tick, 0, 0)) < 500u) {
+            rata_shm_read_ring(&sh->fr_wp, &sh->fr_rp, sh->fr_ring, eng->bus_from_app[b], step);
+        } else {
+            memset(eng->bus_from_app[b], 0, step * 2u * sizeof(float));
+        }
     }
 
-    for (int pass = 0; pass < 8; pass++) {
-        bool progressed = false;
-        for (int i = 0; i < RATA_MAX_NODES; i++) {
-            const RataNode* nd = &eng->nodes_snap[i];
-            if (!nd->used || nd->kind != RATA_NODE_BUS || bus_ready[i]) continue;
-
-            /* Wait until upstream nodes feeding this bus are ready unless last pass */
-            bool all_up_ready = true;
-            for (int w = 0; w < RATA_MAX_WIRES; w++) {
-                const RataWire* wr = &eng->wires_snap[w];
-                if (!wr->used || wr->muted || wr->dst_node != i) continue;
-                int sn = wr->src_node;
-                if (sn >= 0 && sn < RATA_MAX_NODES && eng->nodes_snap[sn].used && !bus_ready[sn]) {
-                    all_up_ready = false;
-                    break;
-                }
-            }
-            if (!all_up_ready && pass < 7) continue;
-
-            if (!nd->muted) {
-                bool mono = bus_is_mono(eng, nd->bus_id);
-                for (int w = 0; w < RATA_MAX_WIRES; w++) {
-                    const RataWire* wr = &eng->wires_snap[w];
-                    if (!wr->used || wr->muted || wr->dst_node != i) continue;
-                    int sn = wr->src_node;
-                    if (sn < 0 || sn >= RATA_MAX_NODES || !eng->nodes_snap[sn].used) continue;
-                    if (eng->nodes_snap[sn].muted) continue;
-
-                    uint32_t sch = (wr->src_pin == 1) ? 1u : 0u;
-                    uint32_t dch = mono ? 0u : ((wr->dst_pin == 1) ? 1u : 0u);
-                    const float* sb = eng->node_buf[sn];
-                    float*       db = eng->node_buf[i];
-                    for (uint32_t f = 0; f < step; f++) {
-                        db[f * 2u + dch] += sb[f * 2u + sch];
-                    }
-                }
-                if (mono) {
-                    /* Mirror mono channel 0 to 1 for convenience */
-                    float* db = eng->node_buf[i];
-                    for (uint32_t f = 0; f < step; f++) {
-                        db[f * 2u + 1u] = db[f * 2u];
-                    }
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        const RataNode* nd = &eng->nodes_snap[i];
+        if (!nd->used || nd->kind != RATA_NODE_BUS) continue;
+        int b = find_bus_slot_by_id(eng, nd->bus_id);
+        if (b >= 0 && !nd->muted) {
+            memcpy(eng->node_buf[i], eng->bus_from_app[b], step * 2u * sizeof(float));
+            if (eng->buses_snap[b].routing == RATA_ROUTING_MONO) {
+                float* db = eng->node_buf[i];
+                for (uint32_t f = 0; f < step; f++) {
+                    db[f * 2u + 1u] = db[f * 2u];
                 }
             }
             process_node_dsp(eng, i, step);
-            bus_ready[i] = true;
-            progressed = true;
+        } else {
+            memset(eng->node_buf[i], 0, step * 2u * sizeof(float));
         }
-        if (!progressed) break;
+    }
+
+    /* 3. Collect incoming wires feeding BUS top pins and push ONLY to `to_app` shared memory */
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        const RataNode* nd = &eng->nodes_snap[i];
+        if (!nd->used || nd->kind != RATA_NODE_BUS || nd->muted) continue;
+        int b = find_bus_slot_by_id(eng, nd->bus_id);
+        if (b < 0) continue;
+
+        bool mono = (eng->buses_snap[b].routing == RATA_ROUTING_MONO);
+        float* tb = eng->bus_to_app[b];
+        for (int w = 0; w < RATA_MAX_WIRES; w++) {
+            const RataWire* wr = &eng->wires_snap[w];
+            if (!wr->used || wr->muted || wr->dst_node != i) continue;
+            int sn = wr->src_node;
+            if (sn < 0 || sn >= RATA_MAX_NODES || !eng->nodes_snap[sn].used) continue;
+            if (eng->nodes_snap[sn].muted) continue;
+
+            uint32_t sch = (wr->src_pin == 1) ? 1u : 0u;
+            uint32_t dch = mono ? 0u : ((wr->dst_pin == 1) ? 1u : 0u);
+            const float* sb = eng->node_buf[sn];
+            for (uint32_t f = 0; f < step; f++) {
+                tb[f * 2u + dch] += sb[f * 2u + sch];
+            }
+        }
+        if (mono) {
+            for (uint32_t f = 0; f < step; f++) {
+                tb[f * 2u + 1u] = tb[f * 2u];
+            }
+        }
+    }
+
+    for (int b = 0; b < RATA_MAX_BUSES; b++) {
+        RataAsioBusShm* sh = eng->shm_bus[b];
+        if (sh && eng->buses_snap[b].used) {
+            InterlockedExchange(&sh->rata_hb_tick, (LONG)now_tick);
+            rata_shm_write_ring(&sh->to_wp, &sh->to_rp, sh->to_ring, eng->bus_to_app[b], step);
+        }
     }
 
     /* 3. Sum wires into active OUTPUT nodes, run node DSP, and push to WASAPI render endpoints */
@@ -1122,6 +1140,31 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
             slot_open(eng, s, nd, new_buf, new_mode);
         }
     }
+
+    for (int b = 0; b < RATA_MAX_BUSES; b++) {
+        const RataBus* bus = &eng->buses_snap[b];
+        if (!bus->used) {
+            if (eng->shm_bus[b]) {
+                rata_shm_close(eng->shm_bus[b], eng->shm_h[b]);
+                eng->shm_bus[b]    = NULL;
+                eng->shm_h[b]      = NULL;
+                eng->shm_bus_id[b] = 0;
+            }
+            continue;
+        }
+        if (!eng->shm_bus[b] || eng->shm_bus_id[b] != bus->id) {
+            if (eng->shm_bus[b]) {
+                rata_shm_close(eng->shm_bus[b], eng->shm_h[b]);
+            }
+            eng->shm_bus[b]    = rata_shm_open_or_create(bus->id, &eng->shm_h[b], true);
+            eng->shm_bus_id[b] = bus->id;
+        }
+        if (eng->shm_bus[b]) {
+            InterlockedExchange(&eng->shm_bus[b]->channels, (bus->routing == RATA_ROUTING_MONO) ? 1 : 2);
+            InterlockedExchange(&eng->shm_bus[b]->sample_rate, (LONG)RATA_ENG_SR);
+            InterlockedExchange(&eng->shm_bus[b]->buffer_samples, (LONG)new_buf);
+        }
+    }
 }
 
 static DWORD WINAPI audio_thread_proc(LPVOID param)
@@ -1189,6 +1232,13 @@ static DWORD WINAPI audio_thread_proc(LPVOID param)
 
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         slot_close(&eng->slots[i]);
+    }
+    for (int b = 0; b < RATA_MAX_BUSES; b++) {
+        if (eng->shm_bus[b]) {
+            rata_shm_close(eng->shm_bus[b], eng->shm_h[b]);
+            eng->shm_bus[b] = NULL;
+            eng->shm_h[b]   = NULL;
+        }
     }
     if (timer) CloseHandle(timer);
     if (eng->enum_dev) { IMMDeviceEnumerator_Release(eng->enum_dev); eng->enum_dev = NULL; }
