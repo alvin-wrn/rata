@@ -1505,7 +1505,9 @@ static int eq_y_to_py(RECT pr, const RataEqCurve* c, float y_db) {
 static void draw_insp_slider(RataWinState* ws, const RataTheme* th, RECT track,
                              float val, float vmin, float vmax, COLORREF fill_col) {
     RataSurface* s = &ws->surf;
-    rata_fill_round_rect(s, track, 4.0f, th->bg_chrome, th->border, 0.7f);
+    int ky = (track.top + track.bottom) / 2;
+    RECT bar = { track.left, ky - 2, track.right, ky + 2 };
+    rata_fill_round_rect(s, bar, 2.0f, th->bg_chrome, th->border, 0.7f);
     float span = vmax - vmin;
     float t = (span > 1e-4f) ? ((val - vmin) / span) : 0.5f;
     if (t < 0.0f) t = 0.0f;
@@ -1513,15 +1515,14 @@ static void draw_insp_slider(RataWinState* ws, const RataTheme* th, RECT track,
     int tw = track.right - track.left;
     int fw = (int)roundf(t * (float)tw);
     if (fw > 2) {
-        RECT fr = { track.left, track.top, track.left + fw, track.bottom };
-        rata_fill_round_rect(s, fr, 4.0f, fill_col, fill_col, 0.0f);
+        RECT fr = { track.left, ky - 2, track.left + fw, ky + 2 };
+        rata_fill_round_rect(s, fr, 2.0f, fill_col, fill_col, 0.0f);
     }
     int kx = track.left + fw;
     if (kx < track.left + 4)  kx = track.left + 4;
     if (kx > track.right - 4) kx = track.right - 4;
-    int ky = (track.top + track.bottom) / 2;
-    rata_draw_circle_aa(s, (float)kx, (float)ky, 6.0f, th->text, 1.0f);
-    rata_draw_circle_aa(s, (float)kx, (float)ky, 3.0f, fill_col, 1.0f);
+    rata_draw_circle_aa(s, (float)kx, (float)ky, 4.5f, th->text, 1.0f);
+    rata_draw_circle_aa(s, (float)kx, (float)ky, 2.2f, fill_col, 1.0f);
 }
 
 static int render_eq_section(RataWinState* ws, const RataTheme* th, int px, int pw, int y,
