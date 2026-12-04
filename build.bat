@@ -1,0 +1,51 @@
+@echo off
+setlocal enabledelayedexpansion
+
+cd /d "%~dp0"
+
+set "GCC=gcc"
+set "WINDRES=windres"
+if exist "..\Rigby\toolchain\w64devkit\bin\gcc.exe" (
+    set "GCC=..\Rigby\toolchain\w64devkit\bin\gcc.exe"
+    set "WINDRES=..\Rigby\toolchain\w64devkit\bin\windres.exe"
+) else if exist "toolchain\w64devkit\bin\gcc.exe" (
+    set "GCC=toolchain\w64devkit\bin\gcc.exe"
+    set "WINDRES=toolchain\w64devkit\bin\windres.exe"
+)
+
+echo [RATA] Using compiler: %GCC%
+if not exist "bin" mkdir "bin"
+
+set "STAGE=%TEMP%\rata_build_stage"
+if not exist "%STAGE%" mkdir "%STAGE%"
+
+echo [RATA] Compiling app icon resource...
+"%WINDRES%" src\ui\rata.rc -O coff -o "%STAGE%\rata_res.o"
+if errorlevel 1 (
+    echo [ERROR] Failed to compile rata.rc
+    exit /b 1
+)
+
+echo [RATA] Building bin\rata.exe...
+"%GCC%" -std=c99 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -I src ^
+    src\app\rata_main.c ^
+    src\common\rata_config.c ^
+    src\ui\rata_draw.c ^
+    src\ui\rata_svg_icons.c ^
+    src\ui\rata_canvas.c ^
+    src\ui\rata_menu.c ^
+    src\ui\rata_window.c ^
+    "%STAGE%\rata_res.o" ^
+    -o bin\rata.exe ^
+    -lm -luser32 -lgdi32 -municode -mwindows
+set "BUILD_ERR=%ERRORLEVEL%"
+
+rmdir /s /q "%STAGE%" 2>nul
+
+if not "%BUILD_ERR%"=="0" (
+    echo [ERROR] Failed to build bin\rata.exe
+    exit /b 1
+)
+
+echo [RATA] Build succeeded!
+echo   - bin\rata.exe

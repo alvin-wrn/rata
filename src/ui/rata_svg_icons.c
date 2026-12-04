@@ -1,0 +1,386 @@
+#include "ui/rata_svg_icons.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+typedef struct SvgPt {
+    float x;
+    float y;
+} SvgPt;
+
+#define MAX_SEG_PTS 512
+#define MAX_SUBS    32
+
+typedef struct SvgGeom {
+    SvgPt pts[MAX_SEG_PTS];
+    int   sub_start[MAX_SUBS];
+    int   sub_len[MAX_SUBS];
+    bool  sub_closed[MAX_SUBS];
+    int   num_pts;
+    int   num_subs;
+} SvgGeom;
+
+static void geom_begin_sub(SvgGeom* g, float x, float y) {
+    if (g->num_subs >= MAX_SUBS || g->num_pts >= MAX_SEG_PTS) return;
+    int idx = g->num_subs++;
+    g->sub_start[idx]  = g->num_pts;
+    g->sub_len[idx]    = 1;
+    g->sub_closed[idx] = false;
+    g->pts[g->num_pts++] = (SvgPt){ x, y };
+}
+
+static void geom_line_to(SvgGeom* g, float x, float y) {
+    if (g->num_subs <= 0 || g->num_pts >= MAX_SEG_PTS) return;
+    g->pts[g->num_pts++] = (SvgPt){ x, y };
+    g->sub_len[g->num_subs - 1]++;
+}
+
+static void geom_cubic(SvgGeom* g, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3) {
+    const int steps = 10;
+    for (int i = 1; i <= steps; ++i) {
+        float t  = (float)i / (float)steps;
+        float mt = 1.0f - t;
+        float a = mt * mt * mt;
+        float b = 3.0f * mt * mt * t;
+        float c = 3.0f * mt * t * t;
+        float d = t * t * t;
+        geom_line_to(g,
+                     a * x0 + b * x1 + c * x2 + d * x3,
+                     a * y0 + b * y1 + c * y2 + d * y3);
+    }
+}
+
+/* Standard W3C SVG elliptical arc to polyline segments */
+static void geom_arc(SvgGeom* g, float x1, float y1, float rx, float ry, float x_rot_deg,
+                     int large_arc, int sweep, float x2, float y2) {
+    if (fabsf(x1 - x2) < 1e-4f && fabsf(y1 - y2) < 1e-4f) return;
+    rx = fabsf(rx);
+    ry = fabsf(ry);
+    if (rx < 1e-4f || ry < 1e-4f) { geom_line_to(g, x2, y2); return; }
+
+    double phi = (double)x_rot_deg * M_PI / 180.0;
+    double cp = cos(phi), sp = sin(phi);
+    double dx2 = 0.5 * ((double)x1 - (double)x2);
+    double dy2 = 0.5 * ((double)y1 - (double)y2);
+    double x1p =  cp * dx2 + sp * dy2;
+    double y1p = -sp * dx2 + cp * dy2;
+
+    double rx2 = (double)rx * (double)rx;
+    double ry2 = (double)ry * (double)ry;
+    double x1p2 = x1p * x1p, y1p2 = y1p * y1p;
+    double lam = x1p2 / rx2 + y1p2 / ry2;
+    if (lam > 1.0) {
+        double s = sqrt(lam);
+        rx *= (float)s; ry *= (float)s;
+        rx2 = (double)rx * (double)rx;
+        ry2 = (double)ry * (double)ry;
+    }
+
+    double num = rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2;
+    double den = rx2 * y1p2 + ry2 * x1p2;
+    double k = (den > 1e-12 && num > 0.0) ? sqrt(num / den) : 0.0;
+    if (large_arc == sweep) k = -k;
+
+    double cxp =  k * (double)rx * y1p / (double)ry;
+    double cyp = -k * (double)ry * x1p / (double)rx;
+    double cx = cp * cxp - sp * cyp + 0.5 * ((double)x1 + (double)x2);
+    double cy = sp * cxp + cp * cyp + 0.5 * ((double)y1 + (double)y2);
+
+    double ux = (x1p - cxp) / (double)rx, uy = (y1p - cyp) / (double)ry;
+    double vx = (-x1p - cxp) / (double)rx, vy = (-y1p - cyp) / (double)ry;
+    double dot1 = ux, len1 = sqrt(ux * ux + uy * uy);
+    double ang1 = acos(fmax(-1.0, fmin(1.0, dot1 / (len1 > 1e-12 ? len1 : 1.0))));
+    if (uy < 0.0) ang1 = -ang1;
+
+    double dot2 = ux * vx + uy * vy;
+    double len2 = sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
+    double dang = acos(fmax(-1.0, fmin(1.0, dot2 / (len2 > 1e-12 ? len2 : 1.0))));
+    if (ux * vy - uy * vx < 0.0) dang = -dang;
+    if (!sweep && dang > 0.0) dang -= 2.0 * M_PI;
+    if (sweep && dang < 0.0)  dang += 2.0 * M_PI;
+
+    int segs = (int)ceil(fabs(dang) / (M_PI / 12.0));
+    if (segs < 2) segs = 2;
+    if (segs > 32) segs = 32;
+    for (int i = 1; i <= segs; ++i) {
+        double a = ang1 + dang * ((double)i / (double)segs);
+        double ex = (double)rx * cos(a);
+        double ey = (double)ry * sin(a);
+        float px = (float)(cp * ex - sp * ey + cx);
+        float py = (float)(sp * ex + cp * ey + cy);
+        geom_line_to(g, px, py);
+    }
+}
+
+static void skip_sep(const char** p) {
+    while (**p && (isspace((unsigned char)**p) || **p == ',')) (*p)++;
+}
+
+static bool has_num(const char* p) {
+    skip_sep(&p);
+    return (*p == '-' || *p == '+' || *p == '.' || isdigit((unsigned char)*p));
+}
+
+static float read_num(const char** p) {
+    skip_sep(p);
+    char* end = NULL;
+    float v = strtof(*p, &end);
+    if (end == *p) return 0.0f;
+    *p = end;
+    return v;
+}
+
+static int read_flag(const char** p) {
+    skip_sep(p);
+    if (**p == '0' || **p == '1') {
+        int v = **p - '0';
+        (*p)++;
+        return v;
+    }
+    return 0;
+}
+
+static void parse_svg_path(SvgGeom* g, const char* d, float ox, float oy, float scale) {
+    memset(g, 0, sizeof(*g));
+    const char* p = d;
+    char cmd = 0;
+    float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f;
+
+    while (*p) {
+        skip_sep(&p);
+        if (!*p) break;
+        if (isalpha((unsigned char)*p)) {
+            cmd = *p++;
+        } else if (!cmd) {
+            break;
+        }
+
+        if (cmd == 'Z' || cmd == 'z') {
+            if (g->num_subs > 0) {
+                g->sub_closed[g->num_subs - 1] = true;
+            }
+            cx = sx; cy = sy;
+            cmd = 0;
+            continue;
+        }
+
+        bool rel = islower((unsigned char)cmd) != 0;
+        char ucmd = (char)toupper((unsigned char)cmd);
+
+        if (ucmd == 'M') {
+            float x = read_num(&p) + (rel ? cx : 0.0f);
+            float y = read_num(&p) + (rel ? cy : 0.0f);
+            cx = sx = x; cy = sy = y;
+            geom_begin_sub(g, ox + cx * scale, oy + cy * scale);
+            cmd = rel ? 'l' : 'L';
+        } else if (ucmd == 'L') {
+            float x = read_num(&p) + (rel ? cx : 0.0f);
+            float y = read_num(&p) + (rel ? cy : 0.0f);
+            cx = x; cy = y;
+            geom_line_to(g, ox + cx * scale, oy + cy * scale);
+        } else if (ucmd == 'H') {
+            float x = read_num(&p) + (rel ? cx : 0.0f);
+            cx = x;
+            geom_line_to(g, ox + cx * scale, oy + cy * scale);
+        } else if (ucmd == 'V') {
+            float y = read_num(&p) + (rel ? cy : 0.0f);
+            cy = y;
+            geom_line_to(g, ox + cx * scale, oy + cy * scale);
+        } else if (ucmd == 'C') {
+            float x1 = read_num(&p) + (rel ? cx : 0.0f);
+            float y1 = read_num(&p) + (rel ? cy : 0.0f);
+            float x2 = read_num(&p) + (rel ? cx : 0.0f);
+            float y2 = read_num(&p) + (rel ? cy : 0.0f);
+            float x  = read_num(&p) + (rel ? cx : 0.0f);
+            float y  = read_num(&p) + (rel ? cy : 0.0f);
+            geom_cubic(g,
+                       ox + cx * scale, oy + cy * scale,
+                       ox + x1 * scale, oy + y1 * scale,
+                       ox + x2 * scale, oy + y2 * scale,
+                       ox + x  * scale, oy + y  * scale);
+            cx = x; cy = y;
+        } else if (ucmd == 'A') {
+            float rx = read_num(&p);
+            float ry = read_num(&p);
+            float rot = read_num(&p);
+            int fa = read_flag(&p);
+            int fs = read_flag(&p);
+            float x = read_num(&p) + (rel ? cx : 0.0f);
+            float y = read_num(&p) + (rel ? cy : 0.0f);
+            geom_arc(g,
+                     ox + cx * scale, oy + cy * scale,
+                     rx * scale, ry * scale, rot, fa, fs,
+                     ox + x * scale, oy + y * scale);
+            cx = x; cy = y;
+        } else {
+            break;
+        }
+
+        if (!has_num(p) && *p && !isalpha((unsigned char)*p)) p++;
+    }
+}
+
+static float seg_dist(float px, float py, float x0, float y0, float x1, float y1) {
+    float vx = x1 - x0, vy = y1 - y0;
+    float l2 = vx * vx + vy * vy;
+    if (l2 < 1e-6f) {
+        float dx = px - x0, dy = py - y0;
+        return sqrtf(dx * dx + dy * dy);
+    }
+    float t = ((px - x0) * vx + (py - y0) * vy) / l2;
+    if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+    float dx = px - (x0 + t * vx), dy = py - (y0 + t * vy);
+    return sqrtf(dx * dx + dy * dy);
+}
+
+static void render_geom_stroke(RataSurface* s, const SvgGeom* g, RECT bounds, float stroke_px, COLORREF col, float alpha) {
+    if (!s || !s->px || g->num_subs <= 0 || alpha <= 0.0f) return;
+    int x0 = (bounds.left < 0) ? 0 : bounds.left;
+    int y0 = (bounds.top  < 0) ? 0 : bounds.top;
+    int x1 = (bounds.right  > s->w) ? s->w : bounds.right;
+    int y1 = (bounds.bottom > s->h) ? s->h : bounds.bottom;
+    float hw = 0.5f * stroke_px;
+
+    for (int y = y0; y < y1; ++y) {
+        float py = (float)y + 0.5f;
+        for (int x = x0; x < x1; ++x) {
+            float px = (float)x + 0.5f;
+            float min_d = 1e9f;
+            for (int si = 0; si < g->num_subs; ++si) {
+                int st = g->sub_start[si];
+                int ln = g->sub_len[si];
+                if (ln < 1) continue;
+                if (ln == 1) {
+                    float d = seg_dist(px, py, g->pts[st].x, g->pts[st].y, g->pts[st].x, g->pts[st].y);
+                    if (d < min_d) min_d = d;
+                    continue;
+                }
+                for (int k = 0; k < ln - 1; ++k) {
+                    float d = seg_dist(px, py, g->pts[st + k].x, g->pts[st + k].y,
+                                       g->pts[st + k + 1].x, g->pts[st + k + 1].y);
+                    if (d < min_d) min_d = d;
+                }
+                if (g->sub_closed[si]) {
+                    float d = seg_dist(px, py, g->pts[st + ln - 1].x, g->pts[st + ln - 1].y,
+                                       g->pts[st].x, g->pts[st].y);
+                    if (d < min_d) min_d = d;
+                }
+            }
+            float cov = 0.5f + hw - min_d;
+            if (cov > 0.0f) {
+                if (cov > 1.0f) cov = 1.0f;
+                rata_blend_px(s, x, y, col, cov * alpha);
+            }
+        }
+    }
+}
+
+static bool point_in_geom(const SvgGeom* g, float px, float py) {
+    bool inside = false;
+    for (int si = 0; si < g->num_subs; ++si) {
+        int st = g->sub_start[si];
+        int ln = g->sub_len[si];
+        if (ln < 3) continue;
+        for (int i = 0, j = ln - 1; i < ln; j = i++) {
+            float xi = g->pts[st + i].x, yi = g->pts[st + i].y;
+            float xj = g->pts[st + j].x, yj = g->pts[st + j].y;
+            bool intersect = ((yi > py) != (yj > py)) &&
+                             (px < (xj - xi) * (py - yi) / ((yj - yi) != 0.0f ? (yj - yi) : 1e-6f) + xi);
+            if (intersect) inside = !inside;
+        }
+    }
+    return inside;
+}
+
+static void render_geom_fill(RataSurface* s, const SvgGeom* g, RECT bounds, COLORREF col, float alpha) {
+    if (!s || !s->px || g->num_subs <= 0 || alpha <= 0.0f) return;
+    int x0 = (bounds.left < 0) ? 0 : bounds.left;
+    int y0 = (bounds.top  < 0) ? 0 : bounds.top;
+    int x1 = (bounds.right  > s->w) ? s->w : bounds.right;
+    int y1 = (bounds.bottom > s->h) ? s->h : bounds.bottom;
+
+    static const float kOff[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            int hits = 0;
+            for (int sy = 0; sy < 4; ++sy) {
+                for (int sx = 0; sx < 4; ++sx) {
+                    if (point_in_geom(g, (float)x + kOff[sx], (float)y + kOff[sy])) hits++;
+                }
+            }
+            if (hits > 0) {
+                rata_blend_px(s, x, y, col, ((float)hits / 16.0f) * alpha);
+            }
+        }
+    }
+}
+
+typedef struct SvgIconDef {
+    const char* path_d;
+    float       stroke_w; /* in 24x24 viewBox units */
+    bool        filled;
+} SvgIconDef;
+
+static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
+    /* RATA_ICON_LOGO: Minimalist geometric RATA node-ear / radar emblem */
+    { "M4 14 A8 8 0 0 1 20 14 L18 19 H6 Z M7 8 A2.5 2.5 0 1 1 11 5.5 M17 8 A2.5 2.5 0 1 0 13 5.5 M9 14 H10.8 L12 11.5 L13.2 16 L14.4 14 H15.5", 1.75f, false },
+    /* RATA_ICON_SUN */
+    { "M12 16 A4 4 0 1 0 12 8 A4 4 0 1 0 12 16 Z M12 2 V4 M12 20 V22 M4.93 4.93 L6.34 6.34 M17.66 17.66 L19.07 19.07 M2 12 H4 M20 12 H22 M6.34 17.66 L4.93 19.07 M19.07 4.93 L17.66 6.34", 1.85f, false },
+    /* RATA_ICON_MOON */
+    { "M20.985 12.486 A9 9 0 1 1 11.514 3.015 A7 7 0 0 0 20.985 12.486 Z", 1.85f, false },
+    /* RATA_ICON_MINIMIZE */
+    { "M6 12 H18", 1.8f, false },
+    /* RATA_ICON_MAXIMIZE */
+    { "M6.5 6.5 H17.5 V17.5 H6.5 Z", 1.7f, false },
+    /* RATA_ICON_RESTORE */
+    { "M8.5 8.5 H17.5 V17.5 H8.5 Z M6.5 14.5 V6.5 H14.5", 1.65f, false },
+    /* RATA_ICON_CLOSE */
+    { "M7 7 L17 17 M17 7 L7 17", 1.85f, false },
+    /* RATA_ICON_CHECK */
+    { "M5.5 12.5 L10 17 L18.5 7.5", 2.15f, false },
+    /* RATA_ICON_CHEVRON_RIGHT */
+    { "M9.5 6.5 L15 12 L9.5 17.5", 1.9f, false },
+    /* RATA_ICON_LAYERS */
+    { "M12 3 L20 7.5 L12 12 L4 7.5 Z M4 12 L12 16.5 L20 12 M4 16.5 L12 21 L20 16.5", 1.7f, false },
+    /* RATA_ICON_ZOOM */
+    { "M11 18 A7 7 0 1 0 11 4 A7 7 0 1 0 11 18 Z M20 20 L16 16 M8.5 11 H13.5 M11 8.5 V13.5", 1.75f, false },
+    /* RATA_ICON_LOCATE */
+    { "M12 16 A4 4 0 1 0 12 8 A4 4 0 1 0 12 16 Z M12 2 V5 M12 19 V22 M2 12 H5 M19 12 H22", 1.75f, false },
+    /* RATA_ICON_DOTS */
+    { "M6 6 H6.01 M12 6 H12.01 M18 6 H18.01 M6 12 H6.01 M12 12 H12.01 M18 12 H18.01 M6 18 H6.01 M12 18 H12.01 M18 18 H18.01", 2.6f, false },
+    /* RATA_ICON_GRID */
+    { "M4 4 H20 V20 H4 Z M4 12 H20 M12 4 V20", 1.7f, false }
+};
+
+void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, COLORREF col, float alpha) {
+    if (!s || !s->px || id < 0 || id >= RATA_ICON_COUNT || size_px <= 0.0f) return;
+    float cx = 0.5f * (float)(dst.left + dst.right);
+    float cy = 0.5f * (float)(dst.top  + dst.bottom);
+    float ox = cx - 0.5f * size_px;
+    float oy = cy - 0.5f * size_px;
+    float scale = size_px / 24.0f;
+
+    SvgGeom g;
+    parse_svg_path(&g, kIcons[id].path_d, ox, oy, scale);
+
+    float stroke_px = kIcons[id].stroke_w * scale;
+    if (stroke_px < 1.15f) stroke_px = 1.15f;
+
+    RECT bounds = {
+        (int)floorf(ox - stroke_px - 2.0f),
+        (int)floorf(oy - stroke_px - 2.0f),
+        (int)ceilf(ox + size_px + stroke_px + 2.0f),
+        (int)ceilf(oy + size_px + stroke_px + 2.0f)
+    };
+    if (kIcons[id].filled) {
+        render_geom_fill(s, &g, bounds, col, alpha);
+    } else {
+        render_geom_stroke(s, &g, bounds, stroke_px, col, alpha);
+    }
+}
