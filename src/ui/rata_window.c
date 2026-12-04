@@ -648,8 +648,14 @@ static void render_statusbar(RataWinState* ws, const RataTheme* th) {
     if (hz) rata_fill_round_rect(s, ws->r_sb_zoom,  4.0f, th->accent_soft, th->accent, 0.4f);
     if (ht) rata_fill_round_rect(s, ws->r_sb_theme, 4.0f, th->bg_hover,    th->border, 0.5f);
 
+    const wchar_t* ttxt = (cfg->theme == RATA_THEME_DARK) ? L"Dark" : L"Light";
+    int ttxt_w = measure_text_w(s->hdc, ws->f_sm, ttxt);
+    int icon_w = 12, gap = 5;
+    int content_w = icon_w + gap + ttxt_w;
+    int start_x = (ws->r_sb_theme.left + ws->r_sb_theme.right - content_w) / 2;
+
     rata_draw_svg_icon(s, (cfg->theme == RATA_THEME_DARK) ? RATA_ICON_MOON : RATA_ICON_SUN,
-                       (RECT){ ws->r_sb_theme.left + 4, ws->r_sb_theme.top, ws->r_sb_theme.left + 20, ws->r_sb_theme.bottom },
+                       (RECT){ start_x, ws->r_sb_theme.top, start_x + icon_w, ws->r_sb_theme.bottom },
                        12.0f, ht ? th->accent_hi : th->text_muted, 1.0f);
 
     GdiFlush();
@@ -676,14 +682,13 @@ static void render_statusbar(RataWinState* ws, const RataTheme* th) {
     swprintf(coords, 64, L"X %+.0f  Y %+.0f", wx, wy);
     wchar_t ztxt[24];
     swprintf(ztxt, 24, L"%d%%", (int)roundf(cfg->zoom * 100.0f));
-    const wchar_t* ttxt = (cfg->theme == RATA_THEME_DARK) ? L"Dark" : L"Light";
 
     rata_draw_text(s->hdc, (RECT){ 12, top, ws->w - 300, ws->h }, left_msg,
                    (ws->toast[0] && GetTickCount() < ws->toast_until) ? th->accent_hi : th->text_muted,
                    ws->f_sm, DT_LEFT | DT_VCENTER);
     rata_draw_text(s->hdc, (RECT){ ws->w - 284, top, ws->w - 162, ws->h }, coords,
                    th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
-    rata_draw_text(s->hdc, (RECT){ ws->r_sb_theme.left + 22, ws->r_sb_theme.top, ws->r_sb_theme.right - 4, ws->r_sb_theme.bottom },
+    rata_draw_text(s->hdc, (RECT){ start_x + icon_w + gap, ws->r_sb_theme.top, ws->r_sb_theme.right, ws->r_sb_theme.bottom },
                    ttxt, ht ? th->text : th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_sb_zoom, ztxt, th->accent_hi, ws->f_bold, DT_CENTER | DT_VCENTER);
     GdiFlush();
