@@ -3,9 +3,13 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <wchar.h>
 
 #define RATA_APP_NAME       "RATA"
 #define RATA_MAX_NODES      64
+#define RATA_MAX_BUSES      16
+#define RATA_MAX_DEVICES    32
+#define RATA_MAX_STR        128
 #define RATA_ZOOM_MIN       0.20f
 #define RATA_ZOOM_MAX       2.00f
 #define RATA_GRID_STEP      28.0f
@@ -20,6 +24,11 @@ typedef enum RataAudioMode {
     RATA_MODE_EXCLUSIVE = 1
 } RataAudioMode;
 
+typedef enum RataBusRouting {
+    RATA_ROUTING_STEREO = 0,
+    RATA_ROUTING_MONO   = 1
+} RataBusRouting;
+
 typedef enum RataLocateTarget {
     RATA_LOCATE_CENTER = 0,
     RATA_LOCATE_LEFT   = 1,
@@ -28,13 +37,46 @@ typedef enum RataLocateTarget {
     RATA_LOCATE_BOTTOM = 4
 } RataLocateTarget;
 
-/* Placeholder node geometry for upcoming tools & ASIO graph (not populated yet). */
+typedef enum RataNodeKind {
+    RATA_NODE_INPUT    = 0,
+    RATA_NODE_LOOPBACK = 1,
+    RATA_NODE_BUS      = 2, /* Unified App node: top = inputs, bottom = outputs */
+    RATA_NODE_OUTPUT   = 3
+} RataNodeKind;
+
+typedef struct RataAudioDevice {
+    wchar_t  id[256];
+    char     name[RATA_MAX_STR];
+    bool     is_default;
+    uint32_t sample_rate;
+    uint32_t channels;
+} RataAudioDevice;
+
+typedef struct RataDeviceList {
+    RataAudioDevice inputs[RATA_MAX_DEVICES];
+    uint32_t        num_inputs;
+    RataAudioDevice outputs[RATA_MAX_DEVICES];
+    uint32_t        num_outputs;
+} RataDeviceList;
+
+typedef struct RataBus {
+    bool           used;
+    uint32_t       id;          /* 0 = RATA Default; >= 1 = user-created in creation order */
+    char           name[48];
+    RataBusRouting routing;     /* Stereo (default) or Mono */
+    bool           registered;  /* Live Windows ASIO registry state */
+} RataBus;
+
 typedef struct RataNode {
-    bool  used;
-    float x;
-    float y;
-    float w;
-    float h;
+    bool         used;
+    RataNodeKind kind;
+    char         name[64];
+    wchar_t      dev_id[256];
+    uint32_t     bus_id;        /* Used when kind == RATA_NODE_BUS */
+    float        x;
+    float        y;
+    float        w;
+    float        h;
 } RataNode;
 
 typedef struct RataViewConfig {
@@ -57,7 +99,10 @@ typedef struct RataViewConfig {
 
 typedef struct RataAppState {
     RataViewConfig cfg;
+    RataBus        buses[RATA_MAX_BUSES];
+    uint32_t       next_bus_id;
     RataNode       nodes[RATA_MAX_NODES];
+    RataDeviceList devs;
 } RataAppState;
 
 #endif

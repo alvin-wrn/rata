@@ -1,6 +1,8 @@
 #include "ui/rata_canvas.h"
+#include "ui/rata_svg_icons.h"
 
 #include <math.h>
+#include <stdio.h>
 
 static float clamp_zoom(float z) {
     if (!isfinite(z)) return 1.0f;
@@ -134,6 +136,29 @@ bool rata_canvas_locate(RataViewConfig* cfg, RataCanvasAnim* anim, const RataNod
     return true;
 }
 
+static const RataBus* find_bus_by_id(const RataAppState* st, uint32_t bus_id) {
+    if (!st) return NULL;
+    for (int i = 0; i < RATA_MAX_BUSES; ++i) {
+        if (st->buses[i].used && st->buses[i].id == bus_id) return &st->buses[i];
+    }
+    return NULL;
+}
+
+int rata_canvas_hit_node(const RataAppState* st, RECT vp, int sx, int sy) {
+    if (!st) return -1;
+    POINT pt = { sx, sy };
+    for (int i = RATA_MAX_NODES - 1; i >= 0; --i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used) continue;
+        float x0, y0, x1, y1;
+        rata_canvas_world_to_screen(&st->cfg, vp, nd->x, nd->y, &x0, &y0);
+        rata_canvas_world_to_screen(&st->cfg, vp, nd->x + nd->w, nd->y + nd->h, &x1, &y1);
+        RECT rc = { (int)roundf(x0), (int)roundf(y0), (int)roundf(x1), (int)roundf(y1) };
+        if (PtInRect(&rc, pt)) return i;
+    }
+    return -1;
+}
+
 static void draw_grid_pattern(RataSurface* s, RECT vp, const RataViewConfig* cfg, const RataTheme* th) {
     float wx0, wy0, wx1, wy1;
     rata_canvas_screen_to_world(cfg, vp, (float)vp.left,  (float)vp.top,    &wx0, &wy0);
@@ -142,7 +167,6 @@ static void draw_grid_pattern(RataSurface* s, RECT vp, const RataViewConfig* cfg
     float step = RATA_GRID_STEP;
     float screen_step = step * cfg->zoom;
 
-    /* Avoid dense visual clutter below 50% zoom by drawing major steps solidly and fading minor steps. */
     float minor_alpha = 1.0f;
     if (screen_step < 14.0f) {
         minor_alpha = (screen_step - 5.0f) / 9.0f;
@@ -209,8 +233,118 @@ static void draw_grid_pattern(RataSurface* s, RECT vp, const RataViewConfig* cfg
     }
 }
 
-void rata_canvas_render(RataSurface* s, RECT vp, const RataViewConfig* cfg, const RataTheme* th) {
-    if (!s || !cfg || !th) return;
+static void draw_pin(RataSurface* s, float cx, float cy, float r, COLORREF col, const RataTheme* th) {
+    rata_draw_circle_aa(s, cx, cy, r + 1.5f, th->bg_canvas, 0.95f);
+    rata_draw_circle_aa(s, cx, cy, r, col, 1.0f);
+}
+
+static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th, int sel_node, HFONT f_bold, HFONT f_sm) {
+    const RataViewConfig* cfg = &st->cfg;
+    bool is_dark = (cfg->theme == RATA_THEME_DARK);
+    float z = cfg->zoom;
+
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used) continue;
+
+        float sx0, sy0, sx1, sy1;
+        rata_canvas_world_to_screen(cfg, vp, nd->x, nd->y, &sx0, &sy0);
+        rata_canvas_world_to_screen(cfg, vp, nd->x + nd->w, nd->y + nd->h, &sx1, &sy1);
+
+        RECT rc = { (int)roundf(sx0), (int)roundf(sy0), (int)roundf(sx1), (int)roundf(sy1) };
+        if (rc.right < vp.left - 24 || rc.left > vp.right + 24 ||
+            rc.bottom < vp.top - 24 || rc.top > vp.bottom + 24) continue;
+
+        bool sel = (i == sel_node);
+        float rad = 9.0f * z;
+        if (rad < 4.0f) rad = 4.0f;
+
+        rata_draw_soft_shadow(s, rc, rad, 11.0f * z + 3.0f, 3.0f * z, is_dark ? 0.38f : 0.14f);
+        rata_fill_round_rect(s, rc, rad,
+                             sel ? th->accent_soft : th->bg_surface,
+                             sel ? th->accent : th->border_strong,
+                             sel ? 0.95f : 0.85f);
+
+        RataIconId ic = RATA_ICON_MIC;
+        COLORREF kind_col = RGB(74, 222, 128);
+        const char* kind_lbl = "INPUT";
+        bool has_top_pins = false;
+        bool has_bot_pins = false;
+        bool mono_pins    = false;
+
+        if (nd->kind == RATA_NODE_INPUT) {
+            ic = RATA_ICON_MIC;
+            kind_col = is_dark ? RGB(74, 222, 128) : RGB(22, 163, 74);
+            kind_lbl = "INPUT";
+            has_bot_pins = true;
+        } else if (nd->kind == RATA_NODE_LOOPBACK) {
+            ic = RATA_ICON_LOOPBACK;
+            kind_col = is_dark ? RGB(56, 189, 248) : RGB(2, 132, 199);
+            kind_lbl = "LOOPBACK";
+            has_bot_pins = true;
+        } else if (nd->kind == RATA_NODE_BUS) {
+            ic = RATA_ICON_BUS;
+            kind_col = th->accent_hi;
+            const RataBus* b = find_bus_by_id(st, nd->bus_id);
+            mono_pins = (b && b->routing == RATA_ROUTING_MONO);
+            kind_lbl = mono_pins ? "APP BUS · MONO" : "APP BUS · STEREO";
+            has_top_pins = true; /* Top = Input connectors (To App) */
+            has_bot_pins = true; /* Bottom = Output connectors (From App) */
+        } else if (nd->kind == RATA_NODE_OUTPUT) {
+            ic = RATA_ICON_SPEAKER;
+            kind_col = is_dark ? RGB(251, 146, 60) : RGB(234, 88, 12);
+            kind_lbl = "OUTPUT";
+            has_top_pins = true;
+        }
+
+        int cw = rc.right - rc.left;
+        int ch = rc.bottom - rc.top;
+        if (cw >= 72 && ch >= 32) {
+            int pad = (int)roundf(10.0f * z);
+            if (pad < 5) pad = 5;
+            int isz = (int)roundf(18.0f * z);
+            if (isz < 11) isz = 11;
+            RECT ir = { rc.left + pad, rc.top + pad, rc.left + pad + isz + 4, rc.top + pad + isz + 4 };
+            rata_draw_svg_icon(s, ic, ir, (float)isz, kind_col, 1.0f);
+
+            GdiFlush();
+            if (z >= 0.45f) {
+                RECT tr_kind = { ir.right + 4, rc.top + pad - 1, rc.right - pad, rc.top + pad + isz + 2 };
+                rata_draw_text_utf8(s->hdc, tr_kind, kind_lbl, kind_col, f_sm, DT_LEFT | DT_VCENTER);
+
+                RECT tr_name = { rc.left + pad, rc.top + ch / 2, rc.right - pad, rc.bottom - pad + 2 };
+                rata_draw_text_utf8(s->hdc, tr_name, nd->name, th->text, f_bold, DT_LEFT | DT_VCENTER);
+            }
+            GdiFlush();
+        }
+
+        /* Connector pins: TOP = inputs, BOTTOM = outputs */
+        float pin_r = 4.0f * z;
+        if (pin_r < 2.5f) pin_r = 2.5f;
+        if (pin_r > 5.5f) pin_r = 5.5f;
+
+        if (has_top_pins) {
+            if (mono_pins) {
+                draw_pin(s, 0.5f * (sx0 + sx1), sy0, pin_r, th->accent_hi, th);
+            } else {
+                draw_pin(s, sx0 + 0.34f * (sx1 - sx0), sy0, pin_r, th->accent_hi, th);
+                draw_pin(s, sx0 + 0.66f * (sx1 - sx0), sy0, pin_r, th->accent_hi, th);
+            }
+        }
+        if (has_bot_pins) {
+            if (mono_pins) {
+                draw_pin(s, 0.5f * (sx0 + sx1), sy1, pin_r, kind_col, th);
+            } else {
+                draw_pin(s, sx0 + 0.34f * (sx1 - sx0), sy1, pin_r, kind_col, th);
+                draw_pin(s, sx0 + 0.66f * (sx1 - sx0), sy1, pin_r, kind_col, th);
+            }
+        }
+    }
+}
+
+void rata_canvas_render(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th, int sel_node, HFONT f_bold, HFONT f_sm) {
+    if (!s || !st || !th) return;
+    const RataViewConfig* cfg = &st->cfg;
     rata_fill_rect(s, vp, th->bg_canvas, 1.0f);
 
     if (cfg->show_grid || cfg->show_dots) {
@@ -229,4 +363,6 @@ void rata_canvas_render(RataSurface* s, RECT vp, const RataViewConfig* cfg, cons
         rata_draw_line_aa(s, ox, oy + 3.0f, ox, oy + arm, 1.25f, th->accent, 0.55f);
         rata_draw_circle_aa(s, ox, oy, 2.0f, th->accent, 0.75f);
     }
+
+    render_nodes(s, vp, st, th, sel_node, f_bold, f_sm);
 }

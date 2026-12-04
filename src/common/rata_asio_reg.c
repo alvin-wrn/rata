@@ -1,0 +1,181 @@
+#include "common/rata_asio_reg.h"
+
+#include <shellapi.h>
+#include <stdio.h>
+#include <string.h>
+
+void rata_asio_format_clsid(uint32_t bus_id, wchar_t* out, size_t cap) {
+    if (!out || cap == 0) return;
+    swprintf(out, cap, L"{9F4C2100-%04X-4E92-A6F0-81C3E5094B12}", (unsigned)(bus_id & 0xFFFFu));
+}
+
+static void get_dll_paths(wchar_t* out64, wchar_t* out32, size_t cap) {
+    wchar_t exe[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (slash) *slash = L'\0';
+    swprintf(out64, cap, L"%ls\\RataAsio64.dll", exe);
+    swprintf(out32, cap, L"%ls\\RataAsio32.dll", exe);
+}
+
+static void utf8_to_wide(const char* u8, wchar_t* out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = L'\0';
+    if (!u8 || !u8[0]) return;
+    MultiByteToWideChar(CP_UTF8, 0, u8, -1, out, cap);
+}
+
+static bool reg_one_arch(const wchar_t* clsid, const wchar_t* bus_name, const wchar_t* dll_path, REGSAM wow_flag) {
+    wchar_t key_clsid[160], key_inproc[192], key_asio[160];
+    swprintf(key_clsid,  160, L"SOFTWARE\\Classes\\CLSID\\%ls", clsid);
+    swprintf(key_inproc, 192, L"SOFTWARE\\Classes\\CLSID\\%ls\\InprocServer32", clsid);
+    swprintf(key_asio,   160, L"SOFTWARE\\ASIO\\%ls", bus_name);
+
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_clsid, 0, NULL, 0, KEY_WRITE | wow_flag, NULL, &hk, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+    RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE*)bus_name, (DWORD)((wcslen(bus_name) + 1) * sizeof(wchar_t)));
+    RegCloseKey(hk);
+
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_inproc, 0, NULL, 0, KEY_WRITE | wow_flag, NULL, &hk, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+    RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE*)dll_path, (DWORD)((wcslen(dll_path) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, L"ThreadingModel", 0, REG_SZ, (const BYTE*)L"Apartment", sizeof(L"Apartment"));
+    RegCloseKey(hk);
+
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_asio, 0, NULL, 0, KEY_WRITE | wow_flag, NULL, &hk, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+    RegSetValueExW(hk, L"CLSID",       0, REG_SZ, (const BYTE*)clsid,    (DWORD)((wcslen(clsid) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, L"Description", 0, REG_SZ, (const BYTE*)bus_name, (DWORD)((wcslen(bus_name) + 1) * sizeof(wchar_t)));
+    RegCloseKey(hk);
+    return true;
+}
+
+static bool unreg_one_arch(const wchar_t* clsid, const wchar_t* bus_name, REGSAM wow_flag) {
+    wchar_t key_clsid[160], key_inproc[192], key_asio[160];
+    swprintf(key_clsid,  160, L"SOFTWARE\\Classes\\CLSID\\%ls", clsid);
+    swprintf(key_inproc, 192, L"SOFTWARE\\Classes\\CLSID\\%ls\\InprocServer32", clsid);
+    swprintf(key_asio,   160, L"SOFTWARE\\ASIO\\%ls", bus_name);
+
+    LSTATUS s1 = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key_asio,   wow_flag, 0);
+    LSTATUS s2 = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key_inproc, wow_flag, 0);
+    LSTATUS s3 = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key_clsid,  wow_flag, 0);
+    return (s1 != ERROR_ACCESS_DENIED && s2 != ERROR_ACCESS_DENIED && s3 != ERROR_ACCESS_DENIED);
+}
+
+bool rata_asio_reg_direct(uint32_t bus_id, const char* bus_name) {
+    if (!bus_name || !bus_name[0]) return false;
+    wchar_t clsid[64], wname[96], d64[MAX_PATH], d32[MAX_PATH];
+    rata_asio_format_clsid(bus_id, clsid, 64);
+    utf8_to_wide(bus_name, wname, 96);
+    get_dll_paths(d64, d32, MAX_PATH);
+    bool ok64 = reg_one_arch(clsid, wname, d64, KEY_WOW64_64KEY);
+    bool ok32 = reg_one_arch(clsid, wname, d32, KEY_WOW64_32KEY);
+    return ok64 && ok32;
+}
+
+bool rata_asio_unreg_direct(uint32_t bus_id, const char* bus_name) {
+    if (!bus_name || !bus_name[0]) return false;
+    wchar_t clsid[64], wname[96];
+    rata_asio_format_clsid(bus_id, clsid, 64);
+    utf8_to_wide(bus_name, wname, 96);
+    bool ok64 = unreg_one_arch(clsid, wname, KEY_WOW64_64KEY);
+    bool ok32 = unreg_one_arch(clsid, wname, KEY_WOW64_32KEY);
+    return ok64 && ok32;
+}
+
+bool rata_asio_is_bus_registered(const RataBus* bus) {
+    if (!bus || !bus->used || !bus->name[0]) return false;
+    wchar_t clsid[64], wname[96], key_asio[160];
+    rata_asio_format_clsid(bus->id, clsid, 64);
+    utf8_to_wide(bus->name, wname, 96);
+    swprintf(key_asio, 160, L"SOFTWARE\\ASIO\\%ls", wname);
+
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_asio, 0, KEY_READ | KEY_WOW64_64KEY, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t reg_clsid[64] = L"";
+    DWORD sz = sizeof(reg_clsid), tp = 0;
+    LSTATUS st = RegQueryValueExW(hk, L"CLSID", NULL, &tp, (BYTE*)reg_clsid, &sz);
+    RegCloseKey(hk);
+    return (st == ERROR_SUCCESS && _wcsicmp(reg_clsid, clsid) == 0);
+}
+
+void rata_asio_sync_registry(RataAppState* st) {
+    if (!st) return;
+    for (int i = 0; i < RATA_MAX_BUSES; ++i) {
+        if (!st->buses[i].used) continue;
+        st->buses[i].registered = rata_asio_is_bus_registered(&st->buses[i]);
+    }
+}
+
+static bool run_elevated_cmd(HWND parent_hwnd, const wchar_t* params) {
+    wchar_t exe[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+
+    SHELLEXECUTEINFOW sei;
+    memset(&sei, 0, sizeof(sei));
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_NOCLOSEPROCESS;
+    sei.hwnd         = parent_hwnd;
+    sei.lpVerb       = L"runas";
+    sei.lpFile       = exe;
+    sei.lpParameters = params;
+    sei.nShow        = SW_HIDE;
+
+    if (!ShellExecuteExW(&sei)) return false;
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 10000);
+        DWORD code = 1;
+        GetExitCodeProcess(sei.hProcess, &code);
+        CloseHandle(sei.hProcess);
+        return (code == 0);
+    }
+    return false;
+}
+
+bool rata_asio_register_bus(HWND parent_hwnd, const RataBus* bus) {
+    if (!bus || !bus->used) return false;
+    if (rata_asio_reg_direct(bus->id, bus->name)) return true;
+
+    wchar_t wname[96], params[256];
+    utf8_to_wide(bus->name, wname, 96);
+    swprintf(params, 256, L"--reg-bus %u \"%ls\"", (unsigned)bus->id, wname);
+    run_elevated_cmd(parent_hwnd, params);
+    return rata_asio_is_bus_registered(bus);
+}
+
+bool rata_asio_unregister_bus(HWND parent_hwnd, const RataBus* bus) {
+    if (!bus || !bus->used) return false;
+    if (rata_asio_unreg_direct(bus->id, bus->name)) return true;
+
+    wchar_t wname[96], params[256];
+    utf8_to_wide(bus->name, wname, 96);
+    swprintf(params, 256, L"--unreg-bus %u \"%ls\"", (unsigned)bus->id, wname);
+    run_elevated_cmd(parent_hwnd, params);
+    return !rata_asio_is_bus_registered(bus);
+}
+
+bool rata_asio_rename_bus(HWND parent_hwnd, uint32_t bus_id, const char* old_name, const char* new_name) {
+    if (!old_name || !new_name || !new_name[0]) return false;
+    RataBus probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.used = true;
+    probe.id   = bus_id;
+    snprintf(probe.name, sizeof(probe.name), "%s", new_name);
+
+    if (rata_asio_unreg_direct(bus_id, old_name) && rata_asio_reg_direct(bus_id, new_name)) {
+        return true;
+    }
+
+    wchar_t wold[96], wnew[96], params[384];
+    utf8_to_wide(old_name, wold, 96);
+    utf8_to_wide(new_name, wnew, 96);
+    swprintf(params, 384, L"--rename-bus %u \"%ls\" \"%ls\"", (unsigned)bus_id, wold, wnew);
+    run_elevated_cmd(parent_hwnd, params);
+    return rata_asio_is_bus_registered(&probe);
+}

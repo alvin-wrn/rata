@@ -20,9 +20,9 @@ void rata_canvas_zoom_at_screen(RataViewConfig* cfg, RataCanvasAnim* anim, RECT 
 void rata_canvas_animate_to(RataViewConfig* cfg, RataCanvasAnim* anim, float target_zoom, float target_px, float target_py);
 bool rata_canvas_tick_anim(RataViewConfig* cfg, RataCanvasAnim* anim);
 
-/* Returns true if nodes exist on map; if empty, animates to origin (0, 0) and returns false. */
 bool rata_canvas_locate(RataViewConfig* cfg, RataCanvasAnim* anim, const RataNode* nodes, int max_nodes, RataLocateTarget target);
+int  rata_canvas_hit_node(const RataAppState* st, RECT vp, int sx, int sy);
 
-void rata_canvas_render(RataSurface* s, RECT vp, const RataViewConfig* cfg, const RataTheme* th);
+void rata_canvas_render(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th, int sel_node, HFONT f_bold, HFONT f_sm);
 
 #endif

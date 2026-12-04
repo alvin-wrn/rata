@@ -27,6 +27,7 @@ void rata_surface_free(RataSurface* s);
 void rata_blend_px(RataSurface* s, int x, int y, COLORREF col, float alpha);
 void rata_fill_rect(RataSurface* s, RECT r, COLORREF col, float alpha);
 void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, COLORREF border, float border_alpha);
+void rata_draw_soft_shadow(RataSurface* s, RECT r, float radius, float spread, float offset_y, float max_alpha);
 void rata_draw_circle_aa(RataSurface* s, float cx, float cy, float radius, COLORREF col, float alpha);
 void rata_draw_line_aa(RataSurface* s, float x0, float y0, float x1, float y1, float thickness, COLORREF col, float alpha);
 void rata_draw_text(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font, UINT fmt);

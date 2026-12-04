@@ -357,7 +357,21 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     /* RATA_ICON_DOTS */
     { "M6 6 H6.01 M12 6 H12.01 M18 6 H18.01 M6 12 H6.01 M12 12 H12.01 M18 12 H18.01 M6 18 H6.01 M12 18 H12.01 M18 18 H18.01", 2.6f, false },
     /* RATA_ICON_GRID */
-    { "M4 4 H20 V20 H4 Z M4 12 H20 M12 4 V20", 1.7f, false }
+    { "M4 4 H20 V20 H4 Z M4 12 H20 M12 4 V20", 1.7f, false },
+    /* RATA_ICON_PLUS */
+    { "M12 5 V19 M5 12 H19", 1.95f, false },
+    /* RATA_ICON_MIC */
+    { "M12 3 A3 3 0 0 0 9 6 V11 A3 3 0 0 0 15 11 V6 A3 3 0 0 0 12 3 Z M5 11 A7 7 0 0 0 19 11 M12 18 V21 M8.5 21 H15.5", 1.75f, false },
+    /* RATA_ICON_LOOPBACK */
+    { "M17 2 L21 6 L17 10 M3 11 V9 A3 3 0 0 1 6 6 H21 M7 22 L3 18 L7 14 M21 13 V15 A3 3 0 0 1 18 18 H3", 1.75f, false },
+    /* RATA_ICON_BUS */
+    { "M5 6 H19 A2 2 0 0 1 21 8 V16 A2 2 0 0 1 19 18 H5 A2 2 0 0 1 3 16 V8 A2 2 0 0 1 5 6 Z M8 3 V6 M16 3 V6 M8 18 V21 M16 18 V21", 1.7f, false },
+    /* RATA_ICON_SPEAKER */
+    { "M11 5 L6 9 H2 V15 H6 L11 19 Z M15.5 8.5 A5 5 0 0 1 15.5 15.5 M18.5 5.5 A9 9 0 0 1 18.5 18.5", 1.75f, false },
+    /* RATA_ICON_EDIT */
+    { "M16.5 3.5 A2.1 2.1 0 0 1 19.5 6.5 L8 18 L3.5 19.5 L5 15 Z", 1.75f, false },
+    /* RATA_ICON_TRASH */
+    { "M4 6 H20 M9 6 V4 H15 V6 M7 6 V20 H17 V6 M10 10 V16 M14 10 V16", 1.75f, false }
 };
 
 void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, COLORREF col, float alpha) {

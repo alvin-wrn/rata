@@ -39,6 +39,18 @@ void rata_config_clamp(RataViewConfig* cfg) {
     if (cfg->win_h > 4320) cfg->win_h = 4320;
 }
 
+void rata_state_init_defaults(RataAppState* st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    rata_config_init_defaults(&st->cfg);
+    st->buses[0].used       = true;
+    st->buses[0].id         = 0u;
+    snprintf(st->buses[0].name, sizeof(st->buses[0].name), "RATA Default");
+    st->buses[0].routing    = RATA_ROUTING_STEREO;
+    st->buses[0].registered = false;
+    st->next_bus_id         = 1u;
+}
+
 static void rata_get_ini_path(wchar_t* out, size_t cap) {
     wchar_t appdata[MAX_PATH] = L"";
     DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
@@ -51,20 +63,52 @@ static void rata_get_ini_path(wchar_t* out, size_t cap) {
     }
 }
 
-void rata_config_load(RataViewConfig* cfg) {
-    if (!cfg) return;
-    rata_config_init_defaults(cfg);
+void rata_config_load(RataAppState* st) {
+    if (!st) return;
+    rata_state_init_defaults(st);
 
     wchar_t path[MAX_PATH];
     rata_get_ini_path(path, MAX_PATH);
     FILE* f = _wfopen(path, L"rb");
     if (!f) return;
 
-    char line[512];
+    char line[1024];
+    int cur_bus  = -1;
+    int cur_node = -1;
+
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
         if (!line[0] || line[0] == '#' || line[0] == ';') continue;
+
+        if (strncmp(line, "[bus ", 5) == 0) {
+            cur_bus  = atoi(line + 5);
+            cur_node = -1;
+            if (cur_bus >= 0 && cur_bus < RATA_MAX_BUSES) {
+                memset(&st->buses[cur_bus], 0, sizeof(RataBus));
+                st->buses[cur_bus].used    = true;
+                st->buses[cur_bus].routing = RATA_ROUTING_STEREO;
+                if (cur_bus == 0) {
+                    snprintf(st->buses[0].name, sizeof(st->buses[0].name), "RATA Default");
+                }
+            } else {
+                cur_bus = -1;
+            }
+            continue;
+        }
+        if (strncmp(line, "[node ", 6) == 0) {
+            cur_node = atoi(line + 6);
+            cur_bus  = -1;
+            if (cur_node >= 0 && cur_node < RATA_MAX_NODES) {
+                memset(&st->nodes[cur_node], 0, sizeof(RataNode));
+                st->nodes[cur_node].used = true;
+                st->nodes[cur_node].w    = 164.0f;
+                st->nodes[cur_node].h    = 68.0f;
+            } else {
+                cur_node = -1;
+            }
+            continue;
+        }
 
         char* eq = strchr(line, '=');
         if (!eq) continue;
@@ -72,27 +116,54 @@ void rata_config_load(RataViewConfig* cfg) {
         const char* k = line;
         const char* v = eq + 1;
 
-        if (strcmp(k, "theme") == 0)               cfg->theme = (atoi(v) == 1) ? RATA_THEME_LIGHT : RATA_THEME_DARK;
-        else if (strcmp(k, "buffer_samples") == 0) cfg->buffer_samples = (uint32_t)atoi(v);
-        else if (strcmp(k, "audio_mode") == 0)     cfg->audio_mode = (atoi(v) == 1) ? RATA_MODE_EXCLUSIVE : RATA_MODE_SHARED;
-        else if (strcmp(k, "zoom") == 0)           cfg->zoom  = (float)atof(v);
-        else if (strcmp(k, "pan_x") == 0)     cfg->pan_x = (float)atof(v);
-        else if (strcmp(k, "pan_y") == 0)     cfg->pan_y = (float)atof(v);
-        else if (strcmp(k, "show_dots") == 0) cfg->show_dots = (atoi(v) != 0);
-        else if (strcmp(k, "show_grid") == 0) cfg->show_grid = (atoi(v) != 0);
-        else if (strcmp(k, "win_x") == 0)     { cfg->win_x = atoi(v); cfg->win_pos_valid = true; }
-        else if (strcmp(k, "win_y") == 0)     { cfg->win_y = atoi(v); cfg->win_pos_valid = true; }
-        else if (strcmp(k, "win_w") == 0)     cfg->win_w = atoi(v);
-        else if (strcmp(k, "win_h") == 0)     cfg->win_h = atoi(v);
-        else if (strcmp(k, "win_max") == 0)   cfg->win_max = (atoi(v) != 0);
+        if (cur_bus >= 0) {
+            RataBus* b = &st->buses[cur_bus];
+            if (strcmp(k, "id") == 0)           b->id = (uint32_t)atoi(v);
+            else if (strcmp(k, "name") == 0)    snprintf(b->name, sizeof(b->name), "%s", v);
+            else if (strcmp(k, "routing") == 0) b->routing = (atoi(v) == 1) ? RATA_ROUTING_MONO : RATA_ROUTING_STEREO;
+            if (b->id >= st->next_bus_id) st->next_bus_id = b->id + 1u;
+        } else if (cur_node >= 0) {
+            RataNode* nd = &st->nodes[cur_node];
+            if (strcmp(k, "kind") == 0)        nd->kind = (RataNodeKind)atoi(v);
+            else if (strcmp(k, "name") == 0)   snprintf(nd->name, sizeof(nd->name), "%s", v);
+            else if (strcmp(k, "dev_id") == 0) MultiByteToWideChar(CP_UTF8, 0, v, -1, nd->dev_id, 256);
+            else if (strcmp(k, "bus_id") == 0) nd->bus_id = (uint32_t)atoi(v);
+            else if (strcmp(k, "x") == 0)      nd->x = (float)atof(v);
+            else if (strcmp(k, "y") == 0)      nd->y = (float)atof(v);
+            else if (strcmp(k, "w") == 0)      { float w = (float)atof(v); if (w >= 80.0f) nd->w = w; }
+            else if (strcmp(k, "h") == 0)      { float h = (float)atof(v); if (h >= 40.0f) nd->h = h; }
+        } else {
+            RataViewConfig* cfg = &st->cfg;
+            if (strcmp(k, "theme") == 0)               cfg->theme = (atoi(v) == 1) ? RATA_THEME_LIGHT : RATA_THEME_DARK;
+            else if (strcmp(k, "buffer_samples") == 0) cfg->buffer_samples = (uint32_t)atoi(v);
+            else if (strcmp(k, "audio_mode") == 0)     cfg->audio_mode = (atoi(v) == 1) ? RATA_MODE_EXCLUSIVE : RATA_MODE_SHARED;
+            else if (strcmp(k, "zoom") == 0)           cfg->zoom  = (float)atof(v);
+            else if (strcmp(k, "pan_x") == 0)          cfg->pan_x = (float)atof(v);
+            else if (strcmp(k, "pan_y") == 0)          cfg->pan_y = (float)atof(v);
+            else if (strcmp(k, "show_dots") == 0)      cfg->show_dots = (atoi(v) != 0);
+            else if (strcmp(k, "show_grid") == 0)      cfg->show_grid = (atoi(v) != 0);
+            else if (strcmp(k, "win_x") == 0)          { cfg->win_x = atoi(v); cfg->win_pos_valid = true; }
+            else if (strcmp(k, "win_y") == 0)          { cfg->win_y = atoi(v); cfg->win_pos_valid = true; }
+            else if (strcmp(k, "win_w") == 0)          cfg->win_w = atoi(v);
+            else if (strcmp(k, "win_h") == 0)          cfg->win_h = atoi(v);
+            else if (strcmp(k, "win_max") == 0)        cfg->win_max = (atoi(v) != 0);
+            else if (strcmp(k, "next_bus_id") == 0)    { uint32_t nb = (uint32_t)atoi(v); if (nb > st->next_bus_id) st->next_bus_id = nb; }
+        }
     }
 
     fclose(f);
-    rata_config_clamp(cfg);
+    if (!st->buses[0].used) {
+        st->buses[0].used = true;
+        st->buses[0].id   = 0u;
+        snprintf(st->buses[0].name, sizeof(st->buses[0].name), "RATA Default");
+        st->buses[0].routing = RATA_ROUTING_STEREO;
+    }
+    rata_config_clamp(&st->cfg);
 }
 
-void rata_config_save(const RataViewConfig* cfg) {
-    if (!cfg) return;
+void rata_config_save(const RataAppState* st) {
+    if (!st) return;
+    const RataViewConfig* cfg = &st->cfg;
     wchar_t path[MAX_PATH];
     rata_get_ini_path(path, MAX_PATH);
     FILE* f = _wfopen(path, L"wb");
@@ -102,14 +173,32 @@ void rata_config_save(const RataViewConfig* cfg) {
     fprintf(f, "buffer_samples=%u\n", (unsigned)cfg->buffer_samples);
     fprintf(f, "audio_mode=%d\n",     (int)cfg->audio_mode);
     fprintf(f, "zoom=%.4f\n",         cfg->zoom);
-    fprintf(f, "pan_x=%.2f\n",   cfg->pan_x);
-    fprintf(f, "pan_y=%.2f\n",   cfg->pan_y);
-    fprintf(f, "show_dots=%d\n", cfg->show_dots ? 1 : 0);
-    fprintf(f, "show_grid=%d\n", cfg->show_grid ? 1 : 0);
-    fprintf(f, "win_x=%d\n",     (int)cfg->win_x);
-    fprintf(f, "win_y=%d\n",     (int)cfg->win_y);
-    fprintf(f, "win_w=%d\n",     (int)cfg->win_w);
-    fprintf(f, "win_h=%d\n",     (int)cfg->win_h);
-    fprintf(f, "win_max=%d\n",   cfg->win_max ? 1 : 0);
+    fprintf(f, "pan_x=%.2f\n",        cfg->pan_x);
+    fprintf(f, "pan_y=%.2f\n",        cfg->pan_y);
+    fprintf(f, "show_dots=%d\n",      cfg->show_dots ? 1 : 0);
+    fprintf(f, "show_grid=%d\n",      cfg->show_grid ? 1 : 0);
+    fprintf(f, "win_x=%d\n",          (int)cfg->win_x);
+    fprintf(f, "win_y=%d\n",          (int)cfg->win_y);
+    fprintf(f, "win_w=%d\n",          (int)cfg->win_w);
+    fprintf(f, "win_h=%d\n",          (int)cfg->win_h);
+    fprintf(f, "win_max=%d\n",        cfg->win_max ? 1 : 0);
+    fprintf(f, "next_bus_id=%u\n",    (unsigned)st->next_bus_id);
+
+    for (int i = 0; i < RATA_MAX_BUSES; ++i) {
+        const RataBus* b = &st->buses[i];
+        if (!b->used) continue;
+        fprintf(f, "[bus %d]\nid=%u\nname=%s\nrouting=%d\n",
+                i, (unsigned)b->id, b->name, (int)b->routing);
+    }
+
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used) continue;
+        char dev_u8[512] = "";
+        WideCharToMultiByte(CP_UTF8, 0, nd->dev_id, -1, dev_u8, sizeof(dev_u8), NULL, NULL);
+        fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
+                i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->x, nd->y, nd->w, nd->h);
+    }
+
     fclose(f);
 }

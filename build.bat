@@ -30,6 +30,8 @@ echo [RATA] Building bin\rata.exe...
 "%GCC%" -std=c99 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -I src ^
     src\app\rata_main.c ^
     src\common\rata_config.c ^
+    src\common\rata_asio_reg.c ^
+    src\audio\rata_devices.c ^
     src\ui\rata_draw.c ^
     src\ui\rata_svg_icons.c ^
     src\ui\rata_canvas.c ^
@@ -37,7 +39,7 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_window.c ^
     "%STAGE%\rata_res.o" ^
     -o bin\rata.exe ^
-    -lm -luser32 -lgdi32 -municode -mwindows
+    -lm -luser32 -lgdi32 -lole32 -luuid -lshell32 -ladvapi32 -municode -mwindows
 set "BUILD_ERR=%ERRORLEVEL%"
 
 rmdir /s /q "%STAGE%" 2>nul

@@ -32,18 +32,43 @@ typedef enum RataMenuAction {
     RATA_ACT_BUF_512,
     RATA_ACT_BUF_1024,
     RATA_ACT_MODE_SHARED,
-    RATA_ACT_MODE_EXCLUSIVE
+    RATA_ACT_MODE_EXCLUSIVE,
+    RATA_ACT_ADD_INPUT,
+    RATA_ACT_ADD_LOOPBACK_SYS,
+    RATA_ACT_ADD_LOOPBACK_DEV,
+    RATA_ACT_ADD_BUS,
+    RATA_ACT_ADD_BUS_NEW,
+    RATA_ACT_ADD_OUTPUT,
+    RATA_ACT_BUS_ROUTING_STEREO,
+    RATA_ACT_BUS_ROUTING_MONO,
+    RATA_ACT_BUS_RENAME,
+    RATA_ACT_BUS_UNREGISTER,
+    RATA_ACT_NODE_DELETE
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
     RATA_GRP_ROOT = 0,
+    RATA_GRP_ADD,
+    RATA_GRP_ADD_INPUT,
+    RATA_GRP_ADD_LOOPBACK,
+    RATA_GRP_ADD_BUSES,
+    RATA_GRP_ADD_OUTPUT,
     RATA_GRP_ORG,
     RATA_GRP_ZOOM,
     RATA_GRP_LOCATE,
     RATA_GRP_VIEW,
     RATA_GRP_BUFFER,
-    RATA_GRP_MODE
+    RATA_GRP_MODE,
+    RATA_GRP_BUS_CTX,
+    RATA_GRP_BUS_MANAGE,
+    RATA_GRP_BUS_ROUTING,
+    RATA_GRP_NODE_CTX
 } RataMenuGroup;
+
+typedef struct RataMenuResult {
+    RataMenuAction action;
+    int32_t        param;
+} RataMenuResult;
 
 typedef struct RataMenuState {
     bool open;
@@ -52,19 +77,22 @@ typedef struct RataMenuState {
     int  anchor_y;
     int  client_w;
     int  client_h;
+    int  target_idx; /* target bus index or node index for contextual menus */
 
-    /* Active cascading path: level 0 = Root/Dropdown, level 1 = Org, level 2 = Leaf submenu */
+    /* Active cascading path: up to 3 open levels */
     int  hov_row[3];
-    int  open_sub[2]; /* submenu opened by level 0 / level 1 (-1 if none) */
+    int  open_sub[2];
     RECT panel_rc[3];
     bool panel_vis[3];
 } RataMenuState;
 
-void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h);
-void rata_menu_open_dropdown(RataMenuState* m, int group, RECT anchor, int client_w, int client_h);
+void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h, const RataAppState* st);
+void rata_menu_open_dropdown(RataMenuState* m, int group, RECT anchor, int client_w, int client_h, const RataAppState* st);
+void rata_menu_open_ctx(RataMenuState* m, int group, int target_idx, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_close(RataMenuState* m);
-bool rata_menu_on_move(RataMenuState* m, int x, int y);
-RataMenuAction rata_menu_on_click(RataMenuState* m, int x, int y, bool* out_consumed);
-void rata_menu_render(RataMenuState* m, RataSurface* s, const RataViewConfig* cfg, const RataTheme* th, HFONT font);
+
+bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st);
+RataMenuResult rata_menu_on_click(RataMenuState* m, int x, int y, const RataAppState* st, bool* out_consumed);
+void rata_menu_render(RataMenuState* m, RataSurface* s, const RataAppState* st, const RataTheme* th, HFONT font);
 
 #endif

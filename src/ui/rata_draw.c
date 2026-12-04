@@ -141,6 +141,52 @@ void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, C
     }
 }
 
+void rata_draw_soft_shadow(RataSurface* s, RECT r, float radius, float spread, float offset_y, float max_alpha) {
+    if (!s || !s->px || spread <= 0.5f || max_alpha <= 0.0f) return;
+    float w = (float)(r.right - r.left);
+    float h = (float)(r.bottom - r.top);
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    float max_r = 0.5f * (w < h ? w : h);
+    if (radius > max_r) radius = max_r;
+    if (radius < 0.0f)  radius = 0.0f;
+
+    float cx = 0.5f * (float)(r.left + r.right);
+    float cy = 0.5f * (float)(r.top  + r.bottom) + offset_y;
+    float hx = 0.5f * w - radius;
+    float hy = 0.5f * h - radius;
+
+    int pad = (int)ceilf(spread) + 1;
+    int x0 = r.left - pad; if (x0 < 0) x0 = 0;
+    int y0 = r.top + (int)floorf(offset_y) - pad; if (y0 < 0) y0 = 0;
+    int x1 = r.right + pad; if (x1 > s->w) x1 = s->w;
+    int y1 = r.bottom + (int)ceilf(offset_y) + pad; if (y1 > s->h) y1 = s->h;
+
+    for (int y = y0; y < y1; ++y) {
+        uint32_t* row = &s->px[y * s->w];
+        float dy = fabsf(((float)y + 0.5f) - cy) - hy;
+        for (int x = x0; x < x1; ++x) {
+            float dx = fabsf(((float)x + 0.5f) - cx) - hx;
+            float qx = (dx > 0.0f) ? dx : 0.0f;
+            float qy = (dy > 0.0f) ? dy : 0.0f;
+            float inside = (dx > dy) ? dx : dy;
+            if (inside > 0.0f) inside = 0.0f;
+            float sd = sqrtf(qx * qx + qy * qy) + inside - radius;
+            if (sd >= spread) continue;
+            float a;
+            if (sd <= 0.0f) {
+                a = max_alpha;
+            } else {
+                float t = 1.0f - (sd / spread);
+                a = max_alpha * t * t * t; /* Smooth cubic falloff */
+            }
+            if (a > 0.004f) {
+                row[x] = blend_rgb(row[x], 0u, (int)(a * 255.0f + 0.5f));
+            }
+        }
+    }
+}
+
 void rata_draw_circle_aa(RataSurface* s, float cx, float cy, float radius, COLORREF col, float alpha) {
     if (!s || !s->px || radius <= 0.0f || alpha <= 0.0f) return;
     int x0 = (int)floorf(cx - radius - 1.5f);

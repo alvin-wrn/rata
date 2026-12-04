@@ -5,7 +5,8 @@
 
 void rata_config_init_defaults(RataViewConfig* cfg);
 void rata_config_clamp(RataViewConfig* cfg);
-void rata_config_load(RataViewConfig* cfg);
-void rata_config_save(const RataViewConfig* cfg);
+void rata_state_init_defaults(RataAppState* st);
+void rata_config_load(RataAppState* st);
+void rata_config_save(const RataAppState* st);
 
 #endif
