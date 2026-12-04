@@ -515,9 +515,19 @@ static void render_wires(RataSurface* s, RECT vp, const RataAppState* st, const 
         bool sel = ov && ov->sel_wires && ov->sel_wires[w];
         bool hov = ov && (ov->hov_wire == w);
 
-        COLORREF col = wr->muted ? th->text_muted : ((sel || hov) ? th->accent_hi : th->accent);
-        float thick = (sel || hov) ? 2.8f : 2.1f;
-        float alpha = wr->muted ? 0.55f : ((sel || hov) ? 1.0f : 0.85f);
+        if (sel) {
+            draw_bezier_wire(s, x0, y0, x1, y1, z, 5.4f, th->accent_hi, wr->muted ? 0.32f : 0.20f, false);
+        }
+
+        COLORREF col = wr->muted
+            ? (sel ? th->danger : (hov ? th->text_soft : th->text_muted))
+            : ((sel || hov) ? th->accent_hi : th->accent);
+        float thick = wr->muted
+            ? (sel ? 3.0f : (hov ? 2.7f : 2.1f))
+            : ((sel || hov) ? 2.8f : 2.1f);
+        float alpha = wr->muted
+            ? (sel ? 0.98f : (hov ? 0.85f : 0.55f))
+            : ((sel || hov) ? 1.0f : 0.85f);
         draw_bezier_wire(s, x0, y0, x1, y1, z, thick, col, alpha, wr->muted);
 
         if (wr->muted) {
@@ -525,6 +535,10 @@ static void render_wires(RataSurface* s, RECT vp, const RataAppState* st, const 
             calc_wire_bezier(x0, y0, x1, y1, z, &c1x, &c1y, &c2x, &c2y);
             eval_bezier(x0, y0, c1x, c1y, c2x, c2y, x1, y1, 0.5f, &mx, &my);
             RECT mr = { (int)mx - 20, (int)my - 9, (int)mx + 20, (int)my + 9 };
+            if (sel) {
+                RECT mr_ring = { mr.left - 2, mr.top - 2, mr.right + 2, mr.bottom + 2 };
+                rata_fill_round_rect(s, mr_ring, 5.5f, th->accent_hi, th->accent_hi, 0.0f);
+            }
             rata_fill_round_rect(s, mr, 4.0f, th->danger, th->danger, 0.0f);
             GdiFlush();
             rata_draw_text(s->hdc, mr, L"MUTE", RGB(255, 255, 255), f_sm, DT_CENTER | DT_VCENTER);
