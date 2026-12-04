@@ -1136,48 +1136,54 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
         apply_eq_biquads(d->tonal_bq, lr, step);
     }
 
-    /* 7) Volume + Normalizer */
-    float target_gain = nd->vol_on ? powf(10.0f, nd->gain_db / 20.0f) : 1.0f;
-    if (!isfinite(target_gain) || target_gain < 0.0f) target_gain = 1.0f;
-    if (target_gain > 32.0f) target_gain = 32.0f;
-
-    float norm_target = powf(10.0f, nd->norm_target_db / 20.0f);
-    if (norm_target < 0.005f) norm_target = 0.005f;
-    if (norm_target > 0.99f)  norm_target = 0.99f;
-
-    if (nd->vol_on || nd->norm_on || fabsf(d->cur_gain - 1.0f) > 0.001f) {
-        for (uint32_t f = 0; f < step; ++f) {
-            d->cur_gain += 0.02f * (target_gain - d->cur_gain);
-            float l = lr[f * 2u]      * d->cur_gain;
-            float r = lr[f * 2u + 1u] * d->cur_gain;
-
-            if (nd->norm_on) {
-                float pk = fmaxf(fabsf(l), fabsf(r));
-                float coeff = (pk > d->norm_env) ? 0.015f : 0.00018f;
-                d->norm_env += coeff * (pk - d->norm_env);
-
-                float desired = 1.0f;
-                if (d->norm_env > 0.0018f) {
-                    desired = norm_target / d->norm_env;
-                    if (desired > 15.85f) desired = 15.85f;
-                    if (desired < 0.02f)  desired = 0.02f;
-                }
-                float gcoeff = (desired < d->norm_gain) ? 0.02f : 0.00035f;
-                d->norm_gain += gcoeff * (desired - d->norm_gain);
-                l *= d->norm_gain;
-                r *= d->norm_gain;
-            }
-            lr[f * 2u]      = l;
-            lr[f * 2u + 1u] = r;
-        }
-    }
-
-    /* 8) Limiter (final stage before output wire) */
+    /* 7) Limiter */
     if (nd->lim_on) {
         apply_node_limiter(d, nd, lr, step);
     } else {
         d->lim_gain  = 1.0f;
         d->lim_gr_db = 0.0f;
+    }
+
+    /* 8) Normalize */
+    if (nd->norm_on) {
+        float norm_target = powf(10.0f, nd->norm_target_db / 20.0f);
+        if (norm_target < 0.005f) norm_target = 0.005f;
+        if (norm_target > 0.99f)  norm_target = 0.99f;
+
+        for (uint32_t f = 0; f < step; ++f) {
+            float l = lr[f * 2u];
+            float r = lr[f * 2u + 1u];
+            float pk = fmaxf(fabsf(l), fabsf(r));
+            float coeff = (pk > d->norm_env) ? 0.015f : 0.00018f;
+            d->norm_env += coeff * (pk - d->norm_env);
+
+            float desired = 1.0f;
+            if (d->norm_env > 0.0018f) {
+                desired = norm_target / d->norm_env;
+                if (desired > 15.85f) desired = 15.85f;
+                if (desired < 0.02f)  desired = 0.02f;
+            }
+            float gcoeff = (desired < d->norm_gain) ? 0.02f : 0.00035f;
+            d->norm_gain += gcoeff * (desired - d->norm_gain);
+            lr[f * 2u]      = l * d->norm_gain;
+            lr[f * 2u + 1u] = r * d->norm_gain;
+        }
+    } else {
+        d->norm_gain = 1.0f;
+        d->norm_env  = 0.0f;
+    }
+
+    /* 9) Volume (final gain stage before output wire) */
+    float target_gain = nd->vol_on ? powf(10.0f, nd->gain_db / 20.0f) : 1.0f;
+    if (!isfinite(target_gain) || target_gain < 0.0f) target_gain = 1.0f;
+    if (target_gain > 32.0f) target_gain = 32.0f;
+
+    if (nd->vol_on || fabsf(d->cur_gain - 1.0f) > 0.001f) {
+        for (uint32_t f = 0; f < step; ++f) {
+            d->cur_gain += 0.02f * (target_gain - d->cur_gain);
+            lr[f * 2u]      *= d->cur_gain;
+            lr[f * 2u + 1u] *= d->cur_gain;
+        }
     }
 
     for (uint32_t f = 0; f < step; ++f) {

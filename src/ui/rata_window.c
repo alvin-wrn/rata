@@ -1498,6 +1498,10 @@ static int render_eq_section(RataWinState* ws, const RataTheme* th, int px, int 
     return pr.bottom + 44;
 }
 
+static void draw_insp_sep(RataSurface* s, const RataTheme* th, int px, int pw, int y) {
+    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
+}
+
 static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     int idx = get_active_insp_node(ws);
     if (idx < 0 || ws->w < 500) {
@@ -1598,9 +1602,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_tuner_btn, L"Tuner",
                    nd->tuner_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 40;
-    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border, 0.65f);
-    y += 14;
+    y += 45;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 18;
 
     /* 2) Auto-Tune (YIN Detection + LAD 112-band Pitch Engine) */
     ws->r_insp_at_btn           = (RECT){ px + 12, y, px + 122, y + 22 };
@@ -1656,9 +1660,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
                        nd->at_on ? th->text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     }
 
-    y += (nd->at_mode == RATA_AT_SCALE) ? 84 : 59;
-    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border, 0.65f);
-    y += 14;
+    y += (nd->at_mode == RATA_AT_SCALE) ? 90 : 65;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 18;
 
     /* 3) Pitch Shifter (LAD 112-band Quadrature SVF) */
     ws->r_insp_pitch_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
@@ -1686,14 +1690,14 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_pitch_min, vmin, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_pitch_max, vmax, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 72;
-    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border, 0.65f);
-    y += 14;
+    y += 78;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 18;
 
     /* 4) Corrective EQ */
-    y = render_eq_section(ws, th, px, pw, y, 0, L"Corrective EQ", &nd->eq) + 6;
-    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border, 0.65f);
-    y += 14;
+    y = render_eq_section(ws, th, px, pw, y, 0, L"Corrective EQ", &nd->eq) + 14;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 18;
 
     /* 5) Compressor */
     ws->r_insp_comp_btn           = (RECT){ px + 12, y, px + 124, y + 22 };
@@ -1744,14 +1748,14 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_comp_rel_val,    rl_s, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_comp_makeup_val, mk_s, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 132;
-    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border, 0.65f);
-    y += 14;
+    y += 138;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 18;
 
     /* 6) Tonal EQ */
-    y = render_eq_section(ws, th, px, pw, y, 1, L"Tonal EQ", &nd->tonal_eq) + 6;
-    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border, 0.65f);
-    y += 14;
+    y = render_eq_section(ws, th, px, pw, y, 1, L"Tonal EQ", &nd->tonal_eq) + 14;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 18;
 
     /* 7) Limiter */
     ws->r_insp_lim_btn         = (RECT){ px + 12, y, px + 114, y + 22 };
@@ -1782,40 +1786,11 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_lim_ceil_val, lceil_s, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_lim_rel_val,  lrel_s,  th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 84;
-    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border, 0.65f);
-    y += 14;
+    y += 90;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 18;
 
-    /* 8) Output Trim (Volume + Normalize, both OFF by default) */
-    ws->r_insp_vol_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
-    ws->r_insp_vol_val    = (RECT){ px + pw - 88, y + 1, px + pw - 14, y + 21 };
-    ws->r_insp_vol_slider = (RECT){ px + 12, y + 26, px + pw - 14, y + 38 };
-    ws->r_insp_vol_min    = (RECT){ px + 12, y + 42, px + 68, y + 60 };
-    ws->r_insp_vol_max    = (RECT){ px + pw - 70, y + 42, px + pw - 14, y + 60 };
-
-    rata_fill_round_rect(s, ws->r_insp_vol_btn, 5.0f,
-                         nd->vol_on ? th->accent : (PtInRect(&ws->r_insp_vol_btn, mpt) ? th->bg_hover : th->bg_chrome),
-                         nd->vol_on ? th->accent_hi : th->border, nd->vol_on ? 0.0f : 0.7f);
-    rata_fill_round_rect(s, ws->r_insp_vol_val, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vol_val, mpt) ? th->accent : th->border, 0.8f);
-    rata_fill_round_rect(s, ws->r_insp_vol_min, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vol_min, mpt) ? th->accent : th->border, 0.7f);
-    rata_fill_round_rect(s, ws->r_insp_vol_max, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vol_max, mpt) ? th->accent : th->border, 0.7f);
-    draw_insp_slider(ws, th, ws->r_insp_vol_slider, nd->gain_db, nd->gain_min_db, nd->gain_max_db,
-                     nd->vol_on ? th->accent : th->text_muted);
-
-    swprintf(vbuf, 32, L"%+.1f dB", nd->gain_db);
-    swprintf(vmin, 24, L"%.0f dB", nd->gain_min_db);
-    swprintf(vmax, 24, L"%+.0f dB", nd->gain_max_db);
-    GdiFlush();
-    rata_draw_text(s->hdc, ws->r_insp_vol_btn, L"Volume",
-                   nd->vol_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->r_insp_vol_val, vbuf, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->r_insp_vol_min, vmin, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->r_insp_vol_max, vmax, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
-
-    y += 72;
-    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border, 0.65f);
-    y += 14;
-
+    /* 8) Normalize */
     ws->r_insp_norm_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
     ws->r_insp_norm_val    = (RECT){ px + pw - 88, y + 1, px + pw - 14, y + 21 };
     ws->r_insp_norm_slider = (RECT){ px + 12, y + 26, px + pw - 14, y + 38 };
@@ -1841,7 +1816,37 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_norm_min, vmin, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_norm_max, vmax, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 72;
+    y += 78;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 18;
+
+    /* 9) Volume (final gain stage before output wire) */
+    ws->r_insp_vol_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
+    ws->r_insp_vol_val    = (RECT){ px + pw - 88, y + 1, px + pw - 14, y + 21 };
+    ws->r_insp_vol_slider = (RECT){ px + 12, y + 26, px + pw - 14, y + 38 };
+    ws->r_insp_vol_min    = (RECT){ px + 12, y + 42, px + 68, y + 60 };
+    ws->r_insp_vol_max    = (RECT){ px + pw - 70, y + 42, px + pw - 14, y + 60 };
+
+    rata_fill_round_rect(s, ws->r_insp_vol_btn, 5.0f,
+                         nd->vol_on ? th->accent : (PtInRect(&ws->r_insp_vol_btn, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->vol_on ? th->accent_hi : th->border, nd->vol_on ? 0.0f : 0.7f);
+    rata_fill_round_rect(s, ws->r_insp_vol_val, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vol_val, mpt) ? th->accent : th->border, 0.8f);
+    rata_fill_round_rect(s, ws->r_insp_vol_min, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vol_min, mpt) ? th->accent : th->border, 0.7f);
+    rata_fill_round_rect(s, ws->r_insp_vol_max, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vol_max, mpt) ? th->accent : th->border, 0.7f);
+    draw_insp_slider(ws, th, ws->r_insp_vol_slider, nd->gain_db, nd->gain_min_db, nd->gain_max_db,
+                     nd->vol_on ? th->accent : th->text_muted);
+
+    swprintf(vbuf, 32, L"%+.1f dB", nd->gain_db);
+    swprintf(vmin, 24, L"%.0f dB", nd->gain_min_db);
+    swprintf(vmax, 24, L"%+.0f dB", nd->gain_max_db);
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_vol_btn, L"Volume",
+                   nd->vol_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_vol_val, vbuf, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_vol_min, vmin, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_vol_max, vmax, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+
+    y += 76;
     rata_surface_clear_clip(s);
 
     int total_h = y - y0;
