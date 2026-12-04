@@ -421,6 +421,14 @@ static void draw_tb_logo(RataSurface* s, int dx, int dy) {
     }
 }
 
+static int measure_text_w(HDC hdc, HFONT f, const wchar_t* s) {
+    SIZE sz = { 0, 0 };
+    HGDIOBJ of = SelectObject(hdc, f);
+    GetTextExtentPoint32W(hdc, s, (int)wcslen(s), &sz);
+    SelectObject(hdc, of);
+    return (int)sz.cx;
+}
+
 static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     RataSurface* s = &ws->surf;
     POINT mpt = { ws->mouse_x, ws->mouse_y };
@@ -431,40 +439,47 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
 
     draw_tb_logo(s, 10, (RATA_TB_H - RATA_TB_LOGO_SIZE) / 2);
 
-    ws->r_tb_buf  = (RECT){ 96,  4, 198, RATA_TB_H - 5 };
-    ws->r_tb_mode = (RECT){ 206, 4, 330, RATA_TB_H - 5 };
-    bool def_reg  = ws->app->buses[0].used && ws->app->buses[0].registered;
-    ws->r_tb_reg  = (RECT){ 338, 4, def_reg ? 474 : 464, RATA_TB_H - 5 };
+    wchar_t btxt[32], mtxt[32];
+    swprintf(btxt, 32, L"Buffer: %u", (unsigned)ws->app->cfg.buffer_samples);
+    swprintf(mtxt, 32, L"Mode: %ls", (ws->app->cfg.audio_mode == RATA_MODE_EXCLUSIVE) ? L"Exclusive" : L"Shared");
+    bool def_reg = ws->app->buses[0].used && ws->app->buses[0].registered;
+
+    int w_buf  = measure_text_w(s->hdc, ws->f_sm, btxt) + 16;
+    int w_mode = measure_text_w(s->hdc, ws->f_sm, mtxt) + 16;
+
+    int cur_x = 94;
+    ws->r_tb_buf  = (RECT){ cur_x, 5, cur_x + w_buf, RATA_TB_H - 6 };
+    cur_x += w_buf + 4;
+    ws->r_tb_mode = (RECT){ cur_x, 5, cur_x + w_mode, RATA_TB_H - 6 };
+    cur_x += w_mode + 10;
 
     bool h_buf  = PtInRect(&ws->r_tb_buf,  mpt) || (ws->menu.open && ws->menu.root_group == RATA_GRP_BUFFER);
     bool h_mode = PtInRect(&ws->r_tb_mode, mpt) || (ws->menu.open && ws->menu.root_group == RATA_GRP_MODE);
-    bool h_reg  = PtInRect(&ws->r_tb_reg,  mpt);
 
-    rata_fill_round_rect(s, ws->r_tb_buf, 6.0f, h_buf ? th->accent_soft : th->bg_surface,
-                         h_buf ? th->accent : th->border, h_buf ? 0.85f : 0.70f);
-    rata_fill_round_rect(s, ws->r_tb_mode, 6.0f, h_mode ? th->accent_soft : th->bg_surface,
-                         h_mode ? th->accent : th->border, h_mode ? 0.85f : 0.70f);
+    const wchar_t* rtxt = def_reg ? ((PtInRect(&ws->r_tb_reg, mpt)) ? L"Unregister Default" : L"Default: Registered") : L"Register Default";
+    int w_reg = measure_text_w(s->hdc, ws->f_sm, rtxt) + 18;
+    ws->r_tb_reg  = (RECT){ cur_x, 5, cur_x + w_reg, RATA_TB_H - 6 };
+    bool h_reg = PtInRect(&ws->r_tb_reg, mpt);
+
+    /* Subtle text-menu hover pills for Buffer & Mode (no heavy select borders) */
+    if (h_buf)  rata_fill_round_rect(s, ws->r_tb_buf,  5.0f, th->accent_soft, th->accent, 0.35f);
+    if (h_mode) rata_fill_round_rect(s, ws->r_tb_mode, 5.0f, th->accent_soft, th->accent, 0.35f);
+
+    /* Subtle 1px divider between view/audio menu items and Register Default */
+    rata_fill_rect(s, (RECT){ ws->r_tb_mode.right + 4, 9, ws->r_tb_mode.right + 5, RATA_TB_H - 10 }, th->border, 0.85f);
 
     if (def_reg) {
-        rata_fill_round_rect(s, ws->r_tb_reg, 6.0f, th->accent_soft, th->accent, h_reg ? 0.95f : 0.65f);
-    } else {
-        rata_fill_round_rect(s, ws->r_tb_reg, 6.0f, h_reg ? th->accent_soft : th->bg_surface,
-                             h_reg ? th->accent : th->border, h_reg ? 0.85f : 0.70f);
+        rata_fill_round_rect(s, ws->r_tb_reg, 5.0f, th->accent_soft, th->accent, h_reg ? 0.90f : 0.50f);
+    } else if (h_reg) {
+        rata_fill_round_rect(s, ws->r_tb_reg, 5.0f, th->bg_hover, th->border, 0.80f);
     }
-
-    rata_draw_svg_icon(s, RATA_ICON_CHEVRON_DOWN,
-                       (RECT){ ws->r_tb_buf.right - 20, ws->r_tb_buf.top, ws->r_tb_buf.right - 4, ws->r_tb_buf.bottom },
-                       12.0f, h_buf ? th->accent_hi : th->text_muted, 1.0f);
-    rata_draw_svg_icon(s, RATA_ICON_CHEVRON_DOWN,
-                       (RECT){ ws->r_tb_mode.right - 20, ws->r_tb_mode.top, ws->r_tb_mode.right - 4, ws->r_tb_mode.bottom },
-                       12.0f, h_mode ? th->accent_hi : th->text_muted, 1.0f);
 
     /* Right: Min / Max / Close (no theme button here since bottom bar holds Dark/Light) */
     int bw = 38;
     ws->r_tb_close = (RECT){ ws->w - bw,     0, ws->w,          RATA_TB_H - 1 };
     ws->r_tb_max   = (RECT){ ws->w - bw * 2, 0, ws->w - bw,     RATA_TB_H - 1 };
     ws->r_tb_min   = (RECT){ ws->w - bw * 3, 0, ws->w - bw * 2, RATA_TB_H - 1 };
-    memset(&ws->r_sb_theme, 0, sizeof(RECT)); /* Updated in render_statusbar */
+    memset(&ws->r_sb_theme, 0, sizeof(RECT));
 
     bool h_min   = PtInRect(&ws->r_tb_min,   mpt);
     bool h_max   = PtInRect(&ws->r_tb_max,   mpt);
@@ -481,19 +496,12 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     rata_draw_svg_icon(s, RATA_ICON_CLOSE, ws->r_tb_close, 14.0f,
                        h_close ? RGB(255, 255, 255) : th->text_muted, 1.0f);
 
-    wchar_t btxt[32], mtxt[32];
-    swprintf(btxt, 32, L"Buffer: %u", (unsigned)ws->app->cfg.buffer_samples);
-    swprintf(mtxt, 32, L"Mode: %ls", (ws->app->cfg.audio_mode == RATA_MODE_EXCLUSIVE) ? L"Exclusive" : L"Shared");
-    const wchar_t* rtxt = def_reg ? (h_reg ? L"Unregister Default" : L"Default: Registered") : L"Register Default";
-
     GdiFlush();
-    rata_draw_text(s->hdc, (RECT){ 40, 0, 92, RATA_TB_H }, L"RATA", th->text, ws->f_title, DT_LEFT | DT_VCENTER);
-    rata_draw_text(s->hdc, (RECT){ ws->r_tb_buf.left + 9, ws->r_tb_buf.top, ws->r_tb_buf.right - 18, ws->r_tb_buf.bottom },
-                   btxt, h_buf ? th->accent_hi : th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
-    rata_draw_text(s->hdc, (RECT){ ws->r_tb_mode.left + 9, ws->r_tb_mode.top, ws->r_tb_mode.right - 18, ws->r_tb_mode.bottom },
-                   mtxt, h_mode ? th->accent_hi : th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->r_tb_reg, rtxt,
-                   (def_reg || h_reg) ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ 40, 0, 90, RATA_TB_H }, L"RATA", th->text, ws->f_title, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_tb_buf,  btxt, h_buf  ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_tb_mode, mtxt, h_mode ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_tb_reg,  rtxt,
+                   (def_reg || h_reg) ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     GdiFlush();
 }
 
