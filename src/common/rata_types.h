@@ -28,9 +28,25 @@ typedef enum RataAudioMode {
 } RataAudioMode;
 
 typedef enum RataAtMode {
-    RATA_AT_CHROMATIC = 0,
-    RATA_AT_SCALE     = 1
+    RATA_AT_CHROMATIC  = 0,
+    RATA_AT_SCALE      = 1,
+    RATA_AT_MIDI_FILE  = 2,
+    RATA_AT_MIDI_IN    = 3,
+    RATA_AT_KEYBOARD   = 4,
+    RATA_AT_MODE_COUNT = 5
 } RataAtMode;
+
+typedef enum RataVibRateUnit {
+    RATA_VIB_MS  = 0,
+    RATA_VIB_BPM = 1
+} RataVibRateUnit;
+
+#define RATA_MAX_MIDI_IN 16
+
+typedef struct RataMidiInputInfo {
+    int  id;
+    char name[64];
+} RataMidiInputInfo;
 
 typedef enum RataAtScale {
     RATA_SCALE_IONIAN     = 0,
@@ -140,6 +156,18 @@ typedef struct RataNode {
     float        at_strictness; /* 0.0f..1.0f */
     uint16_t     at_note_mask;  /* 12-bit mask of enabled pitch classes C..B (default 0x0FFFu) */
     float        at_mix;        /* 0.0f..1.0f */
+    wchar_t      at_midi_path[260];
+    float        at_midi_trig_db; /* -60.0f..0.0f (default -40.0f) */
+    float        at_midi_wait_s;  /* 0.05f..5.0f (default 1.0f) */
+    char         at_midi_in_name[64];
+    int          at_kbd_oct;      /* -2..+2 octave shift for QWERTY piano */
+    bool            vib_on;
+    float           vib_min_st;      /* -24.0f..+24.0f (default -1.0f) */
+    float           vib_max_st;      /* -24.0f..+24.0f (default +1.0f) */
+    RataVibRateUnit vib_rate_unit;   /* ms or BPM quarter-notes */
+    float           vib_rate_ms;     /* 20.0f..5000.0f ms */
+    float           vib_rate_bpm;    /* 20.0f..300.0f BPM */
+    float           vib_mix;         /* 0.0f..1.0f */
     bool         pitch_on;
     float        pitch_st;
     float        pitch_min_st;

@@ -9,6 +9,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
+#include <mmsystem.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,7 @@
 #include "rata_eq.h"
 #include "rata_pitch.h"
 #include "rata_autotune.h"
+#include "rata_midi.h"
 #include "rata_devices.h"
 #include "../common/rata_asio_ipc.h"
 
@@ -174,16 +176,21 @@ typedef struct RataStreamSlot {
     bool                hw_float;
     uint32_t            open_buf;
     RataAudioMode       open_mode;
+    bool                is_exclusive;
 
-    /* Stereo capture ring buffer (written at hw_sr, read at RATA_ENG_SR). */
+    /* Stereo capture ring buffer (written at hw_sr, read at eng_sr). */
     float*              ring;
     uint32_t            wp;
     uint32_t            rp;
     double              src_frac;
-    /* Continuous render resampler state (RATA_ENG_SR -> hw_sr). */
-    double              ren_frac;
-    float               ren_prev[2];
-    bool                ren_have_prev;
+    bool                cap_priming;
+    bool                cap_have_last;
+    float               cap_last[2];
+    uint32_t            cap_fade;
+    /* Continuous 4-point Hermite render resampler state (eng_sr -> hw_sr). */
+    double              ren_phase;
+    float               ren_hist[4][2];
+    bool                ren_have_hist;
     uint32_t            app_pid;
 } RataStreamSlot;
 
@@ -211,6 +218,9 @@ typedef struct RataNodeDsp {
     RataPitch*    pitch_l;
     RataPitch*    pitch_r;
     bool          pitch_r_stale;
+    RataPitch*    vib_pitch_l;
+    RataPitch*    vib_pitch_r;
+    double        vib_phase;
     RataAutotune* autotune;
 
     float*       tuner_ring;
@@ -224,7 +234,16 @@ typedef struct RataNodeDsp {
     volatile LONG tuner_midi;
     float        tuner_cents;
     float        tuner_hz;
+
+    volatile LONG at_status_playing;
+    volatile LONG at_status_midi;
+    volatile LONG at_status_has_file;
 } RataNodeDsp;
+
+typedef struct RataMidiInCtx {
+    struct RataAudioEngine* eng;
+    int                     node_idx;
+} RataMidiInCtx;
 
 struct RataAudioEngine {
     RataAppState*   st;
@@ -243,15 +262,31 @@ struct RataAudioEngine {
     /* Pre-allocated DSP instances staged by UI/init before activation in audio thread */
     RataPitch*      staged_pitch_l[RATA_MAX_NODES];
     RataPitch*      staged_pitch_r[RATA_MAX_NODES];
+    RataPitch*      staged_vib_l[RATA_MAX_NODES];
+    RataPitch*      staged_vib_r[RATA_MAX_NODES];
     RataAutotune*   staged_at[RATA_MAX_NODES];
     float*          staged_tuner[RATA_MAX_NODES];
     RataPitch*      retire_pitch_l[RATA_MAX_NODES];
     RataPitch*      retire_pitch_r[RATA_MAX_NODES];
+    RataPitch*      retire_vib_l[RATA_MAX_NODES];
+    RataPitch*      retire_vib_r[RATA_MAX_NODES];
     RataAutotune*   retire_at[RATA_MAX_NODES];
     float*          retire_tuner[RATA_MAX_NODES];
+    RataMidiSeq*    staged_midi[RATA_MAX_NODES];
+    volatile LONG   staged_midi_dirty[RATA_MAX_NODES];
+    RataMidiSeq*    active_midi[RATA_MAX_NODES];
+    RataMidiSeq*    retire_midi[RATA_MAX_NODES];
+    wchar_t         loaded_midi_path[RATA_MAX_NODES][260];
+
+    volatile LONG   kbd_notes[RATA_MAX_NODES][4];
+    volatile LONG   midi_in_notes[RATA_MAX_NODES][4];
+    HMIDIIN         midi_in_h[RATA_MAX_NODES];
+    char            midi_in_open_name[RATA_MAX_NODES][64];
+    RataMidiInCtx   midi_cb_ctx[RATA_MAX_NODES];
+
     float           node_buf[RATA_MAX_NODES][RATA_MAX_STEP * 2u];
     float           dry_tmp[RATA_MAX_STEP * 2u];
-    float           ren_tmp[RATA_MAX_STEP * 8u];
+    float           ren_tmp[RATA_MAX_STEP * 12u];
 
     RataAsioBusShm* shm_bus[RATA_MAX_BUSES];
     HANDLE          shm_h[RATA_MAX_BUSES];
@@ -507,8 +542,10 @@ static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* n
     }
 
     uint32_t sr = use_wf->nSamplesPerSec ? use_wf->nSamplesPerSec : eng_sr;
-    REFERENCE_TIME dur = (REFERENCE_TIME)((10000000ULL * clamp_u32(buf_samples * 2u, 256u, 2048u)) / sr);
-    if (dur < 50000LL) dur = 50000LL; /* >= 5ms shared ring cushion */
+    /* Shared-mode WASAPI needs >= 60ms kernel ring capacity so 10ms audio-engine bursts never drop packets;
+     * real latency is governed by our ring read offset / render target padding, not bframes. */
+    REFERENCE_TIME dur = (REFERENCE_TIME)((10000000ULL * clamp_u32(buf_samples * 4u, 256u, 4096u)) / sr);
+    if (dur < 600000LL) dur = 600000LL; /* >= 60ms shared ring capacity */
 
     AUDCLNT_SHAREMODE share = AUDCLNT_SHAREMODE_SHARED;
     HRESULT hr = E_FAIL;
@@ -557,6 +594,7 @@ static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* n
     UINT32 bframes = 0;
     IAudioClient_GetBufferSize(client, &bframes);
 
+    bool is_excl = (share == AUDCLNT_SHAREMODE_EXCLUSIVE);
     bool ok = false;
     if (is_capture) {
         ok = SUCCEEDED(IAudioClient_GetService(client, &r_IID_IAudioCaptureClient, (void**)&s->cap)) && s->cap;
@@ -567,9 +605,11 @@ static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* n
     } else {
         ok = SUCCEEDED(IAudioClient_GetService(client, &r_IID_IAudioRenderClient, (void**)&s->ren)) && s->ren;
         if (ok && bframes > 0) {
-            /* Pre-fill small silence cushion so render starts cleanly */
-            UINT32 pre = bframes / 4u;
-            if (pre > 256u) pre = 256u;
+            /* Pre-fill silence equal to target_pad so the 10ms Windows mixer tick never starves on start. */
+            uint32_t pre = is_excl ? buf_samples : ((sr * 20u) / 1000u);
+            if (!is_excl && buf_samples * 2u > pre) pre = buf_samples * 2u;
+            if (pre > bframes / 2u) pre = bframes / 2u;
+            if (pre == 0u) pre = bframes / 4u;
             BYTE* dst = NULL;
             if (pre > 0 && SUCCEEDED(IAudioRenderClient_GetBuffer(s->ren, pre, &dst)) && dst) {
                 memset(dst, 0, pre * use_wf->nBlockAlign);
@@ -588,20 +628,28 @@ static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* n
         return false;
     }
 
-    s->active     = true;
-    s->started    = true;
-    s->kind       = nd->kind;
-    s->app_pid    = resolved_pid;
+    s->active        = true;
+    s->started       = true;
+    s->kind          = nd->kind;
+    s->app_pid       = resolved_pid;
     wcsncpy(s->dev_id, nd->dev_id, 255);
-    s->dev_id[255] = L'\0';
-    s->client     = client;
-    s->buf_frames = bframes;
-    s->hw_sr      = sr;
-    s->hw_ch      = use_wf->nChannels ? use_wf->nChannels : 2u;
-    s->hw_bits    = use_wf->wBitsPerSample ? use_wf->wBitsPerSample : 32u;
-    s->hw_float   = fmt_is_float(use_wf);
-    s->open_buf   = buf_samples;
-    s->open_mode  = mode;
+    s->dev_id[255]   = L'\0';
+    s->client        = client;
+    s->buf_frames    = bframes;
+    s->hw_sr         = sr;
+    s->hw_ch         = use_wf->nChannels ? use_wf->nChannels : 2u;
+    s->hw_bits       = use_wf->wBitsPerSample ? use_wf->wBitsPerSample : 32u;
+    s->hw_float      = fmt_is_float(use_wf);
+    s->open_buf      = buf_samples;
+    s->open_mode     = mode;
+    s->is_exclusive  = is_excl;
+    s->cap_priming   = is_capture;
+    s->cap_have_last = false;
+    s->cap_last[0]   = 0.0f;
+    s->cap_last[1]   = 0.0f;
+    s->cap_fade      = 0u;
+    s->ren_phase     = -1.0;
+    s->ren_have_hist = false;
 
     if (mix) CoTaskMemFree(mix);
     if (dev) IMMDevice_Release(dev);
@@ -650,42 +698,156 @@ static void drain_node_capture(RataStreamSlot* s)
     }
 }
 
+static inline float hermite4(float ym1, float y0, float y1, float y2, float t)
+{
+    float c0 = y0;
+    float c1 = 0.5f * (y1 - ym1);
+    float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
+    float c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+
+static inline void ren_fetch_sample(const float hist[4][2], const float* in_lr, int idx, float* out_l, float* out_r)
+{
+    if (idx < 0) {
+        int hi = 4 + idx;
+        if (hi < 0) hi = 0;
+        if (hi > 3) hi = 3;
+        *out_l = hist[hi][0];
+        *out_r = hist[hi][1];
+    } else {
+        uint32_t ui = (uint32_t)idx * 2u;
+        *out_l = in_lr[ui];
+        *out_r = in_lr[ui + 1u];
+    }
+}
+
+static double calc_drift_scale(double avail_err, double target)
+{
+    double deadband = target * 0.45;
+    if (deadband < 192.0) deadband = 192.0;
+    if (avail_err > deadband) {
+        double d = (avail_err - deadband) / (target * 4.0 + 1.0);
+        if (d > 0.0025) d = 0.0025;
+        return 1.0 + d;
+    }
+    if (avail_err < -deadband) {
+        double d = (-avail_err - deadband) / (target * 4.0 + 1.0);
+        if (d > 0.0025) d = 0.0025;
+        return 1.0 - d;
+    }
+    return 1.0;
+}
+
 static void pull_capture_resampled(RataStreamSlot* s, float* out_lr, uint32_t frames, uint32_t eng_sr, bool muted)
 {
     if (muted || !s->active || !s->ring) {
         memset(out_lr, 0, frames * 2u * sizeof(float));
-        if (s->active && s->ring) s->rp = s->wp;
+        if (s->active && s->ring) {
+            s->rp            = s->wp;
+            s->src_frac      = 0.0;
+            s->cap_priming   = true;
+            s->cap_have_last = false;
+            s->cap_last[0]   = 0.0f;
+            s->cap_last[1]   = 0.0f;
+            s->cap_fade      = 0u;
+        }
         return;
     }
+
+    uint32_t target_lat = s->open_buf * 2u;
+    if (frames * 2u > target_lat) target_lat = frames * 2u;
+    if (!s->is_exclusive) {
+        /* Shared WASAPI / Process Loopback arrives in 10ms (~441-480f) bursts with up to ~4ms OS jitter.
+         * Keep an ~22ms capture jitter cushion so consecutive jitter spikes never starve the read pointer. */
+        uint32_t shared_cush = (s->hw_sr * 22u) / 1000u;
+        if (shared_cush > target_lat) target_lat = shared_cush;
+    }
+    if (target_lat < 64u) target_lat = 64u;
+    if (target_lat > 3072u) target_lat = 3072u;
+
+    uint32_t max_lat = target_lat + (s->hw_sr * 45u) / 1000u;
+    if (max_lat > RATA_RING_FRAMES / 2u - 512u) max_lat = RATA_RING_FRAMES / 2u - 512u;
 
     int32_t avail = (int32_t)(s->wp - s->rp);
-    if (avail <= 1) {
-        memset(out_lr, 0, frames * 2u * sizeof(float));
+
+    if (s->cap_priming) {
+        if (avail < (int32_t)target_lat) {
+            for (uint32_t i = 0; i < frames; i++) {
+                s->cap_last[0] *= 0.88f;
+                s->cap_last[1] *= 0.88f;
+                out_lr[i * 2u]      = s->cap_last[0];
+                out_lr[i * 2u + 1u] = s->cap_last[1];
+            }
+            return;
+        }
+        s->cap_priming = false;
+        s->src_frac    = 0.0;
+        s->cap_fade    = 0u;
+    }
+
+    if (avail > (int32_t)max_lat) {
+        s->rp          = s->wp - target_lat;
+        s->src_frac    = 0.0;
+        s->cap_fade    = 0u;
+        avail          = (int32_t)(s->wp - s->rp);
+    }
+
+    double base_ratio = (double)s->hw_sr / (double)eng_sr;
+    double scale      = s->is_exclusive ? 1.0 : calc_drift_scale((double)avail - (double)target_lat, (double)target_lat);
+    double ratio      = base_ratio * scale;
+
+    /* Fast path: 1:1 bit-exact copy when sample rate matches and clock drift is inside healthy deadband. */
+    if (s->hw_sr == eng_sr && scale == 1.0 && s->src_frac == 0.0 && avail >= (int32_t)frames && s->cap_fade >= 48u) {
+        for (uint32_t i = 0; i < frames; i++) {
+            uint32_t i0 = (s->rp & RATA_RING_MASK) * 2u;
+            float l = s->ring[i0];
+            float r = s->ring[i0 + 1u];
+            out_lr[i * 2u]      = l;
+            out_lr[i * 2u + 1u] = r;
+            s->rp++;
+        }
+        s->cap_last[0]   = out_lr[(frames - 1u) * 2u];
+        s->cap_last[1]   = out_lr[(frames - 1u) * 2u + 1u];
+        s->cap_have_last = true;
         return;
     }
 
-    /* Keep catchup latency tight (~2 * frames + small jitter margin) */
-    int32_t max_lat = (int32_t)(frames * 4u + (s->hw_sr / 100u));
-    if (avail > max_lat) {
-        s->rp = s->wp - (uint32_t)(frames * 2u);
-        s->src_frac = 0.0;
-        avail = (int32_t)(s->wp - s->rp);
-    }
-
-    double ratio = (double)s->hw_sr / (double)eng_sr;
     for (uint32_t i = 0; i < frames; i++) {
         avail = (int32_t)(s->wp - s->rp);
-        if (avail <= 1) {
-            out_lr[i * 2u]      = 0.0f;
-            out_lr[i * 2u + 1u] = 0.0f;
+        if (avail <= 2) {
+            s->cap_last[0] *= 0.88f;
+            s->cap_last[1] *= 0.88f;
+            out_lr[i * 2u]      = s->cap_last[0];
+            out_lr[i * 2u + 1u] = s->cap_last[1];
+            s->cap_priming      = true;
+            s->cap_fade         = 0u;
             continue;
         }
 
-        uint32_t i0 = (s->rp & RATA_RING_MASK) * 2u;
-        uint32_t i1 = ((s->rp + 1u) & RATA_RING_MASK) * 2u;
+        uint32_t im1 = ((s->rp - 1u) & RATA_RING_MASK) * 2u;
+        uint32_t i0  = (s->rp & RATA_RING_MASK) * 2u;
+        uint32_t i1  = ((s->rp + 1u) & RATA_RING_MASK) * 2u;
+        uint32_t i2  = ((s->rp + 2u) & RATA_RING_MASK) * 2u;
         float t = (float)s->src_frac;
-        out_lr[i * 2u]      = s->ring[i0]      + (s->ring[i1]      - s->ring[i0])      * t;
-        out_lr[i * 2u + 1u] = s->ring[i0 + 1u] + (s->ring[i1 + 1u] - s->ring[i0 + 1u]) * t;
+
+        float lm1 = s->cap_have_last ? s->ring[im1]      : s->ring[i0];
+        float rm1 = s->cap_have_last ? s->ring[im1 + 1u] : s->ring[i0 + 1u];
+        float l = hermite4(lm1, s->ring[i0],      s->ring[i1],      s->ring[i2],      t);
+        float r = hermite4(rm1, s->ring[i0 + 1u], s->ring[i1 + 1u], s->ring[i2 + 1u], t);
+
+        if (s->cap_fade < 48u) {
+            float fg = (float)(s->cap_fade + 1u) / 48.0f;
+            l = s->cap_last[0] + fg * (l - s->cap_last[0]);
+            r = s->cap_last[1] + fg * (r - s->cap_last[1]);
+            s->cap_fade++;
+        }
+
+        out_lr[i * 2u]      = l;
+        out_lr[i * 2u + 1u] = r;
+        s->cap_last[0]      = l;
+        s->cap_last[1]      = r;
+        s->cap_have_last    = true;
 
         s->src_frac += ratio;
         while (s->src_frac >= 1.0) {
@@ -705,47 +867,72 @@ static void push_render_resampled(RataStreamSlot* s, const float* in_lr, uint32_
     if (pad >= s->buf_frames) return;
     UINT32 space = s->buf_frames - pad;
 
+    uint32_t target_pad = s->is_exclusive ? s->open_buf : ((s->hw_sr * 20u) / 1000u);
+    if (!s->is_exclusive && s->open_buf * 2u > target_pad) target_pad = s->open_buf * 2u;
+    if (target_pad > s->buf_frames / 2u) target_pad = s->buf_frames / 2u;
+    if (target_pad < 32u) target_pad = 32u;
+
+    double scale = s->is_exclusive ? 1.0 : calc_drift_scale((double)pad - (double)target_pad, (double)target_pad);
+
+    uint32_t max_out = space;
+    if (max_out > RATA_MAX_STEP * 5u) max_out = RATA_MAX_STEP * 5u;
+
     uint32_t out_frames = 0u;
-    if (s->hw_sr == eng_sr) {
-        out_frames = frames;
-        if (out_frames > RATA_MAX_STEP * 4u) out_frames = RATA_MAX_STEP * 4u;
+    if (s->hw_sr == eng_sr && scale == 1.0 && (!s->ren_have_hist || fabs(s->ren_phase + 1.0) < 1e-6)) {
+        out_frames = (frames <= max_out) ? frames : max_out;
         if (!muted) {
             for (uint32_t i = 0; i < out_frames; i++) {
                 scratch[i * 2u]      = clamp_f32(in_lr[i * 2u],      -1.0f, 1.0f);
                 scratch[i * 2u + 1u] = clamp_f32(in_lr[i * 2u + 1u], -1.0f, 1.0f);
             }
         }
+        s->ren_phase = -1.0;
     } else {
-        if (!s->ren_have_prev) {
-            s->ren_prev[0] = in_lr[0];
-            s->ren_prev[1] = in_lr[1];
-            s->ren_frac    = 0.0;
-            s->ren_have_prev = true;
+        if (!s->ren_have_hist) {
+            float l0 = muted ? 0.0f : in_lr[0];
+            float r0 = muted ? 0.0f : in_lr[1];
+            for (int k = 0; k < 4; k++) {
+                s->ren_hist[k][0] = l0;
+                s->ren_hist[k][1] = r0;
+            }
+            s->ren_phase     = -1.0;
+            s->ren_have_hist = true;
         }
-        double step_in = (double)eng_sr / (double)s->hw_sr;
-        double phase   = s->ren_frac;
-        uint32_t max_out = RATA_MAX_STEP * 4u;
-        while (phase < (double)frames && out_frames < max_out) {
-            uint32_t k0 = (uint32_t)phase;
-            float t = (float)(phase - (double)k0);
+
+        double step_in = ((double)eng_sr / (double)s->hw_sr) * scale;
+        double phase   = s->ren_phase;
+        double end_pos = (double)frames - 2.0;
+
+        while (phase < end_pos && out_frames < max_out) {
+            int p0 = (int)floor(phase);
+            float t = (float)(phase - (double)p0);
             if (!muted) {
-                float l0 = (k0 == 0u) ? s->ren_prev[0] : in_lr[(k0 - 1u) * 2u];
-                float r0 = (k0 == 0u) ? s->ren_prev[1] : in_lr[(k0 - 1u) * 2u + 1u];
-                float l1 = in_lr[k0 * 2u];
-                float r1 = in_lr[k0 * 2u + 1u];
-                scratch[out_frames * 2u]      = clamp_f32(l0 + (l1 - l0) * t, -1.0f, 1.0f);
-                scratch[out_frames * 2u + 1u] = clamp_f32(r0 + (r1 - r0) * t, -1.0f, 1.0f);
+                float lm1, rm1, l0, r0, l1, r1, l2, r2;
+                ren_fetch_sample(s->ren_hist, in_lr, p0 - 1, &lm1, &rm1);
+                ren_fetch_sample(s->ren_hist, in_lr, p0,     &l0,  &r0);
+                ren_fetch_sample(s->ren_hist, in_lr, p0 + 1, &l1,  &r1);
+                ren_fetch_sample(s->ren_hist, in_lr, p0 + 2, &l2,  &r2);
+                scratch[out_frames * 2u]      = clamp_f32(hermite4(lm1, l0, l1, l2, t), -1.0f, 1.0f);
+                scratch[out_frames * 2u + 1u] = clamp_f32(hermite4(rm1, r0, r1, r2, t), -1.0f, 1.0f);
             }
             out_frames++;
             phase += step_in;
         }
-        s->ren_frac = phase - (double)frames;
-        if (s->ren_frac < 0.0) s->ren_frac = 0.0;
-        s->ren_prev[0] = in_lr[(frames - 1u) * 2u];
-        s->ren_prev[1] = in_lr[(frames - 1u) * 2u + 1u];
+        s->ren_phase = phase - (double)frames;
+        if (s->ren_phase < -2.0) s->ren_phase = -2.0;
     }
 
-    if (out_frames > space) out_frames = space;
+    for (int k = 0; k < 4; k++) {
+        int src_idx = (int)frames - 4 + k;
+        if (muted) {
+            s->ren_hist[k][0] = 0.0f;
+            s->ren_hist[k][1] = 0.0f;
+        } else {
+            ren_fetch_sample(s->ren_hist, in_lr, src_idx, &s->ren_hist[k][0], &s->ren_hist[k][1]);
+        }
+    }
+    s->ren_have_hist = true;
+
     if (out_frames == 0u) return;
 
     BYTE* dst = NULL;
@@ -781,6 +968,12 @@ static void push_render_resampled(RataStreamSlot* s, const float* in_lr, uint32_
 static void update_eq_biquads(RataEqBiquad* bq, bool* out_active, const RataEqCurve* c, uint32_t eng_sr)
 {
     if (!c || !c->enabled || c->num_pts < 2) {
+        if (*out_active) {
+            for (int b = 0; b < RATA_EQ_BANDS; ++b) {
+                bq[b].z1[0] = bq[b].z1[1] = 0.0f;
+                bq[b].z2[0] = bq[b].z2[1] = 0.0f;
+            }
+        }
         *out_active = false;
         return;
     }
@@ -864,8 +1057,10 @@ static void apply_eq_biquads(RataEqBiquad* bq, float* lr, uint32_t step)
             z2_1 = q->b2 * x1 - q->a2 * y1;
             lr[f * 2u + 1u] = y1;
         }
-        q->z1[0] = z1_0; q->z2[0] = z2_0;
-        q->z1[1] = z1_1; q->z2[1] = z2_1;
+        q->z1[0] = (fabsf(z1_0) > 1e-24f) ? z1_0 : 0.0f;
+        q->z2[0] = (fabsf(z2_0) > 1e-24f) ? z2_0 : 0.0f;
+        q->z1[1] = (fabsf(z1_1) > 1e-24f) ? z1_1 : 0.0f;
+        q->z2[1] = (fabsf(z2_1) > 1e-24f) ? z2_1 : 0.0f;
     }
 }
 
@@ -873,12 +1068,13 @@ static void update_node_eq_biquads(RataNodeDsp* d, const RataEqCurve* corr, cons
 {
     if (!d) return;
     if (!d->inited) {
-        d->cur_gain   = 1.0f;
-        d->norm_gain  = 1.0f;
-        d->lim_gain   = 1.0f;
-        d->last_midi  = -1;
-        d->tuner_midi = -1;
-        d->inited     = true;
+        d->cur_gain       = 1.0f;
+        d->norm_gain      = 1.0f;
+        d->lim_gain       = 1.0f;
+        d->last_midi      = -1;
+        d->tuner_midi     = -1;
+        d->at_status_midi = -1;
+        d->inited         = true;
     }
     update_eq_biquads(d->bq,       &d->eq_active,       corr,  eng_sr);
     update_eq_biquads(d->tonal_bq, &d->tonal_eq_active, tonal, eng_sr);
@@ -994,17 +1190,59 @@ static void feed_node_tuner(RataNodeDsp* d, const float* lr, uint32_t frames, ui
     }
 }
 
+static void apply_node_vibrato(RataNodeDsp* d, const RataNode* nd, float* lr, uint32_t step, uint32_t eng_sr)
+{
+    if (!d || !nd || !lr || step == 0 || !d->vib_pitch_l) return;
+
+    float lo = clamp_f32(nd->vib_min_st, -24.0f, 24.0f);
+    float hi = clamp_f32(nd->vib_max_st, -24.0f, 24.0f);
+    if (lo > hi) { float tmp = lo; lo = hi; hi = tmp; }
+    float center = 0.5f * (lo + hi);
+    float amp    = 0.5f * (hi - lo);
+
+    double lfo_hz = (nd->vib_rate_unit == RATA_VIB_BPM)
+        ? ((double)clamp_f32(nd->vib_rate_bpm, 20.0f, 300.0f) / 60.0)
+        : (1000.0 / (double)clamp_f32(nd->vib_rate_ms, 20.0f, 5000.0f));
+    double two_pi = 2.0 * M_PI;
+    double sr_d   = (double)(eng_sr ? eng_sr : RATA_DEFAULT_SR);
+
+    uint32_t done = 0u;
+    float in_l[32], in_r[32], out_l[32], out_r[32];
+    while (done < step) {
+        uint32_t sub = step - done;
+        if (sub > 32u) sub = 32u;
+
+        double ph_step = two_pi * lfo_hz * ((double)sub / sr_d);
+        float st = center + amp * (float)sin(d->vib_phase + 0.5 * ph_step);
+        d->vib_phase += ph_step;
+        while (d->vib_phase >= two_pi) d->vib_phase -= two_pi;
+
+        for (uint32_t f = 0; f < sub; ++f) {
+            in_l[f] = lr[(done + f) * 2u];
+            in_r[f] = lr[(done + f) * 2u + 1u];
+        }
+        rata_pitch_set_params(d->vib_pitch_l, st, false);
+        rata_pitch_process(d->vib_pitch_l, in_l, out_l, sub);
+        if (d->vib_pitch_r) {
+            rata_pitch_set_params(d->vib_pitch_r, st, false);
+            rata_pitch_process(d->vib_pitch_r, in_r, out_r, sub);
+            for (uint32_t f = 0; f < sub; ++f) {
+                lr[(done + f) * 2u]      = out_l[f];
+                lr[(done + f) * 2u + 1u] = out_r[f];
+            }
+        } else {
+            for (uint32_t f = 0; f < sub; ++f) {
+                lr[(done + f) * 2u]      = out_l[f];
+                lr[(done + f) * 2u + 1u] = out_l[f];
+            }
+        }
+        done += sub;
+    }
+}
+
 static void apply_node_pitch(RataNodeDsp* d, float* lr, uint32_t step, float pitch_st)
 {
     if (!d || !lr || step == 0 || step > RATA_MAX_STEP || !d->pitch_l) return;
-
-    bool same_lr = true;
-    for (uint32_t f = 0; f < step; ++f) {
-        if (fabsf(lr[f * 2u] - lr[f * 2u + 1u]) > 1e-7f) {
-            same_lr = false;
-            break;
-        }
-    }
 
     float st = clamp_f32(pitch_st, -48.0f, 48.0f);
     float in_l[RATA_MAX_STEP], out_l[RATA_MAX_STEP];
@@ -1018,11 +1256,9 @@ static void apply_node_pitch(RataNodeDsp* d, float* lr, uint32_t step, float pit
     rata_pitch_set_params(d->pitch_l, st, false);
     rata_pitch_process(d->pitch_l, in_l, out_l, step);
 
-    if (!same_lr && d->pitch_r) {
-        if (d->pitch_r_stale) {
-            rata_pitch_reset(d->pitch_r);
-            d->pitch_r_stale = false;
-        }
+    /* Always keep pitch_r advancing symmetrically so mono/silent chunks never leave it stale */
+    if (d->pitch_r) {
+        d->pitch_r_stale = false;
         rata_pitch_set_params(d->pitch_r, st, false);
         rata_pitch_process(d->pitch_r, in_r, out_r, step);
         for (uint32_t f = 0; f < step; ++f) {
@@ -1030,7 +1266,6 @@ static void apply_node_pitch(RataNodeDsp* d, float* lr, uint32_t step, float pit
             lr[f * 2u + 1u] = out_r[f];
         }
     } else {
-        d->pitch_r_stale = true;
         for (uint32_t f = 0; f < step; ++f) {
             lr[f * 2u]      = out_l[f];
             lr[f * 2u + 1u] = out_l[f];
@@ -1139,20 +1374,50 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step, uint3
         InterlockedExchange(&d->tuner_midi, -1);
     }
 
-    /* 2) Real-time Auto-Tune (YIN + LAD 112-band quadrature SVF; pre-created outside audio path) */
+    /* 2) Real-time Auto-Tune (YIN / MIDI File / MIDI In / Keyboard + LAD 112-band SVF) */
     if (nd->at_on) {
         if (d->autotune) {
             bool use_mix = (nd->at_mix < 0.9999f);
             if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
             rata_autotune_set_params(d->autotune, nd->at_mode, nd->at_key, nd->at_scale, nd->at_strictness, nd->at_note_mask);
-            rata_autotune_process_stereo(d->autotune, lr, step);
+            rata_autotune_set_midi_cfg(d->autotune, nd->at_midi_trig_db, nd->at_midi_wait_s);
+            uint32_t ext_notes[4] = { 0u, 0u, 0u, 0u };
+            if (nd->at_mode == RATA_AT_MIDI_IN) {
+                for (int w = 0; w < 4; ++w) {
+                    ext_notes[w] = (uint32_t)InterlockedCompareExchange(&eng->midi_in_notes[idx][w], 0, 0);
+                }
+            } else if (nd->at_mode == RATA_AT_KEYBOARD) {
+                for (int w = 0; w < 4; ++w) {
+                    ext_notes[w] = (uint32_t)InterlockedCompareExchange(&eng->kbd_notes[idx][w], 0, 0);
+                }
+            }
+            rata_autotune_process_stereo_ext(d->autotune, lr, step, ext_notes);
+            bool pl = false, hf = false; int tm = -1;
+            rata_autotune_get_status(d->autotune, &pl, &tm, &hf);
+            InterlockedExchange(&d->at_status_playing, pl ? 1 : 0);
+            InterlockedExchange(&d->at_status_midi, (LONG)tm);
+            InterlockedExchange(&d->at_status_has_file, hf ? 1 : 0);
             if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->at_mix);
         }
     } else if (d->autotune) {
         rata_autotune_reset(d->autotune);
+        InterlockedExchange(&d->at_status_playing, 0);
+        InterlockedExchange(&d->at_status_midi, -1);
     }
 
-    /* 3) Pitch Shifter (LAD 112-band quadrature SVF; pre-created outside audio path) */
+    /* 3) Vibrato (Pitch LFO using pre-allocated LAD 112-band quadrature SVF) */
+    if (nd->vib_on && d->vib_pitch_l) {
+        bool use_mix = (nd->vib_mix < 0.9999f);
+        if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
+        apply_node_vibrato(d, nd, lr, step, eng_sr);
+        if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->vib_mix);
+    } else if (!nd->vib_on) {
+        if (d->vib_pitch_l) rata_pitch_reset(d->vib_pitch_l);
+        if (d->vib_pitch_r) rata_pitch_reset(d->vib_pitch_r);
+        d->vib_phase = 0.0;
+    }
+
+    /* 4) Pitch Shifter (LAD 112-band quadrature SVF; pre-created outside audio path) */
     if (nd->pitch_on && (fabsf(nd->pitch_st) >= 0.001f || d->pitch_l)) {
         bool use_mix = (nd->pitch_mix < 0.9999f);
         if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
@@ -1207,12 +1472,17 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step, uint3
         float norm_target = powf(10.0f, nd->norm_target_db / 20.0f);
         if (norm_target < 0.005f) norm_target = 0.005f;
         if (norm_target > 0.99f)  norm_target = 0.99f;
+        float sr_sc = clamp_f32(48000.0f / (float)(eng_sr ? eng_sr : 48000u), 0.25f, 1.2f);
+        float c_env_att = 0.015f * sr_sc;
+        float c_env_rel = 0.00018f * sr_sc;
+        float c_g_att   = 0.03f * sr_sc;
+        float c_g_rel   = 0.00035f * sr_sc;
 
         for (uint32_t f = 0; f < step; ++f) {
             float l = lr[f * 2u];
             float r = lr[f * 2u + 1u];
             float pk = fmaxf(fabsf(l), fabsf(r));
-            float coeff = (pk > d->norm_env) ? 0.015f : 0.00018f;
+            float coeff = (pk > d->norm_env) ? c_env_att : c_env_rel;
             d->norm_env += coeff * (pk - d->norm_env);
 
             float desired = 1.0f;
@@ -1221,10 +1491,19 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step, uint3
                 if (desired > 15.85f) desired = 15.85f;
                 if (desired < 0.02f)  desired = 0.02f;
             }
-            float gcoeff = (desired < d->norm_gain) ? 0.02f : 0.00035f;
+            float gcoeff = (desired < d->norm_gain) ? c_g_att : c_g_rel;
             d->norm_gain += gcoeff * (desired - d->norm_gain);
-            lr[f * 2u]      = l * d->norm_gain;
-            lr[f * 2u + 1u] = r * d->norm_gain;
+            float nl = l * d->norm_gain;
+            float nr = r * d->norm_gain;
+            float npk = fmaxf(fabsf(nl), fabsf(nr));
+            if (npk > 0.99f) {
+                float pull = 0.99f / npk;
+                d->norm_gain *= pull;
+                nl *= pull;
+                nr *= pull;
+            }
+            lr[f * 2u]      = nl;
+            lr[f * 2u + 1u] = nr;
         }
     } else {
         d->norm_gain = 1.0f;
@@ -1372,6 +1651,92 @@ static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
     }
 }
 
+static void CALLBACK midi_in_cb(HMIDIIN hmi, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    (void)hmi; (void)p2;
+    if (msg != MIM_DATA) return;
+    RataMidiInCtx* ctx = (RataMidiInCtx*)(void*)inst;
+    if (!ctx || !ctx->eng || ctx->node_idx < 0 || ctx->node_idx >= RATA_MAX_NODES) return;
+
+    RataAudioEngine* eng = ctx->eng;
+    int i = ctx->node_idx;
+    uint8_t st = (uint8_t)(p1 & 0xFFu);
+    uint8_t d1 = (uint8_t)((p1 >> 8) & 0xFFu);
+    uint8_t d2 = (uint8_t)((p1 >> 16) & 0xFFu);
+    uint8_t hi = st & 0xF0u;
+
+    if (hi == 0x90u && d2 > 0u) {
+        uint8_t n = d1 & 0x7Fu;
+        InterlockedOr(&eng->midi_in_notes[i][n >> 5], (LONG)(1u << (n & 31u)));
+    } else if (hi == 0x80u || (hi == 0x90u && d2 == 0u)) {
+        uint8_t n = d1 & 0x7Fu;
+        InterlockedAnd(&eng->midi_in_notes[i][n >> 5], ~(LONG)(1u << (n & 31u)));
+    } else if (hi == 0xB0u && (d1 == 120u || d1 == 123u)) {
+        for (int w = 0; w < 4; ++w) InterlockedExchange(&eng->midi_in_notes[i][w], 0);
+    }
+}
+
+static void close_node_midi_in(RataAudioEngine* eng, int i)
+{
+    if (!eng || i < 0 || i >= RATA_MAX_NODES) return;
+    if (eng->midi_in_h[i]) {
+        HMIDIIN h = eng->midi_in_h[i];
+        eng->midi_in_h[i] = NULL;
+        midiInStop(h);
+        midiInReset(h);
+        midiInClose(h);
+    }
+    eng->midi_in_open_name[i][0] = '\0';
+    for (int w = 0; w < 4; ++w) InterlockedExchange(&eng->midi_in_notes[i][w], 0);
+}
+
+static void sync_node_midi_in(RataAudioEngine* eng, int i, const RataNode* nd)
+{
+    bool want = nd && nd->used && nd->at_on && (nd->at_mode == RATA_AT_MIDI_IN);
+    if (!want) {
+        if (eng->midi_in_h[i]) close_node_midi_in(eng, i);
+        return;
+    }
+
+    RataMidiInputInfo list[RATA_MAX_MIDI_IN];
+    int n_devs = rata_midi_enum_inputs(list, RATA_MAX_MIDI_IN);
+    if (n_devs <= 0) {
+        if (eng->midi_in_h[i]) close_node_midi_in(eng, i);
+        return;
+    }
+
+    int target_idx = 0;
+    if (nd->at_midi_in_name[0]) {
+        bool found = false;
+        for (int k = 0; k < n_devs; ++k) {
+            if (_stricmp(list[k].name, nd->at_midi_in_name) == 0) {
+                target_idx = k;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (eng->midi_in_h[i]) close_node_midi_in(eng, i);
+            return;
+        }
+    }
+
+    if (eng->midi_in_h[i] && strcmp(eng->midi_in_open_name[i], list[target_idx].name) == 0) {
+        return;
+    }
+
+    close_node_midi_in(eng, i);
+    eng->midi_cb_ctx[i].eng      = eng;
+    eng->midi_cb_ctx[i].node_idx = i;
+    HMIDIIN h = NULL;
+    if (midiInOpen(&h, (UINT)list[target_idx].id, (DWORD_PTR)midi_in_cb,
+                   (DWORD_PTR)&eng->midi_cb_ctx[i], CALLBACK_FUNCTION) == MMSYSERR_NOERROR && h) {
+        eng->midi_in_h[i] = h;
+        snprintf(eng->midi_in_open_name[i], sizeof(eng->midi_in_open_name[i]), "%s", list[target_idx].name);
+        midiInStart(h);
+    }
+}
+
 static void adopt_staged_dsp(RataAudioEngine* eng, int i)
 {
     RataNodeDsp* d = &eng->dsp[i];
@@ -1380,8 +1745,25 @@ static void adopt_staged_dsp(RataAudioEngine* eng, int i)
     if (sat) {
         if (!d->autotune) {
             d->autotune = sat;
+            if (eng->active_midi[i]) {
+                rata_autotune_set_midi_seq(d->autotune, eng->active_midi[i]);
+            }
         } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_at[i], sat, NULL) != NULL) {
             rata_autotune_destroy(sat);
+        }
+    }
+
+    if (InterlockedExchange(&eng->staged_midi_dirty[i], 0) != 0) {
+        RataMidiSeq* nms = (RataMidiSeq*)InterlockedExchangePointer((PVOID*)&eng->staged_midi[i], NULL);
+        RataMidiSeq* old = eng->active_midi[i];
+        eng->active_midi[i] = nms;
+        if (d->autotune) {
+            rata_autotune_set_midi_seq(d->autotune, eng->active_midi[i]);
+        }
+        if (old) {
+            if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_midi[i], old, NULL) != NULL) {
+                rata_midi_free_seq(old);
+            }
         }
     }
 
@@ -1401,6 +1783,24 @@ static void adopt_staged_dsp(RataAudioEngine* eng, int i)
             d->pitch_r_stale = false;
         } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_r[i], spr, NULL) != NULL) {
             rata_pitch_destroy(spr);
+        }
+    }
+
+    RataPitch* svl = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->staged_vib_l[i], NULL);
+    if (svl) {
+        if (!d->vib_pitch_l) {
+            d->vib_pitch_l = svl;
+        } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_l[i], svl, NULL) != NULL) {
+            rata_pitch_destroy(svl);
+        }
+    }
+
+    RataPitch* svr = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->staged_vib_r[i], NULL);
+    if (svr) {
+        if (!d->vib_pitch_r) {
+            d->vib_pitch_r = svr;
+        } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_r[i], svr, NULL) != NULL) {
+            rata_pitch_destroy(svr);
         }
     }
 
@@ -1439,13 +1839,33 @@ static void retire_node_dsp(RataAudioEngine* eng, int i)
         }
         d->pitch_r = NULL;
     }
+    if (d->vib_pitch_l) {
+        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_l[i], d->vib_pitch_l, NULL) != NULL) {
+            rata_pitch_destroy(d->vib_pitch_l);
+        }
+        d->vib_pitch_l = NULL;
+    }
+    if (d->vib_pitch_r) {
+        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_r[i], d->vib_pitch_r, NULL) != NULL) {
+            rata_pitch_destroy(d->vib_pitch_r);
+        }
+        d->vib_pitch_r = NULL;
+    }
     if (d->autotune) {
         if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_at[i], d->autotune, NULL) != NULL) {
             rata_autotune_destroy(d->autotune);
         }
         d->autotune = NULL;
     }
+    if (eng->active_midi[i]) {
+        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_midi[i], eng->active_midi[i], NULL) != NULL) {
+            rata_midi_free_seq(eng->active_midi[i]);
+        }
+        eng->active_midi[i] = NULL;
+    }
+    eng->loaded_midi_path[i][0] = L'\0';
     memset(d, 0, sizeof(*d));
+    d->at_status_midi = -1;
 }
 
 static void drain_retired_dsp(RataAudioEngine* eng)
@@ -1457,8 +1877,14 @@ static void drain_retired_dsp(RataAudioEngine* eng)
         if (pl) rata_pitch_destroy(pl);
         RataPitch* pr = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->retire_pitch_r[i], NULL);
         if (pr) rata_pitch_destroy(pr);
+        RataPitch* vl = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->retire_vib_l[i], NULL);
+        if (vl) rata_pitch_destroy(vl);
+        RataPitch* vr = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->retire_vib_r[i], NULL);
+        if (vr) rata_pitch_destroy(vr);
         RataAutotune* at = (RataAutotune*)InterlockedExchangePointer((PVOID*)&eng->retire_at[i], NULL);
         if (at) rata_autotune_destroy(at);
+        RataMidiSeq* ms = (RataMidiSeq*)InterlockedExchangePointer((PVOID*)&eng->retire_midi[i], NULL);
+        if (ms) rata_midi_free_seq(ms);
     }
 }
 
@@ -1467,14 +1893,21 @@ static void audio_engine_free_resources(RataAudioEngine* eng)
     if (!eng) return;
     drain_retired_dsp(eng);
     for (int i = 0; i < RATA_MAX_NODES; i++) {
+        close_node_midi_in(eng, i);
         if (eng->staged_tuner[i])   { free(eng->staged_tuner[i]);                     eng->staged_tuner[i]   = NULL; }
         if (eng->staged_pitch_l[i]) { rata_pitch_destroy(eng->staged_pitch_l[i]);     eng->staged_pitch_l[i] = NULL; }
         if (eng->staged_pitch_r[i]) { rata_pitch_destroy(eng->staged_pitch_r[i]);     eng->staged_pitch_r[i] = NULL; }
+        if (eng->staged_vib_l[i])   { rata_pitch_destroy(eng->staged_vib_l[i]);       eng->staged_vib_l[i]   = NULL; }
+        if (eng->staged_vib_r[i])   { rata_pitch_destroy(eng->staged_vib_r[i]);       eng->staged_vib_r[i]   = NULL; }
         if (eng->staged_at[i])      { rata_autotune_destroy(eng->staged_at[i]);       eng->staged_at[i]      = NULL; }
+        if (eng->staged_midi[i])    { rata_midi_free_seq(eng->staged_midi[i]);        eng->staged_midi[i]    = NULL; }
+        if (eng->active_midi[i])    { rata_midi_free_seq(eng->active_midi[i]);        eng->active_midi[i]    = NULL; }
 
         if (eng->dsp[i].tuner_ring) { free(eng->dsp[i].tuner_ring);                   eng->dsp[i].tuner_ring = NULL; }
         if (eng->dsp[i].pitch_l)    { rata_pitch_destroy(eng->dsp[i].pitch_l);        eng->dsp[i].pitch_l    = NULL; }
         if (eng->dsp[i].pitch_r)    { rata_pitch_destroy(eng->dsp[i].pitch_r);        eng->dsp[i].pitch_r    = NULL; }
+        if (eng->dsp[i].vib_pitch_l){ rata_pitch_destroy(eng->dsp[i].vib_pitch_l);    eng->dsp[i].vib_pitch_l= NULL; }
+        if (eng->dsp[i].vib_pitch_r){ rata_pitch_destroy(eng->dsp[i].vib_pitch_r);    eng->dsp[i].vib_pitch_r= NULL; }
         if (eng->dsp[i].autotune)   { rata_autotune_destroy(eng->dsp[i].autotune);      eng->dsp[i].autotune   = NULL; }
     }
     if (eng->wake_ev) {
@@ -1528,6 +1961,16 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
     memcpy(new_nodes, eng->st->nodes, sizeof(new_nodes));
     memcpy(new_wires, eng->st->wires, sizeof(new_wires));
 
+    /* Compute effective engine cadence from active endpoint nodes' Buf setting */
+    uint32_t min_node_buf = 0u;
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        if (new_nodes[i].used && new_nodes[i].kind != RATA_NODE_BUS && new_nodes[i].buf_samples >= 32u) {
+            uint32_t nb = clamp_u32(new_nodes[i].buf_samples, 32u, RATA_MAX_STEP);
+            if (min_node_buf == 0u || nb < min_node_buf) min_node_buf = nb;
+        }
+    }
+    if (min_node_buf > 0u) new_buf = min_node_buf;
+
     if (sr_changed) {
         eng->dsp_sr = target_sr;
         InterlockedExchange(&eng->cur_sr, (LONG)target_sr);
@@ -1555,6 +1998,18 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
                 }
                 d->pitch_r = NULL;
             }
+            if (d->vib_pitch_l) {
+                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_l[i], d->vib_pitch_l, NULL) != NULL) {
+                    rata_pitch_destroy(d->vib_pitch_l);
+                }
+                d->vib_pitch_l = NULL;
+            }
+            if (d->vib_pitch_r) {
+                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_r[i], d->vib_pitch_r, NULL) != NULL) {
+                    rata_pitch_destroy(d->vib_pitch_r);
+                }
+                d->vib_pitch_r = NULL;
+            }
         }
         adopt_staged_dsp(eng, i);
         const RataNode* nd = &new_nodes[i];
@@ -1564,6 +2019,13 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
             if (sr_changed) {
                 if (nd->at_on && !eng->dsp[i].autotune) {
                     eng->dsp[i].autotune = rata_autotune_create(target_sr);
+                    if (eng->dsp[i].autotune && eng->active_midi[i]) {
+                        rata_autotune_set_midi_seq(eng->dsp[i].autotune, eng->active_midi[i]);
+                    }
+                }
+                if (nd->vib_on) {
+                    if (!eng->dsp[i].vib_pitch_l) eng->dsp[i].vib_pitch_l = rata_pitch_create(target_sr);
+                    if (!eng->dsp[i].vib_pitch_r) eng->dsp[i].vib_pitch_r = rata_pitch_create(target_sr);
                 }
                 if (nd->pitch_on) {
                     if (!eng->dsp[i].pitch_l) eng->dsp[i].pitch_l = rata_pitch_create(target_sr);
@@ -1571,8 +2033,10 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
                     eng->dsp[i].pitch_r_stale = false;
                 }
             }
+            sync_node_midi_in(eng, i, nd);
             update_node_eq_biquads(&eng->dsp[i], &nd->eq, &nd->tonal_eq, target_sr);
-            if (nd->at_on    && !eng->dsp[i].autotune)                    new_nodes[i].at_on    = false;
+            if (nd->at_on    && !eng->dsp[i].autotune)                            new_nodes[i].at_on    = false;
+            if (nd->vib_on   && (!eng->dsp[i].vib_pitch_l || !eng->dsp[i].vib_pitch_r)) new_nodes[i].vib_on = false;
             if (nd->pitch_on && (!eng->dsp[i].pitch_l || !eng->dsp[i].pitch_r)) new_nodes[i].pitch_on = false;
             if (nd->tuner_on && !eng->dsp[i].tuner_ring)                  new_nodes[i].tuner_on = false;
         }
@@ -1654,6 +2118,12 @@ static DWORD WINAPI audio_thread_proc(LPVOID param)
     DWORD task_idx = 0;
     HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
 
+    typedef UINT (WINAPI *PFN_TimePeriod)(UINT);
+    HMODULE winmm = LoadLibraryW(L"winmm.dll");
+    PFN_TimePeriod pfn_tbeg = winmm ? (PFN_TimePeriod)(void*)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
+    PFN_TimePeriod pfn_tend = winmm ? (PFN_TimePeriod)(void*)GetProcAddress(winmm, "timeEndPeriod") : NULL;
+    bool period_set = (pfn_tbeg && pfn_tbeg(1) == 0);
+
     eng->mmdev_mod = LoadLibraryW(L"Mmdevapi.dll");
     if (eng->mmdev_mod) {
         eng->pfn_activate_async = (PFN_ActivateAudioInterfaceAsync)(void*)
@@ -1712,6 +2182,7 @@ static DWORD WINAPI audio_thread_proc(LPVOID param)
 
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         slot_close(&eng->slots[i]);
+        close_node_midi_in(eng, i);
     }
     for (int b = 0; b < RATA_MAX_BUSES; b++) {
         if (eng->shm_bus[b]) {
@@ -1721,6 +2192,8 @@ static DWORD WINAPI audio_thread_proc(LPVOID param)
         }
     }
     if (timer) CloseHandle(timer);
+    if (period_set && pfn_tend) pfn_tend(1);
+    if (winmm) FreeLibrary(winmm);
     if (eng->enum_dev) { IMMDeviceEnumerator_Release(eng->enum_dev); eng->enum_dev = NULL; }
     if (eng->mmdev_mod) { FreeLibrary(eng->mmdev_mod); eng->mmdev_mod = NULL; }
     if (avrt) AvRevertMmThreadCharacteristics(avrt);
@@ -1731,7 +2204,39 @@ static DWORD WINAPI audio_thread_proc(LPVOID param)
     return 0;
 }
 
-static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at, bool need_pitch, bool need_tuner, bool direct_init)
+static bool prepare_pitch_pair(RataPitch** live_l, RataPitch** live_r,
+                               RataPitch** staged_l, RataPitch** staged_r,
+                               uint32_t sr, bool direct_init)
+{
+    bool staged = false;
+    if (!*live_l && !*staged_l) {
+        RataPitch* pl = rata_pitch_create(sr);
+        if (pl) {
+            if (direct_init) {
+                *live_l = pl;
+            } else if (InterlockedCompareExchangePointer((PVOID*)staged_l, pl, NULL) == NULL) {
+                staged = true;
+            } else {
+                rata_pitch_destroy(pl);
+            }
+        }
+    }
+    if (!*live_r && !*staged_r) {
+        RataPitch* pr = rata_pitch_create(sr);
+        if (pr) {
+            if (direct_init) {
+                *live_r = pr;
+            } else if (InterlockedCompareExchangePointer((PVOID*)staged_r, pr, NULL) == NULL) {
+                staged = true;
+            } else {
+                rata_pitch_destroy(pr);
+            }
+        }
+    }
+    return staged;
+}
+
+static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at, bool need_vib, bool need_pitch, bool need_tuner, bool direct_init)
 {
     if (!eng || i < 0 || i >= RATA_MAX_NODES) return false;
     bool staged_any = false;
@@ -1739,11 +2244,31 @@ static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at
     uint32_t prep_sr = (uint32_t)InterlockedCompareExchange(&eng->cur_sr, 0, 0);
     if (prep_sr < 8000u) prep_sr = RATA_DEFAULT_SR;
 
+    if (need_at && eng->st && eng->st->nodes[i].used && eng->st->nodes[i].at_mode == RATA_AT_MIDI_FILE) {
+        const wchar_t* want_path = eng->st->nodes[i].at_midi_path;
+        if (wcscmp(want_path, eng->loaded_midi_path[i]) != 0) {
+            wcsncpy(eng->loaded_midi_path[i], want_path, 259);
+            eng->loaded_midi_path[i][259] = L'\0';
+            RataMidiSeq* seq = want_path[0] ? rata_midi_load_file(want_path) : NULL;
+            if (direct_init) {
+                if (eng->active_midi[i]) rata_midi_free_seq(eng->active_midi[i]);
+                eng->active_midi[i] = seq;
+                if (d->autotune) rata_autotune_set_midi_seq(d->autotune, seq);
+            } else {
+                RataMidiSeq* prev_st = (RataMidiSeq*)InterlockedExchangePointer((PVOID*)&eng->staged_midi[i], seq);
+                if (prev_st) rata_midi_free_seq(prev_st);
+                InterlockedExchange(&eng->staged_midi_dirty[i], 1);
+                staged_any = true;
+            }
+        }
+    }
+
     if (need_at && !d->autotune && !eng->staged_at[i]) {
         RataAutotune* at = rata_autotune_create(prep_sr);
         if (at) {
             if (direct_init) {
                 d->autotune = at;
+                if (eng->active_midi[i]) rata_autotune_set_midi_seq(at, eng->active_midi[i]);
             } else if (InterlockedCompareExchangePointer((PVOID*)&eng->staged_at[i], at, NULL) == NULL) {
                 staged_any = true;
             } else {
@@ -1752,32 +2277,17 @@ static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at
         }
     }
 
+    if (need_vib) {
+        if (prepare_pitch_pair(&d->vib_pitch_l, &d->vib_pitch_r, &eng->staged_vib_l[i], &eng->staged_vib_r[i], prep_sr, direct_init)) {
+            staged_any = true;
+        }
+    }
+
     if (need_pitch) {
-        if (!d->pitch_l && !eng->staged_pitch_l[i]) {
-            RataPitch* pl = rata_pitch_create(prep_sr);
-            if (pl) {
-                if (direct_init) {
-                    d->pitch_l = pl;
-                } else if (InterlockedCompareExchangePointer((PVOID*)&eng->staged_pitch_l[i], pl, NULL) == NULL) {
-                    staged_any = true;
-                } else {
-                    rata_pitch_destroy(pl);
-                }
-            }
+        if (prepare_pitch_pair(&d->pitch_l, &d->pitch_r, &eng->staged_pitch_l[i], &eng->staged_pitch_r[i], prep_sr, direct_init)) {
+            staged_any = true;
         }
-        if (!d->pitch_r && !eng->staged_pitch_r[i]) {
-            RataPitch* pr = rata_pitch_create(prep_sr);
-            if (pr) {
-                if (direct_init) {
-                    d->pitch_r = pr;
-                    d->pitch_r_stale = false;
-                } else if (InterlockedCompareExchangePointer((PVOID*)&eng->staged_pitch_r[i], pr, NULL) == NULL) {
-                    staged_any = true;
-                } else {
-                    rata_pitch_destroy(pr);
-                }
-            }
-        }
+        d->pitch_r_stale = false;
     }
 
     if (need_tuner && !d->tuner_ring && !eng->staged_tuner[i]) {
@@ -1814,11 +2324,11 @@ RataAudioEngine* rata_audio_start(RataAppState* st)
     eng->cur_sr   = (LONG)init_sr;
     eng->refs     = 2; /* 1 owner ref + 1 audio thread ref */
 
-    /* Prepare pre-enabled Pitch / Auto-Tune / Tuner instances before starting thread */
+    /* Prepare pre-enabled Pitch / Auto-Tune / Vibrato / Tuner instances before starting thread */
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         const RataNode* nd = &st->nodes[i];
         if (!nd->used) continue;
-        prepare_node_dsp_instances(eng, i, nd->at_on, nd->pitch_on, nd->tuner_on, true);
+        prepare_node_dsp_instances(eng, i, nd->at_on, nd->vib_on, nd->pitch_on, nd->tuner_on, true);
     }
 
     eng->thread = CreateThread(NULL, 0, audio_thread_proc, eng, 0, NULL);
@@ -1840,7 +2350,17 @@ void rata_audio_prepare_node(RataAudioEngine* eng, int node_idx, bool need_at, b
 {
     if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
     drain_retired_dsp(eng);
-    if (prepare_node_dsp_instances(eng, node_idx, need_at, need_pitch, need_tuner, false)) {
+    if (prepare_node_dsp_instances(eng, node_idx, need_at, false, need_pitch, need_tuner, false)) {
+        InterlockedExchange(&eng->sync_req, 1);
+        if (eng->wake_ev) SetEvent(eng->wake_ev);
+    }
+}
+
+void rata_audio_prepare_vibrato(RataAudioEngine* eng, int node_idx)
+{
+    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
+    drain_retired_dsp(eng);
+    if (prepare_node_dsp_instances(eng, node_idx, false, true, false, false, false)) {
         InterlockedExchange(&eng->sync_req, 1);
         if (eng->wake_ev) SetEvent(eng->wake_ev);
     }
@@ -1853,7 +2373,7 @@ void rata_audio_sync(RataAudioEngine* eng)
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         const RataNode* nd = &eng->st->nodes[i];
         if (!nd->used) continue;
-        prepare_node_dsp_instances(eng, i, nd->at_on, nd->pitch_on, nd->tuner_on, false);
+        prepare_node_dsp_instances(eng, i, nd->at_on, nd->vib_on, nd->pitch_on, nd->tuner_on, false);
     }
     InterlockedIncrement((LONG*)&eng->st->seq);
     InterlockedExchange(&eng->sync_req, 1);
@@ -1869,6 +2389,44 @@ bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi
     if (out_cents) *out_cents = d->tuner_cents;
     if (out_hz)    *out_hz    = d->tuner_hz;
     return (m >= 0);
+}
+
+bool rata_audio_get_node_autotune_status(RataAudioEngine* eng, int node_idx, bool* out_playing, int* out_target_midi, bool* out_has_file)
+{
+    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) {
+        if (out_playing)     *out_playing = false;
+        if (out_target_midi) *out_target_midi = -1;
+        if (out_has_file)    *out_has_file = false;
+        return false;
+    }
+    RataNodeDsp* d = &eng->dsp[node_idx];
+    bool pl = (InterlockedCompareExchange(&d->at_status_playing, 0, 0) != 0);
+    int tm  = (int)InterlockedCompareExchange(&d->at_status_midi, 0, 0);
+    bool hf = (InterlockedCompareExchange(&d->at_status_has_file, 0, 0) != 0);
+    if (out_playing)     *out_playing = pl;
+    if (out_target_midi) *out_target_midi = tm;
+    if (out_has_file)    *out_has_file = hf;
+    return (tm >= 0 || pl);
+}
+
+void rata_audio_set_kbd_note(RataAudioEngine* eng, int node_idx, int midi_note, bool down)
+{
+    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
+    if (midi_note < 0 || midi_note > 127) return;
+    uint32_t w   = (uint32_t)midi_note >> 5;
+    LONG     bit = (LONG)(1u << ((uint32_t)midi_note & 31u));
+    if (down) InterlockedOr(&eng->kbd_notes[node_idx][w], bit);
+    else      InterlockedAnd(&eng->kbd_notes[node_idx][w], ~bit);
+}
+
+void rata_audio_clear_kbd_notes(RataAudioEngine* eng)
+{
+    if (!eng) return;
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        for (int w = 0; w < 4; w++) {
+            InterlockedExchange(&eng->kbd_notes[i][w], 0);
+        }
+    }
 }
 
 void rata_audio_get_node_dynamics(RataAudioEngine* eng, int node_idx, float* out_comp_gr_db, float* out_lim_gr_db)

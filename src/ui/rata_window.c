@@ -8,6 +8,7 @@
 #include "audio/rata_audio.h"
 #include "audio/rata_eq.h"
 #include "audio/rata_autotune.h"
+#include "audio/rata_midi.h"
 #include "ui/rata_theme.h"
 #include "ui/rata_draw.h"
 #include "ui/rata_svg_icons.h"
@@ -23,12 +24,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define RATA_TB_H           34
-#define RATA_SB_H           26
-#define RATA_LEFT_W         418
-#define RATA_RIGHT_W        340
-#define RATA_TIMER_ANIM     1
-#define RATA_MSG_DEV_CHANGE (WM_APP + 10)
+#define RATA_TB_H               34
+#define RATA_SB_H               26
+#define RATA_LEFT_W             418
+#define RATA_RIGHT_W            340
+#define RATA_TIMER_ANIM         1
+#define RATA_TIMER_DEV_REFRESH  2
+#define RATA_MSG_DEV_CHANGE     (WM_APP + 10)
+#define RATA_MSG_DEV_READY      (WM_APP + 11)
 
 typedef enum RataModalMode {
     MODAL_NONE = 0,
@@ -50,6 +53,8 @@ typedef enum RataDspParamId {
     DSP_PARAM_PITCH_MIN,
     DSP_PARAM_PITCH_MAX,
     DSP_PARAM_AT_STRICT,
+    DSP_PARAM_AT_TRIG,
+    DSP_PARAM_AT_WAIT,
     DSP_PARAM_COMP_THRESH,
     DSP_PARAM_COMP_RATIO,
     DSP_PARAM_COMP_ATT,
@@ -70,7 +75,11 @@ typedef enum RataDspParamId {
     DSP_PARAM_EQ_MIX,
     DSP_PARAM_COMP_MIX,
     DSP_PARAM_TEQ_MIX,
-    DSP_PARAM_LIM_MIX
+    DSP_PARAM_LIM_MIX,
+    DSP_PARAM_VIB_MIX,
+    DSP_PARAM_VIB_MIN,
+    DSP_PARAM_VIB_MAX,
+    DSP_PARAM_VIB_RATE
 } RataDspParamId;
 
 typedef struct RataEqUiBoxes {
@@ -201,8 +210,24 @@ typedef struct RataWinState {
     RECT               r_insp_at_scale;
     RECT               r_insp_at_piano;
     RECT               r_insp_at_piano_key[12];
+    RECT               r_insp_at_midi_file;
+    RECT               r_insp_at_trig_slider;
+    RECT               r_insp_at_trig_val;
+    RECT               r_insp_at_wait_slider;
+    RECT               r_insp_at_wait_val;
+    RECT               r_insp_at_midi_dev;
+    RECT               r_insp_at_kbd_oct_dn;
+    RECT               r_insp_at_kbd_oct_up;
     RECT               r_insp_at_mix_slider;
     RECT               r_insp_at_mix_val;
+    RECT               r_insp_vib_btn;
+    RECT               r_insp_vib_unit;
+    RECT               r_insp_vib_min;
+    RECT               r_insp_vib_max;
+    RECT               r_insp_vib_rate_slider;
+    RECT               r_insp_vib_rate_val;
+    RECT               r_insp_vib_mix_slider;
+    RECT               r_insp_vib_mix_val;
     RECT               r_insp_pitch_btn;
     RECT               r_insp_pitch_val;
     RECT               r_insp_pitch_min;
@@ -256,6 +281,7 @@ typedef struct RataWinState {
 
     wchar_t            toast[128];
     DWORD              toast_until;
+    volatile LONG      dev_enum_busy;
 } RataWinState;
 
 static float* insp_mix_ptr(RataNode* nd, int idx) {
@@ -267,6 +293,7 @@ static float* insp_mix_ptr(RataNode* nd, int idx) {
         case 3: return &nd->comp_mix;
         case 4: return &nd->tonal_eq.mix;
         case 5: return &nd->lim_mix;
+        case 6: return &nd->vib_mix;
         default: return NULL;
     }
 }
@@ -280,6 +307,7 @@ static void insp_mix_rects(const RataWinState* ws, int idx, RECT* out_sl, RECT* 
         case 3: sl = ws->r_insp_comp_mix_slider;   vr = ws->r_insp_comp_mix_val;   break;
         case 4: sl = ws->eq_boxes[1].mix_slider;   vr = ws->eq_boxes[1].mix_val;   break;
         case 5: sl = ws->r_insp_lim_mix_slider;    vr = ws->r_insp_lim_mix_val;    break;
+        case 6: sl = ws->r_insp_vib_mix_slider;    vr = ws->r_insp_vib_mix_val;    break;
         default: break;
     }
     if (out_sl)  *out_sl  = sl;
@@ -287,11 +315,12 @@ static void insp_mix_rects(const RataWinState* ws, int idx, RECT* out_sl, RECT* 
 }
 
 static const char* insp_mix_title(int idx) {
-    static const char* kTitles[6] = {
+    static const char* kTitles[7] = {
         "Auto-Tune Dry/Wet (%)", "Pitch Dry/Wet (%)", "Corrective EQ Dry/Wet (%)",
-        "Compressor Dry/Wet (%)", "Tonal EQ Dry/Wet (%)", "Limiter Dry/Wet (%)"
+        "Compressor Dry/Wet (%)", "Tonal EQ Dry/Wet (%)", "Limiter Dry/Wet (%)",
+        "Vibrato Dry/Wet (%)"
     };
-    return (idx >= 0 && idx < 6) ? kTitles[idx] : "Dry/Wet (%)";
+    return (idx >= 0 && idx < 7) ? kTitles[idx] : "Dry/Wet (%)";
 }
 
 static void free_bg_images(RataWinState* ws) {
@@ -356,6 +385,28 @@ static bool load_bg_image_file(RataWinState* ws, const wchar_t* path) {
     return ok;
 }
 
+static DWORD WINAPI dev_enum_worker_proc(LPVOID param) {
+    HWND hwnd = (HWND)param;
+    RataDeviceList* dl = (RataDeviceList*)calloc(1, sizeof(RataDeviceList));
+    if (!dl) return 0;
+    rata_devices_enum(dl);
+    if (!IsWindow(hwnd) || !PostMessageW(hwnd, RATA_MSG_DEV_READY, 0, (LPARAM)dl)) {
+        free(dl);
+    }
+    return 0;
+}
+
+static void start_async_dev_enum(HWND hwnd, volatile LONG* in_flight_flag) {
+    if (!hwnd || !in_flight_flag) return;
+    if (InterlockedCompareExchange(in_flight_flag, 1, 0) != 0) return;
+    HANDLE th = CreateThread(NULL, 0, dev_enum_worker_proc, (LPVOID)hwnd, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        InterlockedExchange(in_flight_flag, 0);
+    }
+}
+
 static void ensure_bg_cover_cache(RataWinState* ws, int vw, int vh) {
     if (!ws || !ws->bg_src_px || ws->bg_src_w <= 0 || ws->bg_src_h <= 0 || vw <= 0 || vh <= 0) return;
     if (ws->bg_scaled_px && ws->bg_scaled_w == vw && ws->bg_scaled_h == vh) return;
@@ -366,6 +417,14 @@ static void ensure_bg_cover_cache(RataWinState* ws, int vw, int vh) {
     ws->bg_scaled_w  = vw;
     ws->bg_scaled_h  = vh;
 
+    int* x0_lut = (int*)malloc((size_t)vw * sizeof(int));
+    int* x1_lut = (int*)malloc((size_t)vw * sizeof(int));
+    int* tx_lut = (int*)malloc((size_t)vw * sizeof(int));
+    if (!x0_lut || !x1_lut || !tx_lut) {
+        free(x0_lut); free(x1_lut); free(tx_lut);
+        return;
+    }
+
     int sw = ws->bg_src_w, sh = ws->bg_src_h;
     float sc_x = (float)vw / (float)sw;
     float sc_y = (float)vh / (float)sh;
@@ -374,46 +433,61 @@ static void ensure_bg_cover_cache(RataWinState* ws, int vw, int vh) {
     float ox = 0.5f * ((float)sw - (float)vw * inv_sc);
     float oy = 0.5f * ((float)sh - (float)vh * inv_sc);
 
+    for (int x = 0; x < vw; ++x) {
+        float fx = ox + ((float)x + 0.5f) * inv_sc - 0.5f;
+        int ix0 = (int)floorf(fx);
+        int ix1 = ix0 + 1;
+        int itx = (int)((fx - (float)ix0) * 256.0f + 0.5f);
+        if (ix0 < 0)   { ix0 = 0; itx = 0; }
+        if (ix1 >= sw) { ix1 = sw - 1; }
+        if (ix0 >= sw) { ix0 = sw - 1; itx = 0; }
+        if (itx < 0) itx = 0;
+        if (itx > 256) itx = 256;
+        x0_lut[x] = ix0;
+        x1_lut[x] = ix1;
+        tx_lut[x] = itx;
+    }
+
     const uint32_t* src = ws->bg_src_px;
     for (int y = 0; y < vh; ++y) {
         float fy = oy + ((float)y + 0.5f) * inv_sc - 0.5f;
         int y0 = (int)floorf(fy);
         int y1 = y0 + 1;
-        float ty = fy - (float)y0;
-        if (y0 < 0) { y0 = 0; ty = 0.0f; }
-        if (y1 >= sh) y1 = sh - 1;
-        if (y0 >= sh) y0 = sh - 1;
+        int ity = (int)((fy - (float)y0) * 256.0f + 0.5f);
+        if (y0 < 0)   { y0 = 0; ity = 0; }
+        if (y1 >= sh) { y1 = sh - 1; }
+        if (y0 >= sh) { y0 = sh - 1; ity = 0; }
+        if (ity < 0) ity = 0;
+        if (ity > 256) ity = 256;
+        int inv_ty = 256 - ity;
+
         const uint32_t* r0 = &src[y0 * sw];
         const uint32_t* r1 = &src[y1 * sw];
         uint32_t* dst = &out[y * vw];
 
         for (int x = 0; x < vw; ++x) {
-            float fx = ox + ((float)x + 0.5f) * inv_sc - 0.5f;
-            int x0 = (int)floorf(fx);
-            int x1 = x0 + 1;
-            float tx = fx - (float)x0;
-            if (x0 < 0) { x0 = 0; tx = 0.0f; }
-            if (x1 >= sw) x1 = sw - 1;
-            if (x0 >= sw) x0 = sw - 1;
+            int ix0 = x0_lut[x], ix1 = x1_lut[x];
+            int itx = tx_lut[x], inv_tx = 256 - itx;
+            uint32_t w00 = (uint32_t)(inv_tx * inv_ty);
+            uint32_t w10 = (uint32_t)(itx    * inv_ty);
+            uint32_t w01 = (uint32_t)(inv_tx * ity);
+            uint32_t w11 = (uint32_t)(itx    * ity);
 
-            uint32_t p00 = r0[x0], p10 = r0[x1];
-            uint32_t p01 = r1[x0], p11 = r1[x1];
-            float w00 = (1.0f - tx) * (1.0f - ty);
-            float w10 = tx * (1.0f - ty);
-            float w01 = (1.0f - tx) * ty;
-            float w11 = tx * ty;
+            uint32_t p00 = r0[ix0], p10 = r0[ix1];
+            uint32_t p01 = r1[ix0], p11 = r1[ix1];
 
-            uint32_t ca = (uint32_t)(w00 * ((p00 >> 24) & 0xFFu) + w10 * ((p10 >> 24) & 0xFFu) +
-                                     w01 * ((p01 >> 24) & 0xFFu) + w11 * ((p11 >> 24) & 0xFFu) + 0.5f);
-            uint32_t cr = (uint32_t)(w00 * ((p00 >> 16) & 0xFFu) + w10 * ((p10 >> 16) & 0xFFu) +
-                                     w01 * ((p01 >> 16) & 0xFFu) + w11 * ((p11 >> 16) & 0xFFu) + 0.5f);
-            uint32_t cg = (uint32_t)(w00 * ((p00 >> 8)  & 0xFFu) + w10 * ((p10 >> 8)  & 0xFFu) +
-                                     w01 * ((p01 >> 8)  & 0xFFu) + w11 * ((p11 >> 8)  & 0xFFu) + 0.5f);
-            uint32_t cb = (uint32_t)(w00 * ( p00        & 0xFFu) + w10 * ( p10        & 0xFFu) +
-                                     w01 * ( p01        & 0xFFu) + w11 * ( p11        & 0xFFu) + 0.5f);
+            uint32_t ca = (w00 * ((p00 >> 24) & 0xFFu) + w10 * ((p10 >> 24) & 0xFFu) +
+                           w01 * ((p01 >> 24) & 0xFFu) + w11 * ((p11 >> 24) & 0xFFu) + 32768u) >> 16;
+            uint32_t cr = (w00 * ((p00 >> 16) & 0xFFu) + w10 * ((p10 >> 16) & 0xFFu) +
+                           w01 * ((p01 >> 16) & 0xFFu) + w11 * ((p11 >> 16) & 0xFFu) + 32768u) >> 16;
+            uint32_t cg = (w00 * ((p00 >> 8)  & 0xFFu) + w10 * ((p10 >> 8)  & 0xFFu) +
+                           w01 * ((p01 >> 8)  & 0xFFu) + w11 * ((p11 >> 8)  & 0xFFu) + 32768u) >> 16;
+            uint32_t cb = (w00 * ( p00        & 0xFFu) + w10 * ( p10        & 0xFFu) +
+                           w01 * ( p01        & 0xFFu) + w11 * ( p11        & 0xFFu) + 32768u) >> 16;
             dst[x] = (ca << 24) | (cr << 16) | (cg << 8) | cb;
         }
     }
+    free(x0_lut); free(x1_lut); free(tx_lut);
 }
 
 static void set_toast(RataWinState* ws, const wchar_t* msg, DWORD ms) {
@@ -699,6 +773,16 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     if (val > 100.0f) val = 100.0f;
                     nd->at_strictness = val / 100.0f;
                     break;
+                case DSP_PARAM_AT_TRIG:
+                    if (val < -60.0f) val = -60.0f;
+                    if (val >   0.0f) val =   0.0f;
+                    nd->at_midi_trig_db = val;
+                    break;
+                case DSP_PARAM_AT_WAIT:
+                    if (val < 0.05f) val = 0.05f;
+                    if (val > 5.00f) val = 5.00f;
+                    nd->at_midi_wait_s = val;
+                    break;
                 case DSP_PARAM_COMP_THRESH:
                     if (val < -60.0f) val = -60.0f;
                     if (val > 0.0f) val = 0.0f;
@@ -761,7 +845,8 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     break;
                 }
                 case DSP_PARAM_AT_MIX:   case DSP_PARAM_PITCH_MIX: case DSP_PARAM_EQ_MIX:
-                case DSP_PARAM_COMP_MIX: case DSP_PARAM_TEQ_MIX:   case DSP_PARAM_LIM_MIX: {
+                case DSP_PARAM_COMP_MIX: case DSP_PARAM_TEQ_MIX:   case DSP_PARAM_LIM_MIX:
+                case DSP_PARAM_VIB_MIX: {
                     int midx = ws->modal_param_id - DSP_PARAM_AT_MIX;
                     float* mp = insp_mix_ptr(nd, midx);
                     if (mp) {
@@ -771,6 +856,31 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     }
                     break;
                 }
+                case DSP_PARAM_VIB_MIN:
+                    if (val < -24.0f) val = -24.0f;
+                    if (val >  24.0f) val =  24.0f;
+                    val = (float)round_half_up_val((double)val, 2);
+                    nd->vib_min_st = val;
+                    if (nd->vib_max_st < val) nd->vib_max_st = val;
+                    break;
+                case DSP_PARAM_VIB_MAX:
+                    if (val < -24.0f) val = -24.0f;
+                    if (val >  24.0f) val =  24.0f;
+                    val = (float)round_half_up_val((double)val, 2);
+                    nd->vib_max_st = val;
+                    if (nd->vib_min_st > val) nd->vib_min_st = val;
+                    break;
+                case DSP_PARAM_VIB_RATE:
+                    if (nd->vib_rate_unit == RATA_VIB_BPM) {
+                        if (val < 20.0f)  val = 20.0f;
+                        if (val > 300.0f) val = 300.0f;
+                        nd->vib_rate_bpm = val;
+                    } else {
+                        if (val < 20.0f)   val = 20.0f;
+                        if (val > 5000.0f) val = 5000.0f;
+                        nd->vib_rate_ms = val;
+                    }
+                    break;
                 default: break;
             }
             rata_audio_sync(ws->audio);
@@ -1008,10 +1118,41 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             break;
         }
         case RATA_ACT_AT_MODE_CHROMATIC:
-        case RATA_ACT_AT_MODE_SCALE: {
+        case RATA_ACT_AT_MODE_SCALE:
+        case RATA_ACT_AT_MODE_MIDI_FILE:
+        case RATA_ACT_AT_MODE_MIDI_IN:
+        case RATA_ACT_AT_MODE_KEYBOARD: {
             int ni = ws->menu.target_idx;
             if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used) {
-                st->nodes[ni].at_mode = (res.action == RATA_ACT_AT_MODE_SCALE) ? RATA_AT_SCALE : RATA_AT_CHROMATIC;
+                RataAtMode nm = RATA_AT_CHROMATIC;
+                if (res.action == RATA_ACT_AT_MODE_SCALE)     nm = RATA_AT_SCALE;
+                else if (res.action == RATA_ACT_AT_MODE_MIDI_FILE) nm = RATA_AT_MIDI_FILE;
+                else if (res.action == RATA_ACT_AT_MODE_MIDI_IN)   nm = RATA_AT_MIDI_IN;
+                else if (res.action == RATA_ACT_AT_MODE_KEYBOARD)  nm = RATA_AT_KEYBOARD;
+                if (st->nodes[ni].at_mode == RATA_AT_KEYBOARD && nm != RATA_AT_KEYBOARD) {
+                    rata_audio_clear_kbd_notes(ws->audio);
+                }
+                st->nodes[ni].at_mode = nm;
+                rata_audio_sync(ws->audio);
+                rata_config_save(st);
+            }
+            break;
+        }
+        case RATA_ACT_AT_MIDI_IN_DEV: {
+            int ni = ws->menu.target_idx;
+            if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used) {
+                if (res.param < 0) {
+                    st->nodes[ni].at_midi_in_name[0] = '\0';
+                } else {
+                    RataMidiInputInfo devs[RATA_MAX_MIDI_IN];
+                    int n = rata_midi_enum_inputs(devs, RATA_MAX_MIDI_IN);
+                    for (int k = 0; k < n; ++k) {
+                        if (devs[k].id == (int)res.param) {
+                            snprintf(st->nodes[ni].at_midi_in_name, sizeof(st->nodes[ni].at_midi_in_name), "%s", devs[k].name);
+                            break;
+                        }
+                    }
+                }
                 rata_audio_sync(ws->audio);
                 rata_config_save(st);
             }
@@ -1822,9 +1963,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     draw_insp_sep(s, th, px, pw, y);
     y += 22;
 
-    /* 2) Auto-Tune (YIN Detection + LAD 112-band Pitch Engine) */
+    /* 2) Auto-Tune (YIN / MIDI File / MIDI In / Keyboard + LAD 112-band Pitch Engine) */
     ws->r_insp_at_btn           = (RECT){ px + 12, y, px + 122, y + 22 };
-    ws->r_insp_at_mode          = (RECT){ px + pw - 118, y, px + pw - 14, y + 22 };
+    ws->r_insp_at_mode          = (RECT){ px + pw - 128, y, px + pw - 14, y + 22 };
     ws->r_insp_at_strict_slider = (RECT){ px + 88, y + 31, px + pw - 70, y + 43 };
     ws->r_insp_at_strict_val    = (RECT){ px + pw - 64, y + 27, px + pw - 14, y + 47 };
 
@@ -1840,22 +1981,20 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
                      nd->at_on ? th->accent_hi : th->text_muted);
 
     wchar_t at_mode_lbl[32], at_strict_lbl[16];
-    swprintf(at_mode_lbl, 32, L"%ls \u25BE", (nd->at_mode == RATA_AT_SCALE) ? L"Scale" : L"Chromatic");
+    swprintf(at_mode_lbl, 32, L"%ls \u25BE", rata_autotune_mode_name(nd->at_mode));
     swprintf(at_strict_lbl, 16, L"%.0f%%", nd->at_strictness * 100.0f);
 
-    if (nd->at_mode == RATA_AT_SCALE) {
-        ws->r_insp_at_key   = (RECT){ px + 12, y + 52, px + 106, y + 72 };
-        ws->r_insp_at_scale = (RECT){ px + 112, y + 52, px + pw - 14, y + 72 };
-        rata_fill_round_rect(s, ws->r_insp_at_key, 4.0f,
-                             PtInRect(&ws->r_insp_at_key, mpt) ? th->bg_hover : th->bg_chrome,
-                             PtInRect(&ws->r_insp_at_key, mpt) ? th->accent : th->border, 0.75f);
-        rata_fill_round_rect(s, ws->r_insp_at_scale, 4.0f,
-                             PtInRect(&ws->r_insp_at_scale, mpt) ? th->bg_hover : th->bg_chrome,
-                             PtInRect(&ws->r_insp_at_scale, mpt) ? th->accent : th->border, 0.75f);
-    } else {
-        ws->r_insp_at_key   = (RECT){ 0, 0, 0, 0 };
-        ws->r_insp_at_scale = (RECT){ 0, 0, 0, 0 };
-    }
+    SetRectEmpty(&ws->r_insp_at_key);
+    SetRectEmpty(&ws->r_insp_at_scale);
+    SetRectEmpty(&ws->r_insp_at_piano);
+    SetRectEmpty(&ws->r_insp_at_midi_file);
+    SetRectEmpty(&ws->r_insp_at_trig_slider);
+    SetRectEmpty(&ws->r_insp_at_trig_val);
+    SetRectEmpty(&ws->r_insp_at_wait_slider);
+    SetRectEmpty(&ws->r_insp_at_wait_val);
+    SetRectEmpty(&ws->r_insp_at_midi_dev);
+    SetRectEmpty(&ws->r_insp_at_kbd_oct_dn);
+    SetRectEmpty(&ws->r_insp_at_kbd_oct_up);
 
     GdiFlush();
     rata_draw_text(s->hdc, ws->r_insp_at_btn, L"Auto-Tune",
@@ -1866,23 +2005,197 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
                    th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_at_strict_val, at_strict_lbl,
                    th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+
+    int after_at_y = y + 50;
+    bool at_playing = false, at_has_file = false;
+    int at_tgt_midi = -1;
+    rata_audio_get_node_autotune_status(ws->audio, idx, &at_playing, &at_tgt_midi, &at_has_file);
+    static const wchar_t* kMidiNoteNames[12] = {
+        L"C", L"C#", L"D", L"D#", L"E", L"F", L"F#", L"G", L"G#", L"A", L"A#", L"B"
+    };
+
     if (nd->at_mode == RATA_AT_SCALE) {
+        ws->r_insp_at_key   = (RECT){ px + 12, y + 52, px + 106, y + 72 };
+        ws->r_insp_at_scale = (RECT){ px + 112, y + 52, px + pw - 14, y + 72 };
+        rata_fill_round_rect(s, ws->r_insp_at_key, 4.0f,
+                             PtInRect(&ws->r_insp_at_key, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_key, mpt) ? th->accent : th->border, 0.75f);
+        rata_fill_round_rect(s, ws->r_insp_at_scale, 4.0f,
+                             PtInRect(&ws->r_insp_at_scale, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_scale, mpt) ? th->accent : th->border, 0.75f);
         wchar_t key_lbl[24], sc_lbl[40];
         swprintf(key_lbl, 24, L"Key: %ls \u25BE", rata_autotune_key_name(nd->at_key));
         swprintf(sc_lbl, 40, L"%ls \u25BE", rata_autotune_scale_name(nd->at_scale));
-        rata_draw_text(s->hdc, ws->r_insp_at_key, key_lbl,
+        GdiFlush();
+        rata_draw_text(s->hdc, ws->r_insp_at_key, key_lbl, nd->at_on ? th->text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_at_scale, sc_lbl, nd->at_on ? th->text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        after_at_y = draw_at_piano(ws, th, nd, px, pw, y + 78, mpt);
+    } else if (nd->at_mode == RATA_AT_CHROMATIC) {
+        after_at_y = draw_at_piano(ws, th, nd, px, pw, y + 53, mpt);
+    } else if (nd->at_mode == RATA_AT_MIDI_FILE) {
+        ws->r_insp_at_midi_file   = (RECT){ px + 12, y + 52, px + pw - 14, y + 72 };
+        ws->r_insp_at_trig_slider = (RECT){ px + 76, y + 81, px + pw - 74, y + 93 };
+        ws->r_insp_at_trig_val    = (RECT){ px + pw - 68, y + 77, px + pw - 14, y + 97 };
+        ws->r_insp_at_wait_slider = (RECT){ px + 76, y + 106, px + pw - 74, y + 118 };
+        ws->r_insp_at_wait_val    = (RECT){ px + pw - 68, y + 102, px + pw - 14, y + 122 };
+
+        rata_fill_round_rect(s, ws->r_insp_at_midi_file, 4.0f,
+                             PtInRect(&ws->r_insp_at_midi_file, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_midi_file, mpt) ? th->accent : th->border, 0.75f);
+        rata_fill_round_rect(s, ws->r_insp_at_trig_val, 4.0f, th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_trig_val, mpt) ? th->accent : th->border, 0.8f);
+        rata_fill_round_rect(s, ws->r_insp_at_wait_val, 4.0f, th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_wait_val, mpt) ? th->accent : th->border, 0.8f);
+        draw_insp_slider(ws, th, ws->r_insp_at_trig_slider, nd->at_midi_trig_db, -60.0f, 0.0f,
+                         nd->at_on ? th->accent_hi : th->text_muted);
+        draw_insp_slider(ws, th, ws->r_insp_at_wait_slider, nd->at_midi_wait_s, 0.05f, 5.0f,
+                         nd->at_on ? th->accent_hi : th->text_muted);
+
+        wchar_t flbl[80], tlbl[24], wlbl[24], stlbl[64];
+        if (nd->at_midi_path[0]) {
+            const wchar_t* sl = wcsrchr(nd->at_midi_path, L'\\');
+            const wchar_t* bn = sl ? (sl + 1) : nd->at_midi_path;
+            swprintf(flbl, 80, L"MIDI: %.42ls", bn);
+        } else {
+            swprintf(flbl, 80, L"Load MIDI File (.mid)...");
+        }
+        swprintf(tlbl, 24, L"%.1f dB", nd->at_midi_trig_db);
+        swprintf(wlbl, 24, L"%.2f s",  nd->at_midi_wait_s);
+        if (!nd->at_midi_path[0]) {
+            swprintf(stlbl, 64, L"No .mid file selected");
+        } else if (!nd->at_on) {
+            swprintf(stlbl, 64, L"Auto-Tune off");
+        } else if (at_playing && at_tgt_midi >= 0) {
+            swprintf(stlbl, 64, L"Playing  |  Target: %ls%d", kMidiNoteNames[at_tgt_midi % 12], (at_tgt_midi / 12) - 1);
+        } else if (at_playing) {
+            swprintf(stlbl, 64, L"Playing  |  Rest");
+        } else {
+            swprintf(stlbl, 64, L"Waiting for input >= %.1f dB...", nd->at_midi_trig_db);
+        }
+
+        GdiFlush();
+        rata_draw_text(s->hdc, ws->r_insp_at_midi_file, flbl,
+                       nd->at_midi_path[0] ? th->text : th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ px + 12, y + 77, px + 72, y + 97 }, L"Trigger", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_at_trig_val, tlbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ px + 12, y + 102, px + 72, y + 122 }, L"Wait", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_at_wait_val, wlbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ px + 12, y + 125, px + pw - 14, y + 141 }, stlbl,
+                       at_playing ? th->accent_hi : th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        after_at_y = y + 143;
+    } else if (nd->at_mode == RATA_AT_MIDI_IN) {
+        ws->r_insp_at_midi_dev = (RECT){ px + 12, y + 52, px + pw - 14, y + 74 };
+        rata_fill_round_rect(s, ws->r_insp_at_midi_dev, 4.0f,
+                             PtInRect(&ws->r_insp_at_midi_dev, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_midi_dev, mpt) ? th->accent : th->border, 0.75f);
+        wchar_t dlbl[80], stlbl[64];
+        if (nd->at_midi_in_name[0]) {
+            wchar_t wn[64] = L"";
+            MultiByteToWideChar(CP_UTF8, 0, nd->at_midi_in_name, -1, wn, 64);
+            swprintf(dlbl, 80, L"In: %.38ls \u25BE", wn);
+        } else {
+            swprintf(dlbl, 80, L"In: Auto (First Available) \u25BE");
+        }
+        if (nd->at_on && at_tgt_midi >= 0) {
+            swprintf(stlbl, 64, L"Active Note: %ls%d (MIDI %d)",
+                     kMidiNoteNames[at_tgt_midi % 12], (at_tgt_midi / 12) - 1, at_tgt_midi);
+        } else {
+            swprintf(stlbl, 64, L"Listening for MIDI Input notes...");
+        }
+        GdiFlush();
+        rata_draw_text(s->hdc, ws->r_insp_at_midi_dev, dlbl,
                        nd->at_on ? th->text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
-        rata_draw_text(s->hdc, ws->r_insp_at_scale, sc_lbl,
-                       nd->at_on ? th->text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ px + 12, y + 77, px + pw - 14, y + 93 }, stlbl,
+                       (nd->at_on && at_tgt_midi >= 0) ? th->accent_hi : th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        after_at_y = y + 95;
+    } else if (nd->at_mode == RATA_AT_KEYBOARD) {
+        ws->r_insp_at_kbd_oct_dn = (RECT){ px + 76, y + 52, px + 98, y + 72 };
+        RECT oct_box             = (RECT){ px + 100, y + 52, px + 134, y + 72 };
+        ws->r_insp_at_kbd_oct_up = (RECT){ px + 136, y + 52, px + 158, y + 72 };
+        rata_fill_round_rect(s, ws->r_insp_at_kbd_oct_dn, 4.0f,
+                             PtInRect(&ws->r_insp_at_kbd_oct_dn, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_kbd_oct_dn, mpt) ? th->accent : th->border, 0.75f);
+        rata_fill_round_rect(s, oct_box, 4.0f, th->bg_chrome, th->border, 0.7f);
+        rata_fill_round_rect(s, ws->r_insp_at_kbd_oct_up, 4.0f,
+                             PtInRect(&ws->r_insp_at_kbd_oct_up, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_kbd_oct_up, mpt) ? th->accent : th->border, 0.75f);
+
+        int oct_low = 3 + nd->at_kbd_oct;
+        int oct_mid = 4 + nd->at_kbd_oct;
+        wchar_t olbl[16], stlbl[40], hlbl[64];
+        swprintf(olbl, 16, L"%+d", nd->at_kbd_oct);
+        if (nd->at_on && at_tgt_midi >= 0) {
+            swprintf(stlbl, 40, L"Note: %ls%d", kMidiNoteNames[at_tgt_midi % 12], (at_tgt_midi / 12) - 1);
+        } else {
+            swprintf(stlbl, 40, L"Ready (focus)");
+        }
+        swprintf(hlbl, 64, L"Low Q-P: C%d..E%d   Mid Z-/: C%d..E%d", oct_low, oct_low + 1, oct_mid, oct_mid + 1);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y + 52, px + 72, y + 72 }, L"Octave", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_at_kbd_oct_dn, L"-", th->text, ws->f_bold, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, oct_box, olbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_at_kbd_oct_up, L"+", th->text, ws->f_bold, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ px + 164, y + 52, px + pw - 14, y + 72 }, stlbl,
+                       (nd->at_on && at_tgt_midi >= 0) ? th->accent_hi : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ px + 12, y + 75, px + pw - 14, y + 91 }, hlbl, th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        after_at_y = y + 93;
     }
 
-    int piano_y = y + ((nd->at_mode == RATA_AT_SCALE) ? 78 : 53);
-    int after_piano_y = draw_at_piano(ws, th, nd, px, pw, piano_y, mpt);
-    y = render_insp_mix_row(ws, th, px, pw, after_piano_y + 8, nd->at_on, nd->at_mix, &ws->r_insp_at_mix_slider, &ws->r_insp_at_mix_val, mpt) + 21;
+    y = render_insp_mix_row(ws, th, px, pw, after_at_y + 8, nd->at_on, nd->at_mix, &ws->r_insp_at_mix_slider, &ws->r_insp_at_mix_val, mpt) + 21;
     draw_insp_sep(s, th, px, pw, y);
     y += 22;
 
-    /* 3) Pitch Shifter (LAD 112-band Quadrature SVF) */
+    /* 3) Vibrato (LFO pitch modulation right after Auto-Tune) */
+    ws->r_insp_vib_btn         = (RECT){ px + 12, y, px + 122, y + 22 };
+    ws->r_insp_vib_unit        = (RECT){ px + pw - 110, y, px + pw - 14, y + 22 };
+    ws->r_insp_vib_min         = (RECT){ px + 46, y + 27, px + 132, y + 47 };
+    ws->r_insp_vib_max         = (RECT){ px + pw - 102, y + 27, px + pw - 14, y + 47 };
+    ws->r_insp_vib_rate_slider = (RECT){ px + 56, y + 57, px + pw - 86, y + 69 };
+    ws->r_insp_vib_rate_val    = (RECT){ px + pw - 80, y + 53, px + pw - 14, y + 73 };
+
+    rata_fill_round_rect(s, ws->r_insp_vib_btn, 5.0f,
+                         nd->vib_on ? th->accent : (PtInRect(&ws->r_insp_vib_btn, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->vib_on ? th->accent_hi : th->border, nd->vib_on ? 0.0f : 0.7f);
+    rata_fill_round_rect(s, ws->r_insp_vib_unit, 4.0f,
+                         PtInRect(&ws->r_insp_vib_unit, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_vib_unit, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_vib_min, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vib_min, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_vib_max, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vib_max, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_vib_rate_val, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vib_rate_val, mpt) ? th->accent : th->border, 0.8f);
+
+    float vr_cur = (nd->vib_rate_unit == RATA_VIB_BPM) ? nd->vib_rate_bpm : nd->vib_rate_ms;
+    float vr_min = 20.0f;
+    float vr_max = (nd->vib_rate_unit == RATA_VIB_BPM) ? 300.0f : 5000.0f;
+    draw_insp_slider(ws, th, ws->r_insp_vib_rate_slider, vr_cur, vr_min, vr_max,
+                     nd->vib_on ? th->accent_hi : th->text_muted);
+
+    wchar_t vib_unit_lbl[24], vib_min_lbl[24], vib_max_lbl[24], vib_rate_lbl[24];
+    swprintf(vib_unit_lbl, 24, L"Unit: %ls", (nd->vib_rate_unit == RATA_VIB_BPM) ? L"BPM" : L"ms");
+    swprintf(vib_min_lbl,  24, L"%+.2f st", round_half_up_val((double)nd->vib_min_st, 2));
+    swprintf(vib_max_lbl,  24, L"%+.2f st", round_half_up_val((double)nd->vib_max_st, 2));
+    if (nd->vib_rate_unit == RATA_VIB_BPM) {
+        swprintf(vib_rate_lbl, 24, L"%.0f BPM", round_half_up_val((double)nd->vib_rate_bpm, 0));
+    } else {
+        swprintf(vib_rate_lbl, 24, L"%.0f ms",  round_half_up_val((double)nd->vib_rate_ms, 0));
+    }
+
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_vib_btn, L"Vibrato",
+                   nd->vib_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_vib_unit, vib_unit_lbl,
+                   nd->vib_on ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 12, y + 27, px + 44, y + 47 }, L"Min", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_vib_min, vib_min_lbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 144, y + 27, px + pw - 106, y + 47 }, L"Max", th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_vib_max, vib_max_lbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 12, y + 53, px + 52, y + 73 }, L"Rate", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_vib_rate_val, vib_rate_lbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+
+    y = render_insp_mix_row(ws, th, px, pw, y + 80, nd->vib_on, nd->vib_mix, &ws->r_insp_vib_mix_slider, &ws->r_insp_vib_mix_val, mpt) + 21;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 22;
+
+    /* 4) Pitch Shifter (LAD 112-band Quadrature SVF) */
     ws->r_insp_pitch_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
     ws->r_insp_pitch_val    = (RECT){ px + pw - 88, y + 1, px + pw - 14, y + 21 };
     ws->r_insp_pitch_slider = (RECT){ px + 12, y + 26, px + pw - 14, y + 38 };
@@ -2313,6 +2626,94 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     EndPaint(hwnd, &ps);
 }
 
+static int qwerty_key_to_midi_offset(WPARAM wp, LPARAM lp) {
+    /* Return semitone offset relative to C3 (48):
+     * Top row Q..P = low/mid range (C3..E4 = 0..16),
+     * Bottom row Z..M/,/./;/'/' = mid/high range (C4..E5 = 12..28). */
+    bool is_ext = ((lp & (1 << 24)) != 0);
+    if (!is_ext) {
+        UINT sc = (UINT)((lp >> 16) & 0xFF);
+        switch (sc) {
+            case 0x10: return 0;  /* Q = C3  */
+            case 0x03: return 1;  /* 2 = C#3 */
+            case 0x11: return 2;  /* W = D3  */
+            case 0x04: return 3;  /* 3 = D#3 */
+            case 0x12: return 4;  /* E = E3  */
+            case 0x13: return 5;  /* R = F3  */
+            case 0x06: return 6;  /* 5 = F#3 */
+            case 0x14: return 7;  /* T = G3  */
+            case 0x07: return 8;  /* 6 = G#3 */
+            case 0x15: return 9;  /* Y = A3  */
+            case 0x08: return 10; /* 7 = A#3 */
+            case 0x16: return 11; /* U = B3  */
+            case 0x17: return 12; /* I = C4  */
+            case 0x0A: return 13; /* 9 = C#4 */
+            case 0x18: return 14; /* O = D4  */
+            case 0x0B: return 15; /* 0 = D#4 */
+            case 0x19: return 16; /* P = E4  */
+
+            case 0x2C: return 12; /* Z = C4  */
+            case 0x1F: return 13; /* S = C#4 */
+            case 0x2D: return 14; /* X = D4  */
+            case 0x20: return 15; /* D = D#4 */
+            case 0x2E: return 16; /* C = E4  */
+            case 0x2F: return 17; /* V = F4  */
+            case 0x22: return 18; /* G = F#4 */
+            case 0x30: return 19; /* B = G4  */
+            case 0x23: return 20; /* H = G#4 */
+            case 0x31: return 21; /* N = A4  */
+            case 0x24: return 22; /* J = A#4 */
+            case 0x32: return 23; /* M = B4  */
+            case 0x33: return 24; /* , = C5  */
+            case 0x26: return 25; /* L = C#5 */
+            case 0x34: return 26; /* . = D5  */
+            case 0x27: return 27; /* ; / N~ = D#5 */
+            case 0x35: return 28; /* / / - = E5 */
+            default: break;
+        }
+    }
+    switch (wp) {
+        case 'Q': return 0;  case '2': return 1;  case 'W': return 2;  case '3': return 3;  case 'E': return 4;
+        case 'R': return 5;  case '5': return 6;  case 'T': return 7;  case '6': return 8;  case 'Y': return 9;
+        case '7': return 10; case 'U': return 11; case 'I': return 12; case '9': return 13; case 'O': return 14;
+        case '0': return 15; case 'P': return 16;
+        case 'Z': return 12; case 'S': return 13; case 'X': return 14; case 'D': return 15; case 'C': return 16;
+        case 'V': return 17; case 'G': return 18; case 'B': return 19; case 'H': return 20; case 'N': return 21;
+        case 'J': return 22; case 'M': return 23; case VK_OEM_COMMA: return 24; case 'L': return 25;
+        case VK_OEM_PERIOD: return 26; case VK_OEM_1: case VK_OEM_3: return 27;
+        case VK_OEM_2: case VK_OEM_MINUS: return 28;
+        default: return -1;
+    }
+}
+
+static bool handle_kbd_midi_key(HWND hwnd, RataWinState* ws, WPARAM wp, LPARAM lp, bool down) {
+    if (!ws || !ws->app || !ws->audio) return false;
+    int semi = qwerty_key_to_midi_offset(wp, lp);
+    if (semi < 0) return false;
+    if (down && (GetKeyState(VK_CONTROL) & 0x8000)) return false;
+
+    bool handled = false;
+    bool was_repeat = down && ((lp & (1 << 30)) != 0);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &ws->app->nodes[i];
+        if (!nd->used || !nd->at_on || nd->at_mode != RATA_AT_KEYBOARD) continue;
+        handled = true;
+        if (!was_repeat) {
+            int midi = 48 + nd->at_kbd_oct * 12 + semi;
+            if (midi >= 0 && midi <= 127) {
+                rata_audio_set_kbd_note(ws->audio, i, midi, down);
+            }
+        }
+    }
+    if (handled && !was_repeat) {
+        int sni = get_active_insp_node(ws);
+        if (sni >= 0 && ws->app->nodes[sni].at_mode == RATA_AT_KEYBOARD) {
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+    }
+    return handled;
+}
+
 static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     RataWinState* ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
@@ -2332,6 +2733,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->f_sm    = CreateFontW(13, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->watcher = rata_devices_watch_start(hwnd, RATA_MSG_DEV_CHANGE);
             ws->audio   = rata_audio_start(ws->app);
+            start_async_dev_enum(hwnd, &ws->dev_enum_busy);
             if (ws->app->cfg.bg_image_path[0]) {
                 load_bg_image_file(ws, ws->app->cfg.bg_image_path);
             }
@@ -2357,11 +2759,23 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case RATA_MSG_DEV_CHANGE:
         case WM_DEVICECHANGE: {
             if (ws) {
-                rata_devices_enum(&ws->app->devs);
-                rata_audio_sync(ws->audio);
-                InvalidateRect(hwnd, NULL, FALSE);
+                /* Debounce burst notifications from Windows audio/USB/BT drivers */
+                SetTimer(hwnd, RATA_TIMER_DEV_REFRESH, 250, NULL);
             }
             return TRUE;
+        }
+        case RATA_MSG_DEV_READY: {
+            RataDeviceList* dl = (RataDeviceList*)lp;
+            if (ws) {
+                InterlockedExchange(&ws->dev_enum_busy, 0);
+                if (dl) {
+                    memcpy(&ws->app->devs, dl, sizeof(ws->app->devs));
+                    rata_audio_sync(ws->audio);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
+            free(dl);
+            return 0;
         }
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = (MINMAXINFO*)lp;
@@ -2428,6 +2842,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ws) InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_TIMER:
+            if (ws && wp == RATA_TIMER_DEV_REFRESH) {
+                KillTimer(hwnd, RATA_TIMER_DEV_REFRESH);
+                start_async_dev_enum(hwnd, &ws->dev_enum_busy);
+                return 0;
+            }
             if (ws && wp == RATA_TIMER_ANIM) {
                 bool redraw = rata_canvas_tick_anim(&ws->app->cfg, &ws->anim);
                 if (ws->toast[0] && GetTickCount() >= ws->toast_until) {
@@ -2436,7 +2855,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 if (ws->modal_mode != MODAL_NONE && !ws->modal_select_all) redraw = true;
                 int sni = get_active_insp_node(ws);
-                if (sni >= 0 && (ws->app->nodes[sni].tuner_on || ws->app->nodes[sni].comp_on || ws->app->nodes[sni].lim_on)) redraw = true;
+                if (sni >= 0 && (ws->app->nodes[sni].tuner_on || ws->app->nodes[sni].comp_on ||
+                                 ws->app->nodes[sni].lim_on ||
+                                 (ws->app->nodes[sni].at_on && ws->app->nodes[sni].at_mode >= RATA_AT_MIDI_FILE))) {
+                    redraw = true;
+                }
                 DWORD now_ms = GetTickCount();
                 if (ws->left_open && ws->left_tab == TAB_APPS && (uint32_t)(now_ms - ws->last_apps_poll) >= 1500u) {
                     ws->last_apps_poll = now_ms;
@@ -2481,6 +2904,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 6: tr = ws->r_insp_comp_ratio_slider; break;
                         case 7: tr = ws->r_insp_comp_makeup_slider; break;
                         case 8: tr = ws->r_insp_lim_ceil_slider; break;
+                        case 16: tr = ws->r_insp_at_trig_slider; break;
+                        case 17: tr = ws->r_insp_at_wait_slider; break;
+                        case 18: tr = ws->r_insp_vib_rate_slider; break;
                         default: insp_mix_rects(ws, ws->insp_drag_slider - 9, &tr, NULL); break;
                     }
                     int tw = tr.right - tr.left;
@@ -2513,6 +2939,19 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             break;
                         case 8:
                             nd->lim_ceiling_db = -24.0f + t * 24.0f;
+                            break;
+                        case 16:
+                            nd->at_midi_trig_db = -60.0f + t * 60.0f;
+                            break;
+                        case 17:
+                            nd->at_midi_wait_s = 0.05f + t * 4.95f;
+                            break;
+                        case 18:
+                            if (nd->vib_rate_unit == RATA_VIB_BPM) {
+                                nd->vib_rate_bpm = 20.0f + t * 280.0f;
+                            } else {
+                                nd->vib_rate_ms = 20.0f + t * 4980.0f;
+                            }
                             break;
                         default: {
                             float* mp = insp_mix_ptr(nd, ws->insp_drag_slider - 9);
@@ -2632,117 +3071,142 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_LBUTTONDBLCLK: {
             if (!ws) break;
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            ws->mouse_x = pt.x;
+            ws->mouse_y = pt.y;
             if (ws->modal_mode != MODAL_NONE && PtInRect(&ws->r_modal_input, pt)) {
                 ws->modal_select_all = true;
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
-            int sni = get_active_insp_node(ws);
-            if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
-                if (!PtInRect(&ws->r_insp_content, pt)) return 0;
-                RataNode* nd = &ws->app->nodes[sni];
-                if (PtInRect(&ws->r_insp_vol_slider, pt)) {
-                    nd->gain_db = 0.0f;
-                    if (nd->gain_min_db > 0.0f) nd->gain_min_db = 0.0f;
-                    if (nd->gain_max_db < 0.0f) nd->gain_max_db = 0.0f;
-                    rata_audio_sync(ws->audio);
-                    rata_config_save(ws->app);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->r_insp_norm_slider, pt)) {
-                    nd->norm_target_db = -6.0f;
-                    if (nd->norm_min_db > -6.0f) nd->norm_min_db = -6.0f;
-                    if (nd->norm_max_db < -6.0f) nd->norm_max_db = -6.0f;
-                    rata_audio_sync(ws->audio);
-                    rata_config_save(ws->app);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->r_insp_pitch_slider, pt)) {
-                    nd->pitch_st = 0.0f;
-                    if (nd->pitch_min_st > 0.0f) nd->pitch_min_st = 0.0f;
-                    if (nd->pitch_max_st < 0.0f) nd->pitch_max_st = 0.0f;
-                    rata_audio_sync(ws->audio);
-                    rata_config_save(ws->app);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->r_insp_at_strict_slider, pt)) {
-                    nd->at_strictness = 0.80f;
-                    rata_audio_sync(ws->audio);
-                    rata_config_save(ws->app);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->r_insp_comp_thresh_slider, pt)) {
-                    nd->comp_thresh_db = -18.0f;
-                    rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->r_insp_comp_ratio_slider, pt)) {
-                    nd->comp_ratio = 4.0f;
-                    rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->r_insp_comp_makeup_slider, pt)) {
-                    nd->comp_makeup_db = 0.0f;
-                    rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->r_insp_lim_ceil_slider, pt)) {
-                    nd->lim_ceiling_db = -1.0f;
-                    rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                for (int m = 0; m < 6; ++m) {
-                    RECT msl;
-                    insp_mix_rects(ws, m, &msl, NULL);
-                    if (PtInRect(&msl, pt)) {
-                        float* mp = insp_mix_ptr(nd, m);
-                        if (mp) *mp = 1.0f;
-                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
-                        return 0;
-                    }
-                }
-                for (int ek = 0; ek < 2; ++ek) {
-                    RECT pr = ws->eq_boxes[ek].plot;
-                    if (!PtInRect(&pr, pt)) continue;
-                    RataEqCurve* ec = (ek == 1) ? &nd->tonal_eq : &nd->eq;
-                    for (int k = 0; k < ec->num_pts; ++k) {
-                        int px_k = eq_x_to_px(pr, ec->pts[k].x_norm);
-                        int py_k = eq_y_to_py(pr, ec, ec->pts[k].y_db);
-                        int dx = pt.x - px_k, dy = pt.y - py_k;
-                        if (dx * dx + dy * dy <= 81) {
-                            ec->pts[k].y_db = 0.0f;
-                            rata_audio_sync(ws->audio);
-                            rata_config_save(ws->app);
-                            InvalidateRect(hwnd, NULL, FALSE);
-                            return 0;
-                        }
-                    }
-                }
-                return 0;
-            }
-            if (ws->modal_mode == MODAL_NONE && !ws->menu.open &&
-                !(ws->left_open && PtInRect(&ws->r_bus_panel, pt))) {
-                RECT vp = get_canvas_vp(ws);
-                if (PtInRect(&vp, pt)) {
-                    int hit_n = rata_canvas_hit_node(ws->app, vp, pt.x, pt.y);
-                    if (hit_n >= 0) {
-                        if (ws->insp_node_idx != hit_n) ws->insp_scroll = 0;
-                        ws->insp_node_idx = hit_n;
-                        memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
-                        memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
-                        ws->sel_nodes[hit_n] = true;
+            if (!ws->menu.open) {
+                int sni = get_active_insp_node(ws);
+                if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt) && PtInRect(&ws->r_insp_content, pt)) {
+                    RataNode* nd = &ws->app->nodes[sni];
+                    if (PtInRect(&ws->r_insp_vol_slider, pt)) {
+                        nd->gain_db = 0.0f;
+                        if (nd->gain_min_db > 0.0f) nd->gain_min_db = 0.0f;
+                        if (nd->gain_max_db < 0.0f) nd->gain_max_db = 0.0f;
+                        rata_audio_sync(ws->audio);
+                        rata_config_save(ws->app);
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
                     }
+                    if (PtInRect(&ws->r_insp_norm_slider, pt)) {
+                        nd->norm_target_db = -6.0f;
+                        if (nd->norm_min_db > -6.0f) nd->norm_min_db = -6.0f;
+                        if (nd->norm_max_db < -6.0f) nd->norm_max_db = -6.0f;
+                        rata_audio_sync(ws->audio);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_pitch_slider, pt)) {
+                        nd->pitch_st = 0.0f;
+                        if (nd->pitch_min_st > 0.0f) nd->pitch_min_st = 0.0f;
+                        if (nd->pitch_max_st < 0.0f) nd->pitch_max_st = 0.0f;
+                        rata_audio_sync(ws->audio);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_at_strict_slider, pt)) {
+                        nd->at_strictness = 0.80f;
+                        rata_audio_sync(ws->audio);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_at_trig_slider, pt)) {
+                        nd->at_midi_trig_db = -40.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_at_wait_slider, pt)) {
+                        nd->at_midi_wait_s = 1.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_vib_rate_slider, pt)) {
+                        if (nd->vib_rate_unit == RATA_VIB_BPM) nd->vib_rate_bpm = 120.0f;
+                        else                                   nd->vib_rate_ms  = 200.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_comp_thresh_slider, pt)) {
+                        nd->comp_thresh_db = -18.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_comp_ratio_slider, pt)) {
+                        nd->comp_ratio = 4.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_comp_makeup_slider, pt)) {
+                        nd->comp_makeup_db = 0.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_lim_ceil_slider, pt)) {
+                        nd->lim_ceiling_db = -1.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    for (int m = 0; m < 7; ++m) {
+                        RECT msl;
+                        insp_mix_rects(ws, m, &msl, NULL);
+                        if (PtInRect(&msl, pt)) {
+                            float* mp = insp_mix_ptr(nd, m);
+                            if (mp) *mp = 1.0f;
+                            rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                    }
+                    for (int ek = 0; ek < 2; ++ek) {
+                        RECT pr = ws->eq_boxes[ek].plot;
+                        if (!PtInRect(&pr, pt)) continue;
+                        RataEqCurve* ec = (ek == 1) ? &nd->tonal_eq : &nd->eq;
+                        for (int k = 0; k < ec->num_pts; ++k) {
+                            int px_k = eq_x_to_px(pr, ec->pts[k].x_norm);
+                            int py_k = eq_y_to_py(pr, ec, ec->pts[k].y_db);
+                            int dx = pt.x - px_k, dy = pt.y - py_k;
+                            if (dx * dx + dy * dy <= 81) {
+                                ec->pts[k].y_db = 0.0f;
+                                rata_audio_sync(ws->audio);
+                                rata_config_save(ws->app);
+                                InvalidateRect(hwnd, NULL, FALSE);
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                if (ws->modal_mode == MODAL_NONE &&
+                    !(ws->left_open && PtInRect(&ws->r_bus_panel, pt)) &&
+                    !(sni >= 0 && PtInRect(&ws->r_insp_panel, pt))) {
+                    RECT vp = get_canvas_vp(ws);
+                    if (PtInRect(&vp, pt)) {
+                        int pn = -1, pIdx = 0; bool pin_in = false;
+                        if (!rata_canvas_hit_pin(ws->app, vp, pt.x, pt.y, &pn, &pin_in, &pIdx)) {
+                            int hit_n = rata_canvas_hit_node(ws->app, vp, pt.x, pt.y);
+                            if (hit_n >= 0) {
+                                if (ws->insp_node_idx != hit_n) ws->insp_scroll = 0;
+                                ws->insp_node_idx = hit_n;
+                                memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                                memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                                ws->sel_nodes[hit_n] = true;
+                                InvalidateRect(hwnd, NULL, FALSE);
+                                return 0;
+                            }
+                        }
+                    }
                 }
             }
-            break;
+            /* Rapid second clicks on buttons/toggles/keys/tabs without double-click actions
+             * must execute as normal single clicks immediately instead of waiting for double-click timeout. */
+            goto handle_lbuttondown;
         }
         case WM_LBUTTONDOWN: {
+        handle_lbuttondown:
             if (!ws) break;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             POINT pt = { x, y };
@@ -2907,8 +3371,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                 }
 
-                /* Dry/Wet sliders and percentage boxes (0..5 = Auto-Tune, Pitch, Corr EQ, Comp, Tonal EQ, Limiter) */
-                for (int m = 0; m < 6; ++m) {
+                /* Dry/Wet sliders and percentage boxes (0..6 = Auto-Tune, Pitch, Corr EQ, Comp, Tonal EQ, Limiter, Vibrato) */
+                for (int m = 0; m < 7; ++m) {
                     RECT msl, mval;
                     insp_mix_rects(ws, m, &msl, &mval);
                     float* mp = insp_mix_ptr(nd, m);
@@ -2983,6 +3447,94 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
+                if (nd->at_mode == RATA_AT_MIDI_FILE) {
+                    if (PtInRect(&ws->r_insp_at_midi_file, pt)) {
+                        wchar_t fbuf[260] = L"";
+                        if (nd->at_midi_path[0]) wcsncpy(fbuf, nd->at_midi_path, 259);
+                        OPENFILENAMEW ofn;
+                        memset(&ofn, 0, sizeof(ofn));
+                        ofn.lStructSize = sizeof(ofn);
+                        ofn.hwndOwner   = hwnd;
+                        ofn.lpstrFilter = L"MIDI Files (*.mid;*.midi)\0*.mid;*.midi\0All Files (*.*)\0*.*\0";
+                        ofn.lpstrFile   = fbuf;
+                        ofn.nMaxFile    = 260;
+                        ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                        if (GetOpenFileNameW(&ofn)) {
+                            RataMidiSeq* test_seq = rata_midi_load_file(fbuf);
+                            if (test_seq) {
+                                rata_midi_free_seq(test_seq);
+                                wcsncpy(nd->at_midi_path, fbuf, 259);
+                                nd->at_midi_path[259] = L'\0';
+                                set_toast(ws, L"MIDI file loaded", 1600);
+                                rata_audio_sync(ws->audio);
+                                rata_config_save(ws->app);
+                            } else {
+                                set_toast(ws, L"Invalid or unreadable MIDI file", 2200);
+                            }
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_at_trig_val, pt)) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_AT_TRIG, "Auto-Tune Trigger (dB)", nd->at_midi_trig_db, 1);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_at_trig_slider, pt)) {
+                        int tw = ws->r_insp_at_trig_slider.right - ws->r_insp_at_trig_slider.left;
+                        float t = (tw > 1) ? ((float)(x - ws->r_insp_at_trig_slider.left) / (float)tw) : 0.0f;
+                        if (t < 0.0f) t = 0.0f;
+                        if (t > 1.0f) t = 1.0f;
+                        nd->at_midi_trig_db = -60.0f + t * 60.0f;
+                        ws->insp_drag_slider = 16;
+                        SetCapture(hwnd);
+                        rata_audio_sync(ws->audio);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_at_wait_val, pt)) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_AT_WAIT, "Silence Wait (s)", nd->at_midi_wait_s, 2);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_at_wait_slider, pt)) {
+                        int tw = ws->r_insp_at_wait_slider.right - ws->r_insp_at_wait_slider.left;
+                        float t = (tw > 1) ? ((float)(x - ws->r_insp_at_wait_slider.left) / (float)tw) : 0.0f;
+                        if (t < 0.0f) t = 0.0f;
+                        if (t > 1.0f) t = 1.0f;
+                        nd->at_midi_wait_s = 0.05f + t * 4.95f;
+                        ws->insp_drag_slider = 17;
+                        SetCapture(hwnd);
+                        rata_audio_sync(ws->audio);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                } else if (nd->at_mode == RATA_AT_MIDI_IN) {
+                    if (PtInRect(&ws->r_insp_at_midi_dev, pt)) {
+                        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_AT_MIDI_IN, sni, ws->r_insp_at_midi_dev, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                } else if (nd->at_mode == RATA_AT_KEYBOARD) {
+                    if (PtInRect(&ws->r_insp_at_kbd_oct_dn, pt)) {
+                        if (nd->at_kbd_oct > -2) {
+                            nd->at_kbd_oct--;
+                            rata_audio_clear_kbd_notes(ws->audio);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_at_kbd_oct_up, pt)) {
+                        if (nd->at_kbd_oct < 2) {
+                            nd->at_kbd_oct++;
+                            rata_audio_clear_kbd_notes(ws->audio);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
+                        return 0;
+                    }
+                }
 
                 if (PtInRect(&ws->r_insp_at_piano, pt)) {
                     uint16_t sc_mask = (nd->at_mode == RATA_AT_SCALE) ? rata_autotune_scale_mask(nd->at_scale) : 0x0FFFu;
@@ -3022,7 +3574,59 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
 
-                /* 3) Pitch */
+                /* 3) Vibrato */
+                if (PtInRect(&ws->r_insp_vib_btn, pt)) {
+                    if (!nd->vib_on) rata_audio_prepare_vibrato(ws->audio, sni);
+                    nd->vib_on = !nd->vib_on;
+                    rata_audio_sync(ws->audio);
+                    rata_config_save(ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_vib_unit, pt)) {
+                    nd->vib_rate_unit = (nd->vib_rate_unit == RATA_VIB_BPM) ? RATA_VIB_MS : RATA_VIB_BPM;
+                    rata_audio_sync(ws->audio);
+                    rata_config_save(ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_vib_min, pt)) {
+                    open_dsp_modal(ws, sni, DSP_PARAM_VIB_MIN, "Vibrato Min (st)", nd->vib_min_st, 2);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_vib_max, pt)) {
+                    open_dsp_modal(ws, sni, DSP_PARAM_VIB_MAX, "Vibrato Max (st)", nd->vib_max_st, 2);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_vib_rate_val, pt)) {
+                    if (nd->vib_rate_unit == RATA_VIB_BPM) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_VIB_RATE, "Vibrato Rate (BPM, 1/4)", nd->vib_rate_bpm, 0);
+                    } else {
+                        open_dsp_modal(ws, sni, DSP_PARAM_VIB_RATE, "Vibrato Period (ms)", nd->vib_rate_ms, 0);
+                    }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_vib_rate_slider, pt)) {
+                    int tw = ws->r_insp_vib_rate_slider.right - ws->r_insp_vib_rate_slider.left;
+                    float t = (tw > 1) ? ((float)(x - ws->r_insp_vib_rate_slider.left) / (float)tw) : 0.0f;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    if (nd->vib_rate_unit == RATA_VIB_BPM) {
+                        nd->vib_rate_bpm = 20.0f + t * 280.0f;
+                    } else {
+                        nd->vib_rate_ms = 20.0f + t * 4980.0f;
+                    }
+                    ws->insp_drag_slider = 18;
+                    SetCapture(hwnd);
+                    rata_audio_sync(ws->audio);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+
+                /* 4) Pitch */
                 if (PtInRect(&ws->r_insp_pitch_btn, pt)) {
                     if (!nd->pitch_on) rata_audio_prepare_node(ws->audio, sni, false, true, false);
                     nd->pitch_on = !nd->pitch_on;
@@ -3654,6 +4258,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
             } else {
+                if (handle_kbd_midi_key(hwnd, ws, wp, lp, true)) {
+                    return 0;
+                }
                 if (wp == VK_DELETE) {
                     bool changed = false;
                     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
@@ -3719,6 +4326,19 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         }
+        case WM_KEYUP: {
+            if (ws && ws->modal_mode == MODAL_NONE) {
+                if (handle_kbd_midi_key(hwnd, ws, wp, lp, false)) {
+                    return 0;
+                }
+            }
+            break;
+        }
+        case WM_KILLFOCUS:
+            if (ws && ws->audio) {
+                rata_audio_clear_kbd_notes(ws->audio);
+            }
+            break;
         case WM_CHAR: {
             if (!ws) break;
             wchar_t ch = (wchar_t)wp;
@@ -3774,6 +4394,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_DESTROY:
             if (ws) {
                 KillTimer(hwnd, RATA_TIMER_ANIM);
+                KillTimer(hwnd, RATA_TIMER_DEV_REFRESH);
+                MSG dm;
+                while (PeekMessageW(&dm, hwnd, RATA_MSG_DEV_READY, RATA_MSG_DEV_READY, PM_REMOVE)) {
+                    free((void*)dm.lParam);
+                }
                 if (ws->audio)   { rata_audio_stop(ws->audio);         ws->audio   = NULL; }
                 if (ws->watcher) { rata_devices_watch_stop(ws->watcher); ws->watcher = NULL; }
                 rata_config_save(ws->app);

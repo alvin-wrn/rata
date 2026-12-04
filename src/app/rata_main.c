@@ -65,7 +65,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     RataAppState app;
     memset(&app, 0, sizeof(app));
     rata_config_load(&app);
-    rata_devices_enum(&app.devs);
     rata_asio_sync_registry(&app);
 
     int rc = rata_run_app(&app, hInstance, nCmdShow);

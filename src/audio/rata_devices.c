@@ -120,21 +120,21 @@ static void make_app_display_name(const wchar_t* exe, char* out, size_t cap) {
     if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
 }
 
-uint32_t rata_devices_find_root_pid(const wchar_t* exe_name) {
-    if (!exe_name || !exe_name[0]) return 0;
+typedef struct ProcPair {
+    DWORD   pid;
+    DWORD   ppid;
+    wchar_t exe[128];
+} ProcPair;
+
+static int snapshot_proc_list(ProcPair* list, int max_cnt) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
-
-    typedef struct ProcPair { DWORD pid; DWORD ppid; wchar_t exe[128]; } ProcPair;
-    ProcPair* list = (ProcPair*)calloc(512, sizeof(ProcPair));
     int cnt = 0;
-    if (!list) { CloseHandle(snap); return 0; }
-
     PROCESSENTRY32W pe;
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (cnt < 512) {
+            if (cnt < max_cnt) {
                 list[cnt].pid  = pe.th32ProcessID;
                 list[cnt].ppid = pe.th32ParentProcessID;
                 wcsncpy(list[cnt].exe, pe.szExeFile, 127);
@@ -144,10 +144,13 @@ uint32_t rata_devices_find_root_pid(const wchar_t* exe_name) {
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
+    return cnt;
+}
 
+static uint32_t find_root_pid_in_list(const ProcPair* list, int cnt, const wchar_t* exe_name, DWORD self_pid) {
+    if (!list || cnt <= 0 || !exe_name || !exe_name[0]) return 0;
     uint32_t fallback_pid = 0;
     uint32_t root_pid     = 0;
-    DWORD self_pid        = GetCurrentProcessId();
 
     for (int i = 0; i < cnt; ++i) {
         if (list[i].pid == self_pid || _wcsicmp(list[i].exe, exe_name) != 0) continue;
@@ -165,15 +168,25 @@ uint32_t rata_devices_find_root_pid(const wchar_t* exe_name) {
             break;
         }
     }
-
-    free(list);
     return root_pid ? root_pid : fallback_pid;
+}
+
+uint32_t rata_devices_find_root_pid(const wchar_t* exe_name) {
+    if (!exe_name || !exe_name[0]) return 0;
+    ProcPair* list = (ProcPair*)calloc(2048, sizeof(ProcPair));
+    if (!list) return 0;
+    int cnt = snapshot_proc_list(list, 2048);
+    uint32_t res = find_root_pid_in_list(list, cnt, exe_name, GetCurrentProcessId());
+    free(list);
+    return res;
 }
 
 typedef struct AppEnumCtx {
     RataDeviceList*           out;
     DWORD                     self_pid;
     PFN_DwmGetWindowAttribute pfn_dwm;
+    const ProcPair*           procs;
+    int                       num_procs;
 } AppEnumCtx;
 
 static BOOL CALLBACK enum_app_win_proc(HWND hw, LPARAM lp) {
@@ -213,7 +226,7 @@ static BOOL CALLBACK enum_app_win_proc(HWND hw, LPARAM lp) {
 
     RataOpenApp* a = &ctx->out->apps[ctx->out->num_apps++];
     memset(a, 0, sizeof(*a));
-    uint32_t root_pid = rata_devices_find_root_pid(exe);
+    uint32_t root_pid = find_root_pid_in_list(ctx->procs, ctx->num_procs, exe, ctx->self_pid);
     a->pid = root_pid ? root_pid : (uint32_t)pid;
     wcsncpy(a->exe, exe, 127);
     make_app_display_name(exe, a->name, sizeof(a->name));
@@ -224,14 +237,20 @@ void rata_devices_enum_apps(RataDeviceList* out) {
     if (!out) return;
     out->num_apps = 0;
 
+    ProcPair* list = (ProcPair*)calloc(2048, sizeof(ProcPair));
+    int num_procs = list ? snapshot_proc_list(list, 2048) : 0;
+
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
     AppEnumCtx ctx;
-    ctx.out      = out;
-    ctx.self_pid = GetCurrentProcessId();
-    ctx.pfn_dwm  = dwm ? (PFN_DwmGetWindowAttribute)(void*)GetProcAddress(dwm, "DwmGetWindowAttribute") : NULL;
+    ctx.out       = out;
+    ctx.self_pid  = GetCurrentProcessId();
+    ctx.pfn_dwm   = dwm ? (PFN_DwmGetWindowAttribute)(void*)GetProcAddress(dwm, "DwmGetWindowAttribute") : NULL;
+    ctx.procs     = list;
+    ctx.num_procs = num_procs;
 
     EnumWindows(enum_app_win_proc, (LPARAM)&ctx);
     if (dwm) FreeLibrary(dwm);
+    free(list);
 }
 
 void rata_devices_enum(RataDeviceList* out) {

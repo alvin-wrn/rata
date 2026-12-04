@@ -271,6 +271,14 @@ void rata_pitch_process(RataPitch* st, const float* in, float* out, uint32_t num
             float in_s  = x_dry + 1e-24f;
             out[i] = x_dry;
 
+            for (int o = 0; o < NM; ++o) {
+                float v3 = in_s - st->m_c2[o];
+                float v1 = st->m_a1[o] * st->m_c1[o] + st->m_a2[o] * v3;
+                float v2 = st->m_c2[o] + st->m_a2[o] * st->m_c1[o] + st->m_a3[o] * v3;
+                st->m_c1[o] = 2.0f * v1 - st->m_c1[o];
+                st->m_c2[o] = 2.0f * v2 - st->m_c2[o];
+            }
+
             for (int b = 0; b < sp2; ++b) {
                 float a1 = st->a1[b], a2 = st->a2[b], a3 = st->a3[b], kb = st->k[b];
                 float v3 = in_s - st->c2_0[b];
@@ -324,7 +332,8 @@ void rata_pitch_process(RataPitch* st, const float* in, float* out, uint32_t num
     else if (fabsf(pitch_st -   24.0f ) < 1e-3f) mode =  2;
 
     float dd_blend = (ratio > 1.0f) ? ((ratio - 1.0f) < 1.0f ? (ratio - 1.0f) : 1.0f) : 0.0f;
-    float level_trim = (ratio < 1.0f) ? (1.0f + 0.16f * (1.0f - ratio)) : 0.90f;
+    /* Keep gain continuous across ratio = 1.0 so Auto-Tune vibrato crossing 0st has no 1dB step click */
+    float level_trim = (ratio < 1.0f) ? (0.92f + 0.16f * (1.0f - ratio)) : 0.92f;
     float target_dry = is_zero_pitch ? 1.0f : 0.0f;
 
     uint8_t in_range[NB];

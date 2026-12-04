@@ -186,12 +186,24 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "pitch_max_st") == 0)   nd->pitch_max_st = (float)atof(v);
             else if (strcmp(k, "pitch_mix") == 0)      nd->pitch_mix = parse_mix_val(v);
             else if (strcmp(k, "at_on") == 0)          nd->at_on = (atoi(v) != 0);
-            else if (strcmp(k, "at_mode") == 0)        nd->at_mode = (atoi(v) == 1) ? RATA_AT_SCALE : RATA_AT_CHROMATIC;
+            else if (strcmp(k, "at_mode") == 0)        { int am = atoi(v); nd->at_mode = (am >= 0 && am < RATA_AT_MODE_COUNT) ? (RataAtMode)am : RATA_AT_CHROMATIC; }
             else if (strcmp(k, "at_key") == 0)         { int ak = atoi(v) % 12; if (ak < 0) ak += 12; nd->at_key = ak; }
             else if (strcmp(k, "at_scale") == 0)       { int sc = atoi(v); if (sc >= 0 && sc < RATA_SCALE_COUNT) nd->at_scale = (RataAtScale)sc; }
             else if (strcmp(k, "at_strictness") == 0)  { float s = (float)atof(v); if (s < 0.0f) s = 0.0f; if (s > 1.0f) s = 1.0f; nd->at_strictness = s; }
             else if (strcmp(k, "at_mask") == 0)        { uint32_t m = (uint32_t)atoi(v) & 0x0FFFu; nd->at_note_mask = (m != 0u) ? (uint16_t)m : 0x0FFFu; }
             else if (strcmp(k, "at_mix") == 0)         nd->at_mix = parse_mix_val(v);
+            else if (strcmp(k, "at_midi_path") == 0)   MultiByteToWideChar(CP_UTF8, 0, v, -1, nd->at_midi_path, 260);
+            else if (strcmp(k, "at_midi_trig") == 0)   { float td = (float)atof(v); if (td < -60.0f) td = -60.0f; if (td > 0.0f) td = 0.0f; nd->at_midi_trig_db = td; }
+            else if (strcmp(k, "at_midi_wait") == 0)   { float ws = (float)atof(v); if (ws < 0.05f) ws = 0.05f; if (ws > 5.0f) ws = 5.0f; nd->at_midi_wait_s = ws; }
+            else if (strcmp(k, "at_midi_in") == 0)     snprintf(nd->at_midi_in_name, sizeof(nd->at_midi_in_name), "%s", v);
+            else if (strcmp(k, "at_kbd_oct") == 0)     { int oc = atoi(v); if (oc < -2) oc = -2; if (oc > 2) oc = 2; nd->at_kbd_oct = oc; }
+            else if (strcmp(k, "vib_on") == 0)         nd->vib_on = (atoi(v) != 0);
+            else if (strcmp(k, "vib_min") == 0)        { float m = (float)atof(v); if (m < -24.0f) m = -24.0f; if (m > 24.0f) m = 24.0f; nd->vib_min_st = m; }
+            else if (strcmp(k, "vib_max") == 0)        { float m = (float)atof(v); if (m < -24.0f) m = -24.0f; if (m > 24.0f) m = 24.0f; nd->vib_max_st = m; }
+            else if (strcmp(k, "vib_unit") == 0)       nd->vib_rate_unit = (atoi(v) == 1) ? RATA_VIB_BPM : RATA_VIB_MS;
+            else if (strcmp(k, "vib_ms") == 0)         { float ms = (float)atof(v); if (ms < 20.0f) ms = 20.0f; if (ms > 5000.0f) ms = 5000.0f; nd->vib_rate_ms = ms; }
+            else if (strcmp(k, "vib_bpm") == 0)        { float bp = (float)atof(v); if (bp < 20.0f) bp = 20.0f; if (bp > 300.0f) bp = 300.0f; nd->vib_rate_bpm = bp; }
+            else if (strcmp(k, "vib_mix") == 0)        nd->vib_mix = parse_mix_val(v);
             else if (strcmp(k, "comp_on") == 0)        nd->comp_on = (atoi(v) != 0);
             else if (strcmp(k, "comp_thresh") == 0)    nd->comp_thresh_db = (float)atof(v);
             else if (strcmp(k, "comp_ratio") == 0)     { float r = (float)atof(v); if (r < 1.0f) r = 1.0f; if (r > 30.0f) r = 30.0f; nd->comp_ratio = r; }
@@ -333,6 +345,17 @@ void rata_config_save(const RataAppState* st) {
                 nd->pitch_on ? 1 : 0, nd->pitch_st, nd->pitch_min_st, nd->pitch_max_st, nd->pitch_mix);
         fprintf(f, "at_on=%d\nat_mode=%d\nat_key=%d\nat_scale=%d\nat_strictness=%.3f\nat_mask=%u\nat_mix=%.3f\n",
                 nd->at_on ? 1 : 0, (int)nd->at_mode, nd->at_key, (int)nd->at_scale, nd->at_strictness, (unsigned)nd->at_note_mask, nd->at_mix);
+        {
+            char mpath_u8[1024] = "";
+            if (nd->at_midi_path[0]) {
+                WideCharToMultiByte(CP_UTF8, 0, nd->at_midi_path, -1, mpath_u8, sizeof(mpath_u8), NULL, NULL);
+            }
+            fprintf(f, "at_midi_path=%s\nat_midi_trig=%.2f\nat_midi_wait=%.2f\nat_midi_in=%s\nat_kbd_oct=%d\n",
+                    mpath_u8, nd->at_midi_trig_db, nd->at_midi_wait_s, nd->at_midi_in_name, nd->at_kbd_oct);
+        }
+        fprintf(f, "vib_on=%d\nvib_min=%.2f\nvib_max=%.2f\nvib_unit=%d\nvib_ms=%.1f\nvib_bpm=%.1f\nvib_mix=%.3f\n",
+                nd->vib_on ? 1 : 0, nd->vib_min_st, nd->vib_max_st, (int)nd->vib_rate_unit,
+                nd->vib_rate_ms, nd->vib_rate_bpm, nd->vib_mix);
         fprintf(f, "comp_on=%d\ncomp_thresh=%.2f\ncomp_ratio=%.2f\ncomp_att=%.2f\ncomp_rel=%.2f\ncomp_makeup=%.2f\ncomp_mix=%.3f\n",
                 nd->comp_on ? 1 : 0, nd->comp_thresh_db, nd->comp_ratio, nd->comp_attack_ms, nd->comp_release_ms, nd->comp_makeup_db, nd->comp_mix);
         fprintf(f, "lim_on=%d\nlim_ceil=%.2f\nlim_rel=%.2f\nlim_mix=%.3f\n",
