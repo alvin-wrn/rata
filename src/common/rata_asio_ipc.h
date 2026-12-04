@@ -2,6 +2,7 @@
 #define RATA_ASIO_IPC_H
 
 #include <windows.h>
+#include <sddl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -45,20 +46,33 @@ static inline RataAsioBusShm* rata_shm_open_or_create(uint32_t bus_id, HANDLE* o
     wchar_t name[64];
     rata_shm_name(bus_id, name, 64);
 
+    SECURITY_ATTRIBUTES sa;
+    SECURITY_ATTRIBUTES* psa = NULL;
+    PSECURITY_DESCRIPTOR psd = NULL;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &psd, NULL)) {
+        memset(&sa, 0, sizeof(sa));
+        sa.nLength              = sizeof(sa);
+        sa.lpSecurityDescriptor = psd;
+        sa.bInheritHandle       = FALSE;
+        psa = &sa;
+    }
+
     HANDLE hm = NULL;
     bool created = false;
     if (create_if_missing) {
-        hm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+        hm = CreateFileMappingW(INVALID_HANDLE_VALUE, psa, PAGE_READWRITE,
                                 0, (DWORD)sizeof(RataAsioBusShm), name);
         if (hm && GetLastError() != ERROR_ALREADY_EXISTS) created = true;
     } else {
         hm = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
         if (!hm) {
-            hm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+            hm = CreateFileMappingW(INVALID_HANDLE_VALUE, psa, PAGE_READWRITE,
                                     0, (DWORD)sizeof(RataAsioBusShm), name);
             if (hm && GetLastError() != ERROR_ALREADY_EXISTS) created = true;
         }
     }
+    if (psd) LocalFree(psd);
     if (!hm) return NULL;
 
     RataAsioBusShm* p = (RataAsioBusShm*)MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(RataAsioBusShm));

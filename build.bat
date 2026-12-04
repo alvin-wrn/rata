@@ -4,12 +4,15 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 set "GCC=gcc"
+set "GCC32=i686-w64-mingw32-gcc"
 set "WINDRES=windres"
 if exist "..\Rigby\toolchain\w64devkit\bin\gcc.exe" (
     set "GCC=..\Rigby\toolchain\w64devkit\bin\gcc.exe"
+    set "GCC32=..\Rigby\toolchain\w64devkit\bin\i686-w64-mingw32-gcc.exe"
     set "WINDRES=..\Rigby\toolchain\w64devkit\bin\windres.exe"
 ) else if exist "toolchain\w64devkit\bin\gcc.exe" (
     set "GCC=toolchain\w64devkit\bin\gcc.exe"
+    set "GCC32=toolchain\w64devkit\bin\i686-w64-mingw32-gcc.exe"
     set "WINDRES=toolchain\w64devkit\bin\windres.exe"
 )
 
@@ -51,7 +54,7 @@ if not "%BUILD_ERR%"=="0" (
 )
 
 echo [RATA] Building bin\RataAsio64.dll...
-"%GCC%" -std=c99 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -I src -shared ^
+"%GCC%" -std=c99 -O2 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src -shared -static-libgcc ^
     src\asio\rata_asio_dll.c ^
     src\common\rata_asio_reg.c ^
     src\asio\rata_asio64.def ^
@@ -62,6 +65,19 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo [RATA] Building bin\RataAsio32.dll...
+"%GCC32%" -std=c99 -O2 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src -shared -static-libgcc -Wl,--kill-at ^
+    src\asio\rata_asio_dll.c ^
+    src\common\rata_asio_reg.c ^
+    src\asio\rata_asio32.def ^
+    -o bin\RataAsio32.dll ^
+    -ladvapi32 -lshell32 -lavrt -luser32 -lole32 -luuid
+if errorlevel 1 (
+    echo [ERROR] Failed to build bin\RataAsio32.dll
+    exit /b 1
+)
+
 echo [RATA] Build succeeded!
 echo   - bin\rata.exe
 echo   - bin\RataAsio64.dll
+echo   - bin\RataAsio32.dll

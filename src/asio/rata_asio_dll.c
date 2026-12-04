@@ -1,3 +1,6 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -99,6 +102,8 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
 
     float to_lr[2048 * 2];
     float fr_lr[2048 * 2];
+    float rs_in[2048 * 4];
+    float rs_out[2048 * 4];
 
     LARGE_INTEGER freq, prev, now;
     QueryPerformanceFrequency(&freq);
@@ -108,6 +113,11 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
     while (!InterlockedCompareExchange(&d->stop_req, 0, 0)) {
         uint32_t sr = (d->sr > 1000.0) ? (uint32_t)(d->sr + 0.5) : 48000u;
         uint32_t bsz = (d->buf_size >= 32 && d->buf_size <= 2048) ? (uint32_t)d->buf_size : 64u;
+        uint32_t shm_sr = 48000u;
+        if (d->shm) {
+            LONG s_sr = InterlockedCompareExchange(&d->shm->sample_rate, 0, 0);
+            if (s_sr >= 8000) shm_sr = (uint32_t)s_sr;
+        }
 
         QueryPerformanceCounter(&now);
         double dt = (double)(now.QuadPart - prev.QuadPart) / (double)freq.QuadPart;
@@ -121,7 +131,24 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
 
             if (d->shm) {
                 InterlockedExchange(&d->shm->app_hb_tick, (LONG)GetTickCount());
-                rata_shm_read_ring(&d->shm->to_wp, &d->shm->to_rp, d->shm->to_ring, to_lr, bsz);
+                if (sr == shm_sr) {
+                    rata_shm_read_ring(&d->shm->to_wp, &d->shm->to_rp, d->shm->to_ring, to_lr, bsz);
+                } else {
+                    uint32_t src_n = (uint32_t)(((uint64_t)bsz * shm_sr + sr / 2u) / sr);
+                    if (src_n < 1u) src_n = 1u;
+                    if (src_n > 2048u * 2u) src_n = 2048u * 2u;
+                    rata_shm_read_ring(&d->shm->to_wp, &d->shm->to_rp, d->shm->to_ring, rs_in, src_n);
+                    double ratio = (double)src_n / (double)bsz;
+                    for (uint32_t i = 0; i < bsz; ++i) {
+                        double p = i * ratio;
+                        uint32_t k0 = (uint32_t)p;
+                        if (k0 >= src_n) k0 = src_n - 1u;
+                        uint32_t k1 = (k0 + 1u < src_n) ? (k0 + 1u) : k0;
+                        float tf = (float)(p - (double)k0);
+                        to_lr[i * 2u]      = rs_in[k0 * 2u]      + (rs_in[k1 * 2u]      - rs_in[k0 * 2u])      * tf;
+                        to_lr[i * 2u + 1u] = rs_in[k0 * 2u + 1u] + (rs_in[k1 * 2u + 1u] - rs_in[k0 * 2u + 1u]) * tf;
+                    }
+                }
             } else {
                 memset(to_lr, 0, bsz * 2u * sizeof(float));
             }
@@ -163,7 +190,24 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
                 fr_lr[i * 2u + 1u] = r;
             }
             if (d->shm) {
-                rata_shm_write_ring(&d->shm->fr_wp, &d->shm->fr_rp, d->shm->fr_ring, fr_lr, bsz);
+                if (sr == shm_sr) {
+                    rata_shm_write_ring(&d->shm->fr_wp, &d->shm->fr_rp, d->shm->fr_ring, fr_lr, bsz);
+                } else {
+                    uint32_t dst_n = (uint32_t)(((uint64_t)bsz * shm_sr + sr / 2u) / sr);
+                    if (dst_n < 1u) dst_n = 1u;
+                    if (dst_n > 2048u * 2u) dst_n = 2048u * 2u;
+                    double ratio = (double)bsz / (double)dst_n;
+                    for (uint32_t i = 0; i < dst_n; ++i) {
+                        double p = i * ratio;
+                        uint32_t k0 = (uint32_t)p;
+                        if (k0 >= bsz) k0 = bsz - 1u;
+                        uint32_t k1 = (k0 + 1u < bsz) ? (k0 + 1u) : k0;
+                        float tf = (float)(p - (double)k0);
+                        rs_out[i * 2u]      = fr_lr[k0 * 2u]      + (fr_lr[k1 * 2u]      - fr_lr[k0 * 2u])      * tf;
+                        rs_out[i * 2u + 1u] = fr_lr[k0 * 2u + 1u] + (fr_lr[k1 * 2u + 1u] - fr_lr[k0 * 2u + 1u]) * tf;
+                    }
+                    rata_shm_write_ring(&d->shm->fr_wp, &d->shm->fr_rp, d->shm->fr_ring, rs_out, dst_n);
+                }
                 InterlockedExchange(&d->shm->app_hb_tick, (LONG)GetTickCount());
             }
 

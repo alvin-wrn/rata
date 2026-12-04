@@ -136,7 +136,8 @@ typedef struct RataWinState {
     wchar_t            panel_drag_dev_id[256];
     uint32_t           panel_drag_bus_id;
 
-    /* Docked right single-node DSP inspector */
+    /* Docked right sticky node DSP inspector (opened on double-click, closed on X) */
+    int                insp_node_idx;
     int                insp_drag_slider; /* 0=none, 1=vol, 2=norm */
     int                eq_drag_pt;       /* -1 or point index */
     RECT               r_insp_panel;
@@ -181,30 +182,17 @@ static void set_toast(RataWinState* ws, const wchar_t* msg, DWORD ms) {
     ws->toast_until = GetTickCount() + ms;
 }
 
-static int single_selected_node(const RataWinState* ws) {
+static int get_active_insp_node(const RataWinState* ws) {
     if (!ws || !ws->app) return -1;
-    int sel_idx = -1, n_cnt = 0;
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
-        if (ws->app->nodes[i].used && ws->sel_nodes[i]) {
-            sel_idx = i;
-            n_cnt++;
-            if (n_cnt > 1) return -1;
-        }
-    }
-    if (n_cnt != 1) return -1;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-        if (ws->app->wires[w].used && ws->sel_wires[w]) return -1;
-    }
-    return sel_idx;
+    int idx = ws->insp_node_idx;
+    if (idx < 0 || idx >= RATA_MAX_NODES || !ws->app->nodes[idx].used) return -1;
+    return idx;
 }
 
 static RECT get_canvas_vp(const RataWinState* ws) {
-    int left  = ws->left_open ? RATA_LEFT_W : 0;
-    int right = (single_selected_node(ws) >= 0) ? (ws->w - RATA_RIGHT_W) : ws->w;
-    if (right < left) right = left;
     int bottom = ws->h - RATA_SB_H;
     if (bottom < RATA_TB_H) bottom = RATA_TB_H;
-    return (RECT){ left, RATA_TB_H, right, bottom };
+    return (RECT){ 0, RATA_TB_H, ws->w, bottom };
 }
 
 static RECT norm_rect(int x0, int y0, int x1, int y1) {
@@ -245,6 +233,7 @@ static void delete_node_and_wires(RataWinState* ws, int node_idx) {
     RataAppState* st = ws->app;
     st->nodes[node_idx].used = false;
     ws->sel_nodes[node_idx]  = false;
+    if (ws->insp_node_idx == node_idx) ws->insp_node_idx = -1;
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
         if (st->wires[w].used && (st->wires[w].src_node == node_idx || st->wires[w].dst_node == node_idx)) {
             st->wires[w].used = false;
@@ -1041,7 +1030,7 @@ static void draw_insp_slider(RataWinState* ws, const RataTheme* th, RECT track,
 }
 
 static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
-    int idx = single_selected_node(ws);
+    int idx = get_active_insp_node(ws);
     if (idx < 0 || ws->w < 500) {
         SetRectEmpty(&ws->r_insp_panel);
         return;
@@ -1518,10 +1507,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             CREATESTRUCTW* cs = (CREATESTRUCTW*)lp;
             ws = (RataWinState*)cs->lpCreateParams;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)ws);
-            ws->left_open    = true;
-            ws->hov_wire     = -1;
-            ws->hov_pin_node = -1;
-            ws->eq_drag_pt   = -1;
+            ws->left_open     = true;
+            ws->insp_node_idx = -1;
+            ws->hov_wire      = -1;
+            ws->hov_pin_node  = -1;
+            ws->eq_drag_pt    = -1;
             ws->f_title = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_bold  = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_reg   = CreateFontW(14, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -1630,7 +1620,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     redraw = true;
                 }
                 if (ws->modal_mode != MODAL_NONE && !ws->modal_select_all) redraw = true;
-                int sni = single_selected_node(ws);
+                int sni = get_active_insp_node(ws);
                 if (sni >= 0 && ws->app->nodes[sni].tuner_on) redraw = true;
                 if (redraw) InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -1657,7 +1647,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->mouse_y = y;
 
             if (ws->insp_drag_slider != 0) {
-                int sni = single_selected_node(ws);
+                int sni = get_active_insp_node(ws);
                 if (sni >= 0) {
                     RataNode* nd = &ws->app->nodes[sni];
                     RECT tr = (ws->insp_drag_slider == 1) ? ws->r_insp_vol_slider : ws->r_insp_norm_slider;
@@ -1678,7 +1668,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             if (ws->eq_drag_pt >= 0) {
-                int sni = single_selected_node(ws);
+                int sni = get_active_insp_node(ws);
                 if (sni >= 0) {
                     RataNode* nd = &ws->app->nodes[sni];
                     RataEqCurve* ec = &nd->eq;
@@ -1787,7 +1777,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
-            int sni = single_selected_node(ws);
+            int sni = get_active_insp_node(ws);
             if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
                 RataNode* nd = &ws->app->nodes[sni];
                 if (PtInRect(&ws->r_insp_vol_slider, pt)) {
@@ -1820,6 +1810,22 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             InvalidateRect(hwnd, NULL, FALSE);
                             return 0;
                         }
+                    }
+                }
+                return 0;
+            }
+            if (ws->modal_mode == MODAL_NONE && !ws->menu.open &&
+                !(ws->left_open && PtInRect(&ws->r_bus_panel, pt))) {
+                RECT vp = get_canvas_vp(ws);
+                if (PtInRect(&vp, pt)) {
+                    int hit_n = rata_canvas_hit_node(ws->app, vp, pt.x, pt.y);
+                    if (hit_n >= 0) {
+                        ws->insp_node_idx = hit_n;
+                        memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                        memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                        ws->sel_nodes[hit_n] = true;
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
                     }
                 }
             }
@@ -1969,12 +1975,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
-            /* Docked right single-node DSP inspector interactions */
-            int sni = single_selected_node(ws);
+            /* Docked right sticky node DSP inspector interactions */
+            int sni = get_active_insp_node(ws);
             if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
                 RataNode* nd = &ws->app->nodes[sni];
                 if (PtInRect(&ws->r_insp_close, pt)) {
-                    ws->sel_nodes[sni] = false;
+                    ws->insp_node_idx = -1;
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
@@ -2362,7 +2368,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 return 0;
             }
-            int sni = single_selected_node(ws);
+            int sni = get_active_insp_node(ws);
             if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
                 RataNode* nd = &ws->app->nodes[sni];
                 if (PtInRect(&ws->r_insp_eq_plot, pt) && nd->eq.num_pts > 2) {
@@ -2444,7 +2450,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
-            if (single_selected_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
+            if (get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
                 return 0;
             }
             RECT vp = get_canvas_vp(ws);
