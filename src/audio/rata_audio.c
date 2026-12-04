@@ -16,6 +16,7 @@
 
 #include "rata_audio.h"
 #include "rata_eq.h"
+#include "rata_pitch.h"
 #include "rata_devices.h"
 #include "../common/rata_asio_ipc.h"
 
@@ -177,9 +178,6 @@ typedef struct RataStreamSlot {
     uint32_t            app_pid;
 } RataStreamSlot;
 
-#define RATA_PITCH_RING 4096u
-#define RATA_PITCH_MASK (RATA_PITCH_RING - 1u)
-
 typedef struct RataEqBiquad {
     float b0, b1, b2, a1, a2;
     float z1[2], z2[2];
@@ -193,9 +191,8 @@ typedef struct RataNodeDsp {
     float        norm_env;
     float        norm_gain;
 
-    float*       pitch_ring;
-    uint32_t     pitch_wp;
-    float        pitch_ph;
+    RataPitch*   pitch_l;
+    RataPitch*   pitch_r;
 
     float*       tuner_ring;
     int          tuner_rpos;
@@ -917,58 +914,48 @@ static void feed_node_tuner(RataNodeDsp* d, const float* lr, uint32_t frames)
 
 static void apply_node_pitch(RataNodeDsp* d, float* lr, uint32_t step, float pitch_st)
 {
-    if (!d->pitch_ring) {
-        d->pitch_ring = (float*)calloc(RATA_PITCH_RING * 2u, sizeof(float));
-        d->pitch_wp   = 0;
-        d->pitch_ph   = 0.0f;
-        if (!d->pitch_ring) return;
+    if (!d || !lr || step == 0 || step > RATA_MAX_STEP) return;
+
+    bool same_lr = true;
+    for (uint32_t f = 0; f < step; ++f) {
+        if (fabsf(lr[f * 2u] - lr[f * 2u + 1u]) > 1e-7f) {
+            same_lr = false;
+            break;
+        }
+    }
+
+    if (!d->pitch_l) {
+        d->pitch_l = rata_pitch_create(RATA_ENG_SR);
+        if (!d->pitch_l) return;
+    }
+    if (!same_lr && !d->pitch_r) {
+        d->pitch_r = rata_pitch_create(RATA_ENG_SR);
     }
 
     float st = clamp_f32(pitch_st, -36.0f, 36.0f);
-    float ratio = powf(2.0f, st / 12.0f);
-    const float grain = 960.0f;
-    float dp = (1.0f - ratio) / grain;
+    float in_l[RATA_MAX_STEP], out_l[RATA_MAX_STEP];
+    float in_r[RATA_MAX_STEP], out_r[RATA_MAX_STEP];
 
     for (uint32_t f = 0; f < step; ++f) {
-        uint32_t widx = (d->pitch_wp & RATA_PITCH_MASK) * 2u;
-        d->pitch_ring[widx]      = lr[f * 2u];
-        d->pitch_ring[widx + 1u] = lr[f * 2u + 1u];
+        in_l[f] = lr[f * 2u];
+        in_r[f] = lr[f * 2u + 1u];
+    }
 
-        float ph0 = d->pitch_ph;
-        float ph1 = ph0 + 0.5f;
-        if (ph1 >= 1.0f) ph1 -= 1.0f;
+    rata_pitch_set_params(d->pitch_l, st, false);
+    rata_pitch_process(d->pitch_l, in_l, out_l, step);
 
-        float del0 = 24.0f + ph0 * grain;
-        float del1 = 24.0f + ph1 * grain;
-
-        float rp0 = (float)d->pitch_wp - del0;
-        float rp1 = (float)d->pitch_wp - del1;
-
-        int32_t i0a = (int32_t)floorf(rp0);
-        float t0 = rp0 - (float)i0a;
-        uint32_t u0a = ((uint32_t)i0a & RATA_PITCH_MASK) * 2u;
-        uint32_t u0b = ((uint32_t)(i0a + 1) & RATA_PITCH_MASK) * 2u;
-        float s0_l = d->pitch_ring[u0a]      + (d->pitch_ring[u0b]      - d->pitch_ring[u0a])      * t0;
-        float s0_r = d->pitch_ring[u0a + 1u] + (d->pitch_ring[u0b + 1u] - d->pitch_ring[u0a + 1u]) * t0;
-
-        int32_t i1a = (int32_t)floorf(rp1);
-        float t1 = rp1 - (float)i1a;
-        uint32_t u1a = ((uint32_t)i1a & RATA_PITCH_MASK) * 2u;
-        uint32_t u1b = ((uint32_t)(i1a + 1) & RATA_PITCH_MASK) * 2u;
-        float s1_l = d->pitch_ring[u1a]      + (d->pitch_ring[u1b]      - d->pitch_ring[u1a])      * t1;
-        float s1_r = d->pitch_ring[u1a + 1u] + (d->pitch_ring[u1b + 1u] - d->pitch_ring[u1a + 1u]) * t1;
-
-        float w0 = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * ph0));
-        float w1 = 1.0f - w0;
-
-        lr[f * 2u]      = w0 * s0_l + w1 * s1_l;
-        lr[f * 2u + 1u] = w0 * s0_r + w1 * s1_r;
-
-        d->pitch_wp++;
-        ph0 += dp;
-        while (ph0 >= 1.0f) ph0 -= 1.0f;
-        while (ph0 <  0.0f) ph0 += 1.0f;
-        d->pitch_ph = ph0;
+    if (d->pitch_r) {
+        rata_pitch_set_params(d->pitch_r, st, false);
+        rata_pitch_process(d->pitch_r, in_r, out_r, step);
+        for (uint32_t f = 0; f < step; ++f) {
+            lr[f * 2u]      = out_l[f];
+            lr[f * 2u + 1u] = out_r[f];
+        }
+    } else {
+        for (uint32_t f = 0; f < step; ++f) {
+            lr[f * 2u]      = out_l[f];
+            lr[f * 2u + 1u] = out_l[f];
+        }
     }
 }
 
@@ -983,9 +970,12 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
         return;
     }
 
-    /* 0) Pitch Shifter (zero-cost bypass when OFF or ~0 st) */
-    if (nd->pitch_on && fabsf(nd->pitch_st) >= 0.01f) {
+    /* 0) Pitch Shifter (LAD 112-band quadrature SVF; bypass when OFF) */
+    if (nd->pitch_on && (fabsf(nd->pitch_st) >= 0.001f || d->pitch_l)) {
         apply_node_pitch(d, lr, step, nd->pitch_st);
+    } else if (!nd->pitch_on && (d->pitch_l || d->pitch_r)) {
+        if (d->pitch_l) rata_pitch_reset(d->pitch_l);
+        if (d->pitch_r) rata_pitch_reset(d->pitch_r);
     }
 
     if (nd->tuner_on) {
@@ -1213,7 +1203,8 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
             update_node_eq_biquads(&eng->dsp[i], &nd->eq);
         } else {
             if (eng->dsp[i].tuner_ring) { free(eng->dsp[i].tuner_ring); }
-            if (eng->dsp[i].pitch_ring) { free(eng->dsp[i].pitch_ring); }
+            if (eng->dsp[i].pitch_l)    { rata_pitch_destroy(eng->dsp[i].pitch_l); }
+            if (eng->dsp[i].pitch_r)    { rata_pitch_destroy(eng->dsp[i].pitch_r); }
             memset(&eng->dsp[i], 0, sizeof(eng->dsp[i]));
         }
 
@@ -1403,9 +1394,13 @@ void rata_audio_stop(RataAudioEngine* eng)
             free(eng->dsp[i].tuner_ring);
             eng->dsp[i].tuner_ring = NULL;
         }
-        if (eng->dsp[i].pitch_ring) {
-            free(eng->dsp[i].pitch_ring);
-            eng->dsp[i].pitch_ring = NULL;
+        if (eng->dsp[i].pitch_l) {
+            rata_pitch_destroy(eng->dsp[i].pitch_l);
+            eng->dsp[i].pitch_l = NULL;
+        }
+        if (eng->dsp[i].pitch_r) {
+            rata_pitch_destroy(eng->dsp[i].pitch_r);
+            eng->dsp[i].pitch_r = NULL;
         }
     }
     if (eng->wake_ev) CloseHandle(eng->wake_ev);
