@@ -2760,7 +2760,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             if (ws->menu.open) {
-                int prev_grp = ws->menu.root_group;
                 int target_idx = ws->menu.target_idx;
                 bool consumed = false;
                 RataMenuResult res = rata_menu_on_click(&ws->menu, x, y, ws->app, &consumed);
