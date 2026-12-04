@@ -1,4 +1,5 @@
 #include "common/rata_config.h"
+#include "audio/rata_eq.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -108,6 +109,7 @@ void rata_config_load(RataAppState* st) {
                 st->nodes[cur_node].used = true;
                 st->nodes[cur_node].w    = 168.0f;
                 st->nodes[cur_node].h    = 68.0f;
+                rata_node_init_dsp_defaults(&st->nodes[cur_node]);
             } else {
                 cur_node = -1;
             }
@@ -149,6 +151,32 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "y") == 0)      nd->y = (float)atof(v);
             else if (strcmp(k, "w") == 0)      { float w = (float)atof(v); if (w >= 80.0f) nd->w = w; }
             else if (strcmp(k, "h") == 0)      { float h = (float)atof(v); if (h >= 40.0f) nd->h = h; }
+            else if (strcmp(k, "gain_db") == 0)        nd->gain_db = (float)atof(v);
+            else if (strcmp(k, "gain_min_db") == 0)    nd->gain_min_db = (float)atof(v);
+            else if (strcmp(k, "gain_max_db") == 0)    nd->gain_max_db = (float)atof(v);
+            else if (strcmp(k, "tuner_on") == 0)       nd->tuner_on = (atoi(v) != 0);
+            else if (strcmp(k, "norm_on") == 0)        nd->norm_on = (atoi(v) != 0);
+            else if (strcmp(k, "norm_target_db") == 0) nd->norm_target_db = (float)atof(v);
+            else if (strcmp(k, "norm_min_db") == 0)    nd->norm_min_db = (float)atof(v);
+            else if (strcmp(k, "norm_max_db") == 0)    nd->norm_max_db = (float)atof(v);
+            else if (strcmp(k, "eq_en") == 0)          nd->eq.enabled = (atoi(v) != 0);
+            else if (strcmp(k, "eq_xmin") == 0)        nd->eq.x_min = (float)atof(v);
+            else if (strcmp(k, "eq_xmax") == 0)        nd->eq.x_max = (float)atof(v);
+            else if (strcmp(k, "eq_ymin") == 0)        nd->eq.y_min = (float)atof(v);
+            else if (strcmp(k, "eq_ymax") == 0)        nd->eq.y_max = (float)atof(v);
+            else if (strcmp(k, "eq_n") == 0) {
+                int np = atoi(v);
+                if (np >= 2 && np <= RATA_EQ_MAX_PTS) nd->eq.num_pts = np;
+            } else if (strncmp(k, "eq_pt", 5) == 0) {
+                int pi = atoi(k + 5);
+                if (pi >= 0 && pi < RATA_EQ_MAX_PTS) {
+                    float px = 0.0f, py = 0.0f;
+                    if (sscanf(v, "%f,%f", &px, &py) == 2) {
+                        nd->eq.pts[pi].x_norm = px;
+                        nd->eq.pts[pi].y_db   = py;
+                    }
+                }
+            }
         } else if (cur_wire >= 0) {
             RataWire* wr = &st->wires[cur_wire];
             if (strcmp(k, "src") == 0)        wr->src_node = atoi(v);
@@ -222,6 +250,14 @@ void rata_config_save(const RataAppState* st) {
         WideCharToMultiByte(CP_UTF8, 0, nd->dev_id, -1, dev_u8, sizeof(dev_u8), NULL, NULL);
         fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
                 i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h);
+        fprintf(f, "gain_db=%.2f\ngain_min_db=%.2f\ngain_max_db=%.2f\ntuner_on=%d\nnorm_on=%d\nnorm_target_db=%.2f\nnorm_min_db=%.2f\nnorm_max_db=%.2f\n",
+                nd->gain_db, nd->gain_min_db, nd->gain_max_db, nd->tuner_on ? 1 : 0,
+                nd->norm_on ? 1 : 0, nd->norm_target_db, nd->norm_min_db, nd->norm_max_db);
+        fprintf(f, "eq_en=%d\neq_xmin=%.1f\neq_xmax=%.1f\neq_ymin=%.2f\neq_ymax=%.2f\neq_n=%d\n",
+                nd->eq.enabled ? 1 : 0, nd->eq.x_min, nd->eq.x_max, nd->eq.y_min, nd->eq.y_max, nd->eq.num_pts);
+        for (int p = 0; p < nd->eq.num_pts && p < RATA_EQ_MAX_PTS; ++p) {
+            fprintf(f, "eq_pt%d=%.5f,%.3f\n", p, nd->eq.pts[p].x_norm, nd->eq.pts[p].y_db);
+        }
     }
 
     for (int i = 0; i < RATA_MAX_WIRES; ++i) {

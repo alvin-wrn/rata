@@ -1,0 +1,92 @@
+#ifndef RATA_EQ_H
+#define RATA_EQ_H
+
+#include "../common/rata_types.h"
+#include <math.h>
+#include <string.h>
+
+static inline void rata_eq_init_default(RataEqCurve* c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->enabled = true;
+    c->x_min   = 20.0f;
+    c->x_max   = 20000.0f;
+    c->y_min   = -24.0f;
+    c->y_max   = 24.0f;
+    c->num_pts = 2;
+    c->pts[0]  = (RataEqPoint){ 0.0f, 0.0f };
+    c->pts[1]  = (RataEqPoint){ 1.0f, 0.0f };
+}
+
+static inline void rata_node_init_dsp_defaults(RataNode* nd) {
+    if (!nd) return;
+    nd->gain_db        = 0.0f;
+    nd->gain_min_db    = -48.0f;
+    nd->gain_max_db    = 24.0f;
+    nd->tuner_on       = false;
+    nd->norm_on        = false;
+    nd->norm_target_db = -6.0f;
+    nd->norm_min_db    = -24.0f;
+    nd->norm_max_db    = 0.0f;
+    rata_eq_init_default(&nd->eq);
+}
+
+/* Smooth C1 cubic Hermite spline interpolation (no per-segment tension or neighbor-pull). */
+static inline float rata_eq_eval(const RataEqCurve* c, float x_norm) {
+    if (!c || c->num_pts < 2) return 0.0f;
+    int n = c->num_pts;
+    if (n > RATA_EQ_MAX_PTS) n = RATA_EQ_MAX_PTS;
+    if (x_norm <= c->pts[0].x_norm) return c->pts[0].y_db;
+    if (x_norm >= c->pts[n - 1].x_norm) return c->pts[n - 1].y_db;
+
+    int seg = 0;
+    for (int i = 0; i < n - 1; ++i) {
+        if (x_norm >= c->pts[i].x_norm && x_norm <= c->pts[i + 1].x_norm) {
+            seg = i;
+            break;
+        }
+    }
+
+    float dx_seg = c->pts[seg + 1].x_norm - c->pts[seg].x_norm;
+    if (dx_seg < 1e-6f) return c->pts[seg].y_db;
+    float u = (x_norm - c->pts[seg].x_norm) / dx_seg;
+
+    float m[RATA_EQ_MAX_PTS];
+    for (int i = 0; i < n - 1; ++i) {
+        float dxi = c->pts[i + 1].x_norm - c->pts[i].x_norm;
+        m[i] = (dxi > 1e-6f) ? ((c->pts[i + 1].y_db - c->pts[i].y_db) / dxi) : 0.0f;
+    }
+
+    float d[RATA_EQ_MAX_PTS];
+    d[0]     = m[0];
+    d[n - 1] = m[n - 2];
+    for (int i = 1; i < n - 1; ++i) {
+        float dx_prev  = c->pts[i].x_norm - c->pts[i - 1].x_norm;
+        float dx_next  = c->pts[i + 1].x_norm - c->pts[i].x_norm;
+        float denom    = dx_prev + dx_next;
+        float catmull  = (denom > 1e-6f) ? ((c->pts[i + 1].y_db - c->pts[i - 1].y_db) / denom) : 0.0f;
+        float weighted = (denom > 1e-6f) ? ((m[i - 1] * dx_next + m[i] * dx_prev) / denom) : 0.0f;
+        if (m[i - 1] * m[i] <= 0.0f) {
+            d[i] = 0.25f * catmull;
+        } else {
+            d[i] = 0.5f * (catmull + weighted);
+            float min_s = fabsf(m[i - 1]) < fabsf(m[i]) ? fabsf(m[i - 1]) : fabsf(m[i]);
+            float max_slope = 3.0f * min_s;
+            if (fabsf(d[i]) > max_slope) d[i] = (d[i] >= 0.0f) ? max_slope : -max_slope;
+        }
+    }
+
+    float u2  = u * u;
+    float u3  = u2 * u;
+    float h00 =  2.0f * u3 - 3.0f * u2 + 1.0f;
+    float h10 =         u3 - 2.0f * u2 + u;
+    float h01 = -2.0f * u3 + 3.0f * u2;
+    float h11 =         u3 -        u2;
+
+    return h00 * c->pts[seg].y_db
+         + h10 * dx_seg * d[seg]
+         + h01 * c->pts[seg + 1].y_db
+         + h11 * dx_seg * d[seg + 1];
+}
+
+#endif

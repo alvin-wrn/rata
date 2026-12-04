@@ -14,6 +14,8 @@
 #define RATA_ZOOM_MIN       0.20f
 #define RATA_ZOOM_MAX       2.00f
 #define RATA_GRID_STEP      28.0f
+#define RATA_EQ_MAX_PTS     16
+#define RATA_EQ_BANDS       16
 
 typedef enum RataThemeId {
     RATA_THEME_DARK  = 0,
@@ -68,6 +70,21 @@ typedef struct RataBus {
     bool           registered;  /* Live Windows ASIO registry state */
 } RataBus;
 
+typedef struct RataEqPoint {
+    float x_norm;
+    float y_db;
+} RataEqPoint;
+
+typedef struct RataEqCurve {
+    bool        enabled;
+    float       x_min;
+    float       x_max;
+    float       y_min;
+    float       y_max;
+    int         num_pts;
+    RataEqPoint pts[RATA_EQ_MAX_PTS];
+} RataEqCurve;
+
 typedef struct RataNode {
     bool         used;
     RataNodeKind kind;
@@ -79,6 +96,17 @@ typedef struct RataNode {
     float        y;
     float        w;
     float        h;
+
+    /* Per-node DSP inspector settings (manually adjustable bounds) */
+    float        gain_db;
+    float        gain_min_db;
+    float        gain_max_db;
+    bool         tuner_on;
+    bool         norm_on;
+    float        norm_target_db;
+    float        norm_min_db;
+    float        norm_max_db;
+    RataEqCurve  eq;
 } RataNode;
 
 typedef struct RataWire {

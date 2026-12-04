@@ -173,10 +173,10 @@ bool rata_canvas_organize_selected(RataAppState* st, const bool* sel_nodes, Rata
     float scy = 0.5f * (sy0 + sy1);
     float dx = 0.0f, dy = 0.0f;
 
-    if (u_cnt == 0) {
-        /* All nodes are selected: every direction rigidly centers the group in view. */
-        dx = st->cfg.pan_x - scx;
-        dy = st->cfg.pan_y - scy;
+    if (dir == RATA_LOCATE_CENTER || u_cnt == 0) {
+        /* Map center (0, 0) is fixed: Center always moves here; all dirs move here when all nodes are selected. */
+        dx = 0.0f - scx;
+        dy = 0.0f - scy;
     } else {
         const float gap = 40.0f;
         float ucx = 0.5f * (ux0 + ux1);
@@ -186,8 +186,7 @@ bool rata_canvas_organize_selected(RataAppState* st, const bool* sel_nodes, Rata
             case RATA_LOCATE_RIGHT:  dx = (ux1 + gap) - sx0; dy = ucy - scy; break;
             case RATA_LOCATE_TOP:    dx = ucx - scx;         dy = (uy0 - gap) - sy1; break;
             case RATA_LOCATE_BOTTOM: dx = ucx - scx;         dy = (uy1 + gap) - sy0; break;
-            case RATA_LOCATE_CENTER:
-            default:                 dx = ucx - scx;         dy = ucy - scy; break;
+            default:                 dx = 0.0f - scx;        dy = 0.0f - scy; break;
         }
     }
 
