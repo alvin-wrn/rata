@@ -45,10 +45,10 @@ static inline RataTheme rata_get_theme(RataThemeId id) {
         t.text_soft     = RGB(63, 63, 70);    /* #3F3F46 */
         t.text_muted    = RGB(113, 113, 122); /* #71717A */
 
-        t.accent        = RGB(234, 138, 12);  /* #EA8A0C - Rich warm amber-orange */
-        t.accent_hi     = RGB(245, 158, 11);  /* #F59E0B */
-        t.accent_soft   = RGB(254, 243, 199); /* #FEF3C7 */
-        t.accent_text   = RGB(255, 255, 255);
+        t.accent        = RGB(255, 203, 63);  /* #FFCB3F - Exact RATA logo yellow */
+        t.accent_hi     = RGB(178, 118, 0);   /* High-contrast gold-amber for light surfaces */
+        t.accent_soft   = RGB(255, 245, 209); /* #FFF5D1 */
+        t.accent_text   = RGB(24, 24, 27);
 
         t.dot_minor     = RGB(202, 202, 212);
         t.dot_major     = RGB(172, 172, 184);
@@ -68,13 +68,13 @@ static inline RataTheme rata_get_theme(RataThemeId id) {
         t.text_soft     = RGB(196, 196, 204); /* #C4C4CC */
         t.text_muted    = RGB(130, 130, 140); /* #82828C */
 
-        t.accent        = RGB(245, 158, 11);  /* #F59E0B - Warm orange-yellow */
-        t.accent_hi     = RGB(251, 191, 36);  /* #FBBF24 */
-        t.accent_soft   = RGB(54, 41, 22);    /* Warm amber tint over #1A1A1A */
+        t.accent        = RGB(255, 203, 63);  /* #FFCB3F - Exact RATA logo yellow */
+        t.accent_hi     = RGB(255, 216, 102); /* #FFD866 - Bright hover/text highlight */
+        t.accent_soft   = RGB(56, 46, 20);    /* Warm #FFCB3F tint over #1A1A1A */
         t.accent_text   = RGB(20, 20, 22);
 
         t.dot_minor     = RGB(54, 54, 58);
-        t.dot_major     = RGB(82, 74, 60);    /* Subtle warm amber tint on major dots */
+        t.dot_major     = RGB(86, 74, 46);    /* Subtle #FFCB3F tint on major dots */
         t.grid_minor    = RGB(35, 35, 38);
         t.grid_major    = RGB(46, 46, 50);
         t.danger        = RGB(200, 42, 48);

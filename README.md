@@ -1,4 +1,4 @@
-# RATA 🐀
+# Random Audio Tools & ASIO (RATA) 🐀
 
 ![Status](https://img.shields.io/badge/Status-Perpetually%20Experimental-BD0A58?style=flat-square)
 ![Roadmap](https://img.shields.io/badge/Roadmap-What%20Roadmap%3F-555555?style=flat-square)

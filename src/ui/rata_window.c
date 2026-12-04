@@ -3,6 +3,7 @@
 #include "ui/rata_theme.h"
 #include "ui/rata_draw.h"
 #include "ui/rata_svg_icons.h"
+#include "ui/rata_logo_data.h"
 #include "ui/rata_canvas.h"
 #include "ui/rata_menu.h"
 
@@ -158,6 +159,23 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuAction act) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+static void draw_tb_logo(RataSurface* s, int dx, int dy) {
+    if (!s || !s->px) return;
+    for (int sy = 0; sy < RATA_TB_LOGO_SIZE; ++sy) {
+        int py = dy + sy;
+        if (py < 0 || py >= s->h) continue;
+        for (int sx = 0; sx < RATA_TB_LOGO_SIZE; ++sx) {
+            int px = dx + sx;
+            if (px < 0 || px >= s->w) continue;
+            uint32_t c = kRataTbLogoARGB[sy * RATA_TB_LOGO_SIZE + sx];
+            uint32_t a = (c >> 24) & 0xFFu;
+            if (a == 0) continue;
+            COLORREF col = RGB((c >> 16) & 0xFFu, (c >> 8) & 0xFFu, c & 0xFFu);
+            rata_blend_px(s, px, py, col, (float)a / 255.0f);
+        }
+    }
+}
+
 static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     RataSurface* s = &ws->surf;
     POINT mpt = { ws->mouse_x, ws->mouse_y };
@@ -166,9 +184,8 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     rata_fill_rect(s, tb, th->bg_chrome, 1.0f);
     rata_fill_rect(s, (RECT){ 0, RATA_TB_H - 1, ws->w, RATA_TB_H }, th->border, 0.9f);
 
-    /* Left: RATA SVG Emblem + Title */
-    RECT r_logo = { 10, 4, 34, RATA_TB_H - 4 };
-    rata_draw_svg_icon(s, RATA_ICON_LOGO, r_logo, 19.0f, th->accent, 1.0f);
+    /* Left: RATA Logo + Title */
+    draw_tb_logo(s, 10, (RATA_TB_H - RATA_TB_LOGO_SIZE) / 2);
 
     /* Right: Theme toggle + Min / Max / Close */
     int bw = 38;
