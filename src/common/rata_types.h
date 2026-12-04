@@ -7,6 +7,7 @@
 
 #define RATA_APP_NAME       "RATA"
 #define RATA_MAX_NODES      64
+#define RATA_MAX_WIRES      128
 #define RATA_MAX_BUSES      16
 #define RATA_MAX_DEVICES    32
 #define RATA_MAX_STR        128
@@ -79,6 +80,15 @@ typedef struct RataNode {
     float        h;
 } RataNode;
 
+typedef struct RataWire {
+    bool    used;
+    int32_t src_node;
+    int32_t src_pin;
+    int32_t dst_node;
+    int32_t dst_pin;
+    bool    muted;
+} RataWire;
+
 typedef struct RataViewConfig {
     RataThemeId   theme;
     uint32_t      buffer_samples; /* 32, 64 (default), 128, 256, 512, 1024 */
@@ -102,6 +112,7 @@ typedef struct RataAppState {
     RataBus        buses[RATA_MAX_BUSES];
     uint32_t       next_bus_id;
     RataNode       nodes[RATA_MAX_NODES];
+    RataWire       wires[RATA_MAX_WIRES];
     RataDeviceList devs;
 } RataAppState;
 

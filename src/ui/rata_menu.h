@@ -41,8 +41,12 @@ typedef enum RataMenuAction {
     RATA_ACT_ADD_OUTPUT,
     RATA_ACT_BUS_ROUTING_STEREO,
     RATA_ACT_BUS_ROUTING_MONO,
+    RATA_ACT_BUS_REGISTER,
     RATA_ACT_BUS_RENAME,
     RATA_ACT_BUS_UNREGISTER,
+    RATA_ACT_BUS_DELETE,
+    RATA_ACT_WIRE_MUTE,
+    RATA_ACT_WIRE_DELETE,
     RATA_ACT_NODE_DELETE
 } RataMenuAction;
 
@@ -62,7 +66,8 @@ typedef enum RataMenuGroup {
     RATA_GRP_BUS_CTX,
     RATA_GRP_BUS_MANAGE,
     RATA_GRP_BUS_ROUTING,
-    RATA_GRP_NODE_CTX
+    RATA_GRP_NODE_CTX,
+    RATA_GRP_WIRE_CTX
 } RataMenuGroup;
 
 typedef struct RataMenuResult {

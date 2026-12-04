@@ -58,7 +58,7 @@ static void add_sep(MenuItem* arr, int* cnt) {
     it->routing_val = -1;
 }
 
-static void build_group(int grp, const RataAppState* st, MenuItem* out, int* out_cnt, int* out_w) {
+static void build_group(int grp, const RataMenuState* m, const RataAppState* st, MenuItem* out, int* out_cnt, int* out_w) {
     *out_cnt = 0;
     *out_w   = 160;
 
@@ -206,13 +206,26 @@ static void build_group(int grp, const RataAppState* st, MenuItem* out, int* out
             add_item(out, out_cnt, L"Manage", RATA_ICON_LAYERS, true, RATA_GRP_BUS_MANAGE, RATA_ACT_NONE, 0);
             break;
 
-        case RATA_GRP_BUS_MANAGE:
-            *out_w = 152;
-            add_item(out, out_cnt, L"Routing",    RATA_ICON_LOOPBACK, true, RATA_GRP_BUS_ROUTING, RATA_ACT_NONE,           0);
-            add_item(out, out_cnt, L"Rename",     RATA_ICON_EDIT,     true, -1,                   RATA_ACT_BUS_RENAME,     0);
+        case RATA_GRP_BUS_MANAGE: {
+            *out_w = 156;
+            int bi = (m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_BUSES && st->buses[m->target_idx].used)
+                   ? m->target_idx : -1;
+            bool is_def = (bi >= 0 && st->buses[bi].id == 0u);
+            bool is_reg = (bi >= 0 && st->buses[bi].registered);
+
+            add_item(out, out_cnt, L"Routing", RATA_ICON_LOOPBACK, true, RATA_GRP_BUS_ROUTING, RATA_ACT_NONE, 0);
+            if (is_reg) {
+                add_item(out, out_cnt, L"Unregister", RATA_ICON_CLOSE, true, -1, RATA_ACT_BUS_UNREGISTER, 0);
+            } else {
+                add_item(out, out_cnt, L"Register",   RATA_ICON_BUS,   true, -1, RATA_ACT_BUS_REGISTER,   0);
+            }
+            add_item(out, out_cnt, L"Rename", RATA_ICON_EDIT, true, -1, RATA_ACT_BUS_RENAME, 0);
+            if (is_def) out[*out_cnt - 1].disabled = true;
             add_sep(out, out_cnt);
-            add_item(out, out_cnt, L"Unregister", RATA_ICON_TRASH,    true, -1,                   RATA_ACT_BUS_UNREGISTER, 0);
+            add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_BUS_DELETE, 0);
+            if (is_def) out[*out_cnt - 1].disabled = true;
             break;
+        }
 
         case RATA_GRP_BUS_ROUTING:
             *out_w = 132;
@@ -226,6 +239,15 @@ static void build_group(int grp, const RataAppState* st, MenuItem* out, int* out
             *out_w = 146;
             add_item(out, out_cnt, L"Delete Node", RATA_ICON_TRASH, true, -1, RATA_ACT_NODE_DELETE, 0);
             break;
+
+        case RATA_GRP_WIRE_CTX: {
+            *out_w = 148;
+            bool muted = (m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_WIRES && st->wires[m->target_idx].used)
+                       ? st->wires[m->target_idx].muted : false;
+            add_item(out, out_cnt, muted ? L"Unmute Wire" : L"Mute Wire", RATA_ICON_CLOSE, true, -1, RATA_ACT_WIRE_MUTE, 0);
+            add_item(out, out_cnt, L"Delete Wire", RATA_ICON_TRASH, true, -1, RATA_ACT_WIRE_DELETE, 0);
+            break;
+        }
 
         default:
             break;
@@ -281,16 +303,16 @@ static void relayout_panels(RataMenuState* m, const RataAppState* st) {
     int grp[3] = { m->root_group, m->open_sub[0], m->open_sub[1] };
 
     int max_lvl = 0;
-    build_group(grp[0], st, items[0], &cnt[0], &w[0]);
+    build_group(grp[0], m, st, items[0], &cnt[0], &w[0]);
     h[0] = calc_panel_h(items[0], cnt[0]);
 
     if (grp[1] >= 0) {
         max_lvl = 1;
-        build_group(grp[1], st, items[1], &cnt[1], &w[1]);
+        build_group(grp[1], m, st, items[1], &cnt[1], &w[1]);
         h[1] = calc_panel_h(items[1], cnt[1]);
         if (grp[2] >= 0) {
             max_lvl = 2;
-            build_group(grp[2], st, items[2], &cnt[2], &w[2]);
+            build_group(grp[2], m, st, items[2], &cnt[2], &w[2]);
             h[2] = calc_panel_h(items[2], cnt[2]);
         }
     }
@@ -404,7 +426,7 @@ bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st) {
         int grp = (lvl == 0) ? m->root_group : m->open_sub[lvl - 1];
         MenuItem items[MAX_DYN_ITEMS];
         int cnt = 0, w = 0;
-        build_group(grp, st, items, &cnt, &w);
+        build_group(grp, m, st, items, &cnt, &w);
 
         int row = hit_panel_row(m->panel_rc[lvl], items, cnt, x, y);
         if (row >= 0) {
@@ -443,7 +465,7 @@ RataMenuResult rata_menu_on_click(RataMenuState* m, int x, int y, const RataAppS
         int grp = (lvl == 0) ? m->root_group : m->open_sub[lvl - 1];
         MenuItem items[MAX_DYN_ITEMS];
         int cnt = 0, w = 0;
-        build_group(grp, st, items, &cnt, &w);
+        build_group(grp, m, st, items, &cnt, &w);
 
         int row = hit_panel_row(m->panel_rc[lvl], items, cnt, x, y);
         if (row >= 0) {
@@ -495,7 +517,7 @@ void rata_menu_render(RataMenuState* m, RataSurface* s, const RataAppState* st, 
         RECT pr = m->panel_rc[lvl];
         MenuItem items[MAX_DYN_ITEMS];
         int cnt = 0, w = 0;
-        build_group(cur_grp[lvl], st, items, &cnt, &w);
+        build_group(cur_grp[lvl], m, st, items, &cnt, &w);
 
         /* Soft blurred drop shadow + elevated surface */
         rata_draw_soft_shadow(s, pr, 9.0f, 16.0f, 5.0f, sh_alpha);

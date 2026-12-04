@@ -44,15 +44,35 @@ typedef struct RataWinState {
     int                mouse_x;
     int                mouse_y;
 
+    /* Middle-mouse map panning */
     bool               panning;
-    int                pan_btn;
     int                pan_last_x;
     int                pan_last_y;
 
-    int                sel_node;
-    int                drag_node;
-    float              drag_node_ox;
-    float              drag_node_oy;
+    /* Selection & Multi-node drag */
+    bool               sel_nodes[RATA_MAX_NODES];
+    bool               sel_wires[RATA_MAX_WIRES];
+    int                hov_wire;
+    int                hov_pin_node;
+    bool               hov_pin_in;
+    int                hov_pin_idx;
+
+    bool               dragging_nodes;
+    float              drag_origin_wx;
+    float              drag_origin_wy;
+    float              drag_start_x[RATA_MAX_NODES];
+    float              drag_start_y[RATA_MAX_NODES];
+
+    /* Pin-to-pin wiring */
+    bool               wiring;
+    int                wire_src_node;
+    bool               wire_src_is_in;
+    int                wire_src_pin;
+
+    /* Left-click marquee selection */
+    bool               marquee;
+    int                marq_x0, marq_y0, marq_x1, marq_y1;
+
     int                ctx_menu_x;
     int                ctx_menu_y;
 
@@ -66,7 +86,7 @@ typedef struct RataWinState {
     RECT               r_modal_cancel;
     RECT               r_modal_ok;
 
-    /* Floating right panel: Registered Buses */
+    /* Floating left panel: Buses (Default + created in order) */
     RECT               r_bus_panel;
     RECT               r_bus_rows[RATA_MAX_BUSES];
     int                bus_row_idx[RATA_MAX_BUSES];
@@ -75,7 +95,6 @@ typedef struct RataWinState {
     /* Hitboxes */
     RECT               r_tb_buf;
     RECT               r_tb_mode;
-    RECT               r_tb_reg;
     RECT               r_tb_min;
     RECT               r_tb_max;
     RECT               r_tb_close;
@@ -97,6 +116,15 @@ static RECT get_canvas_vp(const RataWinState* ws) {
     int bottom = ws->h - RATA_SB_H;
     if (bottom < RATA_TB_H) bottom = RATA_TB_H;
     return (RECT){ 0, RATA_TB_H, ws->w, bottom };
+}
+
+static RECT norm_rect(int x0, int y0, int x1, int y1) {
+    return (RECT){
+        (x0 < x1) ? x0 : x1,
+        (y0 < y1) ? y0 : y1,
+        (x0 > x1) ? x0 : x1,
+        (y0 > y1) ? y0 : y1
+    };
 }
 
 static void save_window_placement(HWND hwnd, RataAppState* st) {
@@ -123,6 +151,32 @@ static int find_free_node_slot(const RataAppState* st) {
     return -1;
 }
 
+static void delete_node_and_wires(RataWinState* ws, int node_idx) {
+    if (!ws || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
+    RataAppState* st = ws->app;
+    st->nodes[node_idx].used = false;
+    ws->sel_nodes[node_idx]  = false;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        if (st->wires[w].used && (st->wires[w].src_node == node_idx || st->wires[w].dst_node == node_idx)) {
+            st->wires[w].used = false;
+            ws->sel_wires[w]  = false;
+        }
+    }
+}
+
+static void prune_bus_wires_on_mono(RataAppState* st, uint32_t bus_id) {
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        RataWire* wr = &st->wires[w];
+        if (!wr->used) continue;
+        if ((st->nodes[wr->src_node].used && st->nodes[wr->src_node].kind == RATA_NODE_BUS &&
+             st->nodes[wr->src_node].bus_id == bus_id && wr->src_pin > 0) ||
+            (st->nodes[wr->dst_node].used && st->nodes[wr->dst_node].kind == RATA_NODE_BUS &&
+             st->nodes[wr->dst_node].bus_id == bus_id && wr->dst_pin > 0)) {
+            wr->used = false;
+        }
+    }
+}
+
 static void add_node_at_screen(RataWinState* ws, RataNodeKind kind, const char* name, const wchar_t* dev_id, uint32_t bus_id, int sx, int sy) {
     RataAppState* st = ws->app;
     int slot = find_free_node_slot(st);
@@ -146,7 +200,9 @@ static void add_node_at_screen(RataWinState* ws, RataNodeKind kind, const char* 
     snprintf(nd->name, sizeof(nd->name), "%s", (name && name[0]) ? name : "Node");
     if (dev_id && dev_id[0]) wcsncpy(nd->dev_id, dev_id, 255);
 
-    ws->sel_node = slot;
+    memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+    memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+    ws->sel_nodes[slot] = true;
     rata_config_save(st);
 }
 
@@ -175,7 +231,6 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
     } else if (ws->modal_mode == MODAL_NEW_BUS) {
         char name[48];
         snprintf(name, sizeof(name), "%s", ws->modal_buf);
-        /* Trim trailing spaces */
         size_t l = strlen(name);
         while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
         if (name[0]) {
@@ -188,23 +243,19 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
             } else {
                 RataBus* b = &st->buses[slot];
                 memset(b, 0, sizeof(*b));
-                b->used    = true;
-                b->id      = st->next_bus_id++;
-                b->routing = RATA_ROUTING_STEREO;
+                b->used       = true;
+                b->id         = st->next_bus_id++;
+                b->routing    = RATA_ROUTING_STEREO;
+                b->registered = false;
                 snprintf(b->name, sizeof(b->name), "%s", name);
-                b->registered = rata_asio_register_bus(hwnd, b);
                 add_node_at_screen(ws, RATA_NODE_BUS, b->name, NULL, b->id, ws->ctx_menu_x, ws->ctx_menu_y);
-                if (b->registered) {
-                    set_toast(ws, L"Created and registered new ASIO bus", 2000);
-                } else {
-                    set_toast(ws, L"Bus added (admin approval required to register in ASIO)", 2800);
-                }
+                set_toast(ws, L"Bus created \u2014 right-click in Buses panel to register", 2400);
                 rata_config_save(st);
             }
         }
     } else if (ws->modal_mode == MODAL_RENAME_BUS) {
         int idx = ws->modal_bus_idx;
-        if (idx >= 0 && idx < RATA_MAX_BUSES && st->buses[idx].used) {
+        if (idx >= 1 && idx < RATA_MAX_BUSES && st->buses[idx].used) {
             RataBus* b = &st->buses[idx];
             char new_name[48];
             snprintf(new_name, sizeof(new_name), "%s", ws->modal_buf);
@@ -233,28 +284,6 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
     }
 
     ws->modal_mode = MODAL_NONE;
-}
-
-static void toggle_default_registration(HWND hwnd, RataWinState* ws) {
-    RataAppState* st = ws->app;
-    RataBus* def_bus = &st->buses[0];
-    if (def_bus->registered) {
-        if (rata_asio_unregister_bus(hwnd, def_bus)) {
-            def_bus->registered = false;
-            set_toast(ws, L"RATA Default unregistered from ASIO", 2000);
-        } else {
-            set_toast(ws, L"Could not unregister RATA Default (permissions)", 2400);
-        }
-    } else {
-        if (rata_asio_register_bus(hwnd, def_bus)) {
-            def_bus->registered = true;
-            set_toast(ws, L"RATA Default registered in Windows ASIO", 2000);
-        } else {
-            set_toast(ws, L"Registration requires Administrator approval", 2400);
-        }
-    }
-    rata_asio_sync_registry(st);
-    rata_config_save(st);
 }
 
 static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, int target_idx) {
@@ -370,31 +399,76 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_BUS_ROUTING_MONO:
             if (target_idx >= 0 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
                 st->buses[target_idx].routing = (res.action == RATA_ACT_BUS_ROUTING_MONO) ? RATA_ROUTING_MONO : RATA_ROUTING_STEREO;
+                if (st->buses[target_idx].routing == RATA_ROUTING_MONO) {
+                    prune_bus_wires_on_mono(st, st->buses[target_idx].id);
+                }
                 set_toast(ws, st->buses[target_idx].routing == RATA_ROUTING_MONO ? L"Bus routing: Mono" : L"Bus routing: Stereo", 1500);
                 rata_config_save(st);
             }
             break;
-        case RATA_ACT_BUS_RENAME:
+        case RATA_ACT_BUS_REGISTER:
             if (target_idx >= 0 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
-                open_modal(ws, MODAL_RENAME_BUS, target_idx, st->buses[target_idx].name);
+                if (rata_asio_register_bus(hwnd, &st->buses[target_idx])) {
+                    st->buses[target_idx].registered = true;
+                    set_toast(ws, L"Bus registered in Windows ASIO", 1800);
+                } else {
+                    set_toast(ws, L"Registration requires Administrator approval", 2400);
+                }
+                rata_asio_sync_registry(st);
+                rata_config_save(st);
             }
             break;
         case RATA_ACT_BUS_UNREGISTER:
             if (target_idx >= 0 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
                 if (rata_asio_unregister_bus(hwnd, &st->buses[target_idx])) {
                     st->buses[target_idx].registered = false;
-                    set_toast(ws, L"Bus unregistered from ASIO", 1800);
-                    rata_asio_sync_registry(st);
-                    rata_config_save(st);
+                    set_toast(ws, L"Bus unregistered (kept in Buses list)", 2000);
                 } else {
                     set_toast(ws, L"Could not unregister bus (permissions)", 2400);
                 }
+                rata_asio_sync_registry(st);
+                rata_config_save(st);
+            }
+            break;
+        case RATA_ACT_BUS_RENAME:
+            if (target_idx >= 1 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
+                open_modal(ws, MODAL_RENAME_BUS, target_idx, st->buses[target_idx].name);
+            }
+            break;
+        case RATA_ACT_BUS_DELETE:
+            if (target_idx >= 1 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
+                RataBus* b = &st->buses[target_idx];
+                if (b->registered && !rata_asio_unregister_bus(hwnd, b)) {
+                    set_toast(ws, L"Could not unregister bus before deleting", 2400);
+                    break;
+                }
+                uint32_t bid = b->id;
+                for (int n = 0; n < RATA_MAX_NODES; ++n) {
+                    if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_BUS && st->nodes[n].bus_id == bid) {
+                        delete_node_and_wires(ws, n);
+                    }
+                }
+                memset(b, 0, sizeof(*b));
+                set_toast(ws, L"Bus deleted", 1600);
+                rata_config_save(st);
+            }
+            break;
+        case RATA_ACT_WIRE_MUTE:
+            if (target_idx >= 0 && target_idx < RATA_MAX_WIRES && st->wires[target_idx].used) {
+                st->wires[target_idx].muted = !st->wires[target_idx].muted;
+                rata_config_save(st);
+            }
+            break;
+        case RATA_ACT_WIRE_DELETE:
+            if (target_idx >= 0 && target_idx < RATA_MAX_WIRES && st->wires[target_idx].used) {
+                st->wires[target_idx].used = false;
+                ws->sel_wires[target_idx]  = false;
+                rata_config_save(st);
             }
             break;
         case RATA_ACT_NODE_DELETE:
             if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
-                st->nodes[target_idx].used = false;
-                if (ws->sel_node == target_idx) ws->sel_node = -1;
+                delete_node_and_wires(ws, target_idx);
                 rata_config_save(st);
             }
             break;
@@ -442,7 +516,6 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     wchar_t btxt[32], mtxt[32];
     swprintf(btxt, 32, L"Buffer: %u", (unsigned)ws->app->cfg.buffer_samples);
     swprintf(mtxt, 32, L"Mode: %ls", (ws->app->cfg.audio_mode == RATA_MODE_EXCLUSIVE) ? L"Exclusive" : L"Shared");
-    bool def_reg = ws->app->buses[0].used && ws->app->buses[0].registered;
 
     int w_buf  = measure_text_w(s->hdc, ws->f_sm, btxt) + 16;
     int w_mode = measure_text_w(s->hdc, ws->f_sm, mtxt) + 16;
@@ -451,35 +524,18 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     ws->r_tb_buf  = (RECT){ cur_x, 5, cur_x + w_buf, RATA_TB_H - 6 };
     cur_x += w_buf + 4;
     ws->r_tb_mode = (RECT){ cur_x, 5, cur_x + w_mode, RATA_TB_H - 6 };
-    cur_x += w_mode + 10;
 
     bool h_buf  = PtInRect(&ws->r_tb_buf,  mpt) || (ws->menu.open && ws->menu.root_group == RATA_GRP_BUFFER);
     bool h_mode = PtInRect(&ws->r_tb_mode, mpt) || (ws->menu.open && ws->menu.root_group == RATA_GRP_MODE);
 
-    const wchar_t* rtxt = def_reg ? ((PtInRect(&ws->r_tb_reg, mpt)) ? L"Unregister Default" : L"Default: Registered") : L"Register Default";
-    int w_reg = measure_text_w(s->hdc, ws->f_sm, rtxt) + 18;
-    ws->r_tb_reg  = (RECT){ cur_x, 5, cur_x + w_reg, RATA_TB_H - 6 };
-    bool h_reg = PtInRect(&ws->r_tb_reg, mpt);
-
-    /* Subtle text-menu hover pills for Buffer & Mode (no heavy select borders) */
     if (h_buf)  rata_fill_round_rect(s, ws->r_tb_buf,  5.0f, th->accent_soft, th->accent, 0.35f);
     if (h_mode) rata_fill_round_rect(s, ws->r_tb_mode, 5.0f, th->accent_soft, th->accent, 0.35f);
 
-    /* Subtle 1px divider between view/audio menu items and Register Default */
-    rata_fill_rect(s, (RECT){ ws->r_tb_mode.right + 4, 9, ws->r_tb_mode.right + 5, RATA_TB_H - 10 }, th->border, 0.85f);
-
-    if (def_reg) {
-        rata_fill_round_rect(s, ws->r_tb_reg, 5.0f, th->accent_soft, th->accent, h_reg ? 0.90f : 0.50f);
-    } else if (h_reg) {
-        rata_fill_round_rect(s, ws->r_tb_reg, 5.0f, th->bg_hover, th->border, 0.80f);
-    }
-
-    /* Right: Min / Max / Close (no theme button here since bottom bar holds Dark/Light) */
+    /* Right: Min / Max / Close */
     int bw = 38;
     ws->r_tb_close = (RECT){ ws->w - bw,     0, ws->w,          RATA_TB_H - 1 };
     ws->r_tb_max   = (RECT){ ws->w - bw * 2, 0, ws->w - bw,     RATA_TB_H - 1 };
     ws->r_tb_min   = (RECT){ ws->w - bw * 3, 0, ws->w - bw * 2, RATA_TB_H - 1 };
-    memset(&ws->r_sb_theme, 0, sizeof(RECT));
 
     bool h_min   = PtInRect(&ws->r_tb_min,   mpt);
     bool h_max   = PtInRect(&ws->r_tb_max,   mpt);
@@ -500,8 +556,6 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     rata_draw_text(s->hdc, (RECT){ 40, 0, 90, RATA_TB_H }, L"RATA", th->text, ws->f_title, DT_LEFT | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_tb_buf,  btxt, h_buf  ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_tb_mode, mtxt, h_mode ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->r_tb_reg,  rtxt,
-                   (def_reg || h_reg) ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     GdiFlush();
 }
 
@@ -511,9 +565,10 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
     POINT mpt = { ws->mouse_x, ws->mouse_y };
     float sh_alpha = (st->cfg.theme == RATA_THEME_DARK) ? 0.42f : 0.16f;
 
+    /* Show RATA Default (0) + all user-created buses in creation order (registered & unregistered) */
     ws->bus_row_cnt = 0;
     for (int i = 0; i < RATA_MAX_BUSES; ++i) {
-        if (st->buses[i].used && st->buses[i].registered) {
+        if (st->buses[i].used) {
             ws->bus_row_idx[ws->bus_row_cnt++] = i;
         }
     }
@@ -521,11 +576,10 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
     int pw = 228;
     int hdr_h = 32;
     int row_h = 30;
-    int body_h = (ws->bus_row_cnt > 0) ? (ws->bus_row_cnt * row_h + 6) : 44;
+    int body_h = (ws->bus_row_cnt > 0) ? (ws->bus_row_cnt * row_h + 8) : 44;
     int ph = hdr_h + body_h;
-    int px = ws->w - pw - 14;
+    int px = 14;
     int py = RATA_TB_H + 14;
-    if (px < 12) px = 12;
 
     ws->r_bus_panel = (RECT){ px, py, px + pw, py + ph };
     rata_draw_soft_shadow(s, ws->r_bus_panel, 10.0f, 16.0f, 4.0f, sh_alpha);
@@ -546,14 +600,24 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
         if (hov) {
             rata_fill_round_rect(s, rr, 6.0f, th->accent_soft, th->accent, 0.40f);
         }
-        rata_draw_circle_aa(s, (float)(rr.left + 11), 0.5f * (float)(rr.top + rr.bottom), 3.0f, th->accent_hi, 1.0f);
 
-        RECT badge = { rr.right - 52, rr.top + 5, rr.right - 5, rr.bottom - 5 };
+        float dot_cx = (float)(rr.left + 11);
+        float dot_cy = 0.5f * (float)(rr.top + rr.bottom);
+        if (b->registered) {
+            rata_draw_circle_aa(s, dot_cx, dot_cy, 3.2f, th->accent_hi, 1.0f);
+        } else {
+            rata_draw_circle_aa(s, dot_cx, dot_cy, 3.0f, th->text_muted, 0.45f);
+            rata_draw_circle_aa(s, dot_cx, dot_cy, 1.5f, th->bg_surface, 0.95f);
+        }
+
+        RECT badge = { rr.right - 50, rr.top + 5, rr.right - 5, rr.bottom - 5 };
         rata_fill_round_rect(s, badge, 4.0f, th->bg_chrome, th->border, 0.7f);
+
+        COLORREF name_col = hov ? th->accent_hi : (b->registered ? th->text : th->text_muted);
 
         GdiFlush();
         rata_draw_text_utf8(s->hdc, (RECT){ rr.left + 20, rr.top, badge.left - 4, rr.bottom },
-                            b->name, hov ? th->accent_hi : th->text, ws->f_sm, DT_LEFT | DT_VCENTER);
+                            b->name, name_col, ws->f_sm, DT_LEFT | DT_VCENTER);
         rata_draw_text(s->hdc, badge, (b->routing == RATA_ROUTING_MONO) ? L"Mono" : L"Stereo",
                        th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
         GdiFlush();
@@ -562,11 +626,7 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
 
     GdiFlush();
     rata_draw_text(s->hdc, (RECT){ px + 32, py + 2, px + pw - 12, py + hdr_h },
-                   L"Registered Buses", th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
-    if (ws->bus_row_cnt == 0) {
-        rata_draw_text(s->hdc, (RECT){ px + 10, py + hdr_h + 2, px + pw - 10, py + ph - 4 },
-                       L"None registered yet", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
-    }
+                   L"Buses", th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
     GdiFlush();
 }
 
@@ -594,12 +654,12 @@ static void render_statusbar(RataWinState* ws, const RataTheme* th) {
 
     GdiFlush();
 
-    wchar_t left_msg[128];
+    wchar_t left_msg[140];
     if (ws->toast[0] && GetTickCount() < ws->toast_until) {
-        wcsncpy(left_msg, ws->toast, 127);
-        left_msg[127] = L'\0';
+        wcsncpy(left_msg, ws->toast, 139);
+        left_msg[139] = L'\0';
     } else {
-        swprintf(left_msg, 128, L"Drag: pan map  \u00B7  Wheel: zoom  \u00B7  Right-click: add & options  \u00B7  %u In / %u Out",
+        swprintf(left_msg, 140, L"Middle-drag: pan map  \u00B7  Left-drag: select / wire  \u00B7  Wheel: zoom  \u00B7  %u In / %u Out",
                  (unsigned)ws->app->devs.num_inputs, (unsigned)ws->app->devs.num_outputs);
     }
 
@@ -681,14 +741,12 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_modal_cancel, L"Cancel", th->text_soft, ws->f_reg, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_modal_ok,     ok_lbl,    th->accent_text, ws->f_bold, DT_CENTER | DT_VCENTER);
 
-    /* Measure text width cleanly to place blinking vertical text caret */
     if (!ws->modal_select_all && ((GetTickCount() / 480u) & 1u) == 0u) {
-        SIZE sz = { 0, 0 };
+        SIZE sz = { 0, 0 }, full_sz = { 0, 0 };
         HGDIOBJ of = SelectObject(s->hdc, ws->f_bold);
         int txt_len = (int)wcslen(ibuf);
-        if (ws->modal_mode == MODAL_ZOOM && txt_len > 0) txt_len--; /* Put caret before '%' */
+        if (ws->modal_mode == MODAL_ZOOM && txt_len > 0) txt_len--;
         GetTextExtentPoint32W(s->hdc, ibuf, txt_len, &sz);
-        SIZE full_sz = { 0, 0 };
         GetTextExtentPoint32W(s->hdc, ibuf, (int)wcslen(ibuf), &full_sz);
         SelectObject(s->hdc, of);
         GdiFlush();
@@ -717,7 +775,24 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     RataTheme th = rata_get_theme(ws->app->cfg.theme);
     RECT vp = get_canvas_vp(ws);
 
-    rata_canvas_render(&ws->surf, vp, ws->app, &th, ws->sel_node, ws->f_bold, ws->f_sm);
+    RataCanvasOverlay ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.sel_nodes      = ws->sel_nodes;
+    ov.sel_wires      = ws->sel_wires;
+    ov.hov_wire       = ws->hov_wire;
+    ov.hov_pin_node   = ws->hov_pin_node;
+    ov.hov_pin_in     = ws->hov_pin_in;
+    ov.hov_pin_idx    = ws->hov_pin_idx;
+    ov.wiring         = ws->wiring;
+    ov.wire_src_node  = ws->wire_src_node;
+    ov.wire_src_is_in = ws->wire_src_is_in;
+    ov.wire_src_pin   = ws->wire_src_pin;
+    ov.mouse_x        = ws->mouse_x;
+    ov.mouse_y        = ws->mouse_y;
+    ov.marquee        = ws->marquee;
+    ov.marq_rc        = norm_rect(ws->marq_x0, ws->marq_y0, ws->marq_x1, ws->marq_y1);
+
+    rata_canvas_render(&ws->surf, vp, ws->app, &th, &ov, ws->f_bold, ws->f_sm);
     render_bus_panel(ws, &th);
     render_titlebar(ws, hwnd, &th);
     render_statusbar(ws, &th);
@@ -736,8 +811,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             CREATESTRUCTW* cs = (CREATESTRUCTW*)lp;
             ws = (RataWinState*)cs->lpCreateParams;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)ws);
-            ws->sel_node  = -1;
-            ws->drag_node = -1;
+            ws->hov_wire     = -1;
+            ws->hov_pin_node = -1;
             ws->f_title = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_bold  = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_reg   = CreateFontW(14, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -795,7 +870,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (cpt.y >= 0 && cpt.y < RATA_TB_H) {
                 if (!PtInRect(&ws->r_tb_buf,   cpt) &&
                     !PtInRect(&ws->r_tb_mode,  cpt) &&
-                    !PtInRect(&ws->r_tb_reg,   cpt) &&
                     !PtInRect(&ws->r_tb_min,   cpt) &&
                     !PtInRect(&ws->r_tb_max,   cpt) &&
                     !PtInRect(&ws->r_tb_close, cpt)) {
@@ -825,7 +899,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     ws->toast[0] = L'\0';
                     redraw = true;
                 }
-                if (ws->modal_mode != MODAL_NONE && !ws->modal_select_all) redraw = true; /* caret blink */
+                if (ws->modal_mode != MODAL_NONE && !ws->modal_select_all) redraw = true;
                 if (redraw) InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -834,8 +908,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 POINT pt = { ws->mouse_x, ws->mouse_y };
                 if (ws->modal_mode != MODAL_NONE && PtInRect(&ws->r_modal_input, pt)) {
                     SetCursor(LoadCursor(NULL, IDC_IBEAM));
+                } else if (ws->panning || ws->dragging_nodes) {
+                    SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+                } else if (ws->wiring || ws->hov_pin_node >= 0) {
+                    SetCursor(LoadCursor(NULL, IDC_CROSS));
                 } else {
-                    SetCursor(LoadCursor(NULL, (ws->panning || ws->drag_node >= 0) ? IDC_SIZEALL : IDC_ARROW));
+                    SetCursor(LoadCursor(NULL, IDC_ARROW));
                 }
                 return TRUE;
             }
@@ -846,15 +924,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->mouse_x = x;
             ws->mouse_y = y;
 
-            if (ws->drag_node >= 0 && ws->drag_node < RATA_MAX_NODES && ws->app->nodes[ws->drag_node].used) {
-                RECT vp = get_canvas_vp(ws);
-                float wx = 0.0f, wy = 0.0f;
-                rata_canvas_screen_to_world(&ws->app->cfg, vp, (float)x, (float)y, &wx, &wy);
-                ws->app->nodes[ws->drag_node].x = wx - ws->drag_node_ox;
-                ws->app->nodes[ws->drag_node].y = wy - ws->drag_node_oy;
-                InvalidateRect(hwnd, NULL, FALSE);
-                return 0;
-            }
             if (ws->panning) {
                 float dx = (float)(x - ws->pan_last_x);
                 float dy = (float)(y - ws->pan_last_y);
@@ -864,12 +933,54 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
+
+            if (ws->dragging_nodes) {
+                RECT vp = get_canvas_vp(ws);
+                float wx = 0.0f, wy = 0.0f;
+                rata_canvas_screen_to_world(&ws->app->cfg, vp, (float)x, (float)y, &wx, &wy);
+                float ddx = wx - ws->drag_origin_wx;
+                float ddy = wy - ws->drag_origin_wy;
+                for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                    if (ws->app->nodes[i].used && ws->sel_nodes[i]) {
+                        ws->app->nodes[i].x = ws->drag_start_x[i] + ddx;
+                        ws->app->nodes[i].y = ws->drag_start_y[i] + ddy;
+                    }
+                }
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
+            if (ws->marquee) {
+                ws->marq_x1 = x;
+                ws->marq_y1 = y;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
             if (ws->menu.open) {
                 if (rata_menu_on_move(&ws->menu, x, y, ws->app)) {
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 return 0;
             }
+
+            RECT vp = get_canvas_vp(ws);
+            if (ws->modal_mode == MODAL_NONE && PtInRect(&vp, (POINT){ x, y }) && !PtInRect(&ws->r_bus_panel, (POINT){ x, y })) {
+                int pn = -1, pi = 0; bool pin_in = false;
+                if (rata_canvas_hit_pin(ws->app, vp, x, y, &pn, &pin_in, &pi)) {
+                    ws->hov_pin_node = pn;
+                    ws->hov_pin_in   = pin_in;
+                    ws->hov_pin_idx  = pi;
+                    ws->hov_wire     = -1;
+                } else {
+                    ws->hov_pin_node = -1;
+                    ws->hov_wire     = ws->wiring ? -1 : rata_canvas_hit_wire(ws->app, vp, x, y);
+                }
+            } else {
+                ws->hov_pin_node = -1;
+                ws->hov_wire     = -1;
+            }
+
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
@@ -940,11 +1051,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
-            if (PtInRect(&ws->r_tb_reg,   pt)) {
-                toggle_default_registration(hwnd, ws);
-                InvalidateRect(hwnd, NULL, FALSE);
-                return 0;
-            }
             if (PtInRect(&ws->r_sb_theme, pt)) {
                 ws->app->cfg.theme = (ws->app->cfg.theme == RATA_THEME_DARK) ? RATA_THEME_LIGHT : RATA_THEME_DARK;
                 rata_config_save(ws->app);
@@ -959,34 +1065,75 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
-            /* Ignore click inside floating Registered Buses panel for canvas panning */
+            /* Ignore left-click inside floating Buses panel so it doesn't start marquee */
             if (PtInRect(&ws->r_bus_panel, pt)) {
                 return 0;
             }
 
             RECT vp = get_canvas_vp(ws);
             if (PtInRect(&vp, pt)) {
-                int hit_n = rata_canvas_hit_node(ws->app, vp, x, y);
-                if (hit_n >= 0) {
-                    ws->sel_node  = hit_n;
-                    ws->drag_node = hit_n;
-                    float wx = 0.0f, wy = 0.0f;
-                    rata_canvas_screen_to_world(&ws->app->cfg, vp, (float)x, (float)y, &wx, &wy);
-                    ws->drag_node_ox = wx - ws->app->nodes[hit_n].x;
-                    ws->drag_node_oy = wy - ws->app->nodes[hit_n].y;
+                /* 1) Pin hit -> start wiring */
+                int pn = -1, pi = 0; bool pin_in = false;
+                if (rata_canvas_hit_pin(ws->app, vp, x, y, &pn, &pin_in, &pi)) {
+                    ws->wiring         = true;
+                    ws->wire_src_node  = pn;
+                    ws->wire_src_is_in = pin_in;
+                    ws->wire_src_pin   = pi;
                     SetCapture(hwnd);
-                    SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+                    SetCursor(LoadCursor(NULL, IDC_CROSS));
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
 
-                ws->sel_node   = -1;
-                ws->panning    = true;
-                ws->pan_btn    = 1;
-                ws->pan_last_x = x;
-                ws->pan_last_y = y;
+                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+                /* 2) Node hit -> select & drag node(s) */
+                int hit_n = rata_canvas_hit_node(ws->app, vp, x, y);
+                if (hit_n >= 0) {
+                    if (shift) {
+                        ws->sel_nodes[hit_n] = !ws->sel_nodes[hit_n];
+                    } else if (!ws->sel_nodes[hit_n]) {
+                        memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                        memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                        ws->sel_nodes[hit_n] = true;
+                    }
+                    if (ws->sel_nodes[hit_n]) {
+                        ws->dragging_nodes = true;
+                        rata_canvas_screen_to_world(&ws->app->cfg, vp, (float)x, (float)y, &ws->drag_origin_wx, &ws->drag_origin_wy);
+                        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                            ws->drag_start_x[i] = ws->app->nodes[i].x;
+                            ws->drag_start_y[i] = ws->app->nodes[i].y;
+                        }
+                        SetCapture(hwnd);
+                        SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+                    }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+
+                /* 3) Wire hit -> select wire */
+                int hit_w = rata_canvas_hit_wire(ws->app, vp, x, y);
+                if (hit_w >= 0) {
+                    if (shift) {
+                        ws->sel_wires[hit_w] = !ws->sel_wires[hit_w];
+                    } else {
+                        memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                        memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                        ws->sel_wires[hit_w] = true;
+                    }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+
+                /* 4) Empty background -> Marquee box selection (pan is Middle mouse button) */
+                if (!shift) {
+                    memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                    memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                }
+                ws->marquee = true;
+                ws->marq_x0 = ws->marq_x1 = x;
+                ws->marq_y0 = ws->marq_y1 = y;
                 SetCapture(hwnd);
-                SetCursor(LoadCursor(NULL, IDC_SIZEALL));
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -999,7 +1146,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             RECT vp = get_canvas_vp(ws);
             if (ws->modal_mode == MODAL_NONE && PtInRect(&vp, pt) && !PtInRect(&ws->r_bus_panel, pt)) {
                 ws->panning    = true;
-                ws->pan_btn    = 2;
                 ws->pan_last_x = x;
                 ws->pan_last_y = y;
                 SetCapture(hwnd);
@@ -1008,18 +1154,62 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
-        case WM_LBUTTONUP:
-        case WM_MBUTTONUP: {
+        case WM_LBUTTONUP: {
             if (!ws) break;
-            if (ws->drag_node >= 0) {
-                ws->drag_node = -1;
+            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+
+            if (ws->wiring) {
+                RECT vp = get_canvas_vp(ws);
+                int pn = -1, pi = 0; bool pin_in = false;
+                if (rata_canvas_hit_pin(ws->app, vp, x, y, &pn, &pin_in, &pi) &&
+                    pn != ws->wire_src_node && pin_in != ws->wire_src_is_in) {
+                    bool added = false;
+                    if (!ws->wire_src_is_in && pin_in) {
+                        added = rata_canvas_add_wire(ws->app, ws->wire_src_node, ws->wire_src_pin, pn, pi);
+                    } else if (ws->wire_src_is_in && !pin_in) {
+                        added = rata_canvas_add_wire(ws->app, pn, pi, ws->wire_src_node, ws->wire_src_pin);
+                    }
+                    if (added) rata_config_save(ws->app);
+                }
+                ws->wiring       = false;
+                ws->hov_pin_node = -1;
+                ReleaseCapture();
+                SetCursor(LoadCursor(NULL, IDC_ARROW));
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
+            if (ws->dragging_nodes) {
+                ws->dragging_nodes = false;
                 ReleaseCapture();
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
                 rata_config_save(ws->app);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
             }
+
+            if (ws->marquee) {
+                RECT mr = norm_rect(ws->marq_x0, ws->marq_y0, x, y);
+                RECT vp = get_canvas_vp(ws);
+                if (mr.right - mr.left > 3 || mr.bottom - mr.top > 3) {
+                    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                        if (rata_canvas_node_hits_rect(ws->app, vp, i, mr)) ws->sel_nodes[i] = true;
+                    }
+                    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+                        if (rata_canvas_wire_hits_rect(ws->app, vp, w, mr)) ws->sel_wires[w] = true;
+                    }
+                }
+                ws->marquee = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            return 0;
+        }
+        case WM_MBUTTONUP: {
+            if (!ws) break;
             if (ws->panning) {
                 ws->panning = false;
-                ws->pan_btn = 0;
                 ReleaseCapture();
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
                 rata_config_save(ws->app);
@@ -1027,13 +1217,13 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_RBUTTONDOWN: {
-            if (!ws || ws->modal_mode != MODAL_NONE || ws->panning || ws->drag_node >= 0) break;
+            if (!ws || ws->modal_mode != MODAL_NONE || ws->panning || ws->dragging_nodes || ws->wiring || ws->marquee) break;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             POINT pt = { x, y };
             ws->ctx_menu_x = x;
             ws->ctx_menu_y = y;
 
-            /* 1) Right-click on a Registered Bus row */
+            /* 1) Right-click on any Bus row in the left Buses floating panel */
             if (PtInRect(&ws->r_bus_panel, pt)) {
                 for (int r = 0; r < ws->bus_row_cnt; ++r) {
                     if (PtInRect(&ws->r_bus_rows[r], pt)) {
@@ -1046,17 +1236,31 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
-            /* 2) Right-click on a Node or on Canvas background */
+            /* 2) Right-click on Node, Wire, or Canvas background */
             RECT vp = get_canvas_vp(ws);
             if (PtInRect(&vp, pt)) {
                 int hit_n = rata_canvas_hit_node(ws->app, vp, x, y);
                 if (hit_n >= 0) {
-                    ws->sel_node = hit_n;
+                    memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                    memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                    ws->sel_nodes[hit_n] = true;
                     rata_menu_open_ctx(&ws->menu, RATA_GRP_NODE_CTX, hit_n, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
-                } else {
-                    rata_devices_enum(&ws->app->devs);
-                    rata_menu_open(&ws->menu, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
                 }
+
+                int hit_w = rata_canvas_hit_wire(ws->app, vp, x, y);
+                if (hit_w >= 0) {
+                    memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                    memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                    ws->sel_wires[hit_w] = true;
+                    rata_menu_open_ctx(&ws->menu, RATA_GRP_WIRE_CTX, hit_w, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+
+                rata_devices_enum(&ws->app->devs);
+                rata_menu_open(&ws->menu, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -1104,17 +1308,45 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
             } else {
-                if (wp == VK_DELETE && ws->sel_node >= 0 && ws->sel_node < RATA_MAX_NODES && ws->app->nodes[ws->sel_node].used) {
-                    ws->app->nodes[ws->sel_node].used = false;
-                    ws->sel_node = -1;
-                    rata_config_save(ws->app);
-                    InvalidateRect(hwnd, NULL, FALSE);
+                if (wp == VK_DELETE) {
+                    bool changed = false;
+                    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+                        if (ws->app->wires[w].used && ws->sel_wires[w]) {
+                            ws->app->wires[w].used = false;
+                            ws->sel_wires[w] = false;
+                            changed = true;
+                        }
+                    }
+                    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                        if (ws->app->nodes[i].used && ws->sel_nodes[i]) {
+                            delete_node_and_wires(ws, i);
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    }
                     return 0;
                 }
-                if (wp == VK_ESCAPE && ws->menu.open) {
-                    rata_menu_close(&ws->menu);
-                    InvalidateRect(hwnd, NULL, FALSE);
+                if (wp == 'M') {
+                    bool changed = false;
+                    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+                        if (ws->app->wires[w].used && ws->sel_wires[w]) {
+                            ws->app->wires[w].muted = !ws->app->wires[w].muted;
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    }
                     return 0;
+                }
+                if (wp == VK_ESCAPE) {
+                    if (ws->wiring)  { ws->wiring = false; ReleaseCapture(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                    if (ws->marquee) { ws->marquee = false; ReleaseCapture(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                    if (ws->menu.open) { rata_menu_close(&ws->menu); InvalidateRect(hwnd, NULL, FALSE); return 0; }
                 }
             }
             break;
@@ -1123,7 +1355,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!ws) break;
             wchar_t ch = (wchar_t)wp;
             if (ws->modal_mode != MODAL_NONE) {
-                if (ch == 1) { /* Ctrl+A */
+                if (ch == 1) {
                     ws->modal_select_all = true;
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;

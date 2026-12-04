@@ -75,6 +75,7 @@ void rata_config_load(RataAppState* st) {
     char line[1024];
     int cur_bus  = -1;
     int cur_node = -1;
+    int cur_wire = -1;
 
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
@@ -84,6 +85,7 @@ void rata_config_load(RataAppState* st) {
         if (strncmp(line, "[bus ", 5) == 0) {
             cur_bus  = atoi(line + 5);
             cur_node = -1;
+            cur_wire = -1;
             if (cur_bus >= 0 && cur_bus < RATA_MAX_BUSES) {
                 memset(&st->buses[cur_bus], 0, sizeof(RataBus));
                 st->buses[cur_bus].used    = true;
@@ -99,13 +101,26 @@ void rata_config_load(RataAppState* st) {
         if (strncmp(line, "[node ", 6) == 0) {
             cur_node = atoi(line + 6);
             cur_bus  = -1;
+            cur_wire = -1;
             if (cur_node >= 0 && cur_node < RATA_MAX_NODES) {
                 memset(&st->nodes[cur_node], 0, sizeof(RataNode));
                 st->nodes[cur_node].used = true;
-                st->nodes[cur_node].w    = 164.0f;
+                st->nodes[cur_node].w    = 168.0f;
                 st->nodes[cur_node].h    = 68.0f;
             } else {
                 cur_node = -1;
+            }
+            continue;
+        }
+        if (strncmp(line, "[wire ", 6) == 0) {
+            cur_wire = atoi(line + 6);
+            cur_bus  = -1;
+            cur_node = -1;
+            if (cur_wire >= 0 && cur_wire < RATA_MAX_WIRES) {
+                memset(&st->wires[cur_wire], 0, sizeof(RataWire));
+                st->wires[cur_wire].used = true;
+            } else {
+                cur_wire = -1;
             }
             continue;
         }
@@ -132,6 +147,13 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "y") == 0)      nd->y = (float)atof(v);
             else if (strcmp(k, "w") == 0)      { float w = (float)atof(v); if (w >= 80.0f) nd->w = w; }
             else if (strcmp(k, "h") == 0)      { float h = (float)atof(v); if (h >= 40.0f) nd->h = h; }
+        } else if (cur_wire >= 0) {
+            RataWire* wr = &st->wires[cur_wire];
+            if (strcmp(k, "src") == 0)        wr->src_node = atoi(v);
+            else if (strcmp(k, "sp") == 0)    wr->src_pin  = atoi(v);
+            else if (strcmp(k, "dst") == 0)   wr->dst_node = atoi(v);
+            else if (strcmp(k, "dp") == 0)    wr->dst_pin  = atoi(v);
+            else if (strcmp(k, "muted") == 0) wr->muted    = (atoi(v) != 0);
         } else {
             RataViewConfig* cfg = &st->cfg;
             if (strcmp(k, "theme") == 0)               cfg->theme = (atoi(v) == 1) ? RATA_THEME_LIGHT : RATA_THEME_DARK;
@@ -198,6 +220,13 @@ void rata_config_save(const RataAppState* st) {
         WideCharToMultiByte(CP_UTF8, 0, nd->dev_id, -1, dev_u8, sizeof(dev_u8), NULL, NULL);
         fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
                 i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->x, nd->y, nd->w, nd->h);
+    }
+
+    for (int i = 0; i < RATA_MAX_WIRES; ++i) {
+        const RataWire* wr = &st->wires[i];
+        if (!wr->used) continue;
+        fprintf(f, "[wire %d]\nsrc=%d\nsp=%d\ndst=%d\ndp=%d\nmuted=%d\n",
+                i, (int)wr->src_node, (int)wr->src_pin, (int)wr->dst_node, (int)wr->dst_pin, wr->muted ? 1 : 0);
     }
 
     fclose(f);
