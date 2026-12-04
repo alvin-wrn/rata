@@ -151,6 +151,7 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "y") == 0)      nd->y = (float)atof(v);
             else if (strcmp(k, "w") == 0)      { float w = (float)atof(v); if (w >= 80.0f) nd->w = w; }
             else if (strcmp(k, "h") == 0)      { float h = (float)atof(v); if (h >= 40.0f) nd->h = h; }
+            else if (strcmp(k, "vol_on") == 0)         nd->vol_on = (atoi(v) != 0);
             else if (strcmp(k, "gain_db") == 0)        nd->gain_db = (float)atof(v);
             else if (strcmp(k, "gain_min_db") == 0)    nd->gain_min_db = (float)atof(v);
             else if (strcmp(k, "gain_max_db") == 0)    nd->gain_max_db = (float)atof(v);
@@ -168,6 +169,15 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "at_key") == 0)         { int ak = atoi(v) % 12; if (ak < 0) ak += 12; nd->at_key = ak; }
             else if (strcmp(k, "at_scale") == 0)       { int sc = atoi(v); if (sc >= 0 && sc < RATA_SCALE_COUNT) nd->at_scale = (RataAtScale)sc; }
             else if (strcmp(k, "at_strictness") == 0)  { float s = (float)atof(v); if (s < 0.0f) s = 0.0f; if (s > 1.0f) s = 1.0f; nd->at_strictness = s; }
+            else if (strcmp(k, "comp_on") == 0)        nd->comp_on = (atoi(v) != 0);
+            else if (strcmp(k, "comp_thresh") == 0)    nd->comp_thresh_db = (float)atof(v);
+            else if (strcmp(k, "comp_ratio") == 0)     { float r = (float)atof(v); if (r < 1.0f) r = 1.0f; if (r > 30.0f) r = 30.0f; nd->comp_ratio = r; }
+            else if (strcmp(k, "comp_att") == 0)       { float a = (float)atof(v); if (a < 0.2f) a = 0.2f; nd->comp_attack_ms = a; }
+            else if (strcmp(k, "comp_rel") == 0)       { float rl = (float)atof(v); if (rl < 5.0f) rl = 5.0f; nd->comp_release_ms = rl; }
+            else if (strcmp(k, "comp_makeup") == 0)    nd->comp_makeup_db = (float)atof(v);
+            else if (strcmp(k, "lim_on") == 0)         nd->lim_on = (atoi(v) != 0);
+            else if (strcmp(k, "lim_ceil") == 0)       nd->lim_ceiling_db = (float)atof(v);
+            else if (strcmp(k, "lim_rel") == 0)        { float rl = (float)atof(v); if (rl < 2.0f) rl = 2.0f; nd->lim_release_ms = rl; }
             else if (strcmp(k, "eq_en") == 0)          nd->eq.enabled = (atoi(v) != 0);
             else if (strcmp(k, "eq_xmin") == 0)        nd->eq.x_min = (float)atof(v);
             else if (strcmp(k, "eq_xmax") == 0)        nd->eq.x_max = (float)atof(v);
@@ -183,6 +193,23 @@ void rata_config_load(RataAppState* st) {
                     if (sscanf(v, "%f,%f", &px, &py) == 2) {
                         nd->eq.pts[pi].x_norm = px;
                         nd->eq.pts[pi].y_db   = py;
+                    }
+                }
+            } else if (strcmp(k, "teq_en") == 0)       nd->tonal_eq.enabled = (atoi(v) != 0);
+            else if (strcmp(k, "teq_xmin") == 0)       nd->tonal_eq.x_min = (float)atof(v);
+            else if (strcmp(k, "teq_xmax") == 0)       nd->tonal_eq.x_max = (float)atof(v);
+            else if (strcmp(k, "teq_ymin") == 0)       nd->tonal_eq.y_min = (float)atof(v);
+            else if (strcmp(k, "teq_ymax") == 0)       nd->tonal_eq.y_max = (float)atof(v);
+            else if (strcmp(k, "teq_n") == 0) {
+                int np = atoi(v);
+                if (np >= 2 && np <= RATA_EQ_MAX_PTS) nd->tonal_eq.num_pts = np;
+            } else if (strncmp(k, "teq_pt", 6) == 0) {
+                int pi = atoi(k + 6);
+                if (pi >= 0 && pi < RATA_EQ_MAX_PTS) {
+                    float px = 0.0f, py = 0.0f;
+                    if (sscanf(v, "%f,%f", &px, &py) == 2) {
+                        nd->tonal_eq.pts[pi].x_norm = px;
+                        nd->tonal_eq.pts[pi].y_db   = py;
                     }
                 }
             }
@@ -259,17 +286,26 @@ void rata_config_save(const RataAppState* st) {
         WideCharToMultiByte(CP_UTF8, 0, nd->dev_id, -1, dev_u8, sizeof(dev_u8), NULL, NULL);
         fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
                 i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h);
-        fprintf(f, "gain_db=%.2f\ngain_min_db=%.2f\ngain_max_db=%.2f\ntuner_on=%d\nnorm_on=%d\nnorm_target_db=%.2f\nnorm_min_db=%.2f\nnorm_max_db=%.2f\n",
-                nd->gain_db, nd->gain_min_db, nd->gain_max_db, nd->tuner_on ? 1 : 0,
+        fprintf(f, "vol_on=%d\ngain_db=%.2f\ngain_min_db=%.2f\ngain_max_db=%.2f\ntuner_on=%d\nnorm_on=%d\nnorm_target_db=%.2f\nnorm_min_db=%.2f\nnorm_max_db=%.2f\n",
+                nd->vol_on ? 1 : 0, nd->gain_db, nd->gain_min_db, nd->gain_max_db, nd->tuner_on ? 1 : 0,
                 nd->norm_on ? 1 : 0, nd->norm_target_db, nd->norm_min_db, nd->norm_max_db);
         fprintf(f, "pitch_on=%d\npitch_st=%.2f\npitch_min_st=%.2f\npitch_max_st=%.2f\n",
                 nd->pitch_on ? 1 : 0, nd->pitch_st, nd->pitch_min_st, nd->pitch_max_st);
         fprintf(f, "at_on=%d\nat_mode=%d\nat_key=%d\nat_scale=%d\nat_strictness=%.3f\n",
                 nd->at_on ? 1 : 0, (int)nd->at_mode, nd->at_key, (int)nd->at_scale, nd->at_strictness);
+        fprintf(f, "comp_on=%d\ncomp_thresh=%.2f\ncomp_ratio=%.2f\ncomp_att=%.2f\ncomp_rel=%.2f\ncomp_makeup=%.2f\n",
+                nd->comp_on ? 1 : 0, nd->comp_thresh_db, nd->comp_ratio, nd->comp_attack_ms, nd->comp_release_ms, nd->comp_makeup_db);
+        fprintf(f, "lim_on=%d\nlim_ceil=%.2f\nlim_rel=%.2f\n",
+                nd->lim_on ? 1 : 0, nd->lim_ceiling_db, nd->lim_release_ms);
         fprintf(f, "eq_en=%d\neq_xmin=%.1f\neq_xmax=%.1f\neq_ymin=%.2f\neq_ymax=%.2f\neq_n=%d\n",
                 nd->eq.enabled ? 1 : 0, nd->eq.x_min, nd->eq.x_max, nd->eq.y_min, nd->eq.y_max, nd->eq.num_pts);
         for (int p = 0; p < nd->eq.num_pts && p < RATA_EQ_MAX_PTS; ++p) {
             fprintf(f, "eq_pt%d=%.5f,%.3f\n", p, nd->eq.pts[p].x_norm, nd->eq.pts[p].y_db);
+        }
+        fprintf(f, "teq_en=%d\nteq_xmin=%.1f\nteq_xmax=%.1f\nteq_ymin=%.2f\nteq_ymax=%.2f\nteq_n=%d\n",
+                nd->tonal_eq.enabled ? 1 : 0, nd->tonal_eq.x_min, nd->tonal_eq.x_max, nd->tonal_eq.y_min, nd->tonal_eq.y_max, nd->tonal_eq.num_pts);
+        for (int p = 0; p < nd->tonal_eq.num_pts && p < RATA_EQ_MAX_PTS; ++p) {
+            fprintf(f, "teq_pt%d=%.5f,%.3f\n", p, nd->tonal_eq.pts[p].x_norm, nd->tonal_eq.pts[p].y_db);
         }
     }
 

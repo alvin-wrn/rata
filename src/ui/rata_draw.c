@@ -33,12 +33,54 @@ void rata_surface_resize(RataSurface* s, HDC ref_dc, int w, int h) {
 
 void rata_surface_free(RataSurface* s) {
     if (!s) return;
+    rata_surface_clear_clip(s);
     if (s->hdc) {
         if (s->old_bmp) SelectObject(s->hdc, s->old_bmp);
         if (s->bmp) DeleteObject(s->bmp);
         DeleteDC(s->hdc);
     }
     memset(s, 0, sizeof(*s));
+}
+
+void rata_surface_set_clip(RataSurface* s, RECT r) {
+    if (!s) return;
+    if (r.left   < 0)    r.left   = 0;
+    if (r.top    < 0)    r.top    = 0;
+    if (r.right  > s->w) r.right  = s->w;
+    if (r.bottom > s->h) r.bottom = s->h;
+    if (s->gdi_clip_save != 0 && s->hdc) {
+        RestoreDC(s->hdc, s->gdi_clip_save);
+        s->gdi_clip_save = 0;
+    }
+    s->has_clip = true;
+    s->clip     = r;
+    if (s->hdc) {
+        s->gdi_clip_save = SaveDC(s->hdc);
+        IntersectClipRect(s->hdc, r.left, r.top, r.right, r.bottom);
+    }
+}
+
+void rata_surface_clear_clip(RataSurface* s) {
+    if (!s) return;
+    s->has_clip = false;
+    if (s->gdi_clip_save != 0 && s->hdc) {
+        RestoreDC(s->hdc, s->gdi_clip_save);
+        s->gdi_clip_save = 0;
+    }
+}
+
+static inline void get_clip_bounds(const RataSurface* s, int* cx0, int* cy0, int* cx1, int* cy1) {
+    if (s->has_clip) {
+        *cx0 = s->clip.left;
+        *cy0 = s->clip.top;
+        *cx1 = s->clip.right;
+        *cy1 = s->clip.bottom;
+    } else {
+        *cx0 = 0;
+        *cy0 = 0;
+        *cx1 = s->w;
+        *cy1 = s->h;
+    }
 }
 
 static inline uint32_t blend_rgb(uint32_t dst, uint32_t src_rgb, int a255) {
@@ -58,7 +100,10 @@ static inline uint32_t blend_rgb(uint32_t dst, uint32_t src_rgb, int a255) {
 }
 
 void rata_blend_px(RataSurface* s, int x, int y, COLORREF col, float alpha) {
-    if (!s || !s->px || x < 0 || y < 0 || x >= s->w || y >= s->h) return;
+    if (!s || !s->px) return;
+    int cx0, cy0, cx1, cy1;
+    get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
+    if (x < cx0 || y < cy0 || x >= cx1 || y >= cy1) return;
     if (alpha <= 0.0f) return;
     if (alpha > 1.0f) alpha = 1.0f;
     int a = (int)(alpha * 255.0f + 0.5f);
@@ -67,10 +112,12 @@ void rata_blend_px(RataSurface* s, int x, int y, COLORREF col, float alpha) {
 
 void rata_fill_rect(RataSurface* s, RECT r, COLORREF col, float alpha) {
     if (!s || !s->px || alpha <= 0.0f) return;
-    int x0 = (r.left < 0) ? 0 : r.left;
-    int y0 = (r.top  < 0) ? 0 : r.top;
-    int x1 = (r.right  > s->w) ? s->w : r.right;
-    int y1 = (r.bottom > s->h) ? s->h : r.bottom;
+    int cx0, cy0, cx1, cy1;
+    get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
+    int x0 = (r.left < cx0) ? cx0 : r.left;
+    int y0 = (r.top  < cy0) ? cy0 : r.top;
+    int x1 = (r.right  > cx1) ? cx1 : r.right;
+    int y1 = (r.bottom > cy1) ? cy1 : r.bottom;
     if (x0 >= x1 || y0 >= y1) return;
 
     uint32_t rgb = rata_col_to_bgra(col);
@@ -103,10 +150,13 @@ void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, C
     float hx = 0.5f * (float)w - radius;
     float hy = 0.5f * (float)h - radius;
 
-    int x0 = (r.left - 1 < 0) ? 0 : (r.left - 1);
-    int y0 = (r.top  - 1 < 0) ? 0 : (r.top  - 1);
-    int x1 = (r.right  + 1 > s->w) ? s->w : (r.right  + 1);
-    int y1 = (r.bottom + 1 > s->h) ? s->h : (r.bottom + 1);
+    int cx0, cy0, cx1, cy1;
+    get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
+    int x0 = (r.left - 1 < cx0) ? cx0 : (r.left - 1);
+    int y0 = (r.top  - 1 < cy0) ? cy0 : (r.top  - 1);
+    int x1 = (r.right  + 1 > cx1) ? cx1 : (r.right  + 1);
+    int y1 = (r.bottom + 1 > cy1) ? cy1 : (r.bottom + 1);
+    if (x0 >= x1 || y0 >= y1) return;
 
     uint32_t fill_rgb   = rata_col_to_bgra(fill);
     uint32_t border_rgb = rata_col_to_bgra(border);
@@ -156,11 +206,13 @@ void rata_draw_soft_shadow(RataSurface* s, RECT r, float radius, float spread, f
     float hx = 0.5f * w - radius;
     float hy = 0.5f * h - radius;
 
+    int cx0, cy0, cx1, cy1;
+    get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
     int pad = (int)ceilf(spread) + 1;
-    int x0 = r.left - pad; if (x0 < 0) x0 = 0;
-    int y0 = r.top + (int)floorf(offset_y) - pad; if (y0 < 0) y0 = 0;
-    int x1 = r.right + pad; if (x1 > s->w) x1 = s->w;
-    int y1 = r.bottom + (int)ceilf(offset_y) + pad; if (y1 > s->h) y1 = s->h;
+    int x0 = r.left - pad; if (x0 < cx0) x0 = cx0;
+    int y0 = r.top + (int)floorf(offset_y) - pad; if (y0 < cy0) y0 = cy0;
+    int x1 = r.right + pad; if (x1 > cx1) x1 = cx1;
+    int y1 = r.bottom + (int)ceilf(offset_y) + pad; if (y1 > cy1) y1 = cy1;
 
     for (int y = y0; y < y1; ++y) {
         uint32_t* row = &s->px[y * s->w];
@@ -189,14 +241,16 @@ void rata_draw_soft_shadow(RataSurface* s, RECT r, float radius, float spread, f
 
 void rata_draw_circle_aa(RataSurface* s, float cx, float cy, float radius, COLORREF col, float alpha) {
     if (!s || !s->px || radius <= 0.0f || alpha <= 0.0f) return;
+    int cx0, cy0, cx1, cy1;
+    get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
     int x0 = (int)floorf(cx - radius - 1.5f);
     int y0 = (int)floorf(cy - radius - 1.5f);
     int x1 = (int)ceilf(cx + radius + 1.5f);
     int y1 = (int)ceilf(cy + radius + 1.5f);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > s->w) x1 = s->w;
-    if (y1 > s->h) y1 = s->h;
+    if (x0 < cx0) x0 = cx0;
+    if (y0 < cy0) y0 = cy0;
+    if (x1 > cx1) x1 = cx1;
+    if (y1 > cy1) y1 = cy1;
 
     uint32_t rgb = rata_col_to_bgra(col);
     for (int y = y0; y < y1; ++y) {
@@ -216,15 +270,17 @@ void rata_draw_circle_aa(RataSurface* s, float cx, float cy, float radius, COLOR
 
 void rata_draw_line_aa(RataSurface* s, float x0, float y0, float x1, float y1, float thickness, COLORREF col, float alpha) {
     if (!s || !s->px || alpha <= 0.0f || thickness <= 0.0f) return;
+    int cx0, cy0, cx1, cy1;
+    get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
     float half_w = 0.5f * thickness;
     int bx0 = (int)floorf(((x0 < x1) ? x0 : x1) - half_w - 1.5f);
     int by0 = (int)floorf(((y0 < y1) ? y0 : y1) - half_w - 1.5f);
     int bx1 = (int)ceilf(((x0 > x1) ? x0 : x1) + half_w + 1.5f);
     int by1 = (int)ceilf(((y0 > y1) ? y0 : y1) + half_w + 1.5f);
-    if (bx0 < 0) bx0 = 0;
-    if (by0 < 0) by0 = 0;
-    if (bx1 > s->w) bx1 = s->w;
-    if (by1 > s->h) by1 = s->h;
+    if (bx0 < cx0) bx0 = cx0;
+    if (by0 < cy0) by0 = cy0;
+    if (bx1 > cx1) bx1 = cx1;
+    if (by1 > cy1) by1 = cy1;
     if (bx0 >= bx1 || by0 >= by1) return;
 
     float vx = x1 - x0;

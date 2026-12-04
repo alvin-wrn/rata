@@ -126,25 +126,36 @@ typedef struct RataNode {
     float        w;
     float        h;
 
-    /* Per-node DSP inspector settings (manually adjustable bounds) */
-    float        gain_db;
-    float        gain_min_db;
-    float        gain_max_db;
+    /* Per-node sequential DSP inspector settings (all stages default OFF) */
     bool         tuner_on;
-    bool         norm_on;
-    float        norm_target_db;
-    float        norm_min_db;
-    float        norm_max_db;
-    bool         pitch_on;
-    float        pitch_st;
-    float        pitch_min_st;
-    float        pitch_max_st;
     bool         at_on;
     RataAtMode   at_mode;
     int          at_key;        /* 0..11 (C..B) */
     RataAtScale  at_scale;      /* 0..RATA_SCALE_COUNT-1 */
     float        at_strictness; /* 0.0f..1.0f */
-    RataEqCurve  eq;
+    bool         pitch_on;
+    float        pitch_st;
+    float        pitch_min_st;
+    float        pitch_max_st;
+    RataEqCurve  eq;            /* Corrective EQ */
+    bool         comp_on;
+    float        comp_thresh_db;
+    float        comp_ratio;
+    float        comp_attack_ms;
+    float        comp_release_ms;
+    float        comp_makeup_db;
+    RataEqCurve  tonal_eq;      /* Tonal EQ */
+    bool         lim_on;
+    float        lim_ceiling_db;
+    float        lim_release_ms;
+    bool         vol_on;
+    float        gain_db;
+    float        gain_min_db;
+    float        gain_max_db;
+    bool         norm_on;
+    float        norm_target_db;
+    float        norm_min_db;
+    float        norm_max_db;
 } RataNode;
 
 typedef struct RataWire {

@@ -14,6 +14,9 @@ void rata_audio_sync(RataAudioEngine* eng);
 /* Reads the latest detected pitch for node_idx when its tuner is ON. Returns true if a pitch is locked. */
 bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi, float* out_cents, float* out_hz);
 
+/* Reads the latest compressor and limiter gain reduction (<= 0.0 dB) for node_idx. */
+void rata_audio_get_node_dynamics(RataAudioEngine* eng, int node_idx, float* out_comp_gr_db, float* out_lim_gr_db);
+
 /* Stops the audio thread and releases all WASAPI streams cleanly. */
 void rata_audio_stop(RataAudioEngine* eng);
 

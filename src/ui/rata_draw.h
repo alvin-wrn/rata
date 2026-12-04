@@ -12,6 +12,9 @@ typedef struct RataSurface {
     HDC       hdc;
     HBITMAP   bmp;
     HBITMAP   old_bmp;
+    bool      has_clip;
+    RECT      clip;
+    int       gdi_clip_save;
 } RataSurface;
 
 static inline uint32_t rata_col_to_bgra(COLORREF c) {
@@ -23,6 +26,8 @@ static inline uint32_t rata_col_to_bgra(COLORREF c) {
 
 void rata_surface_resize(RataSurface* s, HDC ref_dc, int w, int h);
 void rata_surface_free(RataSurface* s);
+void rata_surface_set_clip(RataSurface* s, RECT r);
+void rata_surface_clear_clip(RataSurface* s);
 
 void rata_blend_px(RataSurface* s, int x, int y, COLORREF col, float alpha);
 void rata_fill_rect(RataSurface* s, RECT r, COLORREF col, float alpha);
