@@ -211,7 +211,7 @@ void rata_canvas_node_pin_counts(const RataAppState* st, int node_idx, int* out_
     int nin = 0, nout = 0;
     if (st && node_idx >= 0 && node_idx < RATA_MAX_NODES && st->nodes[node_idx].used) {
         const RataNode* nd = &st->nodes[node_idx];
-        if (nd->kind == RATA_NODE_INPUT || nd->kind == RATA_NODE_LOOPBACK) {
+        if (nd->kind == RATA_NODE_INPUT || nd->kind == RATA_NODE_LOOPBACK || nd->kind == RATA_NODE_APP) {
             nout = 2;
         } else if (nd->kind == RATA_NODE_OUTPUT) {
             nin = 2;
@@ -586,6 +586,10 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             ic = RATA_ICON_LOOPBACK;
             kind_col = is_dark ? RGB(56, 189, 248) : RGB(2, 132, 199);
             kind_lbl = "LOOPBACK";
+        } else if (nd->kind == RATA_NODE_APP) {
+            ic = RATA_ICON_LAYERS;
+            kind_col = is_dark ? RGB(45, 212, 191) : RGB(13, 148, 136);
+            kind_lbl = "APP";
         } else if (nd->kind == RATA_NODE_BUS) {
             ic = RATA_ICON_BUS;
             kind_col = th->accent_hi;

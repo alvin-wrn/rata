@@ -21,6 +21,7 @@ typedef struct RataAsioBusShm {
     uint32_t      magic;
     uint32_t      version;
     uint32_t      bus_id;
+    char          bus_name[48];
     volatile LONG channels;       /* 1 = Mono, 2 = Stereo */
     volatile LONG sample_rate;    /* e.g. 48000 */
     volatile LONG buffer_samples; /* 32..1024 */

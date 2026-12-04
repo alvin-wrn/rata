@@ -159,6 +159,10 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "norm_target_db") == 0) nd->norm_target_db = (float)atof(v);
             else if (strcmp(k, "norm_min_db") == 0)    nd->norm_min_db = (float)atof(v);
             else if (strcmp(k, "norm_max_db") == 0)    nd->norm_max_db = (float)atof(v);
+            else if (strcmp(k, "pitch_on") == 0)       nd->pitch_on = (atoi(v) != 0);
+            else if (strcmp(k, "pitch_st") == 0)       nd->pitch_st = (float)atof(v);
+            else if (strcmp(k, "pitch_min_st") == 0)   nd->pitch_min_st = (float)atof(v);
+            else if (strcmp(k, "pitch_max_st") == 0)   nd->pitch_max_st = (float)atof(v);
             else if (strcmp(k, "eq_en") == 0)          nd->eq.enabled = (atoi(v) != 0);
             else if (strcmp(k, "eq_xmin") == 0)        nd->eq.x_min = (float)atof(v);
             else if (strcmp(k, "eq_xmax") == 0)        nd->eq.x_max = (float)atof(v);
@@ -253,6 +257,8 @@ void rata_config_save(const RataAppState* st) {
         fprintf(f, "gain_db=%.2f\ngain_min_db=%.2f\ngain_max_db=%.2f\ntuner_on=%d\nnorm_on=%d\nnorm_target_db=%.2f\nnorm_min_db=%.2f\nnorm_max_db=%.2f\n",
                 nd->gain_db, nd->gain_min_db, nd->gain_max_db, nd->tuner_on ? 1 : 0,
                 nd->norm_on ? 1 : 0, nd->norm_target_db, nd->norm_min_db, nd->norm_max_db);
+        fprintf(f, "pitch_on=%d\npitch_st=%.2f\npitch_min_st=%.2f\npitch_max_st=%.2f\n",
+                nd->pitch_on ? 1 : 0, nd->pitch_st, nd->pitch_min_st, nd->pitch_max_st);
         fprintf(f, "eq_en=%d\neq_xmin=%.1f\neq_xmax=%.1f\neq_ymin=%.2f\neq_ymax=%.2f\neq_n=%d\n",
                 nd->eq.enabled ? 1 : 0, nd->eq.x_min, nd->eq.x_max, nd->eq.y_min, nd->eq.y_max, nd->eq.num_pts);
         for (int p = 0; p < nd->eq.num_pts && p < RATA_EQ_MAX_PTS; ++p) {

@@ -28,6 +28,10 @@ static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     nd->norm_target_db = -6.0f;
     nd->norm_min_db    = -24.0f;
     nd->norm_max_db    = 0.0f;
+    nd->pitch_on       = false;
+    nd->pitch_st       = 0.0f;
+    nd->pitch_min_st   = -12.0f;
+    nd->pitch_max_st   = 12.0f;
     rata_eq_init_default(&nd->eq);
 }
 

@@ -299,8 +299,13 @@ static void ASIO_METHOD drv_getDriverName(void* This, char* name)
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
     if (!name) return;
-    if (d->bus_id == 0u) snprintf(name, 32, "RATA Default");
-    else                 snprintf(name, 32, "RATA Bus %u", (unsigned)d->bus_id);
+    if (d->shm && d->shm->bus_name[0]) {
+        snprintf(name, 32, "%.31s", d->shm->bus_name);
+    } else if (d->bus_id == 0u) {
+        snprintf(name, 32, "RATA Default");
+    } else {
+        snprintf(name, 32, "RATA Bus %u", (unsigned)d->bus_id);
+    }
 }
 
 static int32_t ASIO_METHOD drv_getDriverVersion(void* This)

@@ -72,6 +72,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_ADD:
             *out_w = 164;
             add_item(out, out_cnt, L"Input",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Apps",     RATA_ICON_LAYERS,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Loopback", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Buses",    RATA_ICON_BUS,      true, RATA_GRP_ADD_BUSES,    RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Output",   RATA_ICON_SPEAKER,  true, RATA_GRP_ADD_OUTPUT,   RATA_ACT_NONE, 0);
@@ -87,6 +88,21 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                     wchar_t wname[128];
                     utf8_to_wide(st->devs.inputs[i].name, wname, 128);
                     add_item(out, out_cnt, wname, RATA_ICON_MIC, true, -1, RATA_ACT_ADD_INPUT, (int32_t)i);
+                }
+            }
+            break;
+        }
+
+        case RATA_GRP_ADD_APPS: {
+            *out_w = 240;
+            if (!st || st->devs.num_apps == 0) {
+                add_item(out, out_cnt, L"(No open apps)", 0, false, -1, RATA_ACT_NONE, 0);
+                out[0].disabled = true;
+            } else {
+                for (uint32_t i = 0; i < st->devs.num_apps && *out_cnt < MAX_DYN_ITEMS; ++i) {
+                    wchar_t wname[128];
+                    utf8_to_wide(st->devs.apps[i].name, wname, 128);
+                    add_item(out, out_cnt, wname, RATA_ICON_LAYERS, true, -1, RATA_ACT_ADD_APP, (int32_t)i);
                 }
             }
             break;

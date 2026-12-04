@@ -9,6 +9,8 @@
 
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <tlhelp32.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +87,153 @@ static void enum_flow(IMMDeviceEnumerator* pEnum, EDataFlow flow, RataAudioDevic
     if (def_id) CoTaskMemFree(def_id);
 }
 
+typedef HRESULT (WINAPI *PFN_DwmGetWindowAttribute)(HWND, DWORD, PVOID, DWORD);
+
+static const wchar_t* path_basename_w(const wchar_t* path) {
+    if (!path) return L"";
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    return slash ? (slash + 1) : path;
+}
+
+static bool is_ignored_shell_exe(const wchar_t* exe) {
+    static const wchar_t* const kIgnore[] = {
+        L"rata.exe", L"explorer.exe", L"TextInputHost.exe", L"ApplicationFrameHost.exe",
+        L"SearchHost.exe", L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe",
+        L"SystemSettings.exe", L"Widgets.exe", L"LockApp.exe", L"dwm.exe", L"csrss.exe"
+    };
+    if (!exe || !exe[0]) return true;
+    for (size_t i = 0; i < sizeof(kIgnore) / sizeof(kIgnore[0]); ++i) {
+        if (_wcsicmp(exe, kIgnore[i]) == 0) return true;
+    }
+    return false;
+}
+
+static void make_app_display_name(const wchar_t* exe, char* out, size_t cap) {
+    wchar_t tmp[128];
+    wcsncpy(tmp, exe ? exe : L"App", 127);
+    tmp[127] = L'\0';
+    size_t len = wcslen(tmp);
+    if (len > 4 && _wcsicmp(tmp + len - 4, L".exe") == 0) {
+        tmp[len - 4] = L'\0';
+    }
+    WideCharToMultiByte(CP_UTF8, 0, tmp, -1, out, (int)cap, NULL, NULL);
+    if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
+}
+
+uint32_t rata_devices_find_root_pid(const wchar_t* exe_name) {
+    if (!exe_name || !exe_name[0]) return 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    typedef struct ProcPair { DWORD pid; DWORD ppid; wchar_t exe[128]; } ProcPair;
+    ProcPair* list = (ProcPair*)calloc(512, sizeof(ProcPair));
+    int cnt = 0;
+    if (!list) { CloseHandle(snap); return 0; }
+
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (cnt < 512) {
+                list[cnt].pid  = pe.th32ProcessID;
+                list[cnt].ppid = pe.th32ParentProcessID;
+                wcsncpy(list[cnt].exe, pe.szExeFile, 127);
+                list[cnt].exe[127] = L'\0';
+                cnt++;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    uint32_t fallback_pid = 0;
+    uint32_t root_pid     = 0;
+    DWORD self_pid        = GetCurrentProcessId();
+
+    for (int i = 0; i < cnt; ++i) {
+        if (list[i].pid == self_pid || _wcsicmp(list[i].exe, exe_name) != 0) continue;
+        if (fallback_pid == 0) fallback_pid = (uint32_t)list[i].pid;
+
+        bool parent_is_same = false;
+        for (int j = 0; j < cnt; ++j) {
+            if (list[j].pid == list[i].ppid && _wcsicmp(list[j].exe, exe_name) == 0) {
+                parent_is_same = true;
+                break;
+            }
+        }
+        if (!parent_is_same) {
+            root_pid = (uint32_t)list[i].pid;
+            break;
+        }
+    }
+
+    free(list);
+    return root_pid ? root_pid : fallback_pid;
+}
+
+typedef struct AppEnumCtx {
+    RataDeviceList*           out;
+    DWORD                     self_pid;
+    PFN_DwmGetWindowAttribute pfn_dwm;
+} AppEnumCtx;
+
+static BOOL CALLBACK enum_app_win_proc(HWND hw, LPARAM lp) {
+    AppEnumCtx* ctx = (AppEnumCtx*)lp;
+    if (!ctx || !ctx->out || ctx->out->num_apps >= RATA_MAX_DEVICES) return TRUE;
+    if (!IsWindowVisible(hw)) return TRUE;
+
+    LONG ex = GetWindowLongW(hw, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return TRUE;
+    if (GetWindowTextLengthW(hw) <= 0) return TRUE;
+
+    if (ctx->pfn_dwm) {
+        DWORD cloaked = 0;
+        if (SUCCEEDED(ctx->pfn_dwm(hw, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            return TRUE;
+        }
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == 0 || pid == ctx->self_pid) return TRUE;
+
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return TRUE;
+    wchar_t full[MAX_PATH] = L"";
+    DWORD sz = MAX_PATH;
+    BOOL got = QueryFullProcessImageNameW(hp, 0, full, &sz);
+    CloseHandle(hp);
+    if (!got || !full[0]) return TRUE;
+
+    const wchar_t* exe = path_basename_w(full);
+    if (is_ignored_shell_exe(exe)) return TRUE;
+
+    for (uint32_t i = 0; i < ctx->out->num_apps; ++i) {
+        if (_wcsicmp(ctx->out->apps[i].exe, exe) == 0) return TRUE;
+    }
+
+    RataOpenApp* a = &ctx->out->apps[ctx->out->num_apps++];
+    memset(a, 0, sizeof(*a));
+    uint32_t root_pid = rata_devices_find_root_pid(exe);
+    a->pid = root_pid ? root_pid : (uint32_t)pid;
+    wcsncpy(a->exe, exe, 127);
+    make_app_display_name(exe, a->name, sizeof(a->name));
+    return TRUE;
+}
+
+void rata_devices_enum_apps(RataDeviceList* out) {
+    if (!out) return;
+    out->num_apps = 0;
+
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    AppEnumCtx ctx;
+    ctx.out      = out;
+    ctx.self_pid = GetCurrentProcessId();
+    ctx.pfn_dwm  = dwm ? (PFN_DwmGetWindowAttribute)(void*)GetProcAddress(dwm, "DwmGetWindowAttribute") : NULL;
+
+    EnumWindows(enum_app_win_proc, (LPARAM)&ctx);
+    if (dwm) FreeLibrary(dwm);
+}
+
 void rata_devices_enum(RataDeviceList* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -100,6 +249,7 @@ void rata_devices_enum(RataDeviceList* out) {
     }
 
     if (did_init) CoUninitialize();
+    rata_devices_enum_apps(out);
 }
 
 typedef struct RataNotifClient {

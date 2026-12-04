@@ -44,8 +44,15 @@ typedef enum RataNodeKind {
     RATA_NODE_INPUT    = 0,
     RATA_NODE_LOOPBACK = 1,
     RATA_NODE_BUS      = 2, /* Unified App node: top = inputs, bottom = outputs */
-    RATA_NODE_OUTPUT   = 3
+    RATA_NODE_OUTPUT   = 3,
+    RATA_NODE_APP      = 4  /* Per-application process-tree loopback input */
 } RataNodeKind;
+
+typedef struct RataOpenApp {
+    uint32_t pid;
+    wchar_t  exe[128];
+    char     name[RATA_MAX_STR];
+} RataOpenApp;
 
 typedef struct RataAudioDevice {
     wchar_t  id[256];
@@ -60,6 +67,8 @@ typedef struct RataDeviceList {
     uint32_t        num_inputs;
     RataAudioDevice outputs[RATA_MAX_DEVICES];
     uint32_t        num_outputs;
+    RataOpenApp     apps[RATA_MAX_DEVICES];
+    uint32_t        num_apps;
 } RataDeviceList;
 
 typedef struct RataBus {
@@ -106,6 +115,10 @@ typedef struct RataNode {
     float        norm_target_db;
     float        norm_min_db;
     float        norm_max_db;
+    bool         pitch_on;
+    float        pitch_st;
+    float        pitch_min_st;
+    float        pitch_max_st;
     RataEqCurve  eq;
 } RataNode;
 
