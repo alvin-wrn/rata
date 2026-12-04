@@ -113,6 +113,42 @@ void rata_asio_sync_registry(RataAppState* st) {
     }
 }
 
+static void restore_foreground(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+
+    HWND fg = GetForegroundWindow();
+    if (fg == hwnd) {
+        BringWindowToTop(hwnd);
+        return;
+    }
+
+    DWORD cur_tid = GetCurrentThreadId();
+    DWORD fg_tid  = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    bool attached = false;
+    if (fg_tid && fg_tid != cur_tid) {
+        attached = (AttachThreadInput(cur_tid, fg_tid, TRUE) != 0);
+    }
+    SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    SetFocus(hwnd);
+    if (attached) {
+        AttachThreadInput(cur_tid, fg_tid, FALSE);
+    }
+
+    if (GetForegroundWindow() != hwnd) {
+        bool was_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        if (!was_topmost) {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+    }
+}
+
 static bool run_elevated_cmd(HWND parent_hwnd, const wchar_t* params) {
     wchar_t exe[MAX_PATH] = L"";
     GetModuleFileNameW(NULL, exe, MAX_PATH);
@@ -127,15 +163,44 @@ static bool run_elevated_cmd(HWND parent_hwnd, const wchar_t* params) {
     sei.lpParameters = params;
     sei.nShow        = SW_HIDE;
 
-    if (!ShellExecuteExW(&sei)) return false;
+    if (!ShellExecuteExW(&sei)) {
+        restore_foreground(parent_hwnd);
+        return false;
+    }
+    bool ok = false;
     if (sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 10000);
+        DWORD start_tick = GetTickCount();
+        bool quit_seen = false;
+        for (;;) {
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    PostQuitMessage((int)msg.wParam);
+                    quit_seen = true;
+                    break;
+                }
+                if ((msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST) ||
+                    (msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST)) {
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (quit_seen) break;
+            if (WaitForSingleObject(sei.hProcess, 0) == WAIT_OBJECT_0) break;
+            DWORD elapsed = GetTickCount() - start_tick;
+            if (elapsed >= 15000u) break;
+            DWORD rem = 15000u - elapsed;
+            DWORD w = MsgWaitForMultipleObjects(1, &sei.hProcess, FALSE, rem, QS_ALLINPUT);
+            if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) break;
+        }
         DWORD code = 1;
         GetExitCodeProcess(sei.hProcess, &code);
         CloseHandle(sei.hProcess);
-        return (code == 0);
+        ok = (code == 0);
     }
-    return false;
+    restore_foreground(parent_hwnd);
+    return ok;
 }
 
 bool rata_asio_register_bus(HWND parent_hwnd, const RataBus* bus) {
