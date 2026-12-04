@@ -127,6 +127,10 @@ typedef struct RataNode {
     float        w;
     float        h;
 
+    /* Per-node stream mode/buffer (shared/64 default for WASAPI Input/App/Loopback/Output) */
+    RataAudioMode audio_mode;
+    uint32_t      buf_samples;
+
     /* Per-node sequential DSP inspector settings (all stages default OFF, mixes default 100%) */
     bool         tuner_on;
     bool         at_on;
@@ -134,6 +138,7 @@ typedef struct RataNode {
     int          at_key;        /* 0..11 (C..B) */
     RataAtScale  at_scale;      /* 0..RATA_SCALE_COUNT-1 */
     float        at_strictness; /* 0.0f..1.0f */
+    uint16_t     at_note_mask;  /* 12-bit mask of enabled pitch classes C..B (default 0x0FFFu) */
     float        at_mix;        /* 0.0f..1.0f */
     bool         pitch_on;
     float        pitch_st;
@@ -176,6 +181,7 @@ typedef struct RataViewConfig {
     RataThemeId   theme;
     uint32_t      buffer_samples; /* 32, 64 (default), 128, 256, 512, 1024 */
     RataAudioMode audio_mode;     /* Shared (default) or Exclusive */
+    uint32_t      sample_rate;    /* 0 = Auto (Follow Host, fallback 48000), or 44100/48000/88200/96000 */
     float         zoom;           /* 0.20 .. 2.00 */
     float         pan_x;          /* World X aligned with viewport center */
     float         pan_y;          /* World Y aligned with viewport center */

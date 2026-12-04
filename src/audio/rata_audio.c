@@ -25,10 +25,12 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define RATA_ENG_SR         48000u
+#define RATA_DEFAULT_SR     48000u
 #define RATA_RING_FRAMES    16384u
 #define RATA_RING_MASK      (RATA_RING_FRAMES - 1u)
 #define RATA_MAX_STEP       1024u
+#define RATA_TUNER_RING     8192u
+#define RATA_TUNER_MASK     (RATA_TUNER_RING - 1u)
 
 /* Process-loopback activation structs & GUIDs for MinGW compatibility. */
 #ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
@@ -170,6 +172,8 @@ typedef struct RataStreamSlot {
     uint32_t            hw_ch;
     uint16_t            hw_bits;
     bool                hw_float;
+    uint32_t            open_buf;
+    RataAudioMode       open_mode;
 
     /* Stereo capture ring buffer (written at hw_sr, read at RATA_ENG_SR). */
     float*              ring;
@@ -259,6 +263,8 @@ struct RataAudioEngine {
     uint32_t        last_seq;
     uint32_t        cur_buf_samples;
     RataAudioMode   cur_mode;
+    uint32_t        dsp_sr;
+    volatile LONG   cur_sr;
     RataNode        nodes_snap[RATA_MAX_NODES];
     RataWire        wires_snap[RATA_MAX_WIRES];
     RataBus         buses_snap[RATA_MAX_BUSES];
@@ -437,8 +443,17 @@ static void fill_float_stereo_wf(WAVEFORMATEXTENSIBLE* ext, uint32_t sr)
     ext->SubFormat                   = r_SUBTYPE_IEEE_FLOAT;
 }
 
+static uint32_t clamp_valid_sr(uint32_t sr)
+{
+    static const uint32_t kValid[6] = { 44100u, 48000u, 88200u, 96000u, 176400u, 192000u };
+    for (int i = 0; i < 6; ++i) {
+        if (sr == kValid[i]) return sr;
+    }
+    return RATA_DEFAULT_SR;
+}
+
 static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* nd,
-                      uint32_t buf_samples, RataAudioMode mode)
+                      uint32_t eng_sr, uint32_t buf_samples, RataAudioMode mode)
 {
     slot_close(s);
     if (!eng->enum_dev || !nd->used) return false;
@@ -465,12 +480,12 @@ static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* n
         }
         client = open_process_loopback_client(eng, (DWORD)resolved_pid, false);
         if (!client) return false;
-        fill_float_stereo_wf(&proc_wf, RATA_ENG_SR);
+        fill_float_stereo_wf(&proc_wf, eng_sr);
         use_wf = &proc_wf.Format;
     } else if (is_sys_loop) {
         client = open_process_loopback_client(eng, GetCurrentProcessId(), true);
         if (client) {
-            fill_float_stereo_wf(&proc_wf, RATA_ENG_SR);
+            fill_float_stereo_wf(&proc_wf, eng_sr);
             use_wf = &proc_wf.Format;
         }
     }
@@ -491,7 +506,7 @@ static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* n
         use_wf = mix;
     }
 
-    uint32_t sr = use_wf->nSamplesPerSec ? use_wf->nSamplesPerSec : RATA_ENG_SR;
+    uint32_t sr = use_wf->nSamplesPerSec ? use_wf->nSamplesPerSec : eng_sr;
     REFERENCE_TIME dur = (REFERENCE_TIME)((10000000ULL * clamp_u32(buf_samples * 2u, 256u, 2048u)) / sr);
     if (dur < 50000LL) dur = 50000LL; /* >= 5ms shared ring cushion */
 
@@ -585,6 +600,8 @@ static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* n
     s->hw_ch      = use_wf->nChannels ? use_wf->nChannels : 2u;
     s->hw_bits    = use_wf->wBitsPerSample ? use_wf->wBitsPerSample : 32u;
     s->hw_float   = fmt_is_float(use_wf);
+    s->open_buf   = buf_samples;
+    s->open_mode  = mode;
 
     if (mix) CoTaskMemFree(mix);
     if (dev) IMMDevice_Release(dev);
@@ -633,7 +650,7 @@ static void drain_node_capture(RataStreamSlot* s)
     }
 }
 
-static void pull_capture_resampled(RataStreamSlot* s, float* out_lr, uint32_t frames, bool muted)
+static void pull_capture_resampled(RataStreamSlot* s, float* out_lr, uint32_t frames, uint32_t eng_sr, bool muted)
 {
     if (muted || !s->active || !s->ring) {
         memset(out_lr, 0, frames * 2u * sizeof(float));
@@ -655,7 +672,7 @@ static void pull_capture_resampled(RataStreamSlot* s, float* out_lr, uint32_t fr
         avail = (int32_t)(s->wp - s->rp);
     }
 
-    double ratio = (double)s->hw_sr / (double)RATA_ENG_SR;
+    double ratio = (double)s->hw_sr / (double)eng_sr;
     for (uint32_t i = 0; i < frames; i++) {
         avail = (int32_t)(s->wp - s->rp);
         if (avail <= 1) {
@@ -679,7 +696,7 @@ static void pull_capture_resampled(RataStreamSlot* s, float* out_lr, uint32_t fr
 }
 
 static void push_render_resampled(RataStreamSlot* s, const float* in_lr, uint32_t frames,
-                                  float* scratch, bool muted)
+                                  uint32_t eng_sr, float* scratch, bool muted)
 {
     if (!s->active || !s->client || !s->ren || s->buf_frames == 0 || frames == 0u) return;
 
@@ -689,7 +706,7 @@ static void push_render_resampled(RataStreamSlot* s, const float* in_lr, uint32_
     UINT32 space = s->buf_frames - pad;
 
     uint32_t out_frames = 0u;
-    if (s->hw_sr == RATA_ENG_SR) {
+    if (s->hw_sr == eng_sr) {
         out_frames = frames;
         if (out_frames > RATA_MAX_STEP * 4u) out_frames = RATA_MAX_STEP * 4u;
         if (!muted) {
@@ -705,7 +722,7 @@ static void push_render_resampled(RataStreamSlot* s, const float* in_lr, uint32_
             s->ren_frac    = 0.0;
             s->ren_have_prev = true;
         }
-        double step_in = (double)RATA_ENG_SR / (double)s->hw_sr;
+        double step_in = (double)eng_sr / (double)s->hw_sr;
         double phase   = s->ren_frac;
         uint32_t max_out = RATA_MAX_STEP * 4u;
         while (phase < (double)frames && out_frames < max_out) {
@@ -761,7 +778,7 @@ static void push_render_resampled(RataStreamSlot* s, const float* in_lr, uint32_
     IAudioRenderClient_ReleaseBuffer(s->ren, out_frames, 0);
 }
 
-static void update_eq_biquads(RataEqBiquad* bq, bool* out_active, const RataEqCurve* c)
+static void update_eq_biquads(RataEqBiquad* bq, bool* out_active, const RataEqCurve* c, uint32_t eng_sr)
 {
     if (!c || !c->enabled || c->num_pts < 2) {
         *out_active = false;
@@ -772,7 +789,7 @@ static void update_eq_biquads(RataEqBiquad* bq, bool* out_active, const RataEqCu
     float f_max = c->x_max;
     if (f_min < 5.0f) f_min = 5.0f;
     if (f_max <= f_min + 10.0f) f_max = f_min + 100.0f;
-    if (f_max > (float)RATA_ENG_SR * 0.48f) f_max = (float)RATA_ENG_SR * 0.48f;
+    if (f_max > (float)eng_sr * 0.48f) f_max = (float)eng_sr * 0.48f;
 
     float log_ratio = logf(f_max / f_min);
     float target_db[RATA_EQ_BANDS];
@@ -809,7 +826,7 @@ static void update_eq_biquads(RataEqBiquad* bq, bool* out_active, const RataEqCu
         }
         float xn = (float)b / (float)(RATA_EQ_BANDS - 1);
         float fc = f_min * expf(xn * log_ratio);
-        float w0 = 2.0f * (float)M_PI * fc / (float)RATA_ENG_SR;
+        float w0 = 2.0f * (float)M_PI * fc / (float)eng_sr;
         if (w0 < 0.0002f) w0 = 0.0002f;
         if (w0 > 3.02f)   w0 = 3.02f;
         float A = powf(10.0f, db / 40.0f);
@@ -852,7 +869,7 @@ static void apply_eq_biquads(RataEqBiquad* bq, float* lr, uint32_t step)
     }
 }
 
-static void update_node_eq_biquads(RataNodeDsp* d, const RataEqCurve* corr, const RataEqCurve* tonal)
+static void update_node_eq_biquads(RataNodeDsp* d, const RataEqCurve* corr, const RataEqCurve* tonal, uint32_t eng_sr)
 {
     if (!d) return;
     if (!d->inited) {
@@ -863,36 +880,39 @@ static void update_node_eq_biquads(RataNodeDsp* d, const RataEqCurve* corr, cons
         d->tuner_midi = -1;
         d->inited     = true;
     }
-    update_eq_biquads(d->bq,       &d->eq_active,       corr);
-    update_eq_biquads(d->tonal_bq, &d->tonal_eq_active, tonal);
+    update_eq_biquads(d->bq,       &d->eq_active,       corr,  eng_sr);
+    update_eq_biquads(d->tonal_bq, &d->tonal_eq_active, tonal, eng_sr);
 }
 
-static void feed_node_tuner(RataNodeDsp* d, const float* lr, uint32_t frames)
+static void feed_node_tuner(RataNodeDsp* d, const float* lr, uint32_t frames, uint32_t eng_sr)
 {
     if (!d || !d->tuner_ring) return;
 
-    const uint32_t sr = RATA_ENG_SR;
+    const uint32_t sr = eng_sr;
+    int hop_target = (int)(sr / 100u);
+    if (hop_target < 240)  hop_target = 240;
+    if (hop_target > 1024) hop_target = 1024;
     for (uint32_t i = 0; i < frames; ++i) {
         float l = lr[i * 2u], r = lr[i * 2u + 1u];
         d->tuner_ring[d->tuner_rpos] = (fabsf(r) > 0.0001f && fabsf(l) > 0.0001f)
                                      ? (0.5f * (l + r))
                                      : (fabsf(l) >= fabsf(r) ? l : r);
-        d->tuner_rpos = (d->tuner_rpos + 1) & 4095;
+        d->tuner_rpos = (d->tuner_rpos + 1) & (int)RATA_TUNER_MASK;
         d->tuner_hop++;
-        if (d->tuner_hop >= 480) {
+        if (d->tuner_hop >= hop_target) {
             d->tuner_hop = 0;
-            const int W = 1024;
+            const int W = (sr > 60000u) ? 1600 : 1024;
             int min_lag = (int)(sr / 1300u);
             int max_lag = (int)(sr / 35u);
-            if (min_lag < 20) min_lag = 20;
-            if (max_lag > 1400) max_lag = 1400;
+            if (min_lag < 20)   min_lag = 20;
+            if (max_lag > 2800) max_lag = 2800;
             int total_len = W + max_lag;
 
-            float buf[2500];
-            int start_idx = (d->tuner_rpos - total_len + 4096) & 4095;
+            float buf[4600];
+            int start_idx = (d->tuner_rpos - total_len + (int)RATA_TUNER_RING) & (int)RATA_TUNER_MASK;
             double mean = 0.0, rms2 = 0.0;
             for (int k = 0; k < total_len; ++k) {
-                float s = d->tuner_ring[(start_idx + k) & 4095];
+                float s = d->tuner_ring[(start_idx + k) & (int)RATA_TUNER_MASK];
                 buf[k] = s;
                 if (k >= max_lag) mean += s;
             }
@@ -904,7 +924,7 @@ static void feed_node_tuner(RataNodeDsp* d, const float* lr, uint32_t frames)
 
             if (rms2 / (double)W > 0.000002) {
                 d->silence_cnt = 0;
-                float cmndf[1401];
+                float cmndf[2804];
                 cmndf[0] = 1.0f;
                 double running_sum = 0.0;
                 int tau_est = -1;
@@ -986,7 +1006,7 @@ static void apply_node_pitch(RataNodeDsp* d, float* lr, uint32_t step, float pit
         }
     }
 
-    float st = clamp_f32(pitch_st, -36.0f, 36.0f);
+    float st = clamp_f32(pitch_st, -48.0f, 48.0f);
     float in_l[RATA_MAX_STEP], out_l[RATA_MAX_STEP];
     float in_r[RATA_MAX_STEP], out_r[RATA_MAX_STEP];
 
@@ -1018,7 +1038,7 @@ static void apply_node_pitch(RataNodeDsp* d, float* lr, uint32_t step, float pit
     }
 }
 
-static void apply_node_compressor(RataNodeDsp* d, const RataNode* nd, float* lr, uint32_t step)
+static void apply_node_compressor(RataNodeDsp* d, const RataNode* nd, float* lr, uint32_t step, uint32_t eng_sr)
 {
     float att_ms = clamp_f32(nd->comp_attack_ms,  0.2f, 200.0f);
     float rel_ms = clamp_f32(nd->comp_release_ms, 5.0f, 2000.0f);
@@ -1026,8 +1046,8 @@ static void apply_node_compressor(RataNodeDsp* d, const RataNode* nd, float* lr,
     float thresh = clamp_f32(nd->comp_thresh_db, -60.0f, 0.0f);
     float makeup = clamp_f32(nd->comp_makeup_db, -24.0f, 24.0f);
 
-    float ca = 1.0f - expf(-1.0f / (0.001f * att_ms * (float)RATA_ENG_SR));
-    float cr = 1.0f - expf(-1.0f / (0.001f * rel_ms * (float)RATA_ENG_SR));
+    float ca = 1.0f - expf(-1.0f / (0.001f * att_ms * (float)eng_sr));
+    float cr = 1.0f - expf(-1.0f / (0.001f * rel_ms * (float)eng_sr));
     float makeup_lin = powf(10.0f, makeup / 20.0f);
     float slope = 1.0f - (1.0f / ratio);
     float worst_gr = 0.0f;
@@ -1060,12 +1080,12 @@ static void apply_node_compressor(RataNodeDsp* d, const RataNode* nd, float* lr,
     d->comp_gr_db = worst_gr;
 }
 
-static void apply_node_limiter(RataNodeDsp* d, const RataNode* nd, float* lr, uint32_t step)
+static void apply_node_limiter(RataNodeDsp* d, const RataNode* nd, float* lr, uint32_t step, uint32_t eng_sr)
 {
     float ceil_db = clamp_f32(nd->lim_ceiling_db, -24.0f, 0.0f);
     float rel_ms  = clamp_f32(nd->lim_release_ms, 2.0f, 1000.0f);
     float ceil_lin = powf(10.0f, ceil_db / 20.0f);
-    float rel_c = 1.0f - expf(-1.0f / (0.001f * rel_ms * (float)RATA_ENG_SR));
+    float rel_c = 1.0f - expf(-1.0f / (0.001f * rel_ms * (float)eng_sr));
     float min_gain = 1.0f;
 
     for (uint32_t f = 0; f < step; ++f) {
@@ -1098,7 +1118,7 @@ static void blend_dry_wet(float* wet_lr, const float* dry_lr, uint32_t step, flo
     }
 }
 
-static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
+static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step, uint32_t eng_sr)
 {
     const RataNode* nd = &eng->nodes_snap[idx];
     RataNodeDsp*    d  = &eng->dsp[idx];
@@ -1111,19 +1131,9 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
         return;
     }
 
-    /* Strictly sequential DSP signal chain:
-     * 1) Tuner (first raw unprocessed signal)
-     * 2) Auto-Tune (YIN + LAD pitch engine)
-     * 3) Pitch Shifter (LAD pitch engine)
-     * 4) Corrective EQ
-     * 5) Compressor
-     * 6) Tonal EQ
-     * 7) Volume & Normalize trim (if enabled)
-     * 8) Limiter (final safety ceiling before wire output) */
-
     /* 1) Chromatic Tuner */
     if (nd->tuner_on) {
-        feed_node_tuner(d, lr, step);
+        feed_node_tuner(d, lr, step, eng_sr);
     } else if (d->tuner_midi != -1) {
         d->last_midi = -1;
         InterlockedExchange(&d->tuner_midi, -1);
@@ -1134,7 +1144,7 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
         if (d->autotune) {
             bool use_mix = (nd->at_mix < 0.9999f);
             if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
-            rata_autotune_set_params(d->autotune, nd->at_mode, nd->at_key, nd->at_scale, nd->at_strictness);
+            rata_autotune_set_params(d->autotune, nd->at_mode, nd->at_key, nd->at_scale, nd->at_strictness, nd->at_note_mask);
             rata_autotune_process_stereo(d->autotune, lr, step);
             if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->at_mix);
         }
@@ -1166,7 +1176,7 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
     if (nd->comp_on) {
         bool use_mix = (nd->comp_mix < 0.9999f);
         if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
-        apply_node_compressor(d, nd, lr, step);
+        apply_node_compressor(d, nd, lr, step, eng_sr);
         if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->comp_mix);
     } else {
         d->comp_env   = 0.0f;
@@ -1185,7 +1195,7 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
     if (nd->lim_on) {
         bool use_mix = (nd->lim_mix < 0.9999f);
         if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
-        apply_node_limiter(d, nd, lr, step);
+        apply_node_limiter(d, nd, lr, step, eng_sr);
         if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->lim_mix);
     } else {
         d->lim_gain  = 1.0f;
@@ -1252,13 +1262,14 @@ static int find_bus_slot_by_id(const RataAudioEngine* eng, uint32_t bus_id)
 
 static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
 {
+    uint32_t eng_sr = eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
     /* 1. Fill capture / loopback / app source buffers & apply node DSP */
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         const RataNode* nd = &eng->nodes_snap[i];
         if (!nd->used) continue;
         if (nd->kind == RATA_NODE_INPUT || nd->kind == RATA_NODE_LOOPBACK || nd->kind == RATA_NODE_APP) {
-            pull_capture_resampled(&eng->slots[i], eng->node_buf[i], step, nd->muted);
-            process_node_dsp(eng, i, step);
+            pull_capture_resampled(&eng->slots[i], eng->node_buf[i], step, eng_sr, nd->muted);
+            process_node_dsp(eng, i, step, eng_sr);
         } else {
             memset(eng->node_buf[i], 0, step * 2u * sizeof(float));
         }
@@ -1290,7 +1301,7 @@ static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
                     db[f * 2u + 1u] = db[f * 2u];
                 }
             }
-            process_node_dsp(eng, i, step);
+            process_node_dsp(eng, i, step, eng_sr);
         } else {
             memset(eng->node_buf[i], 0, step * 2u * sizeof(float));
         }
@@ -1356,8 +1367,8 @@ static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
                 }
             }
         }
-        process_node_dsp(eng, i, step);
-        push_render_resampled(&eng->slots[i], db, step, eng->ren_tmp, nd->muted);
+        process_node_dsp(eng, i, step, eng_sr);
+        push_render_resampled(&eng->slots[i], db, step, eng_sr, eng->ren_tmp, nd->muted);
     }
 }
 
@@ -1473,6 +1484,20 @@ static void audio_engine_free_resources(RataAudioEngine* eng)
     free(eng);
 }
 
+static uint32_t detect_active_host_sr(RataAudioEngine* eng, DWORD now_tick)
+{
+    for (int b = 0; b < RATA_MAX_BUSES; b++) {
+        RataAsioBusShm* sh = eng->shm_bus[b];
+        if (!sh || !eng->buses_snap[b].used) continue;
+        if (InterlockedCompareExchange(&sh->app_active, 0, 0) > 0 &&
+            (uint32_t)(now_tick - (uint32_t)InterlockedCompareExchange(&sh->app_hb_tick, 0, 0)) < 500u) {
+            LONG hsr = InterlockedCompareExchange(&sh->host_sample_rate, 0, 0);
+            if (hsr >= 8000) return clamp_valid_sr((uint32_t)hsr);
+        }
+    }
+    return 0u;
+}
+
 static void sync_streams_if_needed(RataAudioEngine* eng)
 {
     uint32_t cur_seq = (uint32_t)InterlockedCompareExchange((LONG*)&eng->st->seq, 0, 0);
@@ -1480,26 +1505,73 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
     bool app_poll = (uint32_t)(now_tick - eng->last_app_probe) >= 1000u;
     if (app_poll) eng->last_app_probe = now_tick;
 
-    if (cur_seq == eng->last_seq && InterlockedExchange(&eng->sync_req, 0) == 0 && !app_poll) {
+    uint32_t host_sr_probe = (eng->st->cfg.sample_rate == 0u) ? detect_active_host_sr(eng, now_tick) : 0u;
+    bool host_sr_changed = (eng->st->cfg.sample_rate == 0u && host_sr_probe != 0u && host_sr_probe != eng->dsp_sr);
+
+    if (cur_seq == eng->last_seq && InterlockedExchange(&eng->sync_req, 0) == 0 && !app_poll && !host_sr_changed) {
         return;
     }
 
     uint32_t new_buf = clamp_u32(eng->st->cfg.buffer_samples, 32u, RATA_MAX_STEP);
     RataAudioMode new_mode = eng->st->cfg.audio_mode;
-    bool global_reopen = (new_buf != eng->cur_buf_samples) || (new_mode != eng->cur_mode);
+    uint32_t target_sr = eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
+    if (eng->st->cfg.sample_rate != 0u) {
+        target_sr = clamp_valid_sr(eng->st->cfg.sample_rate);
+    } else if (host_sr_probe != 0u) {
+        target_sr = host_sr_probe;
+    }
+    bool sr_changed = (target_sr != eng->dsp_sr);
+    bool global_reopen = sr_changed;
 
     RataNode  new_nodes[RATA_MAX_NODES];
     RataWire  new_wires[RATA_MAX_WIRES];
     memcpy(new_nodes, eng->st->nodes, sizeof(new_nodes));
     memcpy(new_wires, eng->st->wires, sizeof(new_wires));
 
+    if (sr_changed) {
+        eng->dsp_sr = target_sr;
+        InterlockedExchange(&eng->cur_sr, (LONG)target_sr);
+    }
+
     for (int i = 0; i < RATA_MAX_NODES; i++) {
+        if (sr_changed && new_nodes[i].used) {
+            /* Retire pitch/autotune instances calibrated for old sample rate; recreate cleanly for target_sr */
+            RataNodeDsp* d = &eng->dsp[i];
+            if (d->autotune) {
+                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_at[i], d->autotune, NULL) != NULL) {
+                    rata_autotune_destroy(d->autotune);
+                }
+                d->autotune = NULL;
+            }
+            if (d->pitch_l) {
+                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_l[i], d->pitch_l, NULL) != NULL) {
+                    rata_pitch_destroy(d->pitch_l);
+                }
+                d->pitch_l = NULL;
+            }
+            if (d->pitch_r) {
+                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_r[i], d->pitch_r, NULL) != NULL) {
+                    rata_pitch_destroy(d->pitch_r);
+                }
+                d->pitch_r = NULL;
+            }
+        }
         adopt_staged_dsp(eng, i);
         const RataNode* nd = &new_nodes[i];
         if (!nd->used) {
             retire_node_dsp(eng, i);
         } else {
-            update_node_eq_biquads(&eng->dsp[i], &nd->eq, &nd->tonal_eq);
+            if (sr_changed) {
+                if (nd->at_on && !eng->dsp[i].autotune) {
+                    eng->dsp[i].autotune = rata_autotune_create(target_sr);
+                }
+                if (nd->pitch_on) {
+                    if (!eng->dsp[i].pitch_l) eng->dsp[i].pitch_l = rata_pitch_create(target_sr);
+                    if (!eng->dsp[i].pitch_r) eng->dsp[i].pitch_r = rata_pitch_create(target_sr);
+                    eng->dsp[i].pitch_r_stale = false;
+                }
+            }
+            update_node_eq_biquads(&eng->dsp[i], &nd->eq, &nd->tonal_eq, target_sr);
             if (nd->at_on    && !eng->dsp[i].autotune)                    new_nodes[i].at_on    = false;
             if (nd->pitch_on && (!eng->dsp[i].pitch_l || !eng->dsp[i].pitch_r)) new_nodes[i].pitch_on = false;
             if (nd->tuner_on && !eng->dsp[i].tuner_ring)                  new_nodes[i].tuner_on = false;
@@ -1524,8 +1596,12 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
             continue;
         }
 
+        uint32_t nd_buf = clamp_u32(nd->buf_samples ? nd->buf_samples : new_buf, 32u, RATA_MAX_STEP);
+        RataAudioMode nd_mode = nd->audio_mode;
         bool same_ep = s->active &&
                        s->kind == nd->kind &&
+                       s->open_buf == nd_buf &&
+                       s->open_mode == nd_mode &&
                        wcscmp(s->dev_id, nd->dev_id) == 0;
         if (nd->kind == RATA_NODE_APP && app_poll) {
             const wchar_t* exe = (wcsncmp(nd->dev_id, L"APP:", 4) == 0) ? (nd->dev_id + 4) : nd->dev_id;
@@ -1539,7 +1615,7 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
             }
         }
         if (!same_ep || global_reopen) {
-            slot_open(eng, s, nd, new_buf, new_mode);
+            slot_open(eng, s, nd, target_sr, nd_buf, nd_mode);
         }
     }
 
@@ -1564,7 +1640,7 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
         if (eng->shm_bus[b]) {
             snprintf(eng->shm_bus[b]->bus_name, sizeof(eng->shm_bus[b]->bus_name), "%s", bus->name);
             InterlockedExchange(&eng->shm_bus[b]->channels, (bus->routing == RATA_ROUTING_MONO) ? 1 : 2);
-            InterlockedExchange(&eng->shm_bus[b]->sample_rate, (LONG)RATA_ENG_SR);
+            InterlockedExchange(&eng->shm_bus[b]->sample_rate, (LONG)target_sr);
             InterlockedExchange(&eng->shm_bus[b]->buffer_samples, (LONG)new_buf);
         }
     }
@@ -1602,12 +1678,13 @@ static DWORD WINAPI audio_thread_proc(LPVOID param)
         sync_streams_if_needed(eng);
 
         uint32_t step = clamp_u32(eng->cur_buf_samples, 32u, RATA_MAX_STEP);
+        uint32_t eng_sr = eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
         QueryPerformanceCounter(&now);
         double dt = (double)(now.QuadPart - prev.QuadPart) / (double)freq.QuadPart;
         prev = now;
         if (dt < 0.0) dt = 0.0;
         if (dt > 0.04) dt = 0.04; /* Clamp stall catchup <= 40ms */
-        accum_frames += dt * (double)RATA_ENG_SR;
+        accum_frames += dt * (double)eng_sr;
 
         while (accum_frames >= (double)step) {
             for (int i = 0; i < RATA_MAX_NODES; i++) {
@@ -1620,8 +1697,8 @@ static DWORD WINAPI audio_thread_proc(LPVOID param)
         }
 
         if (timer) {
-            int64_t wait_us = (int64_t)(((double)step * 1000000.0) / (double)RATA_ENG_SR);
-            if (wait_us < 600) wait_us = 600;
+            int64_t wait_us = (int64_t)(((double)step * 1000000.0) / (double)eng_sr);
+            if (wait_us < 500) wait_us = 500;
             if (wait_us > 15000) wait_us = 15000;
             LARGE_INTEGER due;
             due.QuadPart = -(wait_us * 10LL);
@@ -1659,9 +1736,11 @@ static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at
     if (!eng || i < 0 || i >= RATA_MAX_NODES) return false;
     bool staged_any = false;
     RataNodeDsp* d = &eng->dsp[i];
+    uint32_t prep_sr = (uint32_t)InterlockedCompareExchange(&eng->cur_sr, 0, 0);
+    if (prep_sr < 8000u) prep_sr = RATA_DEFAULT_SR;
 
     if (need_at && !d->autotune && !eng->staged_at[i]) {
-        RataAutotune* at = rata_autotune_create(RATA_ENG_SR);
+        RataAutotune* at = rata_autotune_create(prep_sr);
         if (at) {
             if (direct_init) {
                 d->autotune = at;
@@ -1675,7 +1754,7 @@ static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at
 
     if (need_pitch) {
         if (!d->pitch_l && !eng->staged_pitch_l[i]) {
-            RataPitch* pl = rata_pitch_create(RATA_ENG_SR);
+            RataPitch* pl = rata_pitch_create(prep_sr);
             if (pl) {
                 if (direct_init) {
                     d->pitch_l = pl;
@@ -1687,7 +1766,7 @@ static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at
             }
         }
         if (!d->pitch_r && !eng->staged_pitch_r[i]) {
-            RataPitch* pr = rata_pitch_create(RATA_ENG_SR);
+            RataPitch* pr = rata_pitch_create(prep_sr);
             if (pr) {
                 if (direct_init) {
                     d->pitch_r = pr;
@@ -1702,7 +1781,7 @@ static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at
     }
 
     if (need_tuner && !d->tuner_ring && !eng->staged_tuner[i]) {
-        float* tr = (float*)calloc(4096u, sizeof(float));
+        float* tr = (float*)calloc(RATA_TUNER_RING, sizeof(float));
         if (tr) {
             if (direct_init) {
                 d->tuner_ring = tr;
@@ -1726,10 +1805,13 @@ RataAudioEngine* rata_audio_start(RataAppState* st)
     RataAudioEngine* eng = (RataAudioEngine*)calloc(1, sizeof(*eng));
     if (!eng) return NULL;
 
-    eng->st      = st;
-    eng->wake_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    uint32_t init_sr = (st->cfg.sample_rate != 0u) ? clamp_valid_sr(st->cfg.sample_rate) : RATA_DEFAULT_SR;
+    eng->st       = st;
+    eng->wake_ev  = CreateEventW(NULL, FALSE, FALSE, NULL);
     eng->sync_req = 1;
     eng->last_seq = 0;
+    eng->dsp_sr   = init_sr;
+    eng->cur_sr   = (LONG)init_sr;
     eng->refs     = 2; /* 1 owner ref + 1 audio thread ref */
 
     /* Prepare pre-enabled Pitch / Auto-Tune / Tuner instances before starting thread */
@@ -1745,6 +1827,13 @@ RataAudioEngine* rata_audio_start(RataAppState* st)
         return NULL;
     }
     return eng;
+}
+
+uint32_t rata_audio_get_sr(RataAudioEngine* eng)
+{
+    if (!eng) return RATA_DEFAULT_SR;
+    uint32_t sr = (uint32_t)InterlockedCompareExchange(&eng->cur_sr, 0, 0);
+    return (sr >= 8000u) ? sr : RATA_DEFAULT_SR;
 }
 
 void rata_audio_prepare_node(RataAudioEngine* eng, int node_idx, bool need_at, bool need_pitch, bool need_tuner)

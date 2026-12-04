@@ -72,7 +72,20 @@ typedef enum RataMenuAction {
     RATA_ACT_BG_OP_80,
     RATA_ACT_BG_OP_90,
     RATA_ACT_BG_OP_100,
-    RATA_ACT_BG_OP_SET
+    RATA_ACT_BG_OP_SET,
+    RATA_ACT_SR_AUTO,
+    RATA_ACT_SR_44100,
+    RATA_ACT_SR_48000,
+    RATA_ACT_SR_88200,
+    RATA_ACT_SR_96000,
+    RATA_ACT_NODE_MODE_SHARED,
+    RATA_ACT_NODE_MODE_EXCLUSIVE,
+    RATA_ACT_NODE_BUF_32,
+    RATA_ACT_NODE_BUF_64,
+    RATA_ACT_NODE_BUF_128,
+    RATA_ACT_NODE_BUF_256,
+    RATA_ACT_NODE_BUF_512,
+    RATA_ACT_NODE_BUF_1024
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -101,7 +114,10 @@ typedef enum RataMenuGroup {
     RATA_GRP_AT_SCALE,
     RATA_GRP_CUSTOMIZE,
     RATA_GRP_BG,
-    RATA_GRP_BG_OPACITY
+    RATA_GRP_BG_OPACITY,
+    RATA_GRP_SR,
+    RATA_GRP_NODE_MODE,
+    RATA_GRP_NODE_BUF
 } RataMenuGroup;
 
 typedef struct RataMenuResult {

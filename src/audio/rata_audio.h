@@ -8,6 +8,9 @@ typedef struct RataAudioEngine RataAudioEngine;
 /* Starts the real-time WASAPI audio thread reading st (atomic st->seq). */
 RataAudioEngine* rata_audio_start(RataAppState* st);
 
+/* Reads the live internal engine sample rate (e.g. 44100, 48000, 88200, 96000). */
+uint32_t rata_audio_get_sr(RataAudioEngine* eng);
+
 /* Prepares DSP engine instances (Auto-Tune, Pitch, Tuner) before enabling them in the audio thread. */
 void rata_audio_prepare_node(RataAudioEngine* eng, int node_idx, bool need_at, bool need_pitch, bool need_tuner);
 

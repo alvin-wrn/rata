@@ -9,7 +9,7 @@
 #include <string.h>
 
 #define RATA_SHM_MAGIC      0x52415441u /* 'RATA' */
-#define RATA_SHM_VERSION    1u
+#define RATA_SHM_VERSION    2u
 #define RATA_SHM_RING       16384u
 #define RATA_SHM_MASK       (RATA_SHM_RING - 1u)
 
@@ -22,9 +22,10 @@ typedef struct RataAsioBusShm {
     uint32_t      version;
     uint32_t      bus_id;
     char          bus_name[48];
-    volatile LONG channels;       /* 1 = Mono, 2 = Stereo */
-    volatile LONG sample_rate;    /* e.g. 48000 */
-    volatile LONG buffer_samples; /* 32..1024 */
+    volatile LONG channels;         /* 1 = Mono, 2 = Stereo */
+    volatile LONG sample_rate;      /* Active RATA engine sample rate, e.g. 48000, 96000 */
+    volatile LONG host_sample_rate; /* Sample rate requested by active ASIO host (0 = none) */
+    volatile LONG buffer_samples;   /* 32..1024 */
     volatile LONG app_active;     /* > 0 while external ASIO host has driver started */
     volatile LONG app_hb_tick;    /* GetTickCount() updated by external ASIO thread */
     volatile LONG rata_hb_tick;   /* GetTickCount() updated by RATA audio thread */

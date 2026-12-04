@@ -13,6 +13,7 @@ void rata_config_init_defaults(RataViewConfig* cfg) {
     cfg->theme          = RATA_THEME_DARK;
     cfg->buffer_samples = 64u;
     cfg->audio_mode     = RATA_MODE_SHARED;
+    cfg->sample_rate    = 0u;
     cfg->zoom           = 1.00f;
     cfg->pan_x          = 0.0f;
     cfg->pan_y          = 0.0f;
@@ -32,6 +33,10 @@ void rata_config_clamp(RataViewConfig* cfg) {
     if (cfg->audio_mode != RATA_MODE_EXCLUSIVE) cfg->audio_mode = RATA_MODE_SHARED;
     if (cfg->buffer_samples < 32u)   cfg->buffer_samples = 64u;
     if (cfg->buffer_samples > 2048u) cfg->buffer_samples = 2048u;
+    if (cfg->sample_rate != 0u && cfg->sample_rate != 44100u && cfg->sample_rate != 48000u &&
+        cfg->sample_rate != 88200u && cfg->sample_rate != 96000u) {
+        cfg->sample_rate = 0u;
+    }
     if (!isfinite(cfg->zoom) || cfg->zoom < RATA_ZOOM_MIN) cfg->zoom = RATA_ZOOM_MIN;
     if (cfg->zoom > RATA_ZOOM_MAX) cfg->zoom = RATA_ZOOM_MAX;
     if (!isfinite(cfg->pan_x)) cfg->pan_x = 0.0f;
@@ -164,6 +169,8 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "y") == 0)      nd->y = (float)atof(v);
             else if (strcmp(k, "w") == 0)      { float w = (float)atof(v); if (w >= 80.0f) nd->w = w; }
             else if (strcmp(k, "h") == 0)      { float h = (float)atof(v); if (h >= 40.0f) nd->h = h; }
+            else if (strcmp(k, "audio_mode") == 0)     nd->audio_mode = (atoi(v) == 1) ? RATA_MODE_EXCLUSIVE : RATA_MODE_SHARED;
+            else if (strcmp(k, "buf_samples") == 0)    { uint32_t bs = (uint32_t)atoi(v); if (bs >= 32u && bs <= 1024u) nd->buf_samples = bs; }
             else if (strcmp(k, "vol_on") == 0)         nd->vol_on = (atoi(v) != 0);
             else if (strcmp(k, "gain_db") == 0)        nd->gain_db = (float)atof(v);
             else if (strcmp(k, "gain_min_db") == 0)    nd->gain_min_db = (float)atof(v);
@@ -183,6 +190,7 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "at_key") == 0)         { int ak = atoi(v) % 12; if (ak < 0) ak += 12; nd->at_key = ak; }
             else if (strcmp(k, "at_scale") == 0)       { int sc = atoi(v); if (sc >= 0 && sc < RATA_SCALE_COUNT) nd->at_scale = (RataAtScale)sc; }
             else if (strcmp(k, "at_strictness") == 0)  { float s = (float)atof(v); if (s < 0.0f) s = 0.0f; if (s > 1.0f) s = 1.0f; nd->at_strictness = s; }
+            else if (strcmp(k, "at_mask") == 0)        { uint32_t m = (uint32_t)atoi(v) & 0x0FFFu; nd->at_note_mask = (m != 0u) ? (uint16_t)m : 0x0FFFu; }
             else if (strcmp(k, "at_mix") == 0)         nd->at_mix = parse_mix_val(v);
             else if (strcmp(k, "comp_on") == 0)        nd->comp_on = (atoi(v) != 0);
             else if (strcmp(k, "comp_thresh") == 0)    nd->comp_thresh_db = (float)atof(v);
@@ -244,6 +252,7 @@ void rata_config_load(RataAppState* st) {
             if (strcmp(k, "theme") == 0)               cfg->theme = (atoi(v) == 1) ? RATA_THEME_LIGHT : RATA_THEME_DARK;
             else if (strcmp(k, "buffer_samples") == 0) cfg->buffer_samples = (uint32_t)atoi(v);
             else if (strcmp(k, "audio_mode") == 0)     cfg->audio_mode = (atoi(v) == 1) ? RATA_MODE_EXCLUSIVE : RATA_MODE_SHARED;
+            else if (strcmp(k, "sample_rate") == 0)    cfg->sample_rate = (uint32_t)atoi(v);
             else if (strcmp(k, "zoom") == 0)           cfg->zoom  = (float)atof(v);
             else if (strcmp(k, "pan_x") == 0)          cfg->pan_x = (float)atof(v);
             else if (strcmp(k, "pan_y") == 0)          cfg->pan_y = (float)atof(v);
@@ -281,6 +290,7 @@ void rata_config_save(const RataAppState* st) {
     fprintf(f, "theme=%d\n",          (int)cfg->theme);
     fprintf(f, "buffer_samples=%u\n", (unsigned)cfg->buffer_samples);
     fprintf(f, "audio_mode=%d\n",     (int)cfg->audio_mode);
+    fprintf(f, "sample_rate=%u\n",    (unsigned)cfg->sample_rate);
     fprintf(f, "zoom=%.4f\n",         cfg->zoom);
     fprintf(f, "pan_x=%.2f\n",        cfg->pan_x);
     fprintf(f, "pan_y=%.2f\n",        cfg->pan_y);
@@ -313,15 +323,16 @@ void rata_config_save(const RataAppState* st) {
         if (!nd->used) continue;
         char dev_u8[512] = "";
         WideCharToMultiByte(CP_UTF8, 0, nd->dev_id, -1, dev_u8, sizeof(dev_u8), NULL, NULL);
-        fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
-                i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h);
+        fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\naudio_mode=%d\nbuf_samples=%u\n",
+                i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h,
+                (int)nd->audio_mode, (unsigned)(nd->buf_samples ? nd->buf_samples : 64u));
         fprintf(f, "vol_on=%d\ngain_db=%.2f\ngain_min_db=%.2f\ngain_max_db=%.2f\ntuner_on=%d\nnorm_on=%d\nnorm_target_db=%.2f\nnorm_min_db=%.2f\nnorm_max_db=%.2f\n",
                 nd->vol_on ? 1 : 0, nd->gain_db, nd->gain_min_db, nd->gain_max_db, nd->tuner_on ? 1 : 0,
                 nd->norm_on ? 1 : 0, nd->norm_target_db, nd->norm_min_db, nd->norm_max_db);
         fprintf(f, "pitch_on=%d\npitch_st=%.2f\npitch_min_st=%.2f\npitch_max_st=%.2f\npitch_mix=%.3f\n",
                 nd->pitch_on ? 1 : 0, nd->pitch_st, nd->pitch_min_st, nd->pitch_max_st, nd->pitch_mix);
-        fprintf(f, "at_on=%d\nat_mode=%d\nat_key=%d\nat_scale=%d\nat_strictness=%.3f\nat_mix=%.3f\n",
-                nd->at_on ? 1 : 0, (int)nd->at_mode, nd->at_key, (int)nd->at_scale, nd->at_strictness, nd->at_mix);
+        fprintf(f, "at_on=%d\nat_mode=%d\nat_key=%d\nat_scale=%d\nat_strictness=%.3f\nat_mask=%u\nat_mix=%.3f\n",
+                nd->at_on ? 1 : 0, (int)nd->at_mode, nd->at_key, (int)nd->at_scale, nd->at_strictness, (unsigned)nd->at_note_mask, nd->at_mix);
         fprintf(f, "comp_on=%d\ncomp_thresh=%.2f\ncomp_ratio=%.2f\ncomp_att=%.2f\ncomp_rel=%.2f\ncomp_makeup=%.2f\ncomp_mix=%.3f\n",
                 nd->comp_on ? 1 : 0, nd->comp_thresh_db, nd->comp_ratio, nd->comp_attack_ms, nd->comp_release_ms, nd->comp_makeup_db, nd->comp_mix);
         fprintf(f, "lim_on=%d\nlim_ceil=%.2f\nlim_rel=%.2f\nlim_mix=%.3f\n",

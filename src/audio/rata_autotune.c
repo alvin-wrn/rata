@@ -8,9 +8,9 @@
 #include <string.h>
 #include <math.h>
 
-#define RATA_AT_RING      2048u
+#define RATA_AT_RING      4096u
 #define RATA_AT_MASK      (RATA_AT_RING - 1u)
-#define RATA_AT_HOP       128u
+#define RATA_AT_MAX_CHUNK 128u
 
 struct RataAutotune {
     float       sr;
@@ -18,6 +18,8 @@ struct RataAutotune {
     int         key;
     RataAtScale scale;
     float       strictness;
+    uint16_t    note_mask;
+    uint32_t    hop_len;
 
     float       mono[RATA_AT_RING];
     uint32_t    wp;
@@ -75,27 +77,49 @@ const wchar_t* rata_autotune_scale_name(RataAtScale scale) {
     return kSNames[idx];
 }
 
-float rata_autotune_quantize_midi(float midi, RataAtMode mode, int key, RataAtScale scale) {
-    if (mode == RATA_AT_CHROMATIC) {
-        return roundf(midi);
-    }
+uint16_t rata_autotune_scale_mask(RataAtScale scale) {
     int sc = (int)scale;
     if (sc < 0 || sc >= RATA_SCALE_COUNT) sc = 0;
-    uint16_t mask = kScaleMasks[sc];
+    return kScaleMasks[sc];
+}
+
+float rata_autotune_quantize_midi(float midi, RataAtMode mode, int key, RataAtScale scale, uint16_t note_mask) {
+    uint16_t user_mask = note_mask & 0x0FFFu;
+    if (mode == RATA_AT_CHROMATIC) {
+        if (user_mask == 0u || user_mask == 0x0FFFu) return roundf(midi);
+        int base = (int)floorf(midi);
+        int best_m = base;
+        float best_d = 1e9f;
+        for (int m = base - 12; m <= base + 12; ++m) {
+            int pc = ((m % 12) + 12) % 12;
+            if ((user_mask & (1u << pc)) == 0u) continue;
+            float d = fabsf((float)m - midi);
+            if (d < best_d) { best_d = d; best_m = m; }
+        }
+        return (best_d < 1e8f) ? (float)best_m : roundf(midi);
+    }
+
+    uint16_t mask = rata_autotune_scale_mask(scale);
     int k = key % 12;
     if (k < 0) k += 12;
 
     int base = (int)floorf(midi);
     int best_m = base;
     float best_d = 1e9f;
-    for (int m = base - 6; m <= base + 7; ++m) {
-        int pc = ((m - k) % 12 + 12) % 12;
-        if ((mask & (1u << pc)) == 0u) continue;
+    for (int m = base - 12; m <= base + 12; ++m) {
+        int pc = ((m % 12) + 12) % 12;
+        int deg = ((m - k) % 12 + 12) % 12;
+        if ((mask & (1u << deg)) == 0u) continue;
+        if (user_mask != 0u && (user_mask & (1u << pc)) == 0u) continue;
         float d = fabsf((float)m - midi);
         if (d < best_d) {
             best_d = d;
             best_m = m;
         }
+    }
+    if (best_d >= 1e8f && user_mask != 0u) {
+        /* Fallback to full scale if all scale notes were masked off */
+        return rata_autotune_quantize_midi(midi, mode, key, scale, 0x0FFFu);
     }
     return (float)best_m;
 }
@@ -123,6 +147,8 @@ RataAutotune* rata_autotune_create(uint32_t sample_rate) {
     at->key        = 0;
     at->scale      = RATA_SCALE_IONIAN;
     at->strictness = 0.80f;
+    at->note_mask  = 0x0FFFu;
+    at->hop_len    = (sr_u > 60000u) ? 256u : 128u;
     at->pitch_l    = rata_pitch_create(sr_u);
     at->pitch_r    = rata_pitch_create(sr_u);
     if (!at->pitch_l || !at->pitch_r) {
@@ -141,7 +167,7 @@ void rata_autotune_destroy(RataAutotune* at) {
 }
 
 void rata_autotune_set_params(RataAutotune* at, RataAtMode mode, int key,
-                              RataAtScale scale, float strictness) {
+                              RataAtScale scale, float strictness, uint16_t note_mask) {
     if (!at) return;
     at->mode = (mode == RATA_AT_SCALE) ? RATA_AT_SCALE : RATA_AT_CHROMATIC;
     int k = key % 12;
@@ -153,6 +179,7 @@ void rata_autotune_set_params(RataAutotune* at, RataAtMode mode, int key,
     if (strictness < 0.0f) strictness = 0.0f;
     if (strictness > 1.0f) strictness = 1.0f;
     at->strictness = strictness;
+    at->note_mask  = note_mask & 0x0FFFu;
 }
 
 static float yin_diff_at_lag(const float* mono, uint32_t base_idx, int W, int tau) {
@@ -167,11 +194,11 @@ static float yin_diff_at_lag(const float* mono, uint32_t base_idx, int W, int ta
 }
 
 static void detect_pitch_fast(RataAutotune* at) {
-    const int W = 640;
+    const int W = (at->sr > 60000.0f) ? 1024 : 640;
     int min_lag = (int)(at->sr / 1100.0f);
     int hi_lag  = (int)(at->sr / 65.0f);
-    if (min_lag < 20)  min_lag = 20;
-    if (hi_lag > 760)  hi_lag = 760;
+    if (min_lag < 20)   min_lag = 20;
+    if (hi_lag > 1600)  hi_lag = 1600;
 
     uint32_t total = (uint32_t)(W + hi_lag + 2);
     uint32_t base  = at->wp - total;
@@ -187,15 +214,15 @@ static void detect_pitch_fast(RataAutotune* at) {
         return;
     }
 
-    float cmnd[764];
+    float cmnd[1604];
+    int stride = (at->sr > 60000.0f) ? 3 : 2;
     float running = 0.0f;
     cmnd[0] = 1.0f;
-    for (int tau = 1; tau <= hi_lag; tau += 2) {
+    for (int tau = 1; tau <= hi_lag; tau += stride) {
         float d = yin_diff_at_lag(at->mono, base, W, tau);
-        running += 2.0f * d;
-        float val = (running > 1e-12f) ? (d * (float)(tau + 1) / running) : 1.0f;
-        cmnd[tau] = val;
-        if (tau + 1 <= hi_lag) cmnd[tau + 1] = val;
+        running += (float)stride * d;
+        float val = (running > 1e-12f) ? (d * (float)(tau + stride / 2) / running) : 1.0f;
+        for (int o = 0; o < stride && (tau + o) <= hi_lag; ++o) cmnd[tau + o] = val;
     }
 
     int best_tau = -1;
@@ -274,13 +301,15 @@ void rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames) 
     float tau_ms = 140.0f * (1.0f - s) * (1.0f - s) + 1.5f;
 
     uint32_t done = 0u;
-    float in_l[RATA_AT_HOP], out_l[RATA_AT_HOP];
-    float in_r[RATA_AT_HOP], out_r[RATA_AT_HOP];
+    uint32_t hop_len = (at->hop_len > 0u) ? at->hop_len : 128u;
+    float in_l[RATA_AT_MAX_CHUNK], out_l[RATA_AT_MAX_CHUNK];
+    float in_r[RATA_AT_MAX_CHUNK], out_r[RATA_AT_MAX_CHUNK];
 
     while (done < frames) {
-        uint32_t until_hop = RATA_AT_HOP - at->hop_cnt;
+        uint32_t until_hop = (hop_len > at->hop_cnt) ? (hop_len - at->hop_cnt) : 1u;
         uint32_t rem = frames - done;
         uint32_t chunk = (rem < until_hop) ? rem : until_hop;
+        if (chunk > RATA_AT_MAX_CHUNK) chunk = RATA_AT_MAX_CHUNK;
 
         bool same_lr = true;
         for (uint32_t f = 0; f < chunk; ++f) {
@@ -296,7 +325,7 @@ void rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames) 
         float target_st = 0.0f;
         float cur_tau_ms = 40.0f;
         if (at->voiced && pull > 0.0f) {
-            float tgt_midi = rata_autotune_quantize_midi(at->det_midi, at->mode, at->key, at->scale);
+            float tgt_midi = rata_autotune_quantize_midi(at->det_midi, at->mode, at->key, at->scale, at->note_mask);
             target_st = (tgt_midi - at->det_midi) * pull;
             if (target_st >  12.0f) target_st =  12.0f;
             if (target_st < -12.0f) target_st = -12.0f;
@@ -329,7 +358,7 @@ void rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames) 
         }
 
         at->hop_cnt += chunk;
-        if (at->hop_cnt >= RATA_AT_HOP) {
+        if (at->hop_cnt >= hop_len) {
             at->hop_cnt = 0u;
             detect_pitch_fast(at);
         }

@@ -21,12 +21,15 @@ static inline void rata_eq_init_default(RataEqCurve* c) {
 
 static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     if (!nd) return;
+    nd->audio_mode      = RATA_MODE_SHARED;
+    nd->buf_samples     = 64u;
     nd->tuner_on        = false;
     nd->at_on           = false;
     nd->at_mode         = RATA_AT_CHROMATIC;
     nd->at_key          = 0;
     nd->at_scale        = RATA_SCALE_IONIAN;
     nd->at_strictness   = 0.80f;
+    nd->at_note_mask    = 0x0FFFu;
     nd->at_mix          = 1.0f;
     nd->pitch_on        = false;
     nd->pitch_st        = 0.0f;

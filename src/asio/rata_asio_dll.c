@@ -92,12 +92,13 @@ typedef struct RataAsioDriver {
     uint32_t         dbl_idx;
 
     double           rs_to_phase;
-    float            rs_to_hist[(2048 * 4 + 16) * 2];
+    float            rs_to_hist[(2048 * 5 + 32) * 2];
     uint32_t         rs_to_hist_len;
 
     double           rs_fr_phase;
-    float            rs_fr_hist[(2048 + 16) * 2];
+    float            rs_fr_hist[(2048 + 32) * 2];
     uint32_t         rs_fr_hist_len;
+    float            rs_out_tmp[(2048 * 5 + 32) * 2];
 
     uint32_t         rs_last_sr;
     uint32_t         rs_last_shm_sr;
@@ -136,7 +137,9 @@ static void driver_destroy(RataAsioDriver* d)
 {
     driver_free_buffers(d);
     if (d->shm) {
-        InterlockedDecrement(&d->shm->app_active);
+        if (InterlockedDecrement(&d->shm->app_active) <= 0) {
+            InterlockedExchange(&d->shm->host_sample_rate, 0);
+        }
         rata_shm_close(d->shm, d->shm_h);
         d->shm = NULL;
     }
@@ -155,7 +158,7 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
 
     float to_lr[2048 * 2];
     float fr_lr[2048 * 2];
-    float rs_out[2048 * 4];
+    float* rs_out = d->rs_out_tmp;
 
     LARGE_INTEGER freq, prev, now;
     QueryPerformanceFrequency(&freq);
@@ -196,7 +199,7 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
                     uint32_t max_k0  = (uint32_t)floor(d->rs_to_phase + (double)(bsz - 1u) * step_in);
                     uint32_t need    = max_k0 + 2u;
                     if (adv + 1u > need) need = adv + 1u;
-                    uint32_t hist_cap = 2048u * 4u + 16u;
+                    uint32_t hist_cap = 2048u * 5u + 32u;
                     if (need > hist_cap) need = hist_cap;
 
                     if (d->rs_to_hist_len < need) {
@@ -271,7 +274,7 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
                     rata_shm_write_ring(&d->shm->fr_wp, &d->shm->fr_rp, d->shm->fr_ring, fr_lr, bsz);
                 } else {
                     /* Fractional-phase-preserving resampling: sr -> shm_sr */
-                    uint32_t fr_cap = 2048u + 16u;
+                    uint32_t fr_cap = 2048u + 32u;
                     uint32_t take = bsz;
                     if (d->rs_fr_hist_len + take > fr_cap) {
                         d->rs_fr_hist_len = (fr_cap > take) ? (fr_cap - take) : 0u;
@@ -282,9 +285,10 @@ static DWORD WINAPI driver_clock_proc(LPVOID param)
 
                     double step_in = (double)sr / (double)shm_sr;
                     uint32_t dst_n = 0u;
+                    uint32_t out_cap = 2048u * 5u + 32u;
                     while (d->rs_fr_hist_len >= 2u &&
                            d->rs_fr_phase < (double)(d->rs_fr_hist_len - 1u) &&
-                           dst_n < 2048u * 4u) {
+                           dst_n < out_cap) {
                         uint32_t k0 = (uint32_t)d->rs_fr_phase;
                         float tf = (float)(d->rs_fr_phase - (double)k0);
                         rs_out[dst_n * 2u]      = d->rs_fr_hist[k0 * 2u]      + (d->rs_fr_hist[(k0 + 1u) * 2u]      - d->rs_fr_hist[k0 * 2u])      * tf;
@@ -456,7 +460,10 @@ static ASIOError ASIO_METHOD drv_getBufferSize(void* This, int32_t* minSz, int32
 static ASIOError ASIO_METHOD drv_canSampleRate(void* This, ASIOSampleRate sr)
 {
     (void)This;
-    if (fabs(sr - 44100.0) < 1.0 || fabs(sr - 48000.0) < 1.0) return ASE_OK;
+    static const double kRates[6] = { 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 };
+    for (int i = 0; i < 6; ++i) {
+        if (fabs(sr - kRates[i]) < 1.0) return ASE_OK;
+    }
     return ASE_NoClock;
 }
 
@@ -472,6 +479,9 @@ static ASIOError ASIO_METHOD drv_setSampleRate(void* This, ASIOSampleRate sr)
     RataAsioDriver* d = (RataAsioDriver*)This;
     if (drv_canSampleRate(This, sr) != ASE_OK) return ASE_NoClock;
     d->sr = sr;
+    if (d->shm) {
+        InterlockedExchange(&d->shm->host_sample_rate, (LONG)(sr + 0.5));
+    }
     return ASE_OK;
 }
 
@@ -592,6 +602,7 @@ static ASIOError ASIO_METHOD drv_start(void* This)
     InterlockedExchange(&d->stop_req, 0);
     if (d->shm) {
         InterlockedExchange(&d->shm->app_hb_tick, (LONG)GetTickCount());
+        InterlockedExchange(&d->shm->host_sample_rate, (LONG)(d->sr + 0.5));
     }
     InterlockedIncrement(&d->alive_refs);
     d->thread = CreateThread(NULL, 0, driver_clock_proc, d, 0, NULL);

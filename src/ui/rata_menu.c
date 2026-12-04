@@ -342,6 +342,35 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
         }
 
+        case RATA_GRP_SR: {
+            *out_w = 178;
+            add_item(out, out_cnt, L"Auto (Follow Host)", 0, false, -1, RATA_ACT_SR_AUTO,  0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"44.1 kHz (44100)",   0, false, -1, RATA_ACT_SR_44100, 44100);
+            add_item(out, out_cnt, L"48 kHz (48000)",     0, false, -1, RATA_ACT_SR_48000, 48000);
+            add_item(out, out_cnt, L"88.2 kHz (88200)",   0, false, -1, RATA_ACT_SR_88200, 88200);
+            add_item(out, out_cnt, L"96 kHz (96000)",     0, false, -1, RATA_ACT_SR_96000, 96000);
+            break;
+        }
+
+        case RATA_GRP_NODE_MODE:
+            *out_w = 136;
+            add_item(out, out_cnt, L"Shared",    0, false, -1, RATA_ACT_NODE_MODE_SHARED,    0);
+            add_item(out, out_cnt, L"Exclusive", 0, false, -1, RATA_ACT_NODE_MODE_EXCLUSIVE, 1);
+            break;
+
+        case RATA_GRP_NODE_BUF: {
+            *out_w = 148;
+            static const uint32_t kBufs[6] = { 32u, 64u, 128u, 256u, 512u, 1024u };
+            for (int i = 0; i < 6; ++i) {
+                wchar_t lbl[32];
+                swprintf(lbl, 32, L"%u samples", (unsigned)kBufs[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1,
+                         (RataMenuAction)(RATA_ACT_NODE_BUF_32 + i), (int32_t)kBufs[i]);
+            }
+            break;
+        }
+
         default:
             break;
     }
@@ -626,6 +655,9 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
     }
     if (it->buf_val > 0)   return (cfg->buffer_samples == it->buf_val);
     if (it->mode_val >= 0) return ((int)cfg->audio_mode == it->mode_val);
+    if (it->action >= RATA_ACT_SR_AUTO && it->action <= RATA_ACT_SR_96000) {
+        return (cfg->sample_rate == (uint32_t)it->param);
+    }
     if (it->routing_val >= 0 && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_BUSES && st->buses[m->target_idx].used) {
         return ((int)st->buses[m->target_idx].routing == it->routing_val);
     }
@@ -635,6 +667,12 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
         if (it->action == RATA_ACT_AT_MODE_SCALE)     return nd->at_mode == RATA_AT_SCALE;
         if (it->action == RATA_ACT_AT_KEY)            return nd->at_key == it->param;
         if (it->action == RATA_ACT_AT_SCALE)          return (int)nd->at_scale == it->param;
+        if (it->action == RATA_ACT_NODE_MODE_SHARED)    return nd->audio_mode == RATA_MODE_SHARED;
+        if (it->action == RATA_ACT_NODE_MODE_EXCLUSIVE) return nd->audio_mode == RATA_MODE_EXCLUSIVE;
+        if (it->action >= RATA_ACT_NODE_BUF_32 && it->action <= RATA_ACT_NODE_BUF_1024) {
+            uint32_t cur_nb = nd->buf_samples ? nd->buf_samples : 64u;
+            return cur_nb == (uint32_t)it->param;
+        }
     }
     return false;
 }
