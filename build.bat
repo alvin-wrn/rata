@@ -36,6 +36,7 @@ echo [RATA] Building bin\rata.exe...
     src\common\rata_asio_reg.c ^
     src\audio\rata_devices.c ^
     src\audio\rata_pitch.c ^
+    src\audio\rata_autotune.c ^
     src\audio\rata_audio.c ^
     src\ui\rata_draw.c ^
     src\ui\rata_svg_icons.c ^

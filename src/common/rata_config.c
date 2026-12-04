@@ -163,6 +163,11 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "pitch_st") == 0)       nd->pitch_st = (float)atof(v);
             else if (strcmp(k, "pitch_min_st") == 0)   nd->pitch_min_st = (float)atof(v);
             else if (strcmp(k, "pitch_max_st") == 0)   nd->pitch_max_st = (float)atof(v);
+            else if (strcmp(k, "at_on") == 0)          nd->at_on = (atoi(v) != 0);
+            else if (strcmp(k, "at_mode") == 0)        nd->at_mode = (atoi(v) == 1) ? RATA_AT_SCALE : RATA_AT_CHROMATIC;
+            else if (strcmp(k, "at_key") == 0)         { int ak = atoi(v) % 12; if (ak < 0) ak += 12; nd->at_key = ak; }
+            else if (strcmp(k, "at_scale") == 0)       { int sc = atoi(v); if (sc >= 0 && sc < RATA_SCALE_COUNT) nd->at_scale = (RataAtScale)sc; }
+            else if (strcmp(k, "at_strictness") == 0)  { float s = (float)atof(v); if (s < 0.0f) s = 0.0f; if (s > 1.0f) s = 1.0f; nd->at_strictness = s; }
             else if (strcmp(k, "eq_en") == 0)          nd->eq.enabled = (atoi(v) != 0);
             else if (strcmp(k, "eq_xmin") == 0)        nd->eq.x_min = (float)atof(v);
             else if (strcmp(k, "eq_xmax") == 0)        nd->eq.x_max = (float)atof(v);
@@ -259,6 +264,8 @@ void rata_config_save(const RataAppState* st) {
                 nd->norm_on ? 1 : 0, nd->norm_target_db, nd->norm_min_db, nd->norm_max_db);
         fprintf(f, "pitch_on=%d\npitch_st=%.2f\npitch_min_st=%.2f\npitch_max_st=%.2f\n",
                 nd->pitch_on ? 1 : 0, nd->pitch_st, nd->pitch_min_st, nd->pitch_max_st);
+        fprintf(f, "at_on=%d\nat_mode=%d\nat_key=%d\nat_scale=%d\nat_strictness=%.3f\n",
+                nd->at_on ? 1 : 0, (int)nd->at_mode, nd->at_key, (int)nd->at_scale, nd->at_strictness);
         fprintf(f, "eq_en=%d\neq_xmin=%.1f\neq_xmax=%.1f\neq_ymin=%.2f\neq_ymax=%.2f\neq_n=%d\n",
                 nd->eq.enabled ? 1 : 0, nd->eq.x_min, nd->eq.x_max, nd->eq.y_min, nd->eq.y_max, nd->eq.num_pts);
         for (int p = 0; p < nd->eq.num_pts && p < RATA_EQ_MAX_PTS; ++p) {

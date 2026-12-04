@@ -17,6 +17,7 @@
 #include "rata_audio.h"
 #include "rata_eq.h"
 #include "rata_pitch.h"
+#include "rata_autotune.h"
 #include "rata_devices.h"
 #include "../common/rata_asio_ipc.h"
 
@@ -191,8 +192,9 @@ typedef struct RataNodeDsp {
     float        norm_env;
     float        norm_gain;
 
-    RataPitch*   pitch_l;
-    RataPitch*   pitch_r;
+    RataPitch*    pitch_l;
+    RataPitch*    pitch_r;
+    RataAutotune* autotune;
 
     float*       tuner_ring;
     int          tuner_rpos;
@@ -970,7 +972,20 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
         return;
     }
 
-    /* 0) Pitch Shifter (LAD 112-band quadrature SVF; bypass when OFF) */
+    /* 0a) Real-time Auto-Tune (TD-PSOLA; zero-cost bypass when OFF) */
+    if (nd->at_on) {
+        if (!d->autotune) {
+            d->autotune = rata_autotune_create(RATA_ENG_SR);
+        }
+        if (d->autotune) {
+            rata_autotune_set_params(d->autotune, nd->at_mode, nd->at_key, nd->at_scale, nd->at_strictness);
+            rata_autotune_process_stereo(d->autotune, lr, step);
+        }
+    } else if (d->autotune) {
+        rata_autotune_reset(d->autotune);
+    }
+
+    /* 0b) Pitch Shifter (LAD 112-band quadrature SVF; bypass when OFF) */
     if (nd->pitch_on && (fabsf(nd->pitch_st) >= 0.001f || d->pitch_l)) {
         apply_node_pitch(d, lr, step, nd->pitch_st);
     } else if (!nd->pitch_on && (d->pitch_l || d->pitch_r)) {
@@ -1205,6 +1220,7 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
             if (eng->dsp[i].tuner_ring) { free(eng->dsp[i].tuner_ring); }
             if (eng->dsp[i].pitch_l)    { rata_pitch_destroy(eng->dsp[i].pitch_l); }
             if (eng->dsp[i].pitch_r)    { rata_pitch_destroy(eng->dsp[i].pitch_r); }
+            if (eng->dsp[i].autotune)   { rata_autotune_destroy(eng->dsp[i].autotune); }
             memset(&eng->dsp[i], 0, sizeof(eng->dsp[i]));
         }
 
@@ -1401,6 +1417,10 @@ void rata_audio_stop(RataAudioEngine* eng)
         if (eng->dsp[i].pitch_r) {
             rata_pitch_destroy(eng->dsp[i].pitch_r);
             eng->dsp[i].pitch_r = NULL;
+        }
+        if (eng->dsp[i].autotune) {
+            rata_autotune_destroy(eng->dsp[i].autotune);
+            eng->dsp[i].autotune = NULL;
         }
     }
     if (eng->wake_ev) CloseHandle(eng->wake_ev);

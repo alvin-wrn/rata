@@ -4,6 +4,7 @@
 #include "audio/rata_devices.h"
 #include "audio/rata_audio.h"
 #include "audio/rata_eq.h"
+#include "audio/rata_autotune.h"
 #include "ui/rata_theme.h"
 #include "ui/rata_draw.h"
 #include "ui/rata_svg_icons.h"
@@ -42,6 +43,7 @@ typedef enum RataDspParamId {
     DSP_PARAM_PITCH_VAL,
     DSP_PARAM_PITCH_MIN,
     DSP_PARAM_PITCH_MAX,
+    DSP_PARAM_AT_STRICT,
     DSP_PARAM_EQ_YMAX,
     DSP_PARAM_EQ_YMIN,
     DSP_PARAM_EQ_XMIN,
@@ -143,7 +145,7 @@ typedef struct RataWinState {
 
     /* Docked right sticky node DSP inspector (opened on double-click, closed on X) */
     int                insp_node_idx;
-    int                insp_drag_slider; /* 0=none, 1=vol, 2=norm, 3=pitch */
+    int                insp_drag_slider; /* 0=none, 1=vol, 2=norm, 3=pitch, 4=at_strict */
     int                eq_drag_pt;       /* -1 or point index */
     RECT               r_insp_panel;
     RECT               r_insp_close;
@@ -163,6 +165,12 @@ typedef struct RataWinState {
     RECT               r_insp_pitch_min;
     RECT               r_insp_pitch_max;
     RECT               r_insp_pitch_slider;
+    RECT               r_insp_at_btn;
+    RECT               r_insp_at_mode;
+    RECT               r_insp_at_strict_slider;
+    RECT               r_insp_at_strict_val;
+    RECT               r_insp_at_key;
+    RECT               r_insp_at_scale;
     RECT               r_insp_eq_btn;
     RECT               r_insp_eq_reset;
     RECT               r_insp_eq_plot;
@@ -433,6 +441,11 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     if (val <= nd->pitch_min_st + 0.5f) val = nd->pitch_min_st + 0.5f;
                     nd->pitch_max_st = val;
                     if (nd->pitch_st > val) nd->pitch_st = val;
+                    break;
+                case DSP_PARAM_AT_STRICT:
+                    if (val < 0.0f) val = 0.0f;
+                    if (val > 100.0f) val = 100.0f;
+                    nd->at_strictness = val / 100.0f;
                     break;
                 case DSP_PARAM_EQ_YMAX:
                     if (val < nd->eq.y_min + 2.0f) val = nd->eq.y_min + 2.0f;
@@ -712,6 +725,39 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             }
             rata_audio_sync(ws->audio);
             rata_config_save(st);
+            break;
+        }
+        case RATA_ACT_AT_MODE_CHROMATIC:
+        case RATA_ACT_AT_MODE_SCALE: {
+            int ni = ws->menu.target_idx;
+            if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used) {
+                st->nodes[ni].at_mode = (res.action == RATA_ACT_AT_MODE_SCALE) ? RATA_AT_SCALE : RATA_AT_CHROMATIC;
+                rata_audio_sync(ws->audio);
+                rata_config_save(st);
+            }
+            break;
+        }
+        case RATA_ACT_AT_KEY: {
+            int ni = ws->menu.target_idx;
+            if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used) {
+                int k = (int)res.param % 12;
+                if (k < 0) k += 12;
+                st->nodes[ni].at_key = k;
+                rata_audio_sync(ws->audio);
+                rata_config_save(st);
+            }
+            break;
+        }
+        case RATA_ACT_AT_SCALE: {
+            int ni = ws->menu.target_idx;
+            if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used) {
+                int sc = (int)res.param;
+                if (sc >= 0 && sc < RATA_SCALE_COUNT) {
+                    st->nodes[ni].at_scale = (RataAtScale)sc;
+                    rata_audio_sync(ws->audio);
+                    rata_config_save(st);
+                }
+            }
             break;
         }
         default:
@@ -1210,7 +1256,65 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 10, y + 1 }, th->border, 0.65f);
     y += 8;
 
-    /* 4) Chromatic Tuner */
+    /* 4) Hyper-fast Auto-Tune (Chromatic or Scale with Key + Mode + Strictness) */
+    ws->r_insp_at_btn           = (RECT){ px + 12, y, px + 132, y + 22 };
+    ws->r_insp_at_mode          = (RECT){ px + pw - 118, y, px + pw - 12, y + 22 };
+    ws->r_insp_at_strict_slider = (RECT){ px + 88, y + 31, px + pw - 68, y + 43 };
+    ws->r_insp_at_strict_val    = (RECT){ px + pw - 62, y + 27, px + pw - 12, y + 47 };
+
+    rata_fill_round_rect(s, ws->r_insp_at_btn, 5.0f,
+                         nd->at_on ? th->accent : (PtInRect(&ws->r_insp_at_btn, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->at_on ? th->accent_hi : th->border, nd->at_on ? 0.0f : 0.7f);
+    rata_fill_round_rect(s, ws->r_insp_at_mode, 4.0f,
+                         PtInRect(&ws->r_insp_at_mode, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_at_mode, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_at_strict_val, 4.0f, th->bg_chrome,
+                         PtInRect(&ws->r_insp_at_strict_val, mpt) ? th->accent : th->border, 0.8f);
+    draw_insp_slider(ws, th, ws->r_insp_at_strict_slider, nd->at_strictness * 100.0f, 0.0f, 100.0f,
+                     nd->at_on ? th->accent_hi : th->text_muted);
+
+    wchar_t at_mode_lbl[32], at_strict_lbl[16];
+    swprintf(at_mode_lbl, 32, L"%ls \u25BE", (nd->at_mode == RATA_AT_SCALE) ? L"Scale" : L"Chromatic");
+    swprintf(at_strict_lbl, 16, L"%.0f%%", nd->at_strictness * 100.0f);
+
+    if (nd->at_mode == RATA_AT_SCALE) {
+        ws->r_insp_at_key   = (RECT){ px + 12, y + 52, px + 106, y + 72 };
+        ws->r_insp_at_scale = (RECT){ px + 112, y + 52, px + pw - 12, y + 72 };
+        rata_fill_round_rect(s, ws->r_insp_at_key, 4.0f,
+                             PtInRect(&ws->r_insp_at_key, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_key, mpt) ? th->accent : th->border, 0.75f);
+        rata_fill_round_rect(s, ws->r_insp_at_scale, 4.0f,
+                             PtInRect(&ws->r_insp_at_scale, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&ws->r_insp_at_scale, mpt) ? th->accent : th->border, 0.75f);
+    } else {
+        ws->r_insp_at_key   = (RECT){ 0, 0, 0, 0 };
+        ws->r_insp_at_scale = (RECT){ 0, 0, 0, 0 };
+    }
+
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_at_btn, nd->at_on ? L"Auto-Tune: ON" : L"Auto-Tune: OFF",
+                   nd->at_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_at_mode, at_mode_lbl,
+                   nd->at_on ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 12, y + 27, px + 84, y + 47 }, L"Strictness",
+                   th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_at_strict_val, at_strict_lbl,
+                   th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+    if (nd->at_mode == RATA_AT_SCALE) {
+        wchar_t key_lbl[24], sc_lbl[40];
+        swprintf(key_lbl, 24, L"Key: %ls \u25BE", rata_autotune_key_name(nd->at_key));
+        swprintf(sc_lbl, 40, L"%ls \u25BE", rata_autotune_scale_name(nd->at_scale));
+        rata_draw_text(s->hdc, ws->r_insp_at_key, key_lbl,
+                       nd->at_on ? th->text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_at_scale, sc_lbl,
+                       nd->at_on ? th->text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    }
+
+    y += (nd->at_mode == RATA_AT_SCALE) ? 78 : 53;
+    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 10, y + 1 }, th->border, 0.65f);
+    y += 8;
+
+    /* 5) Chromatic Tuner */
     ws->r_insp_tuner_btn = (RECT){ px + 12, y, px + 114, y + 24 };
     RECT tr_box = { px + 122, y - 2, px + pw - 12, y + 28 };
     rata_fill_round_rect(s, ws->r_insp_tuner_btn, 5.0f,
@@ -1273,7 +1377,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     int gw = pw - 24;
     int plot_h = bottom - y - 42;
     if (plot_h > 200) plot_h = 200;
-    if (plot_h < 84)  plot_h = 84;
+    if (plot_h < 72)  plot_h = 72;
 
     RECT pr = { gx + 48, y, gx + gw, y + plot_h };
     ws->r_insp_eq_plot = pr;
@@ -1631,7 +1735,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = (MINMAXINFO*)lp;
             mmi->ptMinTrackSize.x = 760;
-            mmi->ptMinTrackSize.y = 560;
+            mmi->ptMinTrackSize.y = 620;
             HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi;
             memset(&mi, 0, sizeof(mi));
@@ -1739,7 +1843,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (sni >= 0) {
                     RataNode* nd = &ws->app->nodes[sni];
                     RECT tr = (ws->insp_drag_slider == 1) ? ws->r_insp_vol_slider
-                            : (ws->insp_drag_slider == 2 ? ws->r_insp_norm_slider : ws->r_insp_pitch_slider);
+                            : (ws->insp_drag_slider == 2 ? ws->r_insp_norm_slider
+                            : (ws->insp_drag_slider == 3 ? ws->r_insp_pitch_slider : ws->r_insp_at_strict_slider));
                     int tw = tr.right - tr.left;
                     float t = (tw > 1) ? ((float)(x - tr.left) / (float)tw) : 0.0f;
                     if (t < 0.0f) t = 0.0f;
@@ -1749,8 +1854,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     } else if (ws->insp_drag_slider == 2) {
                         nd->norm_target_db = nd->norm_min_db + t * (nd->norm_max_db - nd->norm_min_db);
                         if (nd->norm_target_db > 0.0f) nd->norm_target_db = 0.0f;
-                    } else {
+                    } else if (ws->insp_drag_slider == 3) {
                         nd->pitch_st = nd->pitch_min_st + t * (nd->pitch_max_st - nd->pitch_min_st);
+                    } else {
+                        nd->at_strictness = t;
                     }
                     rata_audio_sync(ws->audio);
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -1893,6 +2000,13 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     nd->pitch_st = 0.0f;
                     if (nd->pitch_min_st > 0.0f) nd->pitch_min_st = 0.0f;
                     if (nd->pitch_max_st < 0.0f) nd->pitch_max_st = 0.0f;
+                    rata_audio_sync(ws->audio);
+                    rata_config_save(ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_at_strict_slider, pt)) {
+                    nd->at_strictness = 0.80f;
                     rata_audio_sync(ws->audio);
                     rata_config_save(ws->app);
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -2191,6 +2305,45 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (t > 1.0f) t = 1.0f;
                     nd->pitch_st = nd->pitch_min_st + t * (nd->pitch_max_st - nd->pitch_min_st);
                     ws->insp_drag_slider = 3;
+                    SetCapture(hwnd);
+                    rata_audio_sync(ws->audio);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_at_btn, pt)) {
+                    nd->at_on = !nd->at_on;
+                    rata_audio_sync(ws->audio);
+                    rata_config_save(ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_at_mode, pt)) {
+                    rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_AT_MODE, sni, ws->r_insp_at_mode, ws->w, ws->h, ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (nd->at_mode == RATA_AT_SCALE && PtInRect(&ws->r_insp_at_key, pt)) {
+                    rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_AT_KEY, sni, ws->r_insp_at_key, ws->w, ws->h, ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (nd->at_mode == RATA_AT_SCALE && PtInRect(&ws->r_insp_at_scale, pt)) {
+                    rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_AT_SCALE, sni, ws->r_insp_at_scale, ws->w, ws->h, ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_at_strict_val, pt)) {
+                    open_dsp_modal(ws, sni, DSP_PARAM_AT_STRICT, "Auto-Tune Strictness (%)", nd->at_strictness * 100.0f, 0);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->r_insp_at_strict_slider, pt)) {
+                    int tw = ws->r_insp_at_strict_slider.right - ws->r_insp_at_strict_slider.left;
+                    float t = (tw > 1) ? ((float)(x - ws->r_insp_at_strict_slider.left) / (float)tw) : 0.0f;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    nd->at_strictness = t;
+                    ws->insp_drag_slider = 4;
                     SetCapture(hwnd);
                     rata_audio_sync(ws->audio);
                     InvalidateRect(hwnd, NULL, FALSE);

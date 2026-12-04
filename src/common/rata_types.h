@@ -27,6 +27,26 @@ typedef enum RataAudioMode {
     RATA_MODE_EXCLUSIVE = 1
 } RataAudioMode;
 
+typedef enum RataAtMode {
+    RATA_AT_CHROMATIC = 0,
+    RATA_AT_SCALE     = 1
+} RataAtMode;
+
+typedef enum RataAtScale {
+    RATA_SCALE_IONIAN     = 0,
+    RATA_SCALE_DORIAN     = 1,
+    RATA_SCALE_PHRYGIAN   = 2,
+    RATA_SCALE_LYDIAN     = 3,
+    RATA_SCALE_MIXOLYDIAN = 4,
+    RATA_SCALE_AEOLIAN    = 5,
+    RATA_SCALE_LOCRIAN    = 6,
+    RATA_SCALE_HARM_MINOR = 7,
+    RATA_SCALE_MEL_MINOR  = 8,
+    RATA_SCALE_MAJ_PENT   = 9,
+    RATA_SCALE_MIN_PENT   = 10,
+    RATA_SCALE_COUNT      = 11
+} RataAtScale;
+
 typedef enum RataBusRouting {
     RATA_ROUTING_STEREO = 0,
     RATA_ROUTING_MONO   = 1
@@ -119,6 +139,11 @@ typedef struct RataNode {
     float        pitch_st;
     float        pitch_min_st;
     float        pitch_max_st;
+    bool         at_on;
+    RataAtMode   at_mode;
+    int          at_key;        /* 0..11 (C..B) */
+    RataAtScale  at_scale;      /* 0..RATA_SCALE_COUNT-1 */
+    float        at_strictness; /* 0.0f..1.0f */
     RataEqCurve  eq;
 } RataNode;
 

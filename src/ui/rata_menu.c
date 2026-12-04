@@ -1,5 +1,6 @@
 #include "ui/rata_menu.h"
 #include "ui/rata_svg_icons.h"
+#include "audio/rata_autotune.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -285,6 +286,26 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Bottom", 0,                false, -1, RATA_ACT_SEL_ORG_BOTTOM, 0);
             break;
 
+        case RATA_GRP_AT_MODE:
+            *out_w = 136;
+            add_item(out, out_cnt, L"Chromatic", 0, false, -1, RATA_ACT_AT_MODE_CHROMATIC, 0);
+            add_item(out, out_cnt, L"Scale",     0, false, -1, RATA_ACT_AT_MODE_SCALE,     1);
+            break;
+
+        case RATA_GRP_AT_KEY:
+            *out_w = 96;
+            for (int k = 0; k < 12; ++k) {
+                add_item(out, out_cnt, rata_autotune_key_name(k), 0, false, -1, RATA_ACT_AT_KEY, k);
+            }
+            break;
+
+        case RATA_GRP_AT_SCALE:
+            *out_w = 176;
+            for (int sc = 0; sc < RATA_SCALE_COUNT; ++sc) {
+                add_item(out, out_cnt, rata_autotune_scale_name((RataAtScale)sc), 0, false, -1, RATA_ACT_AT_SCALE, sc);
+            }
+            break;
+
         default:
             break;
     }
@@ -412,6 +433,10 @@ void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h, 
 }
 
 void rata_menu_open_dropdown(RataMenuState* m, int group, RECT anchor, int client_w, int client_h, const RataAppState* st) {
+    rata_menu_open_node_dropdown(m, group, -1, anchor, client_w, client_h, st);
+}
+
+void rata_menu_open_node_dropdown(RataMenuState* m, int group, int node_idx, RECT anchor, int client_w, int client_h, const RataAppState* st) {
     if (!m) return;
     memset(m, 0, sizeof(*m));
     m->open       = true;
@@ -420,7 +445,7 @@ void rata_menu_open_dropdown(RataMenuState* m, int group, RECT anchor, int clien
     m->anchor_y   = anchor.bottom + 4;
     m->client_w   = client_w;
     m->client_h   = client_h;
-    m->target_idx = -1;
+    m->target_idx = node_idx;
     m->hov_row[0] = -1;
     m->hov_row[1] = -1;
     m->hov_row[2] = -1;
@@ -559,6 +584,13 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
     if (it->mode_val >= 0) return ((int)cfg->audio_mode == it->mode_val);
     if (it->routing_val >= 0 && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_BUSES && st->buses[m->target_idx].used) {
         return ((int)st->buses[m->target_idx].routing == it->routing_val);
+    }
+    if (m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES && st->nodes[m->target_idx].used) {
+        const RataNode* nd = &st->nodes[m->target_idx];
+        if (it->action == RATA_ACT_AT_MODE_CHROMATIC) return nd->at_mode == RATA_AT_CHROMATIC;
+        if (it->action == RATA_ACT_AT_MODE_SCALE)     return nd->at_mode == RATA_AT_SCALE;
+        if (it->action == RATA_ACT_AT_KEY)            return nd->at_key == it->param;
+        if (it->action == RATA_ACT_AT_SCALE)          return (int)nd->at_scale == it->param;
     }
     return false;
 }

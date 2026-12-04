@@ -32,6 +32,11 @@ static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     nd->pitch_st       = 0.0f;
     nd->pitch_min_st   = -12.0f;
     nd->pitch_max_st   = 12.0f;
+    nd->at_on          = false;
+    nd->at_mode        = RATA_AT_CHROMATIC;
+    nd->at_key         = 0;
+    nd->at_scale       = RATA_SCALE_IONIAN;
+    nd->at_strictness  = 0.80f;
     rata_eq_init_default(&nd->eq);
 }
 

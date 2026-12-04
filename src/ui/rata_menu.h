@@ -55,7 +55,11 @@ typedef enum RataMenuAction {
     RATA_ACT_SEL_ORG_TOP,
     RATA_ACT_SEL_ORG_BOTTOM,
     RATA_ACT_SEL_MUTE,
-    RATA_ACT_SEL_DELETE
+    RATA_ACT_SEL_DELETE,
+    RATA_ACT_AT_MODE_CHROMATIC,
+    RATA_ACT_AT_MODE_SCALE,
+    RATA_ACT_AT_KEY,
+    RATA_ACT_AT_SCALE
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -78,7 +82,10 @@ typedef enum RataMenuGroup {
     RATA_GRP_NODE_CTX,
     RATA_GRP_WIRE_CTX,
     RATA_GRP_SEL_CTX,
-    RATA_GRP_SEL_ORG
+    RATA_GRP_SEL_ORG,
+    RATA_GRP_AT_MODE,
+    RATA_GRP_AT_KEY,
+    RATA_GRP_AT_SCALE
 } RataMenuGroup;
 
 typedef struct RataMenuResult {
@@ -106,6 +113,7 @@ typedef struct RataMenuState {
 
 void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_dropdown(RataMenuState* m, int group, RECT anchor, int client_w, int client_h, const RataAppState* st);
+void rata_menu_open_node_dropdown(RataMenuState* m, int group, int node_idx, RECT anchor, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_ctx(RataMenuState* m, int group, int target_idx, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_close(RataMenuState* m);
