@@ -573,7 +573,7 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
         }
     }
 
-    int pw = 228;
+    int pw = 248;
     int hdr_h = 32;
     int row_h = 30;
     int body_h = (ws->bus_row_cnt > 0) ? (ws->bus_row_cnt * row_h + 8) : 44;
@@ -615,9 +615,18 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
 
         COLORREF name_col = hov ? th->accent_hi : (b->registered ? th->text : th->text_muted);
 
+        int inst_cnt = 0;
+        for (int n = 0; n < RATA_MAX_NODES; ++n) {
+            if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_BUS && st->nodes[n].bus_id == b->id) {
+                inst_cnt++;
+            }
+        }
+        char label_u8[64];
+        snprintf(label_u8, sizeof(label_u8), "%s (%d)", b->name, inst_cnt);
+
         GdiFlush();
         rata_draw_text_utf8(s->hdc, (RECT){ rr.left + 20, rr.top, badge.left - 4, rr.bottom },
-                            b->name, name_col, ws->f_sm, DT_LEFT | DT_VCENTER);
+                            label_u8, name_col, ws->f_sm, DT_LEFT | DT_VCENTER);
         rata_draw_text(s->hdc, badge, (b->routing == RATA_ROUTING_MONO) ? L"Mono" : L"Stereo",
                        th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
         GdiFlush();
@@ -665,7 +674,7 @@ static void render_statusbar(RataWinState* ws, const RataTheme* th) {
         wcsncpy(left_msg, ws->toast, 139);
         left_msg[139] = L'\0';
     } else {
-        swprintf(left_msg, 140, L"Middle-drag: pan map  \u00B7  Left-drag: select / wire  \u00B7  Wheel: zoom  \u00B7  %u In / %u Out",
+        swprintf(left_msg, 140, L"Drag: pan map  \u00B7  Ctrl+Drag: select  \u00B7  Pin-drag: wire  \u00B7  Wheel: zoom  \u00B7  %u In / %u Out",
                  (unsigned)ws->app->devs.num_inputs, (unsigned)ws->app->devs.num_outputs);
     }
 
@@ -1077,7 +1086,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             RECT vp = get_canvas_vp(ws);
             if (PtInRect(&vp, pt)) {
-                /* 1) Pin hit -> start wiring */
+                /* 1) Pin hit -> ALWAYS start wiring first so panning/nodes never interfere */
                 int pn = -1, pi = 0; bool pin_in = false;
                 if (rata_canvas_hit_pin(ws->app, vp, x, y, &pn, &pin_in, &pi)) {
                     ws->wiring         = true;
@@ -1090,9 +1099,29 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
 
-                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                bool shift = (GetKeyState(VK_SHIFT)   & 0x8000) != 0;
 
-                /* 2) Node hit -> select & drag node(s) */
+                /* 2) Ctrl + Left-drag -> marquee box selection of nodes & wires (Ctrl+Click toggles single item) */
+                if (ctrl) {
+                    if (!shift) {
+                        /* Only preserve existing selection if clicking directly on an item to toggle it */
+                        int hit_n = rata_canvas_hit_node(ws->app, vp, x, y);
+                        int hit_w = (hit_n < 0) ? rata_canvas_hit_wire(ws->app, vp, x, y) : -1;
+                        if (hit_n < 0 && hit_w < 0) {
+                            memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                            memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                        }
+                    }
+                    ws->marquee = true;
+                    ws->marq_x0 = ws->marq_x1 = x;
+                    ws->marq_y0 = ws->marq_y1 = y;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+
+                /* 3) Node hit -> select & drag node(s) */
                 int hit_n = rata_canvas_hit_node(ws->app, vp, x, y);
                 if (hit_n >= 0) {
                     if (shift) {
@@ -1116,7 +1145,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
 
-                /* 3) Wire hit -> select wire */
+                /* 4) Wire hit -> select wire */
                 int hit_w = rata_canvas_hit_wire(ws->app, vp, x, y);
                 if (hit_w >= 0) {
                     if (shift) {
@@ -1130,15 +1159,16 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
 
-                /* 4) Empty background -> Marquee box selection (pan is Middle mouse button) */
+                /* 5) Empty canvas simple drag -> clear selection & pan map */
                 if (!shift) {
                     memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
                     memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
                 }
-                ws->marquee = true;
-                ws->marq_x0 = ws->marq_x1 = x;
-                ws->marq_y0 = ws->marq_y1 = y;
+                ws->panning    = true;
+                ws->pan_last_x = x;
+                ws->pan_last_y = y;
                 SetCapture(hwnd);
+                SetCursor(LoadCursor(NULL, IDC_SIZEALL));
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -1193,6 +1223,15 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
+            if (ws->panning) {
+                ws->panning = false;
+                ReleaseCapture();
+                SetCursor(LoadCursor(NULL, IDC_ARROW));
+                rata_config_save(ws->app);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
             if (ws->marquee) {
                 RECT mr = norm_rect(ws->marq_x0, ws->marq_y0, x, y);
                 RECT vp = get_canvas_vp(ws);
@@ -1202,6 +1241,15 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
                         if (rata_canvas_wire_hits_rect(ws->app, vp, w, mr)) ws->sel_wires[w] = true;
+                    }
+                } else {
+                    /* Ctrl+Click without drag toggles single node or wire */
+                    int hit_n = rata_canvas_hit_node(ws->app, vp, x, y);
+                    if (hit_n >= 0) {
+                        ws->sel_nodes[hit_n] = !ws->sel_nodes[hit_n];
+                    } else {
+                        int hit_w = rata_canvas_hit_wire(ws->app, vp, x, y);
+                        if (hit_w >= 0) ws->sel_wires[hit_w] = !ws->sel_wires[hit_w];
                     }
                 }
                 ws->marquee = false;
