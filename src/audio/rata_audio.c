@@ -246,6 +246,7 @@ struct RataAudioEngine {
     RataAutotune*   retire_at[RATA_MAX_NODES];
     float*          retire_tuner[RATA_MAX_NODES];
     float           node_buf[RATA_MAX_NODES][RATA_MAX_STEP * 2u];
+    float           dry_tmp[RATA_MAX_STEP * 2u];
     float           ren_tmp[RATA_MAX_STEP * 8u];
 
     RataAsioBusShm* shm_bus[RATA_MAX_BUSES];
@@ -1083,6 +1084,20 @@ static void apply_node_limiter(RataNodeDsp* d, const RataNode* nd, float* lr, ui
     d->lim_gr_db = (min_gain < 0.9999f) ? (20.0f * log10f(fmaxf(min_gain, 1e-4f))) : 0.0f;
 }
 
+static void blend_dry_wet(float* wet_lr, const float* dry_lr, uint32_t step, float mix)
+{
+    float m = clamp_f32(mix, 0.0f, 1.0f);
+    if (m >= 0.9999f) return;
+    uint32_t n = step * 2u;
+    if (m <= 0.0001f) {
+        memcpy(wet_lr, dry_lr, n * sizeof(float));
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        wet_lr[i] = dry_lr[i] + m * (wet_lr[i] - dry_lr[i]);
+    }
+}
+
 static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
 {
     const RataNode* nd = &eng->nodes_snap[idx];
@@ -1117,8 +1132,11 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
     /* 2) Real-time Auto-Tune (YIN + LAD 112-band quadrature SVF; pre-created outside audio path) */
     if (nd->at_on) {
         if (d->autotune) {
+            bool use_mix = (nd->at_mix < 0.9999f);
+            if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
             rata_autotune_set_params(d->autotune, nd->at_mode, nd->at_key, nd->at_scale, nd->at_strictness);
             rata_autotune_process_stereo(d->autotune, lr, step);
+            if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->at_mix);
         }
     } else if (d->autotune) {
         rata_autotune_reset(d->autotune);
@@ -1126,7 +1144,10 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
 
     /* 3) Pitch Shifter (LAD 112-band quadrature SVF; pre-created outside audio path) */
     if (nd->pitch_on && (fabsf(nd->pitch_st) >= 0.001f || d->pitch_l)) {
+        bool use_mix = (nd->pitch_mix < 0.9999f);
+        if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
         apply_node_pitch(d, lr, step, nd->pitch_st);
+        if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->pitch_mix);
     } else if (!nd->pitch_on && (d->pitch_l || d->pitch_r)) {
         if (d->pitch_l) rata_pitch_reset(d->pitch_l);
         if (d->pitch_r) rata_pitch_reset(d->pitch_r);
@@ -1135,12 +1156,18 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
 
     /* 4) Corrective EQ */
     if (d->eq_active) {
+        bool use_mix = (nd->eq.mix < 0.9999f);
+        if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
         apply_eq_biquads(d->bq, lr, step);
+        if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->eq.mix);
     }
 
     /* 5) Compressor */
     if (nd->comp_on) {
+        bool use_mix = (nd->comp_mix < 0.9999f);
+        if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
         apply_node_compressor(d, nd, lr, step);
+        if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->comp_mix);
     } else {
         d->comp_env   = 0.0f;
         d->comp_gr_db = 0.0f;
@@ -1148,12 +1175,18 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step)
 
     /* 6) Tonal EQ */
     if (d->tonal_eq_active) {
+        bool use_mix = (nd->tonal_eq.mix < 0.9999f);
+        if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
         apply_eq_biquads(d->tonal_bq, lr, step);
+        if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->tonal_eq.mix);
     }
 
     /* 7) Limiter */
     if (nd->lim_on) {
+        bool use_mix = (nd->lim_mix < 0.9999f);
+        if (use_mix) memcpy(eng->dry_tmp, lr, step * 2u * sizeof(float));
         apply_node_limiter(d, nd, lr, step);
+        if (use_mix) blend_dry_wet(lr, eng->dry_tmp, step, nd->lim_mix);
     } else {
         d->lim_gain  = 1.0f;
         d->lim_gr_db = 0.0f;

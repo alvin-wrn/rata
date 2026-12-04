@@ -106,6 +106,7 @@ typedef struct RataEqPoint {
 
 typedef struct RataEqCurve {
     bool        enabled;
+    float       mix;        /* 0.0f .. 1.0f (Dry/Wet, default: 1.0f) */
     float       x_min;
     float       x_max;
     float       y_min;
@@ -126,17 +127,19 @@ typedef struct RataNode {
     float        w;
     float        h;
 
-    /* Per-node sequential DSP inspector settings (all stages default OFF) */
+    /* Per-node sequential DSP inspector settings (all stages default OFF, mixes default 100%) */
     bool         tuner_on;
     bool         at_on;
     RataAtMode   at_mode;
     int          at_key;        /* 0..11 (C..B) */
     RataAtScale  at_scale;      /* 0..RATA_SCALE_COUNT-1 */
     float        at_strictness; /* 0.0f..1.0f */
+    float        at_mix;        /* 0.0f..1.0f */
     bool         pitch_on;
     float        pitch_st;
     float        pitch_min_st;
     float        pitch_max_st;
+    float        pitch_mix;     /* 0.0f..1.0f */
     RataEqCurve  eq;            /* Corrective EQ */
     bool         comp_on;
     float        comp_thresh_db;
@@ -144,10 +147,12 @@ typedef struct RataNode {
     float        comp_attack_ms;
     float        comp_release_ms;
     float        comp_makeup_db;
+    float        comp_mix;      /* 0.0f..1.0f */
     RataEqCurve  tonal_eq;      /* Tonal EQ */
     bool         lim_on;
     float        lim_ceiling_db;
     float        lim_release_ms;
+    float        lim_mix;       /* 0.0f..1.0f */
     bool         vol_on;
     float        gain_db;
     float        gain_min_db;
@@ -177,7 +182,7 @@ typedef struct RataViewConfig {
     bool          show_dots;      /* Background dot matrix (default: true) */
     bool          show_grid;      /* Background grid lines (default: false) */
     wchar_t       bg_image_path[260];
-    float         bg_opacity;     /* 0.00 .. 1.00 (default: 1.00) */
+    float         bg_opacity;     /* 0.00 .. 1.00 (default: 0.10) */
 
     int32_t       win_x;
     int32_t       win_y;

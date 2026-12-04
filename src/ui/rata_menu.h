@@ -62,10 +62,15 @@ typedef enum RataMenuAction {
     RATA_ACT_AT_SCALE,
     RATA_ACT_BG_CHANGE,
     RATA_ACT_BG_REMOVE,
+    RATA_ACT_BG_OP_10,
     RATA_ACT_BG_OP_20,
+    RATA_ACT_BG_OP_30,
     RATA_ACT_BG_OP_40,
+    RATA_ACT_BG_OP_50,
     RATA_ACT_BG_OP_60,
+    RATA_ACT_BG_OP_70,
     RATA_ACT_BG_OP_80,
+    RATA_ACT_BG_OP_90,
     RATA_ACT_BG_OP_100,
     RATA_ACT_BG_OP_SET
 } RataMenuAction;

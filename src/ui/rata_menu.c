@@ -326,11 +326,12 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_BG_OPACITY: {
             *out_w = 132;
-            static const int kOps[5] = { 20, 40, 60, 80, 100 };
-            static const RataMenuAction kActs[5] = {
-                RATA_ACT_BG_OP_20, RATA_ACT_BG_OP_40, RATA_ACT_BG_OP_60, RATA_ACT_BG_OP_80, RATA_ACT_BG_OP_100
+            static const int kOps[10] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+            static const RataMenuAction kActs[10] = {
+                RATA_ACT_BG_OP_10, RATA_ACT_BG_OP_20, RATA_ACT_BG_OP_30, RATA_ACT_BG_OP_40, RATA_ACT_BG_OP_50,
+                RATA_ACT_BG_OP_60, RATA_ACT_BG_OP_70, RATA_ACT_BG_OP_80, RATA_ACT_BG_OP_90, RATA_ACT_BG_OP_100
             };
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 10; ++i) {
                 wchar_t lbl[16];
                 swprintf(lbl, 16, L"%d%%", kOps[i]);
                 add_item(out, out_cnt, lbl, 0, false, -1, kActs[i], kOps[i]);

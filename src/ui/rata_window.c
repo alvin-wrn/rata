@@ -64,7 +64,13 @@ typedef enum RataDspParamId {
     DSP_PARAM_TEQ_YMAX,
     DSP_PARAM_TEQ_YMIN,
     DSP_PARAM_TEQ_XMIN,
-    DSP_PARAM_TEQ_XMAX
+    DSP_PARAM_TEQ_XMAX,
+    DSP_PARAM_AT_MIX,
+    DSP_PARAM_PITCH_MIX,
+    DSP_PARAM_EQ_MIX,
+    DSP_PARAM_COMP_MIX,
+    DSP_PARAM_TEQ_MIX,
+    DSP_PARAM_LIM_MIX
 } RataDspParamId;
 
 typedef struct RataEqUiBoxes {
@@ -75,6 +81,8 @@ typedef struct RataEqUiBoxes {
     RECT ymin;
     RECT xmin;
     RECT xmax;
+    RECT mix_slider;
+    RECT mix_val;
 } RataEqUiBoxes;
 
 typedef enum RataLeftTab {
@@ -172,7 +180,7 @@ typedef struct RataWinState {
 
     /* Docked right sticky node DSP inspector (opened on double-click, closed on X) */
     int                insp_node_idx;
-    int                insp_drag_slider; /* 0=none, 1=vol, 2=norm, 3=pitch, 4=at_strict, 5=thresh, 6=ratio, 7=makeup, 8=lim_ceil */
+    int                insp_drag_slider; /* 0=none, 1=vol, 2=norm, 3=pitch, 4=at_strict, 5=thresh, 6=ratio, 7=makeup, 8=lim_ceil, 9..14=dry/wet mix */
     int                eq_drag_kind;     /* 0 = Corrective EQ, 1 = Tonal EQ */
     int                eq_drag_pt;       /* -1 or point index */
     int                insp_scroll;
@@ -188,11 +196,15 @@ typedef struct RataWinState {
     RECT               r_insp_at_strict_val;
     RECT               r_insp_at_key;
     RECT               r_insp_at_scale;
+    RECT               r_insp_at_mix_slider;
+    RECT               r_insp_at_mix_val;
     RECT               r_insp_pitch_btn;
     RECT               r_insp_pitch_val;
     RECT               r_insp_pitch_min;
     RECT               r_insp_pitch_max;
     RECT               r_insp_pitch_slider;
+    RECT               r_insp_pitch_mix_slider;
+    RECT               r_insp_pitch_mix_val;
     RECT               r_insp_comp_btn;
     RECT               r_insp_comp_thresh_slider;
     RECT               r_insp_comp_thresh_val;
@@ -202,10 +214,14 @@ typedef struct RataWinState {
     RECT               r_insp_comp_rel_val;
     RECT               r_insp_comp_makeup_slider;
     RECT               r_insp_comp_makeup_val;
+    RECT               r_insp_comp_mix_slider;
+    RECT               r_insp_comp_mix_val;
     RECT               r_insp_lim_btn;
     RECT               r_insp_lim_ceil_slider;
     RECT               r_insp_lim_ceil_val;
     RECT               r_insp_lim_rel_val;
+    RECT               r_insp_lim_mix_slider;
+    RECT               r_insp_lim_mix_val;
     RECT               r_insp_vol_btn;
     RECT               r_insp_vol_val;
     RECT               r_insp_vol_min;
@@ -238,6 +254,42 @@ typedef struct RataWinState {
     wchar_t            toast[128];
     DWORD              toast_until;
 } RataWinState;
+
+static float* insp_mix_ptr(RataNode* nd, int idx) {
+    if (!nd) return NULL;
+    switch (idx) {
+        case 0: return &nd->at_mix;
+        case 1: return &nd->pitch_mix;
+        case 2: return &nd->eq.mix;
+        case 3: return &nd->comp_mix;
+        case 4: return &nd->tonal_eq.mix;
+        case 5: return &nd->lim_mix;
+        default: return NULL;
+    }
+}
+
+static void insp_mix_rects(const RataWinState* ws, int idx, RECT* out_sl, RECT* out_val) {
+    RECT sl = {0}, vr = {0};
+    switch (idx) {
+        case 0: sl = ws->r_insp_at_mix_slider;     vr = ws->r_insp_at_mix_val;     break;
+        case 1: sl = ws->r_insp_pitch_mix_slider;  vr = ws->r_insp_pitch_mix_val;  break;
+        case 2: sl = ws->eq_boxes[0].mix_slider;   vr = ws->eq_boxes[0].mix_val;   break;
+        case 3: sl = ws->r_insp_comp_mix_slider;   vr = ws->r_insp_comp_mix_val;   break;
+        case 4: sl = ws->eq_boxes[1].mix_slider;   vr = ws->eq_boxes[1].mix_val;   break;
+        case 5: sl = ws->r_insp_lim_mix_slider;    vr = ws->r_insp_lim_mix_val;    break;
+        default: break;
+    }
+    if (out_sl)  *out_sl  = sl;
+    if (out_val) *out_val = vr;
+}
+
+static const char* insp_mix_title(int idx) {
+    static const char* kTitles[6] = {
+        "Auto-Tune Dry/Wet (%)", "Pitch Dry/Wet (%)", "Corrective EQ Dry/Wet (%)",
+        "Compressor Dry/Wet (%)", "Tonal EQ Dry/Wet (%)", "Limiter Dry/Wet (%)"
+    };
+    return (idx >= 0 && idx < 6) ? kTitles[idx] : "Dry/Wet (%)";
+}
 
 static void free_bg_images(RataWinState* ws) {
     if (!ws) return;
@@ -688,6 +740,17 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     ec->x_max = val;
                     break;
                 }
+                case DSP_PARAM_AT_MIX:   case DSP_PARAM_PITCH_MIX: case DSP_PARAM_EQ_MIX:
+                case DSP_PARAM_COMP_MIX: case DSP_PARAM_TEQ_MIX:   case DSP_PARAM_LIM_MIX: {
+                    int midx = ws->modal_param_id - DSP_PARAM_AT_MIX;
+                    float* mp = insp_mix_ptr(nd, midx);
+                    if (mp) {
+                        if (val < 0.0f) val = 0.0f;
+                        if (val > 100.0f) val = 100.0f;
+                        *mp = val / 100.0f;
+                    }
+                    break;
+                }
                 default: break;
             }
             rata_audio_sync(ws->audio);
@@ -1012,8 +1075,10 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             set_toast(ws, L"Background image removed", 1600);
             rata_config_save(st);
             break;
-        case RATA_ACT_BG_OP_20:  case RATA_ACT_BG_OP_40:  case RATA_ACT_BG_OP_60:
-        case RATA_ACT_BG_OP_80:  case RATA_ACT_BG_OP_100: {
+        case RATA_ACT_BG_OP_10:  case RATA_ACT_BG_OP_20:  case RATA_ACT_BG_OP_30:
+        case RATA_ACT_BG_OP_40:  case RATA_ACT_BG_OP_50:  case RATA_ACT_BG_OP_60:
+        case RATA_ACT_BG_OP_70:  case RATA_ACT_BG_OP_80:  case RATA_ACT_BG_OP_90:
+        case RATA_ACT_BG_OP_100: {
             int pct = (int)res.param;
             st->cfg.bg_opacity = (float)pct / 100.0f;
             wchar_t msg[64];
@@ -1354,6 +1419,9 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
     }
 }
 
+static int render_insp_mix_row(RataWinState* ws, const RataTheme* th, int px, int pw, int y,
+                               bool active, float mix, RECT* out_slider, RECT* out_val, POINT mpt);
+
 static int eq_x_to_px(RECT pr, float x_norm) {
     if (x_norm < 0.0f) x_norm = 0.0f;
     if (x_norm > 1.0f) x_norm = 1.0f;
@@ -1495,7 +1563,29 @@ static int render_eq_section(RataWinState* ws, const RataTheme* th, int px, int 
     rata_draw_text(s->hdc, (RECT){ gx, pr.bottom + 24, gx + gw, pr.bottom + 40 },
                    L"Click: add/drag  \u00B7  Dbl-click: 0dB  \u00B7  Right-click: del", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     GdiFlush();
-    return pr.bottom + 44;
+    return render_insp_mix_row(ws, th, px, pw, pr.bottom + 45, ec->enabled, ec->mix, &bx->mix_slider, &bx->mix_val, mpt);
+}
+
+static int render_insp_mix_row(RataWinState* ws, const RataTheme* th, int px, int pw, int y,
+                               bool active, float mix, RECT* out_slider, RECT* out_val, POINT mpt) {
+    RataSurface* s = &ws->surf;
+    float m = mix;
+    if (m < 0.0f) m = 0.0f;
+    if (m > 1.0f) m = 1.0f;
+    *out_slider = (RECT){ px + 70, y + 5, px + pw - 74, y + 17 };
+    *out_val    = (RECT){ px + pw - 68, y + 1, px + pw - 14, y + 21 };
+
+    rata_fill_round_rect(s, *out_val, 4.0f, th->bg_chrome,
+                         PtInRect(out_val, mpt) ? th->accent : th->border, 0.75f);
+    draw_insp_slider(ws, th, *out_slider, m * 100.0f, 0.0f, 100.0f,
+                     active ? th->accent_hi : th->text_muted);
+
+    wchar_t mbuf[16];
+    swprintf(mbuf, 16, L"%.0f%%", m * 100.0f);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y + 1, px + 66, y + 21 }, L"Dry/Wet", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, *out_val, mbuf, active ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    return y + 22;
 }
 
 static void draw_insp_sep(RataSurface* s, const RataTheme* th, int px, int pw, int y) {
@@ -1602,9 +1692,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_tuner_btn, L"Tuner",
                    nd->tuner_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 45;
+    y += 49;
     draw_insp_sep(s, th, px, pw, y);
-    y += 18;
+    y += 22;
 
     /* 2) Auto-Tune (YIN Detection + LAD 112-band Pitch Engine) */
     ws->r_insp_at_btn           = (RECT){ px + 12, y, px + 122, y + 22 };
@@ -1660,9 +1750,10 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
                        nd->at_on ? th->text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     }
 
-    y += (nd->at_mode == RATA_AT_SCALE) ? 90 : 65;
+    int at_mix_y = y + ((nd->at_mode == RATA_AT_SCALE) ? 77 : 52);
+    y = render_insp_mix_row(ws, th, px, pw, at_mix_y, nd->at_on, nd->at_mix, &ws->r_insp_at_mix_slider, &ws->r_insp_at_mix_val, mpt) + 21;
     draw_insp_sep(s, th, px, pw, y);
-    y += 18;
+    y += 22;
 
     /* 3) Pitch Shifter (LAD 112-band Quadrature SVF) */
     ws->r_insp_pitch_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
@@ -1690,14 +1781,14 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_pitch_min, vmin, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_pitch_max, vmax, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 78;
+    y = render_insp_mix_row(ws, th, px, pw, y + 66, nd->pitch_on, nd->pitch_mix, &ws->r_insp_pitch_mix_slider, &ws->r_insp_pitch_mix_val, mpt) + 21;
     draw_insp_sep(s, th, px, pw, y);
-    y += 18;
+    y += 22;
 
     /* 4) Corrective EQ */
-    y = render_eq_section(ws, th, px, pw, y, 0, L"Corrective EQ", &nd->eq) + 14;
+    y = render_eq_section(ws, th, px, pw, y, 0, L"Corrective EQ", &nd->eq) + 21;
     draw_insp_sep(s, th, px, pw, y);
-    y += 18;
+    y += 22;
 
     /* 5) Compressor */
     ws->r_insp_comp_btn           = (RECT){ px + 12, y, px + 124, y + 22 };
@@ -1748,14 +1839,14 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_comp_rel_val,    rl_s, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_comp_makeup_val, mk_s, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 138;
+    y = render_insp_mix_row(ws, th, px, pw, y + 123, nd->comp_on, nd->comp_mix, &ws->r_insp_comp_mix_slider, &ws->r_insp_comp_mix_val, mpt) + 21;
     draw_insp_sep(s, th, px, pw, y);
-    y += 18;
+    y += 22;
 
     /* 6) Tonal EQ */
-    y = render_eq_section(ws, th, px, pw, y, 1, L"Tonal EQ", &nd->tonal_eq) + 14;
+    y = render_eq_section(ws, th, px, pw, y, 1, L"Tonal EQ", &nd->tonal_eq) + 21;
     draw_insp_sep(s, th, px, pw, y);
-    y += 18;
+    y += 22;
 
     /* 7) Limiter */
     ws->r_insp_lim_btn         = (RECT){ px + 12, y, px + 114, y + 22 };
@@ -1786,9 +1877,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_lim_ceil_val, lceil_s, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_lim_rel_val,  lrel_s,  th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 90;
+    y = render_insp_mix_row(ws, th, px, pw, y + 75, nd->lim_on, nd->lim_mix, &ws->r_insp_lim_mix_slider, &ws->r_insp_lim_mix_val, mpt) + 21;
     draw_insp_sep(s, th, px, pw, y);
-    y += 18;
+    y += 22;
 
     /* 8) Normalize */
     ws->r_insp_norm_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
@@ -1816,9 +1907,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, ws->r_insp_norm_min, vmin, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_norm_max, vmax, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 78;
+    y += 82;
     draw_insp_sep(s, th, px, pw, y);
-    y += 18;
+    y += 22;
 
     /* 9) Volume (final gain stage before output wire) */
     ws->r_insp_vol_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
@@ -2264,7 +2355,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 5: tr = ws->r_insp_comp_thresh_slider; break;
                         case 6: tr = ws->r_insp_comp_ratio_slider; break;
                         case 7: tr = ws->r_insp_comp_makeup_slider; break;
-                        default: tr = ws->r_insp_lim_ceil_slider; break;
+                        case 8: tr = ws->r_insp_lim_ceil_slider; break;
+                        default: insp_mix_rects(ws, ws->insp_drag_slider - 9, &tr, NULL); break;
                     }
                     int tw = tr.right - tr.left;
                     float t = (tw > 1) ? ((float)(x - tr.left) / (float)tw) : 0.0f;
@@ -2294,9 +2386,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 7:
                             nd->comp_makeup_db = -12.0f + t * 36.0f;
                             break;
-                        default:
+                        case 8:
                             nd->lim_ceiling_db = -24.0f + t * 24.0f;
                             break;
+                        default: {
+                            float* mp = insp_mix_ptr(nd, ws->insp_drag_slider - 9);
+                            if (mp) *mp = t;
+                            break;
+                        }
                     }
                     rata_audio_sync(ws->audio);
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -2472,6 +2569,16 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     nd->lim_ceiling_db = -1.0f;
                     rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
+                }
+                for (int m = 0; m < 6; ++m) {
+                    RECT msl;
+                    insp_mix_rects(ws, m, &msl, NULL);
+                    if (PtInRect(&msl, pt)) {
+                        float* mp = insp_mix_ptr(nd, m);
+                        if (mp) *mp = 1.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
                 }
                 for (int ek = 0; ek < 2; ++ek) {
                     RECT pr = ws->eq_boxes[ek].plot;
@@ -2680,6 +2787,31 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if (!PtInRect(&ws->r_insp_content, pt)) return 0;
+
+                /* Dry/Wet sliders and percentage boxes (0..5 = Auto-Tune, Pitch, Corr EQ, Comp, Tonal EQ, Limiter) */
+                for (int m = 0; m < 6; ++m) {
+                    RECT msl, mval;
+                    insp_mix_rects(ws, m, &msl, &mval);
+                    float* mp = insp_mix_ptr(nd, m);
+                    if (!mp) continue;
+                    if (PtInRect(&mval, pt)) {
+                        open_dsp_modal(ws, sni, (RataDspParamId)(DSP_PARAM_AT_MIX + m), insp_mix_title(m), (*mp) * 100.0f, 0);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&msl, pt)) {
+                        int tw = msl.right - msl.left;
+                        float t = (tw > 1) ? ((float)(x - msl.left) / (float)tw) : 1.0f;
+                        if (t < 0.0f) t = 0.0f;
+                        if (t > 1.0f) t = 1.0f;
+                        *mp = t;
+                        ws->insp_drag_slider = 9 + m;
+                        SetCapture(hwnd);
+                        rata_audio_sync(ws->audio);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                }
 
                 /* 1) Tuner */
                 if (PtInRect(&ws->r_insp_tuner_btn, pt)) {

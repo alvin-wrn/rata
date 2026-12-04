@@ -9,6 +9,7 @@ static inline void rata_eq_init_default(RataEqCurve* c) {
     if (!c) return;
     memset(c, 0, sizeof(*c));
     c->enabled = false;
+    c->mix     = 1.0f;
     c->x_min   = 20.0f;
     c->x_max   = 20000.0f;
     c->y_min   = -24.0f;
@@ -26,10 +27,12 @@ static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     nd->at_key          = 0;
     nd->at_scale        = RATA_SCALE_IONIAN;
     nd->at_strictness   = 0.80f;
+    nd->at_mix          = 1.0f;
     nd->pitch_on        = false;
     nd->pitch_st        = 0.0f;
     nd->pitch_min_st    = -12.0f;
     nd->pitch_max_st    = 12.0f;
+    nd->pitch_mix       = 1.0f;
     rata_eq_init_default(&nd->eq);
     nd->comp_on         = false;
     nd->comp_thresh_db  = -18.0f;
@@ -37,10 +40,12 @@ static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     nd->comp_attack_ms  = 10.0f;
     nd->comp_release_ms = 120.0f;
     nd->comp_makeup_db  = 0.0f;
+    nd->comp_mix        = 1.0f;
     rata_eq_init_default(&nd->tonal_eq);
     nd->lim_on          = false;
     nd->lim_ceiling_db  = -1.0f;
     nd->lim_release_ms  = 60.0f;
+    nd->lim_mix         = 1.0f;
     nd->vol_on          = false;
     nd->gain_db         = 0.0f;
     nd->gain_min_db     = -48.0f;
