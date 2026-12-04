@@ -200,26 +200,6 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Grid", RATA_ICON_GRID, true, -1, RATA_ACT_VIEW_GRID, 0);
             break;
 
-        case RATA_GRP_BUFFER: {
-            *out_w = 148;
-            static const uint32_t kBufs[6] = { 32u, 64u, 128u, 256u, 512u, 1024u };
-            for (int i = 0; i < 6; ++i) {
-                wchar_t lbl[32];
-                swprintf(lbl, 32, L"%u samples", (unsigned)kBufs[i]);
-                add_item(out, out_cnt, lbl, 0, false, -1, (RataMenuAction)(RATA_ACT_BUF_32 + i), (int32_t)kBufs[i]);
-                out[*out_cnt - 1].buf_val = kBufs[i];
-            }
-            break;
-        }
-
-        case RATA_GRP_MODE:
-            *out_w = 136;
-            add_item(out, out_cnt, L"Shared",    0, false, -1, RATA_ACT_MODE_SHARED,    0);
-            out[*out_cnt - 1].mode_val = RATA_MODE_SHARED;
-            add_item(out, out_cnt, L"Exclusive", 0, false, -1, RATA_ACT_MODE_EXCLUSIVE, 1);
-            out[*out_cnt - 1].mode_val = RATA_MODE_EXCLUSIVE;
-            break;
-
         case RATA_GRP_BUS_CTX:
             *out_w = 148;
             add_item(out, out_cnt, L"Manage", RATA_ICON_LAYERS, true, RATA_GRP_BUS_MANAGE, RATA_ACT_NONE, 0);
@@ -653,8 +633,6 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
         int cur_op = (int)roundf(cfg->bg_opacity * 100.0f);
         return (cur_op == it->op_pct);
     }
-    if (it->buf_val > 0)   return (cfg->buffer_samples == it->buf_val);
-    if (it->mode_val >= 0) return ((int)cfg->audio_mode == it->mode_val);
     if (it->action >= RATA_ACT_SR_AUTO && it->action <= RATA_ACT_SR_96000) {
         return (cfg->sample_rate == (uint32_t)it->param);
     }
