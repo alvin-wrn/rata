@@ -59,7 +59,15 @@ typedef enum RataMenuAction {
     RATA_ACT_AT_MODE_CHROMATIC,
     RATA_ACT_AT_MODE_SCALE,
     RATA_ACT_AT_KEY,
-    RATA_ACT_AT_SCALE
+    RATA_ACT_AT_SCALE,
+    RATA_ACT_BG_CHANGE,
+    RATA_ACT_BG_REMOVE,
+    RATA_ACT_BG_OP_20,
+    RATA_ACT_BG_OP_40,
+    RATA_ACT_BG_OP_60,
+    RATA_ACT_BG_OP_80,
+    RATA_ACT_BG_OP_100,
+    RATA_ACT_BG_OP_SET
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -85,7 +93,10 @@ typedef enum RataMenuGroup {
     RATA_GRP_SEL_ORG,
     RATA_GRP_AT_MODE,
     RATA_GRP_AT_KEY,
-    RATA_GRP_AT_SCALE
+    RATA_GRP_AT_SCALE,
+    RATA_GRP_CUSTOMIZE,
+    RATA_GRP_BG,
+    RATA_GRP_BG_OPACITY
 } RataMenuGroup;
 
 typedef struct RataMenuResult {
@@ -104,11 +115,11 @@ typedef struct RataMenuState {
     bool sel_has_nodes;
     bool sel_any_unmuted;
 
-    /* Active cascading path: up to 3 open levels */
-    int  hov_row[3];
-    int  open_sub[2];
-    RECT panel_rc[3];
-    bool panel_vis[3];
+    /* Active cascading path: up to 4 open levels */
+    int  hov_row[4];
+    int  open_sub[3];
+    RECT panel_rc[4];
+    bool panel_vis[4];
 } RataMenuState;
 
 void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h, const RataAppState* st);

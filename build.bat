@@ -45,7 +45,7 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_window.c ^
     "%STAGE%\rata_res.o" ^
     -o bin\rata.exe ^
-    -lm -luser32 -lgdi32 -lole32 -luuid -lshell32 -ladvapi32 -lavrt -municode -mwindows
+    -lm -luser32 -lgdi32 -lole32 -luuid -lshell32 -ladvapi32 -lavrt -lcomdlg32 -lwindowscodecs -municode -mwindows
 set "BUILD_ERR=%ERRORLEVEL%"
 
 rmdir /s /q "%STAGE%" 2>nul

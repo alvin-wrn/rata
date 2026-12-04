@@ -27,8 +27,12 @@ typedef struct RataCanvasOverlay {
     int         mouse_x;
     int         mouse_y;
 
-    bool        marquee;
-    RECT        marq_rc;
+    bool            marquee;
+    RECT            marq_rc;
+
+    const uint32_t* bg_px;     /* Optional pre-scaled BGRA pixels (size bg_w * bg_h covering vp) */
+    int             bg_w;
+    int             bg_h;
 } RataCanvasOverlay;
 
 void rata_canvas_world_to_screen(const RataViewConfig* cfg, RECT vp, float wx, float wy, float* out_sx, float* out_sy);

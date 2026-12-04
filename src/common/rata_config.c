@@ -18,6 +18,8 @@ void rata_config_init_defaults(RataViewConfig* cfg) {
     cfg->pan_y          = 0.0f;
     cfg->show_dots      = true;
     cfg->show_grid      = false;
+    cfg->bg_image_path[0] = L'\0';
+    cfg->bg_opacity     = 1.00f;
     cfg->win_w          = 1200;
     cfg->win_h          = 760;
     cfg->win_max        = false;
@@ -34,6 +36,9 @@ void rata_config_clamp(RataViewConfig* cfg) {
     if (cfg->zoom > RATA_ZOOM_MAX) cfg->zoom = RATA_ZOOM_MAX;
     if (!isfinite(cfg->pan_x)) cfg->pan_x = 0.0f;
     if (!isfinite(cfg->pan_y)) cfg->pan_y = 0.0f;
+    if (!isfinite(cfg->bg_opacity)) cfg->bg_opacity = 1.00f;
+    if (cfg->bg_opacity < 0.0f) cfg->bg_opacity = 0.0f;
+    if (cfg->bg_opacity > 1.0f) cfg->bg_opacity = 1.0f;
     if (cfg->win_w < 640)  cfg->win_w = 640;
     if (cfg->win_h < 420)  cfg->win_h = 420;
     if (cfg->win_w > 7680) cfg->win_w = 7680;
@@ -230,6 +235,8 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "pan_y") == 0)          cfg->pan_y = (float)atof(v);
             else if (strcmp(k, "show_dots") == 0)      cfg->show_dots = (atoi(v) != 0);
             else if (strcmp(k, "show_grid") == 0)      cfg->show_grid = (atoi(v) != 0);
+            else if (strcmp(k, "bg_image") == 0)       MultiByteToWideChar(CP_UTF8, 0, v, -1, cfg->bg_image_path, 260);
+            else if (strcmp(k, "bg_opacity") == 0)     cfg->bg_opacity = (float)atof(v);
             else if (strcmp(k, "win_x") == 0)          { cfg->win_x = atoi(v); cfg->win_pos_valid = true; }
             else if (strcmp(k, "win_y") == 0)          { cfg->win_y = atoi(v); cfg->win_pos_valid = true; }
             else if (strcmp(k, "win_w") == 0)          cfg->win_w = atoi(v);
@@ -265,6 +272,14 @@ void rata_config_save(const RataAppState* st) {
     fprintf(f, "pan_y=%.2f\n",        cfg->pan_y);
     fprintf(f, "show_dots=%d\n",      cfg->show_dots ? 1 : 0);
     fprintf(f, "show_grid=%d\n",      cfg->show_grid ? 1 : 0);
+    {
+        char bg_u8[1024] = "";
+        if (cfg->bg_image_path[0]) {
+            WideCharToMultiByte(CP_UTF8, 0, cfg->bg_image_path, -1, bg_u8, sizeof(bg_u8), NULL, NULL);
+        }
+        fprintf(f, "bg_image=%s\n",   bg_u8);
+        fprintf(f, "bg_opacity=%.3f\n", cfg->bg_opacity);
+    }
     fprintf(f, "win_x=%d\n",          (int)cfg->win_x);
     fprintf(f, "win_y=%d\n",          (int)cfg->win_y);
     fprintf(f, "win_w=%d\n",          (int)cfg->win_w);

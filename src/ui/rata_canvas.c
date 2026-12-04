@@ -668,11 +668,87 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
     }
 }
 
+static void blit_bg_cover(RataSurface* s, RECT vp, const uint32_t* bg_px, int bw, int bh, float opacity) {
+    if (!s || !s->px || !bg_px || bw <= 0 || bh <= 0 || opacity <= 0.001f) return;
+    if (opacity > 1.0f) opacity = 1.0f;
+    uint32_t op = (uint32_t)(opacity * 255.0f + 0.5f);
+    int x0 = (vp.left   < 0)    ? 0    : vp.left;
+    int y0 = (vp.top    < 0)    ? 0    : vp.top;
+    int x1 = (vp.right  > s->w) ? s->w : vp.right;
+    int y1 = (vp.bottom > s->h) ? s->h : vp.bottom;
+    int vw = vp.right  - vp.left;
+    int vh = vp.bottom - vp.top;
+    if (x0 >= x1 || y0 >= y1 || vw <= 0 || vh <= 0) return;
+
+    if (bw == vw && bh == vh && vp.left == 0) {
+        for (int y = y0; y < y1; ++y) {
+            int sy = y - vp.top;
+            const uint32_t* src = &bg_px[sy * bw];
+            uint32_t* dst = &s->px[y * s->w];
+            for (int x = x0; x < x1; ++x) {
+                uint32_t p = src[x];
+                uint32_t pa = (p >> 24) & 0xFFu;
+                uint32_t a = (pa * op + 127u) / 255u;
+                if (a == 0u) continue;
+                if (a >= 255u) {
+                    dst[x] = p & 0x00FFFFFFu;
+                } else {
+                    uint32_t ia = 255u - a;
+                    uint32_t d = dst[x];
+                    uint32_t sr = (p >> 16) & 0xFFu, sg = (p >> 8) & 0xFFu, sb = p & 0xFFu;
+                    uint32_t dr = (d >> 16) & 0xFFu, dg = (d >> 8) & 0xFFu, db = d & 0xFFu;
+                    uint32_t rr = (sr * a + dr * ia + 127u) / 255u;
+                    uint32_t rg = (sg * a + dg * ia + 127u) / 255u;
+                    uint32_t rb = (sb * a + db * ia + 127u) / 255u;
+                    dst[x] = (rr << 16) | (rg << 8) | rb;
+                }
+            }
+        }
+        return;
+    }
+
+    float sc_x = (float)vw / (float)bw;
+    float sc_y = (float)vh / (float)bh;
+    float sc   = (sc_x > sc_y) ? sc_x : sc_y;
+    float ox   = 0.5f * ((float)bw - (float)vw / sc);
+    float oy   = 0.5f * ((float)bh - (float)vh / sc);
+    float inv_sc = 1.0f / sc;
+
+    for (int y = y0; y < y1; ++y) {
+        int sy = (int)(oy + (float)(y - vp.top) * inv_sc);
+        if (sy < 0) sy = 0;
+        if (sy >= bh) sy = bh - 1;
+        const uint32_t* srow = &bg_px[sy * bw];
+        uint32_t* dst = &s->px[y * s->w];
+        for (int x = x0; x < x1; ++x) {
+            int sx = (int)(ox + (float)(x - vp.left) * inv_sc);
+            if (sx < 0) sx = 0;
+            if (sx >= bw) sx = bw - 1;
+            uint32_t p = srow[sx];
+            uint32_t pa = (p >> 24) & 0xFFu;
+            uint32_t a = (pa * op + 127u) / 255u;
+            if (a == 0u) continue;
+            uint32_t ia = 255u - a;
+            uint32_t d = dst[x];
+            uint32_t sr = (p >> 16) & 0xFFu, sg = (p >> 8) & 0xFFu, sb = p & 0xFFu;
+            uint32_t dr = (d >> 16) & 0xFFu, dg = (d >> 8) & 0xFFu, db = d & 0xFFu;
+            uint32_t rr = (sr * a + dr * ia + 127u) / 255u;
+            uint32_t rg = (sg * a + dg * ia + 127u) / 255u;
+            uint32_t rb = (sb * a + db * ia + 127u) / 255u;
+            dst[x] = (rr << 16) | (rg << 8) | rb;
+        }
+    }
+}
+
 void rata_canvas_render(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th,
                         const RataCanvasOverlay* ov, HFONT f_bold, HFONT f_sm) {
     if (!s || !st || !th) return;
     const RataViewConfig* cfg = &st->cfg;
     rata_fill_rect(s, vp, th->bg_canvas, 1.0f);
+
+    if (ov && ov->bg_px && ov->bg_w > 0 && ov->bg_h > 0 && cfg->bg_opacity > 0.001f) {
+        blit_bg_cover(s, vp, ov->bg_px, ov->bg_w, ov->bg_h, cfg->bg_opacity);
+    }
 
     if (cfg->show_grid || cfg->show_dots) {
         draw_grid_pattern(s, vp, cfg, th);

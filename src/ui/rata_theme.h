@@ -33,28 +33,28 @@ typedef struct RataTheme {
 static inline RataTheme rata_get_theme(RataThemeId id) {
     RataTheme t;
     if (id == RATA_THEME_LIGHT) {
-        t.bg_canvas     = RGB(244, 244, 246); /* #F4F4F6 */
-        t.bg_chrome     = RGB(255, 255, 255); /* #FFFFFF */
-        t.bg_surface    = RGB(255, 255, 255); /* #FFFFFF */
-        t.bg_hover      = RGB(234, 234, 240); /* #EAEAF0 */
-        t.bg_input      = RGB(245, 245, 248); /* #F5F5F8 */
-        t.border        = RGB(220, 220, 228); /* #DCDCE4 */
-        t.border_strong = RGB(190, 190, 202); /* #BEBEC A */
+        t.bg_canvas     = RGB(222, 221, 215); /* Soft warm matte stone (#DEDDD7) */
+        t.bg_chrome     = RGB(211, 210, 204); /* Soft muted stone (#D3D2CC) */
+        t.bg_surface    = RGB(230, 229, 224); /* Elevated card warm paper (#E6E5E0) */
+        t.bg_hover      = RGB(202, 201, 194); /* #CAC9C2 */
+        t.bg_input      = RGB(218, 217, 211); /* #DAD9D3 */
+        t.border        = RGB(182, 180, 173); /* #B6B4AD */
+        t.border_strong = RGB(150, 148, 140); /* #96948C */
 
-        t.text          = RGB(24, 24, 27);    /* #18181B */
-        t.text_soft     = RGB(63, 63, 70);    /* #3F3F46 */
-        t.text_muted    = RGB(113, 113, 122); /* #71717A */
+        t.text          = RGB(34, 34, 38);    /* #222226 */
+        t.text_soft     = RGB(74, 74, 80);    /* #4A4A50 */
+        t.text_muted    = RGB(112, 112, 118); /* #707076 */
 
-        t.accent        = RGB(255, 203, 63);  /* #FFCB3F - Exact RATA logo yellow */
-        t.accent_hi     = RGB(178, 118, 0);   /* High-contrast gold-amber for light surfaces */
-        t.accent_soft   = RGB(255, 245, 209); /* #FFF5D1 */
-        t.accent_text   = RGB(24, 24, 27);
+        t.accent        = RGB(230, 170, 32);  /* #E6AA20 - Muted warm amber */
+        t.accent_hi     = RGB(164, 104, 0);   /* High-contrast warm bronze-amber */
+        t.accent_soft   = RGB(236, 221, 184); /* Soft warm parchment highlight */
+        t.accent_text   = RGB(26, 24, 20);
 
-        t.dot_minor     = RGB(202, 202, 212);
-        t.dot_major     = RGB(172, 172, 184);
-        t.grid_minor    = RGB(229, 229, 235);
-        t.grid_major    = RGB(212, 212, 220);
-        t.danger        = RGB(220, 38, 38);
+        t.dot_minor     = RGB(186, 184, 176);
+        t.dot_major     = RGB(156, 142, 108);
+        t.grid_minor    = RGB(208, 207, 200);
+        t.grid_major    = RGB(190, 188, 180);
+        t.danger        = RGB(204, 46, 46);
     } else {
         t.bg_canvas     = RGB(26, 26, 26);    /* #1A1A1A - Requested canvas background */
         t.bg_chrome     = RGB(20, 20, 22);    /* #141416 */

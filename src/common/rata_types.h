@@ -176,6 +176,8 @@ typedef struct RataViewConfig {
     float         pan_y;          /* World Y aligned with viewport center */
     bool          show_dots;      /* Background dot matrix (default: true) */
     bool          show_grid;      /* Background grid lines (default: false) */
+    wchar_t       bg_image_path[260];
+    float         bg_opacity;     /* 0.00 .. 1.00 (default: 1.00) */
 
     int32_t       win_x;
     int32_t       win_y;

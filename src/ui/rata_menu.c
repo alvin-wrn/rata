@@ -24,6 +24,7 @@ typedef struct MenuItem {
     uint32_t       buf_val;
     int            mode_val;
     int            routing_val; /* -1 none, 0 stereo, 1 mono */
+    int            op_pct;
 } MenuItem;
 
 static void utf8_to_wide(const char* src, wchar_t* dst, int cap) {
@@ -66,8 +67,9 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
     switch (grp) {
         case RATA_GRP_ROOT:
             *out_w = 172;
-            add_item(out, out_cnt, L"Add",          RATA_ICON_PLUS,   true, RATA_GRP_ADD, RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Organization", RATA_ICON_LAYERS, true, RATA_GRP_ORG, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Add",          RATA_ICON_PLUS,   true, RATA_GRP_ADD,       RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Organization", RATA_ICON_LAYERS, true, RATA_GRP_ORG,       RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Customize",    RATA_ICON_EDIT,   true, RATA_GRP_CUSTOMIZE, RATA_ACT_NONE, 0);
             break;
 
         case RATA_GRP_ADD:
@@ -306,6 +308,39 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             }
             break;
 
+        case RATA_GRP_CUSTOMIZE:
+            *out_w = 156;
+            add_item(out, out_cnt, L"Background", RATA_ICON_LAYERS, true, RATA_GRP_BG, RATA_ACT_NONE, 0);
+            break;
+
+        case RATA_GRP_BG: {
+            *out_w = 154;
+            bool has_bg = (st && st->cfg.bg_image_path[0] != L'\0');
+            add_item(out, out_cnt, L"Change...", RATA_ICON_EDIT,   true, -1,                  RATA_ACT_BG_CHANGE, 0);
+            add_item(out, out_cnt, L"Remove",    RATA_ICON_TRASH,  true, -1,                  RATA_ACT_BG_REMOVE, 0);
+            if (!has_bg) out[*out_cnt - 1].disabled = true;
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Opacity",   RATA_ICON_LAYERS, true, RATA_GRP_BG_OPACITY, RATA_ACT_NONE,      0);
+            break;
+        }
+
+        case RATA_GRP_BG_OPACITY: {
+            *out_w = 132;
+            static const int kOps[5] = { 20, 40, 60, 80, 100 };
+            static const RataMenuAction kActs[5] = {
+                RATA_ACT_BG_OP_20, RATA_ACT_BG_OP_40, RATA_ACT_BG_OP_60, RATA_ACT_BG_OP_80, RATA_ACT_BG_OP_100
+            };
+            for (int i = 0; i < 5; ++i) {
+                wchar_t lbl[16];
+                swprintf(lbl, 16, L"%d%%", kOps[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1, kActs[i], kOps[i]);
+                out[*out_cnt - 1].op_pct = kOps[i];
+            }
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Set...", RATA_ICON_EDIT, true, -1, RATA_ACT_BG_OP_SET, 0);
+            break;
+        }
+
         default:
             break;
     }
@@ -355,26 +390,23 @@ static void relayout_panels(RataMenuState* m, const RataAppState* st) {
     if (!m->open) return;
     memset(m->panel_vis, 0, sizeof(m->panel_vis));
 
-    MenuItem items[3][MAX_DYN_ITEMS];
-    int cnt[3] = { 0, 0, 0 }, w[3] = { 0, 0, 0 }, h[3] = { 0, 0, 0 };
-    int grp[3] = { m->root_group, m->open_sub[0], m->open_sub[1] };
+    MenuItem items[4][MAX_DYN_ITEMS];
+    int cnt[4] = { 0, 0, 0, 0 }, w[4] = { 0, 0, 0, 0 }, h[4] = { 0, 0, 0, 0 };
+    int grp[4] = { m->root_group, m->open_sub[0], m->open_sub[1], m->open_sub[2] };
 
     int max_lvl = 0;
     build_group(grp[0], m, st, items[0], &cnt[0], &w[0]);
     h[0] = calc_panel_h(items[0], cnt[0]);
 
-    if (grp[1] >= 0) {
-        max_lvl = 1;
-        build_group(grp[1], m, st, items[1], &cnt[1], &w[1]);
-        h[1] = calc_panel_h(items[1], cnt[1]);
-        if (grp[2] >= 0) {
-            max_lvl = 2;
-            build_group(grp[2], m, st, items[2], &cnt[2], &w[2]);
-            h[2] = calc_panel_h(items[2], cnt[2]);
-        }
+    for (int lvl = 1; lvl < 4; ++lvl) {
+        if (grp[lvl] < 0) break;
+        max_lvl = lvl;
+        build_group(grp[lvl], m, st, items[lvl], &cnt[lvl], &w[lvl]);
+        h[lvl] = calc_panel_h(items[lvl], cnt[lvl]);
     }
 
-    int total_chain_w = w[0] + (max_lvl >= 1 ? w[1] - 4 : 0) + (max_lvl >= 2 ? w[2] - 4 : 0);
+    int total_chain_w = w[0];
+    for (int lvl = 1; lvl <= max_lvl; ++lvl) total_chain_w += w[lvl] - 4;
     bool go_left = (m->anchor_x + total_chain_w > m->client_w - 10) && (m->anchor_x - total_chain_w >= 8);
 
     int x0 = m->anchor_x;
@@ -427,8 +459,10 @@ void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h, 
     m->hov_row[0] = 0;
     m->hov_row[1] = -1;
     m->hov_row[2] = -1;
+    m->hov_row[3] = -1;
     m->open_sub[0]= RATA_GRP_ADD;
     m->open_sub[1]= -1;
+    m->open_sub[2]= -1;
     relayout_panels(m, st);
 }
 
@@ -449,8 +483,10 @@ void rata_menu_open_node_dropdown(RataMenuState* m, int group, int node_idx, REC
     m->hov_row[0] = -1;
     m->hov_row[1] = -1;
     m->hov_row[2] = -1;
+    m->hov_row[3] = -1;
     m->open_sub[0]= -1;
     m->open_sub[1]= -1;
+    m->open_sub[2]= -1;
     relayout_panels(m, st);
 }
 
@@ -467,8 +503,10 @@ void rata_menu_open_ctx(RataMenuState* m, int group, int target_idx, int x, int 
     m->hov_row[0] = (group == RATA_GRP_BUS_CTX) ? 0 : -1;
     m->hov_row[1] = -1;
     m->hov_row[2] = -1;
+    m->hov_row[3] = -1;
     m->open_sub[0]= (group == RATA_GRP_BUS_CTX) ? RATA_GRP_BUS_MANAGE : -1;
     m->open_sub[1]= -1;
+    m->open_sub[2]= -1;
     relayout_panels(m, st);
 }
 
@@ -487,8 +525,10 @@ void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, 
     m->hov_row[0]      = -1;
     m->hov_row[1]      = -1;
     m->hov_row[2]      = -1;
+    m->hov_row[3]      = -1;
     m->open_sub[0]     = -1;
     m->open_sub[1]     = -1;
+    m->open_sub[2]     = -1;
     relayout_panels(m, st);
 }
 
@@ -502,7 +542,7 @@ bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st) {
     if (!m || !m->open) return false;
     bool changed = false;
 
-    for (int lvl = 2; lvl >= 0; --lvl) {
+    for (int lvl = 3; lvl >= 0; --lvl) {
         if (!m->panel_vis[lvl]) continue;
         int grp = (lvl == 0) ? m->root_group : m->open_sub[lvl - 1];
         MenuItem items[MAX_DYN_ITEMS];
@@ -515,13 +555,12 @@ bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st) {
                 m->hov_row[lvl] = row;
                 changed = true;
             }
-            if (lvl < 2) {
+            if (lvl < 3) {
                 int sg = items[row].sub_group;
                 if (m->open_sub[lvl] != sg) {
                     m->open_sub[lvl] = sg;
-                    if (lvl == 0) m->open_sub[1] = -1;
-                    m->hov_row[lvl + 1] = -1;
-                    if (lvl == 0) m->hov_row[2] = -1;
+                    for (int k = lvl + 1; k < 3; ++k) m->open_sub[k] = -1;
+                    for (int k = lvl + 1; k < 4; ++k) m->hov_row[k] = -1;
                     relayout_panels(m, st);
                     changed = true;
                 }
@@ -537,7 +576,7 @@ RataMenuResult rata_menu_on_click(RataMenuState* m, int x, int y, const RataAppS
     if (out_consumed) *out_consumed = false;
     if (!m || !m->open) return res;
 
-    for (int lvl = 2; lvl >= 0; --lvl) {
+    for (int lvl = 3; lvl >= 0; --lvl) {
         if (!m->panel_vis[lvl]) continue;
         POINT pt = { x, y };
         if (!PtInRect(&m->panel_rc[lvl], pt)) continue;
@@ -550,9 +589,9 @@ RataMenuResult rata_menu_on_click(RataMenuState* m, int x, int y, const RataAppS
 
         int row = hit_panel_row(m->panel_rc[lvl], items, cnt, x, y);
         if (row >= 0) {
-            if (items[row].sub_group >= 0 && lvl < 2) {
+            if (items[row].sub_group >= 0 && lvl < 3) {
                 m->open_sub[lvl] = items[row].sub_group;
-                if (lvl == 0) m->open_sub[1] = -1;
+                for (int k = lvl + 1; k < 3; ++k) m->open_sub[k] = -1;
                 relayout_panels(m, st);
                 return res;
             }
@@ -580,6 +619,10 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
         int cur_pct = (int)roundf(cfg->zoom * 100.0f);
         return (cur_pct == it->zoom_pct);
     }
+    if (it->op_pct > 0) {
+        int cur_op = (int)roundf(cfg->bg_opacity * 100.0f);
+        return (cur_op == it->op_pct);
+    }
     if (it->buf_val > 0)   return (cfg->buffer_samples == it->buf_val);
     if (it->mode_val >= 0) return ((int)cfg->audio_mode == it->mode_val);
     if (it->routing_val >= 0 && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_BUSES && st->buses[m->target_idx].used) {
@@ -597,10 +640,10 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
 
 void rata_menu_render(RataMenuState* m, RataSurface* s, const RataAppState* st, const RataTheme* th, HFONT font) {
     if (!m || !m->open || !s || !th) return;
-    int cur_grp[3] = { m->root_group, m->open_sub[0], m->open_sub[1] };
+    int cur_grp[4] = { m->root_group, m->open_sub[0], m->open_sub[1], m->open_sub[2] };
     float sh_alpha = (st->cfg.theme == RATA_THEME_DARK) ? 0.45f : 0.18f;
 
-    for (int lvl = 0; lvl < 3; ++lvl) {
+    for (int lvl = 0; lvl < 4; ++lvl) {
         if (!m->panel_vis[lvl]) continue;
         RECT pr = m->panel_rc[lvl];
         MenuItem items[MAX_DYN_ITEMS];
@@ -621,7 +664,7 @@ void rata_menu_render(RataMenuState* m, RataSurface* s, const RataAppState* st, 
 
             bool hov = !items[i].disabled &&
                        ((m->hov_row[lvl] == i) ||
-                        (lvl < 2 && items[i].sub_group >= 0 && m->open_sub[lvl] == items[i].sub_group));
+                        (lvl < 3 && items[i].sub_group >= 0 && m->open_sub[lvl] == items[i].sub_group));
             bool chk = item_is_checked(&items[i], m, st);
 
             if (hov) {
