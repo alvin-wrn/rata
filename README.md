@@ -54,7 +54,9 @@ RATA currently explores several areas of audio technology:
 - Custom audio buses.
 - Real-time digital signal processing.
 - Pitch shifting and automatic pitch correction.
-- Spectral and dynamic processing.
+- MIDI-driven audio and pitch transformations.
+- Interactive musical control through MIDI devices and computer keyboards.
+- Spectral, dynamic, and modulation processing.
 - Parallel processing through independent Dry/Wet controls.
 - Workspace customization.
 
@@ -62,15 +64,26 @@ This is not intended to be a definitive feature list.
 
 By the time you read this, there might already be something else in there.
 
+Some of these experiments are genuinely useful.
+Others exist because I wanted to hear what would happen.
+
+I'll let you decide which is which.
+
 ## The DSP side of things
 
 RATA builds upon the custom real-time pitch-shifting engine originally developed for LAD, while providing a space to experiment with additional audio processing techniques.
 
-The project explores everything from pitch and frequency estimation to equalization, dynamics processing, signal analysis, and musical transformations.
+The project explores everything from pitch and frequency estimation to equalization, dynamics processing, modulation, signal analysis, and creative musical transformations.
+
+Audio processing can also interact with musical data, allowing MIDI files, external MIDI controllers, and even a regular computer keyboard to influence the way incoming audio is transformed in real time.
 
 I particularly enjoy experimenting with alternative approaches to DSP problems, especially when there is an opportunity to improve responsiveness, efficiency, or the natural character of the resulting audio.
 
-The objective isn't to collect as many effects as possible. It's to explore how these tools can work together within a flexible audio environment.
+Sometimes the goal is to solve an actual audio-related problem.
+
+Sometimes it's just to find out whether I can make someone on YouTube sing a MIDI file.
+
+Both are equally valid reasons to experiment.
 
 ## Lightweight, native, and mostly questionable
 
