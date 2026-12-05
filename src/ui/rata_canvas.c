@@ -1,5 +1,6 @@
 #include "ui/rata_canvas.h"
 #include "ui/rata_svg_icons.h"
+#include "video/rata_screen.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -215,6 +216,11 @@ void rata_canvas_node_pin_counts(const RataAppState* st, int node_idx, int* out_
             nout = 2;
         } else if (nd->kind == RATA_NODE_OUTPUT) {
             nin = 2;
+        } else if (nd->kind == RATA_NODE_SCREEN) {
+            nout = 1;
+        } else if (nd->kind == RATA_NODE_LAYOUT) {
+            nin  = 3;
+            nout = 2;
         } else if (nd->kind == RATA_NODE_BUS) {
             const RataBus* b = find_bus_by_id(st, nd->bus_id);
             int ch = (b && b->routing == RATA_ROUTING_MONO) ? 1 : 2;
@@ -233,7 +239,14 @@ bool rata_canvas_get_pin_pos(const RataAppState* st, RECT vp, int node_idx, bool
     if (cnt <= 0 || pin_idx < 0 || pin_idx >= cnt) return false;
 
     const RataNode* nd = &st->nodes[node_idx];
-    float frac = (cnt == 1) ? 0.50f : (pin_idx == 0 ? 0.34f : 0.66f);
+    float frac = 0.50f;
+    if (is_in && nd->kind == RATA_NODE_LAYOUT) {
+        if (pin_idx == 0)      frac = 0.16f; /* Video pin on left */
+        else if (pin_idx == 1) frac = 0.68f; /* Audio L on right */
+        else                   frac = 0.86f; /* Audio R on right */
+    } else if (cnt > 1) {
+        frac = (pin_idx == 0) ? 0.34f : 0.66f;
+    }
     float wx = nd->x + frac * nd->w;
     float wy = is_in ? nd->y : (nd->y + nd->h);
     rata_canvas_world_to_screen(&st->cfg, vp, wx, wy, out_sx, out_sy);
@@ -390,21 +403,51 @@ bool rata_canvas_wire_hits_rect(const RataAppState* st, RECT vp, int wire_idx, R
 
 bool rata_canvas_add_wire(RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin) {
     if (!st || src_node == dst_node) return false;
+    if (src_node < 0 || src_node >= RATA_MAX_NODES || !st->nodes[src_node].used) return false;
+    if (dst_node < 0 || dst_node >= RATA_MAX_NODES || !st->nodes[dst_node].used) return false;
+
     int sn_in = 0, sn_out = 0, dn_in = 0, dn_out = 0;
     rata_canvas_node_pin_counts(st, src_node, &sn_in, &sn_out);
     rata_canvas_node_pin_counts(st, dst_node, &dn_in, &dn_out);
     if (src_pin < 0 || src_pin >= sn_out || dst_pin < 0 || dst_pin >= dn_in) return false;
 
+    RataNodeKind sk = st->nodes[src_node].kind;
+    RataNodeKind dk = st->nodes[dst_node].kind;
+    bool is_video_wire = (sk == RATA_NODE_SCREEN);
+    if (is_video_wire) {
+        if (dk != RATA_NODE_LAYOUT || dst_pin != 0) return false;
+    } else {
+        if (dk == RATA_NODE_SCREEN) return false;
+        if (dk == RATA_NODE_LAYOUT && dst_pin == 0) return false;
+    }
+
+    int max_z = -1;
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-        if (st->wires[w].used &&
-            st->wires[w].src_node == src_node && st->wires[w].src_pin == src_pin &&
+        if (!st->wires[w].used) continue;
+        if (st->wires[w].src_node == src_node && st->wires[w].src_pin == src_pin &&
             st->wires[w].dst_node == dst_node && st->wires[w].dst_pin == dst_pin) {
             return false;
+        }
+        if (is_video_wire && st->wires[w].dst_node == dst_node && st->wires[w].dst_pin == 0 &&
+            st->wires[w].vid_z > max_z) {
+            max_z = st->wires[w].vid_z;
         }
     }
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
         if (!st->wires[w].used) {
-            st->wires[w] = (RataWire){ true, src_node, src_pin, dst_node, dst_pin, false };
+            RataWire nw;
+            memset(&nw, 0, sizeof(nw));
+            nw.used     = true;
+            nw.src_node = src_node;
+            nw.src_pin  = src_pin;
+            nw.dst_node = dst_node;
+            nw.dst_pin  = dst_pin;
+            nw.vid_w      = 1.0f;
+            nw.vid_h      = 1.0f;
+            nw.vid_aspect = RATA_ASP_FREE;
+            nw.vid_fit    = RATA_SCR_FIT;
+            nw.vid_z      = is_video_wire ? (max_z + 1) : 0;
+            st->wires[w] = nw;
             return true;
         }
     }
@@ -519,9 +562,12 @@ static void render_wires(RataSurface* s, RECT vp, const RataAppState* st, const 
             draw_bezier_wire(s, x0, y0, x1, y1, z, 5.4f, th->accent_hi, wr->muted ? 0.32f : 0.20f, false);
         }
 
+        bool is_vid = (wr->src_node >= 0 && wr->src_node < RATA_MAX_NODES &&
+                       st->nodes[wr->src_node].used && st->nodes[wr->src_node].kind == RATA_NODE_SCREEN);
+        COLORREF vid_col = (st->cfg.theme == RATA_THEME_DARK) ? RGB(244, 63, 94) : RGB(225, 29, 72);
         COLORREF col = wr->muted
             ? (sel ? th->danger : (hov ? th->text_soft : th->text_muted))
-            : ((sel || hov) ? th->accent_hi : th->accent);
+            : (is_vid ? ((sel || hov) ? RGB(251, 113, 133) : vid_col) : ((sel || hov) ? th->accent_hi : th->accent));
         float thick = wr->muted
             ? (sel ? 3.0f : (hov ? 2.7f : 2.1f))
             : ((sel || hov) ? 2.8f : 2.1f);
@@ -613,8 +659,22 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             ic = RATA_ICON_SPEAKER;
             kind_col = is_dark ? RGB(251, 146, 60) : RGB(234, 88, 12);
             kind_lbl = "OUTPUT";
+        } else if (nd->kind == RATA_NODE_SCREEN) {
+            ic = RATA_ICON_SCREEN;
+            kind_col = is_dark ? RGB(244, 63, 94) : RGB(225, 29, 72);
+            if (wcsncmp(nd->dev_id, L"WIN:", 4) == 0)      kind_lbl = "SCREEN \xC2\xB7 APP";
+            else if (wcsncmp(nd->dev_id, L"CAM:", 4) == 0) kind_lbl = "CAMERA";
+            else                                           kind_lbl = "SCREEN";
+        } else if (nd->kind == RATA_NODE_LAYOUT) {
+            ic = RATA_ICON_LAYOUT;
+            kind_col = is_dark ? RGB(192, 132, 252) : RGB(147, 51, 234);
+            kind_lbl = "LAYOUT";
         }
         if (nd->muted) kind_col = th->text_muted;
+
+        RataScreenStatus sc_st;
+        bool is_rec = (nd->kind == RATA_NODE_LAYOUT) && rata_screen_is_recording(i);
+        if (is_rec) rata_screen_get_status(i, &sc_st);
 
         int cw = rc.right - rc.left;
         int ch = rc.bottom - rc.top;
@@ -628,11 +688,20 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
 
             GdiFlush();
             if (z >= 0.45f) {
-                int lbl_r = nd->muted ? (rc.right - pad - 42) : (rc.right - pad);
+                int badge_reserve = (nd->muted || is_rec) ? 46 : 0;
+                int lbl_r = rc.right - pad - badge_reserve;
                 RECT tr_kind = { ir.right + 4, rc.top + pad - 1, lbl_r, rc.top + pad + isz + 2 };
                 rata_draw_text_utf8(s->hdc, tr_kind, kind_lbl, kind_col, f_sm, DT_LEFT | DT_VCENTER);
 
-                if (nd->muted && cw >= 100) {
+                if (is_rec && cw >= 100) {
+                    uint32_t sec = (uint32_t)(sc_st.elapsed_ms / 1000ULL);
+                    wchar_t rec_lbl[20];
+                    swprintf(rec_lbl, 20, L"\x25CF %02u:%02u", (unsigned)(sec / 60u), (unsigned)(sec % 60u));
+                    RECT rr_rec = { rc.right - pad - 48, rc.top + pad, rc.right - pad, rc.top + pad + 16 };
+                    rata_fill_round_rect(s, rr_rec, 4.0f, RGB(220, 38, 38), RGB(220, 38, 38), 0.0f);
+                    GdiFlush();
+                    rata_draw_text(s->hdc, rr_rec, rec_lbl, RGB(255, 255, 255), f_sm, DT_CENTER | DT_VCENTER);
+                } else if (nd->muted && cw >= 100) {
                     RECT mr = { rc.right - pad - 38, rc.top + pad, rc.right - pad, rc.top + pad + 16 };
                     rata_fill_round_rect(s, mr, 4.0f, th->danger, th->danger, 0.0f);
                     GdiFlush();
@@ -651,18 +720,21 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         if (pin_r < 2.8f) pin_r = 2.8f;
         if (pin_r > 5.8f) pin_r = 5.8f;
 
+        COLORREF vid_pin_col = is_dark ? RGB(244, 63, 94) : RGB(225, 29, 72);
         for (int p = 0; p < nin; ++p) {
             float px, py;
             if (rata_canvas_get_pin_pos(st, vp, i, true, p, &px, &py)) {
                 bool hi = ov && ov->hov_pin_node == i && ov->hov_pin_in && ov->hov_pin_idx == p;
-                draw_pin(s, px, py, pin_r, th->accent_hi, hi, th);
+                COLORREF pc = (nd->kind == RATA_NODE_LAYOUT && p == 0) ? vid_pin_col : th->accent_hi;
+                draw_pin(s, px, py, pin_r, pc, hi, th);
             }
         }
         for (int p = 0; p < nout; ++p) {
             float px, py;
             if (rata_canvas_get_pin_pos(st, vp, i, false, p, &px, &py)) {
                 bool hi = ov && ov->hov_pin_node == i && !ov->hov_pin_in && ov->hov_pin_idx == p;
-                draw_pin(s, px, py, pin_r, kind_col, hi, th);
+                COLORREF pc = (nd->kind == RATA_NODE_LAYOUT) ? th->accent_hi : kind_col;
+                draw_pin(s, px, py, pin_r, pc, hi, th);
             }
         }
     }

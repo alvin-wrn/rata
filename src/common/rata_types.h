@@ -9,6 +9,7 @@
 #define RATA_MAX_NODES      64
 #define RATA_MAX_WIRES      128
 #define RATA_MAX_BUSES      16
+#define RATA_MAX_LAYOUTS    16
 #define RATA_MAX_DEVICES    32
 #define RATA_MAX_STR        128
 #define RATA_ZOOM_MIN       0.20f
@@ -81,8 +82,56 @@ typedef enum RataNodeKind {
     RATA_NODE_LOOPBACK = 1,
     RATA_NODE_BUS      = 2, /* Unified App node: top = inputs, bottom = outputs */
     RATA_NODE_OUTPUT   = 3,
-    RATA_NODE_APP      = 4  /* Per-application process-tree loopback input */
+    RATA_NODE_APP      = 4, /* Per-application process-tree loopback input */
+    RATA_NODE_SCREEN   = 5, /* Monitor or app window video source (1 video output pin) */
+    RATA_NODE_LAYOUT   = 6  /* Multi-screen composite + audio recorder (1 video in + 2 audio in) */
 } RataNodeKind;
+
+typedef enum RataScreenSourceKind {
+    RATA_SCR_MONITOR = 0,
+    RATA_SCR_WINDOW  = 1,
+    RATA_SCR_CAMERA  = 2
+} RataScreenSourceKind;
+
+typedef enum RataScreenResPreset {
+    RATA_SCR_RES_NATIVE = 0,
+    RATA_SCR_RES_480P   = 1,
+    RATA_SCR_RES_720P   = 2,
+    RATA_SCR_RES_1080P  = 3,
+    RATA_SCR_RES_1440P  = 4,
+    RATA_SCR_RES_2160P  = 5,
+    RATA_SCR_RES_CUSTOM = 6,
+    RATA_SCR_RES_COUNT  = 7
+} RataScreenResPreset;
+
+typedef enum RataScreenAspect {
+    RATA_ASP_SOURCE = 0,
+    RATA_ASP_16_9   = 1,
+    RATA_ASP_16_10  = 2,
+    RATA_ASP_4_3    = 3,
+    RATA_ASP_21_9   = 4,
+    RATA_ASP_9_16   = 5,
+    RATA_ASP_1_1    = 6,
+    RATA_ASP_FREE   = 7,
+    RATA_ASP_COUNT  = 8
+} RataScreenAspect;
+
+typedef enum RataScreenFit {
+    RATA_SCR_FIT     = 0, /* Letterbox/pillarbox preserving full source */
+    RATA_SCR_CROP    = 1, /* Center-crop to fill output frame */
+    RATA_SCR_STRETCH = 2, /* Stretch to fill output frame */
+    RATA_SCR_FIT_CNT = 3
+} RataScreenFit;
+
+typedef struct RataScreenTarget {
+    RataScreenSourceKind kind;
+    wchar_t  id[256];      /* "MON:\\\\.\\DISPLAY1" or "WIN:exe|title" */
+    wchar_t  exe[128];     /* Executable name when kind == RATA_SCR_WINDOW */
+    char     name[RATA_MAX_STR];
+    int32_t  w;
+    int32_t  h;
+    bool     is_primary;
+} RataScreenTarget;
 
 typedef struct RataOpenApp {
     uint32_t pid;
@@ -99,12 +148,14 @@ typedef struct RataAudioDevice {
 } RataAudioDevice;
 
 typedef struct RataDeviceList {
-    RataAudioDevice inputs[RATA_MAX_DEVICES];
-    uint32_t        num_inputs;
-    RataAudioDevice outputs[RATA_MAX_DEVICES];
-    uint32_t        num_outputs;
-    RataOpenApp     apps[RATA_MAX_DEVICES];
-    uint32_t        num_apps;
+    RataAudioDevice  inputs[RATA_MAX_DEVICES];
+    uint32_t         num_inputs;
+    RataAudioDevice  outputs[RATA_MAX_DEVICES];
+    uint32_t         num_outputs;
+    RataOpenApp      apps[RATA_MAX_DEVICES];
+    uint32_t         num_apps;
+    RataScreenTarget screens[RATA_MAX_DEVICES];
+    uint32_t         num_screens;
 } RataDeviceList;
 
 typedef struct RataBus {
@@ -114,6 +165,12 @@ typedef struct RataBus {
     RataBusRouting routing;     /* Stereo (default) or Mono */
     bool           registered;  /* Live Windows ASIO registry state */
 } RataBus;
+
+typedef struct RataLayout {
+    bool     used;
+    uint32_t id;                /* 0 = RATA Default (always present); >= 1 = user-created */
+    char     name[48];
+} RataLayout;
 
 typedef struct RataEqPoint {
     float x_norm;
@@ -137,6 +194,7 @@ typedef struct RataNode {
     char         name[64];
     wchar_t      dev_id[256];
     uint32_t     bus_id;        /* Used when kind == RATA_NODE_BUS */
+    uint32_t     layout_id;     /* Used when kind == RATA_NODE_LAYOUT */
     bool         muted;
     float        x;
     float        y;
@@ -167,6 +225,9 @@ typedef struct RataNode {
     RataVibRateUnit vib_rate_unit;   /* ms or BPM quarter-notes */
     float           vib_rate_ms;     /* 20.0f..5000.0f ms */
     float           vib_rate_bpm;    /* 20.0f..300.0f BPM */
+    bool            vib_trig_on;     /* Audio-threshold trigger + wait reset */
+    float           vib_trig_db;     /* -60.0f..0.0f dB (default -40.0f) */
+    float           vib_wait_s;      /* 0.05f..5.0f s (default 1.0f) */
     float           vib_mix;         /* 0.0f..1.0f */
     bool         pitch_on;
     float        pitch_st;
@@ -194,15 +255,49 @@ typedef struct RataNode {
     float        norm_target_db;
     float        norm_min_db;
     float        norm_max_db;
+
+    /* Screen recorder / source settings */
+    RataScreenResPreset scr_res;
+    uint32_t            scr_w;
+    uint32_t            scr_h;
+    RataScreenAspect    scr_aspect;
+    RataScreenFit       scr_fit;
+    uint32_t            scr_fps;
+    uint32_t            scr_bitrate_kbps; /* 0 = Auto */
+    bool                scr_cursor;
+    wchar_t             scr_out_dir[260]; /* Empty = default Videos\\RATA */
+    float               scr_crop_x;       /* Focus Area normalized X (0.0 .. 1.0) */
+    float               scr_crop_y;       /* Focus Area normalized Y (0.0 .. 1.0) */
+    float               scr_crop_w;       /* Focus Area normalized W (0.05 .. 1.0) */
+    float               scr_crop_h;       /* Focus Area normalized H (0.05 .. 1.0) */
+    bool                scr_crop_lock_ar; /* Lock Focus Area aspect ratio */
+    RataScreenAspect    scr_crop_aspect;  /* Helper ratio profile for Focus Area box */
+    bool                scr_hsl_on;
+    float               scr_hue;          /* -180.0f .. +180.0f deg */
+    float               scr_sat;          /* -100.0f .. +100.0f % */
+    float               scr_light;        /* -100.0f .. +100.0f % */
+    RataEqCurve         scr_curve;        /* Light curve Input (x 0..1) vs Output (y_db 0..255) */
 } RataNode;
 
 typedef struct RataWire {
-    bool    used;
-    int32_t src_node;
-    int32_t src_pin;
-    int32_t dst_node;
-    int32_t dst_pin;
-    bool    muted;
+    bool             used;
+    int32_t          src_node;
+    int32_t          src_pin;
+    int32_t          dst_node;
+    int32_t          dst_pin;
+    bool             muted;
+    /* Video placement inside Layout (when connecting Screen -> Layout pin 0) */
+    float            vid_x;
+    float            vid_y;
+    float            vid_w;
+    float            vid_h;
+    bool             vid_black;
+    bool             vid_hidden;
+    int32_t          vid_z;
+    RataScreenAspect vid_aspect;
+    RataScreenFit    vid_fit;
+    bool             vid_lock_pos;
+    bool             vid_lock_ar;
 } RataWire;
 
 typedef struct RataViewConfig {
@@ -231,6 +326,8 @@ typedef struct RataAppState {
     RataViewConfig    cfg;
     RataBus           buses[RATA_MAX_BUSES];
     uint32_t          next_bus_id;
+    RataLayout        layouts[RATA_MAX_LAYOUTS];
+    uint32_t          next_layout_id;
     RataNode          nodes[RATA_MAX_NODES];
     RataWire          wires[RATA_MAX_WIRES];
     RataDeviceList    devs;

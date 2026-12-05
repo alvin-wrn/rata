@@ -9,11 +9,18 @@
 
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <mfapi.h>
+#include <mfidl.h>
 #include <tlhelp32.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static const GUID kMF_DevSrcType      = {0xc60ac5fe,0x252a,0x478f,{0xa0,0xef,0xbc,0x8f,0xa5,0xf7,0xca,0xd3}};
+static const GUID kMF_VidCapGuid      = {0x8ac3587a,0x4ae7,0x42d8,{0x99,0xe0,0x0a,0x60,0x13,0xee,0xf9,0x0f}};
+static const GUID kMF_VidCapFriendly  = {0x60d0e559,0x52f8,0x4fa2,{0xbb,0xce,0xac,0xdb,0x34,0xa8,0xec,0x01}};
+static const GUID kMF_VidCapSymLink   = {0x58f0aad8,0x22bf,0x4f8a,{0xbb,0x3d,0xd2,0xc4,0x97,0x8c,0x6e,0x2f}};
 
 static const GUID kCLSID_MMDeviceEnumerator = {0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E}};
 static const GUID kIID_IMMDeviceEnumerator  = {0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6}};
@@ -251,6 +258,210 @@ void rata_devices_enum_apps(RataDeviceList* out) {
     EnumWindows(enum_app_win_proc, (LPARAM)&ctx);
     if (dwm) FreeLibrary(dwm);
     free(list);
+    rata_devices_enum_screens(out);
+}
+
+typedef struct ScreenEnumCtx {
+    RataDeviceList*           out;
+    PFN_DwmGetWindowAttribute pfn_dwm;
+    int                       mon_idx;
+} ScreenEnumCtx;
+
+static BOOL CALLBACK enum_screen_mon_proc(HMONITOR hm, HDC hdc, LPRECT prc, LPARAM lp) {
+    (void)hdc; (void)prc;
+    ScreenEnumCtx* ctx = (ScreenEnumCtx*)lp;
+    if (!ctx || !ctx->out || ctx->out->num_screens >= RATA_MAX_DEVICES) return TRUE;
+
+    MONITORINFOEXW mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, (LPMONITORINFO)&mi)) return TRUE;
+
+    ctx->mon_idx++;
+    RataScreenTarget* t = &ctx->out->screens[ctx->out->num_screens++];
+    memset(t, 0, sizeof(*t));
+    t->kind = RATA_SCR_MONITOR;
+    t->w = (int32_t)(mi.rcMonitor.right - mi.rcMonitor.left);
+    t->h = (int32_t)(mi.rcMonitor.bottom - mi.rcMonitor.top);
+    t->is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    _snwprintf(t->id, 255, L"MON:%ls", mi.szDevice);
+    t->id[255] = L'\0';
+
+    DISPLAY_DEVICEW dd;
+    memset(&dd, 0, sizeof(dd));
+    dd.cb = sizeof(dd);
+    char friendly[64] = "";
+    if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0) && dd.DeviceString[0] &&
+        _wcsicmp(dd.DeviceString, L"Generic PnP Monitor") != 0) {
+        WideCharToMultiByte(CP_UTF8, 0, dd.DeviceString, -1, friendly, sizeof(friendly), NULL, NULL);
+    }
+    if (friendly[0]) {
+        snprintf(t->name, RATA_MAX_STR, "Monitor %d: %s", ctx->mon_idx, friendly);
+    } else {
+        snprintf(t->name, RATA_MAX_STR, "Monitor %d%s (%dx%d)",
+                 ctx->mon_idx, t->is_primary ? " (Primary)" : "", (int)t->w, (int)t->h);
+    }
+    return TRUE;
+}
+
+static bool is_ignored_screen_exe(const wchar_t* exe) {
+    static const wchar_t* const kSkip[] = {
+        L"TextInputHost.exe", L"ApplicationFrameHost.exe",
+        L"SearchHost.exe", L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe",
+        L"LockApp.exe", L"dwm.exe", L"csrss.exe"
+    };
+    if (!exe || !exe[0]) return true;
+    for (size_t i = 0; i < sizeof(kSkip) / sizeof(kSkip[0]); ++i) {
+        if (_wcsicmp(exe, kSkip[i]) == 0) return true;
+    }
+    return false;
+}
+
+static BOOL CALLBACK enum_screen_win_proc(HWND hw, LPARAM lp) {
+    ScreenEnumCtx* ctx = (ScreenEnumCtx*)lp;
+    if (!ctx || !ctx->out || ctx->out->num_screens >= RATA_MAX_DEVICES) return TRUE;
+    if (!IsWindowVisible(hw)) return TRUE;
+
+    LONG ex = GetWindowLongW(hw, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return TRUE;
+
+    int tlen = GetWindowTextLengthW(hw);
+    if (tlen <= 0) return TRUE;
+
+    if (ctx->pfn_dwm) {
+        DWORD cloaked = 0;
+        if (SUCCEEDED(ctx->pfn_dwm(hw, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            return TRUE;
+        }
+    }
+
+    RECT wr = {0};
+    if (ctx->pfn_dwm && SUCCEEDED(ctx->pfn_dwm(hw, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, &wr, sizeof(wr)))) {
+        /* use DWM frame bounds */
+    } else {
+        GetWindowRect(hw, &wr);
+    }
+    int32_t ww = (int32_t)(wr.right - wr.left);
+    int32_t wh = (int32_t)(wr.bottom - wr.top);
+    if (!IsIconic(hw) && (ww < 64 || wh < 48)) return TRUE;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == 0) return TRUE;
+
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return TRUE;
+    wchar_t full[MAX_PATH] = L"";
+    DWORD sz = MAX_PATH;
+    BOOL got = QueryFullProcessImageNameW(hp, 0, full, &sz);
+    CloseHandle(hp);
+    if (!got || !full[0]) return TRUE;
+
+    const wchar_t* exe = path_basename_w(full);
+    if (is_ignored_screen_exe(exe)) return TRUE;
+
+    wchar_t wtitle[128] = L"";
+    GetWindowTextW(hw, wtitle, 128);
+    if (!wtitle[0]) return TRUE;
+    if (_wcsicmp(exe, L"explorer.exe") == 0 && wcscmp(wtitle, L"Program Manager") == 0) return TRUE;
+
+    wchar_t id_buf[256];
+    wchar_t hint[80];
+    wcsncpy(hint, wtitle, 79);
+    hint[79] = L'\0';
+    _snwprintf(id_buf, 255, L"WIN:%ls|%ls", exe, hint);
+    id_buf[255] = L'\0';
+
+    for (uint32_t i = 0; i < ctx->out->num_screens; ++i) {
+        if (ctx->out->screens[i].kind == RATA_SCR_WINDOW &&
+            _wcsicmp(ctx->out->screens[i].id, id_buf) == 0) {
+            return TRUE;
+        }
+    }
+
+    RataScreenTarget* t = &ctx->out->screens[ctx->out->num_screens++];
+    memset(t, 0, sizeof(*t));
+    t->kind = RATA_SCR_WINDOW;
+    t->w = ww;
+    t->h = wh;
+    wcsncpy(t->exe, exe, 127);
+    wcsncpy(t->id, id_buf, 255);
+
+    char app_nm[48] = "", title_u8[96] = "";
+    make_app_display_name(exe, app_nm, sizeof(app_nm));
+    WideCharToMultiByte(CP_UTF8, 0, wtitle, -1, title_u8, sizeof(title_u8), NULL, NULL);
+    if (strcmp(app_nm, title_u8) == 0) {
+        snprintf(t->name, RATA_MAX_STR, "%s", app_nm);
+    } else {
+        snprintf(t->name, RATA_MAX_STR, "%s: %s", app_nm, title_u8);
+    }
+    return TRUE;
+}
+
+static void enum_screen_cameras(RataDeviceList* out) {
+    if (!out || out->num_screens >= RATA_MAX_DEVICES) return;
+    HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool did_com = SUCCEEDED(hr_com);
+    HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (SUCCEEDED(hr_mf)) {
+        IMFAttributes* attr = NULL;
+        if (SUCCEEDED(MFCreateAttributes(&attr, 1)) && attr) {
+            if (SUCCEEDED(IMFAttributes_SetGUID(attr, &kMF_DevSrcType, &kMF_VidCapGuid))) {
+                IMFActivate** acts = NULL;
+                UINT32 cnt = 0;
+                if (SUCCEEDED(MFEnumDeviceSources(attr, &acts, &cnt)) && acts) {
+                    for (UINT32 i = 0; i < cnt; ++i) {
+                        if (out->num_screens < RATA_MAX_DEVICES) {
+                            LPWSTR fname = NULL, slink = NULL;
+                            UINT32 flen = 0, slen = 0;
+                            IMFActivate_GetAllocatedString(acts[i], &kMF_VidCapFriendly, &fname, &flen);
+                            IMFActivate_GetAllocatedString(acts[i], &kMF_VidCapSymLink,  &slink, &slen);
+
+                            const wchar_t* id_src = (slink && slink[0]) ? slink : ((fname && fname[0]) ? fname : L"default");
+                            RataScreenTarget* t = &out->screens[out->num_screens++];
+                            memset(t, 0, sizeof(*t));
+                            t->kind = RATA_SCR_CAMERA;
+                            t->w    = 1280;
+                            t->h    = 720;
+                            _snwprintf(t->id, 255, L"CAM:%ls", id_src);
+                            t->id[255] = L'\0';
+                            if (fname && fname[0]) {
+                                WideCharToMultiByte(CP_UTF8, 0, fname, -1, t->name, RATA_MAX_STR, NULL, NULL);
+                                t->name[RATA_MAX_STR - 1] = '\0';
+                            } else {
+                                snprintf(t->name, RATA_MAX_STR, "Camera %u", (unsigned)(i + 1u));
+                            }
+
+                            if (fname) CoTaskMemFree(fname);
+                            if (slink) CoTaskMemFree(slink);
+                        }
+                        IMFActivate_Release(acts[i]);
+                    }
+                    CoTaskMemFree(acts);
+                }
+            }
+            IMFAttributes_Release(attr);
+        }
+        MFShutdown();
+    }
+    if (did_com) CoUninitialize();
+}
+
+void rata_devices_enum_screens(RataDeviceList* out) {
+    if (!out) return;
+    out->num_screens = 0;
+
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    ScreenEnumCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.out     = out;
+    ctx.pfn_dwm = dwm ? (PFN_DwmGetWindowAttribute)(void*)GetProcAddress(dwm, "DwmGetWindowAttribute") : NULL;
+
+    EnumDisplayMonitors(NULL, NULL, enum_screen_mon_proc, (LPARAM)&ctx);
+    enum_screen_cameras(out);
+    EnumWindows(enum_screen_win_proc, (LPARAM)&ctx);
+
+    if (dwm) FreeLibrary(dwm);
 }
 
 void rata_devices_enum(RataDeviceList* out) {

@@ -9,6 +9,7 @@
 #include "audio/rata_eq.h"
 #include "audio/rata_autotune.h"
 #include "audio/rata_midi.h"
+#include "video/rata_screen.h"
 #include "ui/rata_theme.h"
 #include "ui/rata_draw.h"
 #include "ui/rata_svg_icons.h"
@@ -18,6 +19,9 @@
 
 #include <windowsx.h>
 #include <commdlg.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shellapi.h>
 #include <wincodec.h>
 #include <math.h>
 #include <stdio.h>
@@ -26,7 +30,7 @@
 
 #define RATA_TB_H               34
 #define RATA_SB_H               26
-#define RATA_LEFT_W             418
+#define RATA_LEFT_W             566
 #define RATA_RIGHT_W            340
 #define RATA_TIMER_ANIM         1
 #define RATA_TIMER_DEV_REFRESH  2
@@ -38,6 +42,8 @@ typedef enum RataModalMode {
     MODAL_ZOOM,
     MODAL_NEW_BUS,
     MODAL_RENAME_BUS,
+    MODAL_NEW_LAYOUT,
+    MODAL_RENAME_LAYOUT,
     MODAL_DSP_VAL,
     MODAL_BG_OPACITY
 } RataModalMode;
@@ -79,7 +85,16 @@ typedef enum RataDspParamId {
     DSP_PARAM_VIB_MIX,
     DSP_PARAM_VIB_MIN,
     DSP_PARAM_VIB_MAX,
-    DSP_PARAM_VIB_RATE
+    DSP_PARAM_VIB_RATE,
+    DSP_PARAM_VIB_TRIG,
+    DSP_PARAM_VIB_WAIT,
+    DSP_PARAM_SCR_W,
+    DSP_PARAM_SCR_H,
+    DSP_PARAM_SCR_FPS,
+    DSP_PARAM_SCR_BITRATE,
+    DSP_PARAM_SCR_HUE,
+    DSP_PARAM_SCR_SAT,
+    DSP_PARAM_SCR_LIGHT
 } RataDspParamId;
 
 typedef struct RataEqUiBoxes {
@@ -99,8 +114,35 @@ typedef enum RataLeftTab {
     TAB_APPS      = 1,
     TAB_LOOPBACKS = 2,
     TAB_BUSES     = 3,
-    TAB_OUTPUTS   = 4
+    TAB_OUTPUTS   = 4,
+    TAB_SCREENS   = 5,
+    TAB_LAYOUTS   = 6
 } RataLeftTab;
+
+typedef struct RataLayUiSlot {
+    int  wire_idx;
+    RECT minimap;
+    RECT frame_rc;
+    RECT box_rc;
+    RECT corner_tl;
+    RECT corner_tr;
+    RECT corner_bl;
+    RECT corner_br;
+    RECT btn_black;
+    RECT btn_hide;
+    RECT btn_up;
+    RECT btn_dn;
+    RECT btn_reset;
+    RECT btn_aspect;
+    RECT btn_fit;
+    RECT btn_lock_pos;
+    RECT btn_lock_ar;
+    RECT btn_center;
+    RECT btn_left;
+    RECT btn_right;
+    RECT btn_top;
+    RECT btn_bottom;
+} RataLayUiSlot;
 
 typedef struct RataWinState {
     RataAppState*      app;
@@ -165,14 +207,14 @@ typedef struct RataWinState {
     RECT               r_modal_cancel;
     RECT               r_modal_ok;
 
-    /* Docked left tabbed panel (Inputs, Apps, Loopbacks, Buses, Outputs) */
+    /* Docked left tabbed panel (Inputs, Apps, Loopbacks, Buses, Outputs, Screens, Layouts) */
     bool               left_open;
     RataLeftTab        left_tab;
-    int                tab_scroll[5];
+    int                tab_scroll[7];
     DWORD              last_apps_poll;
     RECT               r_bus_panel;
     RECT               r_left_close;
-    RECT               r_panel_tabs[5];
+    RECT               r_panel_tabs[7];
     RECT               r_panel_rows[RATA_MAX_DEVICES + 4];
     int                panel_row_item[RATA_MAX_DEVICES + 4];
     int                panel_row_cnt;
@@ -186,6 +228,7 @@ typedef struct RataWinState {
     char               panel_drag_name[64];
     wchar_t            panel_drag_dev_id[256];
     uint32_t           panel_drag_bus_id;
+    uint32_t           panel_drag_layout_id;
 
     /* Docked right sticky node DSP inspector (opened on double-click, closed on X) */
     int                insp_node_idx;
@@ -201,6 +244,62 @@ typedef struct RataWinState {
     RECT               r_insp_nd_mode;
     RECT               r_insp_nd_buf;
     RECT               r_insp_sr;
+    RECT               r_insp_scr_rec;
+    RECT               r_insp_scr_res;
+    RECT               r_insp_scr_w;
+    RECT               r_insp_scr_h;
+    RECT               r_insp_scr_aspect;
+    RECT               r_insp_scr_fit;
+    RECT               r_insp_scr_fps;
+    RECT               r_insp_scr_bitrate;
+    RECT               r_insp_scr_cursor;
+    RECT               r_insp_scr_dir;
+    RECT               r_insp_scr_open;
+    RECT               r_insp_scr_crop_mm;
+    RECT               r_insp_scr_crop_frame;
+    RECT               r_insp_scr_crop_box;
+    RECT               r_insp_scr_crop_tl;
+    RECT               r_insp_scr_crop_tr;
+    RECT               r_insp_scr_crop_bl;
+    RECT               r_insp_scr_crop_br;
+    RECT               r_insp_scr_crop_aspect;
+    RECT               r_insp_scr_crop_lock_ar;
+    RECT               r_insp_scr_crop_center;
+    RECT               r_insp_scr_crop_left;
+    RECT               r_insp_scr_crop_right;
+    RECT               r_insp_scr_crop_top;
+    RECT               r_insp_scr_crop_bottom;
+    RECT               r_insp_scr_crop_reset;
+    int                scr_crop_drag_mode; /* -1=none, 0=move, 1=TL, 2=TR, 3=BL, 4=BR */
+    float              scr_crop_dx;
+    float              scr_crop_dy;
+    float              scr_crop_dw;
+    float              scr_crop_dh;
+    int                scr_crop_mx;
+    int                scr_crop_my;
+    RECT               scr_crop_frame;
+    RECT               r_insp_scr_hsl_btn;
+    RECT               r_insp_scr_hsl_reset;
+    RECT               r_insp_scr_hue_slider;
+    RECT               r_insp_scr_hue_val;
+    RECT               r_insp_scr_sat_slider;
+    RECT               r_insp_scr_sat_val;
+    RECT               r_insp_scr_light_slider;
+    RECT               r_insp_scr_light_val;
+    RECT               r_insp_scr_cv_btn;
+    RECT               r_insp_scr_cv_reset;
+    RECT               r_insp_scr_cv_plot;
+    RataLayUiSlot      lay_ui[RATA_MAX_LAYOUT_LAYERS];
+    int                lay_ui_cnt;
+    int                lay_drag_wire;
+    int                lay_drag_mode; /* 0=move, 1=TL, 2=TR, 3=BL, 4=BR */
+    float              lay_drag_vx;
+    float              lay_drag_vy;
+    float              lay_drag_vw;
+    float              lay_drag_vh;
+    int                lay_drag_mx;
+    int                lay_drag_my;
+    RECT               lay_drag_frame;
     RECT               r_insp_tuner_btn;
     RECT               r_insp_at_btn;
     RECT               r_insp_at_mode;
@@ -221,11 +320,16 @@ typedef struct RataWinState {
     RECT               r_insp_at_mix_slider;
     RECT               r_insp_at_mix_val;
     RECT               r_insp_vib_btn;
+    RECT               r_insp_vib_trig_btn;
     RECT               r_insp_vib_unit;
     RECT               r_insp_vib_min;
     RECT               r_insp_vib_max;
     RECT               r_insp_vib_rate_slider;
     RECT               r_insp_vib_rate_val;
+    RECT               r_insp_vib_trig_slider;
+    RECT               r_insp_vib_trig_val;
+    RECT               r_insp_vib_wait_slider;
+    RECT               r_insp_vib_wait_val;
     RECT               r_insp_vib_mix_slider;
     RECT               r_insp_vib_mix_val;
     RECT               r_insp_pitch_btn;
@@ -282,6 +386,7 @@ typedef struct RataWinState {
     wchar_t            toast[128];
     DWORD              toast_until;
     volatile LONG      dev_enum_busy;
+    uint32_t           last_scr_pv_seq;
 } RataWinState;
 
 static float* insp_mix_ptr(RataNode* nd, int idx) {
@@ -546,15 +651,51 @@ static int find_free_node_slot(const RataAppState* st) {
 static void delete_node_and_wires(RataWinState* ws, int node_idx) {
     if (!ws || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
     RataAppState* st = ws->app;
+    if (st->nodes[node_idx].kind == RATA_NODE_LAYOUT) {
+        rata_screen_stop(node_idx);
+    }
     st->nodes[node_idx].used = false;
     ws->sel_nodes[node_idx]  = false;
-    if (ws->insp_node_idx == node_idx) ws->insp_node_idx = -1;
+    if (ws->insp_node_idx == node_idx) {
+        ws->insp_node_idx = -1;
+        rata_screen_preview_sync(-1, NULL);
+    }
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
         if (st->wires[w].used && (st->wires[w].src_node == node_idx || st->wires[w].dst_node == node_idx)) {
             st->wires[w].used = false;
             ws->sel_wires[w]  = false;
         }
     }
+}
+
+static bool pick_folder_dialog(HWND owner, wchar_t* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    IFileOpenDialog* pfd = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IFileOpenDialog, (void**)&pfd);
+    if (FAILED(hr) || !pfd) return false;
+
+    DWORD opts = 0;
+    if (SUCCEEDED(IFileOpenDialog_GetOptions(pfd, &opts))) {
+        IFileOpenDialog_SetOptions(pfd, opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    }
+    IFileOpenDialog_SetTitle(pfd, L"Select output folder for recorded videos");
+    bool ok = false;
+    if (SUCCEEDED(IFileOpenDialog_Show(pfd, owner))) {
+        IShellItem* psi = NULL;
+        if (SUCCEEDED(IFileOpenDialog_GetResult(pfd, &psi)) && psi) {
+            LPWSTR path = NULL;
+            if (SUCCEEDED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &path)) && path) {
+                wcsncpy(out, path, cap - 1);
+                out[cap - 1] = L'\0';
+                CoTaskMemFree(path);
+                ok = (out[0] != L'\0');
+            }
+            IShellItem_Release(psi);
+        }
+    }
+    IFileOpenDialog_Release(pfd);
+    return ok;
 }
 
 static void prune_bus_wires_on_mono(RataAppState* st, uint32_t bus_id) {
@@ -566,6 +707,107 @@ static void prune_bus_wires_on_mono(RataAppState* st, uint32_t bus_id) {
             (st->nodes[wr->dst_node].used && st->nodes[wr->dst_node].kind == RATA_NODE_BUS &&
              st->nodes[wr->dst_node].bus_id == bus_id && wr->dst_pin > 0)) {
             wr->used = false;
+        }
+    }
+}
+
+static float get_screen_crop_norm_ar(const RataNode* nd) {
+    if (!nd || nd->scr_crop_aspect == RATA_ASP_FREE) return 0.0f;
+    RataNode full_nd = *nd;
+    full_nd.scr_crop_w = 1.0f;
+    full_nd.scr_crop_h = 1.0f;
+    float sar = rata_screen_get_aspect_float(&full_nd, RATA_ASP_SOURCE);
+    float tar = rata_screen_get_aspect_float(&full_nd, nd->scr_crop_aspect);
+    if (sar <= 0.05f || tar <= 0.05f) return 0.0f;
+    float norm_ar = tar / sar;
+    if (norm_ar < 0.05f) norm_ar = 0.05f;
+    return norm_ar;
+}
+
+static void apply_screen_crop_aspect(RataNode* nd) {
+    float norm_ar = get_screen_crop_norm_ar(nd);
+    if (norm_ar <= 0.01f) return;
+
+    float cx = nd->scr_crop_x + 0.5f * nd->scr_crop_w;
+    float cy = nd->scr_crop_y + 0.5f * nd->scr_crop_h;
+    float nw = (nd->scr_crop_w >= 0.05f) ? nd->scr_crop_w : 0.05f;
+    float nh = nw / norm_ar;
+    if (nh > 1.0f) { nh = 1.0f; nw = nh * norm_ar; }
+    if (nw > 1.0f) { nw = 1.0f; nh = nw / norm_ar; }
+    if (nw < 0.05f) { nw = 0.05f; nh = nw / norm_ar; }
+    if (nh < 0.05f) { nh = 0.05f; nw = nh * norm_ar; }
+    if (nw > 1.0f) nw = 1.0f;
+    if (nh > 1.0f) nh = 1.0f;
+
+    float nx = cx - 0.5f * nw;
+    float ny = cy - 0.5f * nh;
+    if (nx < 0.0f) nx = 0.0f;
+    if (ny < 0.0f) ny = 0.0f;
+    if (nx + nw > 1.0f) nx = 1.0f - nw;
+    if (ny + nh > 1.0f) ny = 1.0f - nh;
+    nd->scr_crop_x = nx;
+    nd->scr_crop_y = ny;
+    nd->scr_crop_w = nw;
+    nd->scr_crop_h = nh;
+}
+
+static void apply_wire_container_aspect(RataAppState* st, int wire_idx) {
+    if (!st || wire_idx < 0 || wire_idx >= RATA_MAX_WIRES) return;
+    RataWire* wr = &st->wires[wire_idx];
+    if (!wr->used || wr->vid_aspect == RATA_ASP_FREE) return;
+    if (wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES ||
+        wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) return;
+    const RataNode* src_nd = &st->nodes[wr->src_node];
+    const RataNode* lay_nd = &st->nodes[wr->dst_node];
+    if (!src_nd->used || !lay_nd->used) return;
+
+    uint32_t rw = 1920u, rh = 1080u;
+    rata_screen_resolve_dims(lay_nd, &rw, &rh);
+    float tar = rata_screen_get_aspect_float(src_nd, wr->vid_aspect);
+    if (tar <= 0.05f || rw < 2u || rh < 2u) return;
+
+    /* Normalized canvas box ratio so pixel container (vid_w*rw)/(vid_h*rh) equals tar */
+    float norm_ar = tar * ((float)rh / (float)rw);
+    if (norm_ar < 0.05f) norm_ar = 0.05f;
+
+    float cx = wr->vid_x + 0.5f * wr->vid_w;
+    float cy = wr->vid_y + 0.5f * wr->vid_h;
+    float nw = (wr->vid_w >= 0.08f) ? wr->vid_w : 0.08f;
+    float nh = nw / norm_ar;
+    if (nh > 1.0f && wr->vid_h <= 1.01f) {
+        nh = (wr->vid_h >= 0.08f) ? wr->vid_h : 1.0f;
+        if (nh > 1.0f) nh = 1.0f;
+        nw = nh * norm_ar;
+    }
+    if (nw > 1.0f && wr->vid_w <= 1.01f) {
+        nw = 1.0f;
+        nh = nw / norm_ar;
+    }
+    if (nw < 0.08f) { nw = 0.08f; nh = nw / norm_ar; }
+    if (nh < 0.08f) { nh = 0.08f; nw = nh * norm_ar; }
+    wr->vid_w = nw;
+    wr->vid_h = nh;
+    wr->vid_x = cx - 0.5f * nw;
+    wr->vid_y = cy - 0.5f * nh;
+}
+
+static void sync_screen_node_preview_and_layouts(RataAppState* st, int screen_node_idx) {
+    if (!st) return;
+    if (screen_node_idx >= 0) {
+        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+            RataWire* wr = &st->wires[w];
+            if (!wr->used || wr->src_node != screen_node_idx) continue;
+            if (wr->dst_node >= 0 && wr->dst_node < RATA_MAX_NODES &&
+                st->nodes[wr->dst_node].used && st->nodes[wr->dst_node].kind == RATA_NODE_LAYOUT &&
+                wr->dst_pin == 0 && wr->vid_aspect == RATA_ASP_SOURCE) {
+                apply_wire_container_aspect(st, w);
+            }
+        }
+        rata_screen_preview_sync(screen_node_idx, st);
+    }
+    for (int k = 0; k < RATA_MAX_NODES; ++k) {
+        if (st->nodes[k].used && st->nodes[k].kind == RATA_NODE_LAYOUT) {
+            rata_screen_update_layout_live(k, st);
         }
     }
 }
@@ -589,7 +831,8 @@ static void add_node_at_screen(RataWinState* ws, RataNodeKind kind, const char* 
     nd->h      = 68.0f;
     nd->x      = wx - 0.5f * nd->w;
     nd->y      = wy - 0.5f * nd->h;
-    nd->bus_id = bus_id;
+    if (kind == RATA_NODE_LAYOUT) nd->layout_id = bus_id;
+    else                          nd->bus_id    = bus_id;
     rata_node_init_dsp_defaults(nd);
     snprintf(nd->name, sizeof(nd->name), "%s", (name && name[0]) ? name : "Node");
     if (dev_id && dev_id[0]) wcsncpy(nd->dev_id, dev_id, 255);
@@ -705,6 +948,48 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                 } else {
                     set_toast(ws, L"Rename cancelled or missing permissions", 2400);
                 }
+            }
+        }
+    } else if (ws->modal_mode == MODAL_NEW_LAYOUT) {
+        char name[48];
+        snprintf(name, sizeof(name), "%s", ws->modal_buf);
+        size_t l = strlen(name);
+        while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
+        if (name[0]) {
+            int slot = -1;
+            for (int i = 1; i < RATA_MAX_LAYOUTS; ++i) {
+                if (!st->layouts[i].used) { slot = i; break; }
+            }
+            if (slot < 0) {
+                set_toast(ws, L"Maximum number of layouts reached", 2200);
+            } else {
+                RataLayout* lay = &st->layouts[slot];
+                memset(lay, 0, sizeof(*lay));
+                lay->used = true;
+                lay->id   = st->next_layout_id++;
+                snprintf(lay->name, sizeof(lay->name), "%s", name);
+                add_node_at_screen(ws, RATA_NODE_LAYOUT, lay->name, NULL, lay->id, ws->ctx_menu_x, ws->ctx_menu_y);
+                set_toast(ws, L"Layout created", 1600);
+                rata_config_save(st);
+            }
+        }
+    } else if (ws->modal_mode == MODAL_RENAME_LAYOUT) {
+        int idx = ws->modal_bus_idx;
+        if (idx >= 1 && idx < RATA_MAX_LAYOUTS && st->layouts[idx].used) {
+            RataLayout* lay = &st->layouts[idx];
+            char new_name[48];
+            snprintf(new_name, sizeof(new_name), "%s", ws->modal_buf);
+            size_t l = strlen(new_name);
+            while (l > 0 && new_name[l - 1] == ' ') new_name[--l] = '\0';
+            if (new_name[0] && strcmp(new_name, lay->name) != 0) {
+                snprintf(lay->name, sizeof(lay->name), "%s", new_name);
+                for (int n = 0; n < RATA_MAX_NODES; ++n) {
+                    if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_LAYOUT && st->nodes[n].layout_id == lay->id) {
+                        snprintf(st->nodes[n].name, sizeof(st->nodes[n].name), "%s", new_name);
+                    }
+                }
+                set_toast(ws, L"Layout renamed", 1500);
+                rata_config_save(st);
             }
         }
     } else if (ws->modal_mode == MODAL_DSP_VAL) {
@@ -881,7 +1166,78 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                         nd->vib_rate_ms = val;
                     }
                     break;
+                case DSP_PARAM_VIB_TRIG:
+                    if (val < -60.0f) val = -60.0f;
+                    if (val >   0.0f) val =   0.0f;
+                    nd->vib_trig_db = val;
+                    break;
+                case DSP_PARAM_VIB_WAIT:
+                    if (val < 0.05f) val = 0.05f;
+                    if (val > 5.00f) val = 5.00f;
+                    nd->vib_wait_s = val;
+                    break;
+                case DSP_PARAM_SCR_W: {
+                    uint32_t w = (uint32_t)roundf(val);
+                    if (w < 160u) w = 160u;
+                    if (w > 3840u) w = 3840u;
+                    w &= ~1u;
+                    nd->scr_res = RATA_SCR_RES_CUSTOM;
+                    nd->scr_w   = w;
+                    if (nd->scr_h < 120u) nd->scr_h = 1080u;
+                    break;
+                }
+                case DSP_PARAM_SCR_H: {
+                    uint32_t h = (uint32_t)roundf(val);
+                    if (h < 120u) h = 120u;
+                    if (h > 3840u) h = 3840u;
+                    h &= ~1u;
+                    nd->scr_res = RATA_SCR_RES_CUSTOM;
+                    nd->scr_h   = h;
+                    if (nd->scr_w < 160u) nd->scr_w = 1920u;
+                    break;
+                }
+                case DSP_PARAM_SCR_FPS: {
+                    uint32_t fp = (uint32_t)roundf(val);
+                    if (fp < 5u) fp = 5u;
+                    if (fp > 120u) fp = 120u;
+                    nd->scr_fps = fp;
+                    break;
+                }
+                case DSP_PARAM_SCR_BITRATE: {
+                    float mbps = val;
+                    if (mbps <= 0.0f) {
+                        nd->scr_bitrate_kbps = 0u;
+                    } else {
+                        if (mbps < 0.5f) mbps = 0.5f;
+                        if (mbps > 100.0f) mbps = 100.0f;
+                        nd->scr_bitrate_kbps = (uint32_t)roundf(mbps * 1000.0f);
+                    }
+                    break;
+                }
+                case DSP_PARAM_SCR_HUE:
+                    if (val < -180.0f) val = -180.0f;
+                    if (val >  180.0f) val =  180.0f;
+                    nd->scr_hue    = val;
+                    nd->scr_hsl_on = true;
+                    break;
+                case DSP_PARAM_SCR_SAT:
+                    if (val < -100.0f) val = -100.0f;
+                    if (val >  100.0f) val =  100.0f;
+                    nd->scr_sat    = val;
+                    nd->scr_hsl_on = true;
+                    break;
+                case DSP_PARAM_SCR_LIGHT:
+                    if (val < -100.0f) val = -100.0f;
+                    if (val >  100.0f) val =  100.0f;
+                    nd->scr_light  = val;
+                    nd->scr_hsl_on = true;
+                    break;
                 default: break;
+            }
+            if (nd->kind == RATA_NODE_SCREEN) {
+                sync_screen_node_preview_and_layouts(st, ni);
+            } else if (nd->kind == RATA_NODE_LAYOUT) {
+                rata_screen_preview_sync(ni, st);
             }
             rata_audio_sync(ws->audio);
             rata_config_save(st);
@@ -986,6 +1342,45 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             }
             break;
         }
+        case RATA_ACT_ADD_SCREEN: {
+            uint32_t i = (uint32_t)res.param;
+            if (i < st->devs.num_screens) {
+                add_node_at_screen(ws, RATA_NODE_SCREEN, st->devs.screens[i].name, st->devs.screens[i].id, 0, ws->ctx_menu_x, ws->ctx_menu_y);
+            }
+            break;
+        }
+        case RATA_ACT_ADD_LAYOUT: {
+            int li = (int)res.param;
+            if (li >= 0 && li < RATA_MAX_LAYOUTS && st->layouts[li].used) {
+                add_node_at_screen(ws, RATA_NODE_LAYOUT, st->layouts[li].name, NULL, st->layouts[li].id, ws->ctx_menu_x, ws->ctx_menu_y);
+            }
+            break;
+        }
+        case RATA_ACT_ADD_LAYOUT_NEW: {
+            char def_name[32];
+            snprintf(def_name, sizeof(def_name), "Layout %u", (unsigned)st->next_layout_id);
+            open_modal(ws, MODAL_NEW_LAYOUT, -1, def_name);
+            break;
+        }
+        case RATA_ACT_LAYOUT_RENAME:
+            if (target_idx >= 1 && target_idx < RATA_MAX_LAYOUTS && st->layouts[target_idx].used) {
+                open_modal(ws, MODAL_RENAME_LAYOUT, target_idx, st->layouts[target_idx].name);
+            }
+            break;
+        case RATA_ACT_LAYOUT_DELETE:
+            if (target_idx >= 1 && target_idx < RATA_MAX_LAYOUTS && st->layouts[target_idx].used) {
+                uint32_t dead_id = st->layouts[target_idx].id;
+                for (int n = 0; n < RATA_MAX_NODES; ++n) {
+                    if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_LAYOUT && st->nodes[n].layout_id == dead_id) {
+                        delete_node_and_wires(ws, n);
+                    }
+                }
+                st->layouts[target_idx].used = false;
+                set_toast(ws, L"Layout deleted", 1500);
+                rata_audio_sync(ws->audio);
+                rata_config_save(st);
+            }
+            break;
         case RATA_ACT_BUS_ROUTING_STEREO:
         case RATA_ACT_BUS_ROUTING_MONO:
             if (target_idx >= 0 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
@@ -1260,6 +1655,110 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 rata_config_save(st);
             }
             break;
+        case RATA_ACT_SCR_RES:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
+                if (rata_screen_is_recording(target_idx)) {
+                    set_toast(ws, L"Stop recording before changing resolution", 1800);
+                } else {
+                    int r = (int)res.param;
+                    if (r == RATA_SCR_RES_CUSTOM) {
+                        uint32_t rw = 1920u, rh = 1080u;
+                        rata_screen_resolve_dims(&st->nodes[target_idx], &rw, &rh);
+                        st->nodes[target_idx].scr_w = rw;
+                        st->nodes[target_idx].scr_h = rh;
+                        open_dsp_modal(ws, target_idx, DSP_PARAM_SCR_W, "Video Width (px)", (float)rw, 0);
+                    } else if (r >= 0 && r < RATA_SCR_RES_COUNT) {
+                        st->nodes[target_idx].scr_res = (RataScreenResPreset)r;
+                    }
+                    rata_config_save(st);
+                }
+            }
+            break;
+        case RATA_ACT_SCR_ASPECT:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
+                if (st->nodes[target_idx].kind == RATA_NODE_LAYOUT && rata_screen_is_recording(target_idx)) {
+                    set_toast(ws, L"Stop recording before changing aspect ratio", 1800);
+                } else if (res.param >= 0 && res.param < RATA_ASP_COUNT) {
+                    st->nodes[target_idx].scr_aspect = (RataScreenAspect)res.param;
+                    rata_screen_preview_sync(target_idx, st);
+                    for (int n = 0; n < RATA_MAX_NODES; ++n) {
+                        if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_LAYOUT) {
+                            rata_screen_update_layout_live(n, st);
+                        }
+                    }
+                    rata_config_save(st);
+                }
+            }
+            break;
+        case RATA_ACT_SCR_FIT:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
+                if (res.param >= 0 && res.param < RATA_SCR_FIT_CNT) {
+                    st->nodes[target_idx].scr_fit = (RataScreenFit)res.param;
+                    rata_screen_preview_sync(target_idx, st);
+                    for (int n = 0; n < RATA_MAX_NODES; ++n) {
+                        if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_LAYOUT) {
+                            rata_screen_update_layout_live(n, st);
+                        }
+                    }
+                    rata_config_save(st);
+                }
+            }
+            break;
+        case RATA_ACT_SCR_FPS:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
+                if (rata_screen_is_recording(target_idx)) {
+                    set_toast(ws, L"Stop recording before changing FPS", 1800);
+                } else if (res.param < 0) {
+                    open_dsp_modal(ws, target_idx, DSP_PARAM_SCR_FPS, "Frame Rate (5 - 120 fps)", (float)st->nodes[target_idx].scr_fps, 0);
+                } else if (res.param >= 5 && res.param <= 120) {
+                    st->nodes[target_idx].scr_fps = (uint32_t)res.param;
+                    rata_config_save(st);
+                }
+            }
+            break;
+        case RATA_ACT_SCR_BITRATE:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
+                if (rata_screen_is_recording(target_idx)) {
+                    set_toast(ws, L"Stop recording before changing bitrate", 1800);
+                } else if (res.param < 0) {
+                    float cur_mbps = st->nodes[target_idx].scr_bitrate_kbps ? ((float)st->nodes[target_idx].scr_bitrate_kbps * 0.001f) : 8.0f;
+                    open_dsp_modal(ws, target_idx, DSP_PARAM_SCR_BITRATE, "Bitrate (Mbps, 0=Auto)", cur_mbps, 1);
+                } else if (res.param >= 0) {
+                    st->nodes[target_idx].scr_bitrate_kbps = (uint32_t)res.param;
+                    rata_config_save(st);
+                }
+            }
+            break;
+        case RATA_ACT_LAYER_ASPECT:
+            if (target_idx >= 0 && target_idx < RATA_MAX_WIRES && st->wires[target_idx].used) {
+                if (res.param >= 0 && res.param < RATA_ASP_COUNT) {
+                    st->wires[target_idx].vid_aspect = (RataScreenAspect)res.param;
+                    apply_wire_container_aspect(st, target_idx);
+                    rata_screen_update_layout_live(st->wires[target_idx].dst_node, st);
+                    rata_config_save(st);
+                }
+            }
+            break;
+        case RATA_ACT_LAYER_FIT:
+            if (target_idx >= 0 && target_idx < RATA_MAX_WIRES && st->wires[target_idx].used) {
+                if (res.param >= 0 && res.param < RATA_SCR_FIT_CNT) {
+                    st->wires[target_idx].vid_fit = (RataScreenFit)res.param;
+                    rata_screen_update_layout_live(st->wires[target_idx].dst_node, st);
+                    rata_config_save(st);
+                }
+            }
+            break;
+        case RATA_ACT_SCR_CROP_ASPECT:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used &&
+                st->nodes[target_idx].kind == RATA_NODE_SCREEN) {
+                if (res.param >= 0 && res.param < RATA_ASP_COUNT) {
+                    st->nodes[target_idx].scr_crop_aspect = (RataScreenAspect)res.param;
+                    apply_screen_crop_aspect(&st->nodes[target_idx]);
+                    sync_screen_node_preview_and_layouts(st, target_idx);
+                    rata_config_save(st);
+                }
+            }
+            break;
         default:
             break;
     }
@@ -1357,16 +1856,25 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
         if (st->buses[i].used) bus_list[n_bus++] = i;
     }
 
+    int lay_list[RATA_MAX_LAYOUTS];
+    int n_lay = 0;
+    for (int i = 0; i < RATA_MAX_LAYOUTS; ++i) {
+        if (st->layouts[i].used) lay_list[n_lay++] = i;
+    }
+
     int n_in  = (int)st->devs.num_inputs;
     int n_app = (int)st->devs.num_apps;
     int n_lb  = 1 + (int)st->devs.num_outputs;
     int n_out = (int)st->devs.num_outputs;
+    int n_scr = (int)st->devs.num_screens;
     int total_items = 0;
     if (ws->left_tab == TAB_INPUTS)         total_items = n_in;
     else if (ws->left_tab == TAB_APPS)      total_items = n_app;
     else if (ws->left_tab == TAB_LOOPBACKS) total_items = n_lb;
     else if (ws->left_tab == TAB_BUSES)     total_items = n_bus + (n_bus < RATA_MAX_BUSES ? 1 : 0);
-    else                                    total_items = n_out;
+    else if (ws->left_tab == TAB_OUTPUTS)   total_items = n_out;
+    else if (ws->left_tab == TAB_SCREENS)   total_items = n_scr;
+    else                                    total_items = n_lay + (n_lay < RATA_MAX_LAYOUTS ? 1 : 0);
 
     const int px = 0;
     const int py = RATA_TB_H;
@@ -1402,12 +1910,12 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, (RECT){ px + 12, py + 2, px + pw - 36, py + hdr_h },
                    L"Library", th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
 
-    /* 5 Category tabs: Inputs, Apps, Loopbacks, Buses, Outputs */
-    int tab_counts[5] = { n_in, n_app, n_lb, n_bus, n_out };
-    const wchar_t* tab_names[5] = { L"Inputs", L"Apps", L"Loopbacks", L"Buses", L"Outputs" };
+    /* 7 Category tabs: Inputs, Apps, Loopbacks, Buses, Outputs, Screens, Layouts */
+    int tab_counts[7] = { n_in, n_app, n_lb, n_bus, n_out, n_scr, n_lay };
+    const wchar_t* tab_names[7] = { L"Inputs", L"Apps", L"Loopbacks", L"Buses", L"Outputs", L"Screens", L"Layouts" };
     int tx = px + 8;
-    const int tw = 78;
-    for (int t = 0; t < 5; ++t) {
+    const int tw = 76;
+    for (int t = 0; t < 7; ++t) {
         RECT tr = { tx, py + hdr_h + 2, tx + tw, py + hdr_h + tab_h - 6 };
         ws->r_panel_tabs[t] = tr;
         bool act = ((int)ws->left_tab == t);
@@ -1446,8 +1954,11 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
         ws->r_panel_rows[slot]   = rr;
         ws->panel_row_item[slot] = idx;
 
-        bool ctx_open = (ws->left_tab == TAB_BUSES && idx < n_bus && ws->menu.open &&
-                         ws->menu.root_group == RATA_GRP_BUS_CTX && ws->menu.target_idx == bus_list[idx]);
+        bool ctx_open = (ws->menu.open &&
+                         ((ws->left_tab == TAB_BUSES && idx < n_bus &&
+                           ws->menu.root_group == RATA_GRP_BUS_CTX && ws->menu.target_idx == bus_list[idx]) ||
+                          (ws->left_tab == TAB_LAYOUTS && idx < n_lay &&
+                           ws->menu.root_group == RATA_GRP_LAYOUT_CTX && ws->menu.target_idx == lay_list[idx])));
         bool hov = PtInRect(&rr, mpt) || ctx_open;
         if (hov) {
             rata_fill_round_rect(s, rr, 5.0f, th->accent_soft, th->accent, 0.40f);
@@ -1526,7 +2037,7 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
                 ry += row_h;
                 continue;
             }
-        } else {
+        } else if (ws->left_tab == TAB_OUTPUTS) {
             const RataAudioDevice* d = &st->devs.outputs[idx];
             active_col = RGB(251, 146, 60);
             for (int n = 0; n < RATA_MAX_NODES; ++n) {
@@ -1535,6 +2046,45 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
             if (inst_cnt > 0) snprintf(label_u8, sizeof(label_u8), "%s (%d)", d->name, inst_cnt);
             else              snprintf(label_u8, sizeof(label_u8), "%s", d->name);
             swprintf(btxt, 24, L"%uch", d->channels ? d->channels : 2u);
+        } else if (ws->left_tab == TAB_SCREENS) {
+            const RataScreenTarget* sc = &st->devs.screens[idx];
+            active_col = RGB(244, 63, 94);
+            for (int n = 0; n < RATA_MAX_NODES; ++n) {
+                if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_SCREEN && _wcsicmp(st->nodes[n].dev_id, sc->id) == 0) inst_cnt++;
+            }
+            if (inst_cnt > 0) snprintf(label_u8, sizeof(label_u8), "%s (%d)", sc->name, inst_cnt);
+            else              snprintf(label_u8, sizeof(label_u8), "%s", sc->name);
+            if (sc->kind == RATA_SCR_MONITOR) {
+                wcscpy(btxt, L"MON");
+                bcol = RGB(244, 63, 94);
+            } else if (sc->kind == RATA_SCR_CAMERA) {
+                wcscpy(btxt, L"CAM");
+                bcol = RGB(56, 189, 248);
+            } else {
+                wcscpy(btxt, L"WIN");
+                bcol = RGB(45, 212, 191);
+            }
+        } else {
+            if (idx < n_lay) {
+                int li = lay_list[idx];
+                const RataLayout* lay = &st->layouts[li];
+                ws->panel_row_item[slot] = li;
+                active_col = RGB(192, 132, 252);
+                for (int n = 0; n < RATA_MAX_NODES; ++n) {
+                    if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_LAYOUT && st->nodes[n].layout_id == lay->id) inst_cnt++;
+                }
+                snprintf(label_u8, sizeof(label_u8), "%s (%d)", lay->name, inst_cnt);
+                wcscpy(btxt, (lay->id == 0u) ? L"Default" : L"Layout");
+                if (lay->id == 0u) bcol = RGB(192, 132, 252);
+            } else {
+                ws->panel_row_item[slot] = -2;
+                GdiFlush();
+                rata_draw_text(s->hdc, (RECT){ rr.left + 10, rr.top, rr.right - 8, rr.bottom },
+                               L"+ New Layout...", th->accent_hi, ws->f_sm, DT_LEFT | DT_VCENTER);
+                GdiFlush();
+                ry += row_h;
+                continue;
+            }
         }
 
         /* Status circle highlights ONLY items with >= 1 active instance on the map */
@@ -1548,7 +2098,7 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
             rata_draw_circle_aa(s, dot_cx, dot_cy, 1.5f, th->bg_surface, 0.95f);
         }
 
-        int badge_w = (ws->left_tab == TAB_BUSES) ? 84 : 50;
+        int badge_w = (ws->left_tab == TAB_BUSES || ws->left_tab == TAB_LAYOUTS) ? 84 : 50;
         RECT badge = { rr.right - badge_w, rr.top + 4, rr.right - 4, rr.bottom - 4 };
         rata_fill_round_rect(s, badge, 4.0f, th->bg_chrome, th->border, 0.7f);
 
@@ -1813,6 +2363,622 @@ static int draw_at_piano(RataWinState* ws, const RataTheme* th, const RataNode* 
     return y + gh;
 }
 
+static void draw_minimap_dot_grid(RataSurface* s, RECT mm, const RataTheme* th) {
+    for (int gy = mm.top + 8; gy < mm.bottom - 4; gy += 12) {
+        for (int gx = mm.left + 8; gx < mm.right - 4; gx += 12) {
+            rata_draw_circle_aa(s, (float)gx, (float)gy, 1.0f, th->dot_minor, 0.78f);
+        }
+    }
+}
+
+static void draw_preview_widget(RataWinState* ws, const RataTheme* th, int px, int pw, int y,
+                                bool recording, uint32_t out_w, uint32_t out_h) {
+    RataSurface* s = &ws->surf;
+    int pv_w = pw - 26;
+    int pv_h = 176;
+    RECT pv_box = { px + 12, y, px + 12 + pv_w, y + pv_h };
+    rata_fill_round_rect(s, pv_box, 6.0f, th->bg_canvas, recording ? RGB(244, 63, 94) : th->border_strong, 0.9f);
+    RECT pv_inner = { pv_box.left + 2, pv_box.top + 2, pv_box.right - 2, pv_box.bottom - 2 };
+    uint32_t draw_pw = 0, draw_ph = 0;
+    GdiFlush();
+    if (!rata_screen_preview_blit(s->px, s->w, s->h, pv_inner, th->bg_canvas, &draw_pw, &draw_ph)) {
+        rata_draw_text(s->hdc, pv_inner, L"Capturing live preview...", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    }
+    RECT pv_pill = { pv_inner.left + 6, pv_inner.top + 6, pv_inner.left + 132, pv_inner.top + 22 };
+    rata_fill_round_rect(s, pv_pill, 4.0f,
+                         recording ? RGB(220, 38, 38) : th->bg_chrome,
+                         recording ? RGB(220, 38, 38) : th->border, 0.85f);
+    GdiFlush();
+    wchar_t pv_tag[40];
+    if (recording) swprintf(pv_tag, 40, L"\x25CF REC \u00B7 %ux%u", (unsigned)out_w, (unsigned)out_h);
+    else           swprintf(pv_tag, 40, L"\x25CF LIVE \u00B7 %ux%u", (unsigned)out_w, (unsigned)out_h);
+    rata_draw_text(s->hdc, pv_pill, pv_tag, recording ? RGB(255, 255, 255) : th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+}
+
+static int draw_scr_slider_row(RataWinState* ws, const RataTheme* th, int px, int pw, int y,
+                               const wchar_t* label, float val, float vmin, float vmax,
+                               const wchar_t* val_txt, bool active,
+                               RECT* out_slider, RECT* out_val, POINT mpt) {
+    RataSurface* s = &ws->surf;
+    *out_slider = (RECT){ px + 58, y + 5, px + pw - 78, y + 17 };
+    *out_val    = (RECT){ px + pw - 72, y + 1, px + pw - 14, y + 21 };
+    rata_fill_round_rect(s, *out_val, 4.0f, th->bg_chrome,
+                         PtInRect(out_val, mpt) ? th->accent : th->border, 0.75f);
+    draw_insp_slider(ws, th, *out_slider, val, vmin, vmax,
+                     active ? th->accent_hi : th->text_muted);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y + 1, px + 56, y + 21 }, label, th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, *out_val, val_txt, active ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    return y + 24;
+}
+
+static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
+                                        int px, int pw, int y, POINT mpt) {
+    RataSurface* s = &ws->surf;
+    RataNode dim_nd = *nd;
+    dim_nd.scr_aspect = RATA_ASP_SOURCE;
+    uint32_t rw = 1920u, rh = 1080u;
+    rata_screen_resolve_dims(&dim_nd, &rw, &rh);
+
+    draw_preview_widget(ws, th, px, pw, y, false, rw, rh);
+    y += 184;
+
+    bool is_cam = (wcsncmp(nd->dev_id, L"CAM:", 4) == 0);
+    if (!is_cam) {
+        ws->r_insp_scr_cursor = (RECT){ px + 12, y, px + 122, y + 22 };
+        rata_fill_round_rect(s, ws->r_insp_scr_cursor, 4.0f,
+                             nd->scr_cursor ? th->accent_soft : (PtInRect(&ws->r_insp_scr_cursor, mpt) ? th->bg_hover : th->bg_chrome),
+                             nd->scr_cursor ? th->accent : th->border, 0.75f);
+        GdiFlush();
+        rata_draw_text(s->hdc, ws->r_insp_scr_cursor, nd->scr_cursor ? L"Cursor: On" : L"Cursor: Off",
+                       nd->scr_cursor ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ px + 128, y, px + pw - 14, y + 22 }, L"Focus Area & Color",
+                       th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    } else {
+        SetRectEmpty(&ws->r_insp_scr_cursor);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 22 }, L"Camera Source \u00B7 Focus Area & Color",
+                       th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    }
+    y += 30;
+
+    /* 1) Focus Area Placement Editor (dot-matrix minimap within Screen bounds; never alters Layout size) */
+    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
+    y += 10;
+    ws->r_insp_scr_crop_reset = (RECT){ px + pw - 62, y, px + pw - 14, y + 20 };
+    rata_fill_round_rect(s, ws->r_insp_scr_crop_reset, 4.0f,
+                         PtInRect(&ws->r_insp_scr_crop_reset, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_crop_reset, mpt) ? th->accent : th->border, 0.7f);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 68, y + 20 }, L"Focus Area", th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_crop_reset, L"Reset", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    y += 24;
+
+    /* Helper Ratio profile dropdown + Lock AR */
+    ws->r_insp_scr_crop_aspect  = (RECT){ px + 12, y, px + pw - 96, y + 20 };
+    ws->r_insp_scr_crop_lock_ar = (RECT){ px + pw - 92, y, px + pw - 14, y + 20 };
+    rata_fill_round_rect(s, ws->r_insp_scr_crop_aspect, 4.0f,
+                         PtInRect(&ws->r_insp_scr_crop_aspect, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_crop_aspect, mpt) ? th->accent : th->border, 0.7f);
+    rata_fill_round_rect(s, ws->r_insp_scr_crop_lock_ar, 4.0f,
+                         nd->scr_crop_lock_ar ? th->accent_soft : (PtInRect(&ws->r_insp_scr_crop_lock_ar, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->scr_crop_lock_ar ? th->accent : th->border, 0.75f);
+
+    static const wchar_t* const kCropAspLbl[RATA_ASP_COUNT] = {
+        L"Src", L"16:9", L"16:10", L"4:3", L"21:9", L"9:16", L"1:1", L"Free"
+    };
+    int cai = (nd->scr_crop_aspect >= 0 && nd->scr_crop_aspect < RATA_ASP_COUNT) ? (int)nd->scr_crop_aspect : RATA_ASP_FREE;
+    wchar_t ca_lbl[28];
+    swprintf(ca_lbl, 28, L"Ratio:%ls \u25BE", kCropAspLbl[cai]);
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_scr_crop_aspect,  ca_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_crop_lock_ar, L"Lock AR",
+                   nd->scr_crop_lock_ar ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    y += 24;
+
+    /* Alignment shortcuts: Center, Left, Right, Top, Bottom */
+    {
+        int aw_tot = pw - 26;
+        int ab_w   = (aw_tot - 16) / 5;
+        int ax     = px + 12;
+        RECT* ab_ptrs[5] = { &ws->r_insp_scr_crop_center, &ws->r_insp_scr_crop_left, &ws->r_insp_scr_crop_right,
+                             &ws->r_insp_scr_crop_top,    &ws->r_insp_scr_crop_bottom };
+        const wchar_t* ab_lbls[5] = { L"Center", L"Left", L"Right", L"Top", L"Bottom" };
+        for (int b = 0; b < 5; ++b) {
+            int bx1 = (b == 4) ? (px + pw - 14) : (ax + ab_w);
+            *ab_ptrs[b] = (RECT){ ax, y, bx1, y + 20 };
+            rata_fill_round_rect(s, *ab_ptrs[b], 4.0f,
+                                 PtInRect(ab_ptrs[b], mpt) ? th->bg_hover : th->bg_chrome,
+                                 PtInRect(ab_ptrs[b], mpt) ? th->accent : th->border, 0.7f);
+            ax = bx1 + 4;
+        }
+        GdiFlush();
+        for (int b = 0; b < 5; ++b) {
+            rata_draw_text(s->hdc, *ab_ptrs[b], ab_lbls[b], th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        }
+    }
+    y += 24;
+
+    int mm_w = pw - 26;
+    int mm_h = 136;
+    double src_ar = (double)rw / (double)(rh ? rh : 1080u);
+    int max_fw = mm_w - 28;
+    int max_fh = mm_h - 18;
+    int fw = max_fw, fh = (int)llround((double)max_fw / src_ar);
+    if (fh > max_fh) { fh = max_fh; fw = (int)llround((double)max_fh * src_ar); }
+    if (fw < 40) fw = 40;
+    if (fh < 32) fh = 32;
+
+    RECT mm = { px + 12, y, px + 12 + mm_w, y + mm_h };
+    ws->r_insp_scr_crop_mm = mm;
+    rata_fill_round_rect(s, mm, 6.0f, th->bg_canvas, th->border_strong, 0.9f);
+
+    int fx0 = mm.left + (mm_w - fw) / 2;
+    int fy0 = mm.top  + (mm_h - fh) / 2;
+    RECT fr = { fx0, fy0, fx0 + fw, fy0 + fh };
+    ws->r_insp_scr_crop_frame = fr;
+
+    RECT mm_clip = mm;
+    if (mm_clip.top    < ws->r_insp_content.top)    mm_clip.top    = ws->r_insp_content.top;
+    if (mm_clip.bottom > ws->r_insp_content.bottom) mm_clip.bottom = ws->r_insp_content.bottom;
+    if (mm_clip.left   < ws->r_insp_content.left)   mm_clip.left   = ws->r_insp_content.left;
+    if (mm_clip.right  > ws->r_insp_content.right)  mm_clip.right  = ws->r_insp_content.right;
+    if (mm_clip.bottom > mm_clip.top && mm_clip.right > mm_clip.left) {
+        rata_surface_set_clip(s, mm_clip);
+        draw_minimap_dot_grid(s, mm, th);
+        rata_fill_round_rect(s, fr, 2.0f, th->bg_surface, th->border_strong, 0.55f);
+
+        float cx_n = nd->scr_crop_x, cy_n = nd->scr_crop_y;
+        float cw_n = (nd->scr_crop_w >= 0.04f) ? nd->scr_crop_w : 1.0f;
+        float ch_n = (nd->scr_crop_h >= 0.04f) ? nd->scr_crop_h : 1.0f;
+        if (cx_n < 0.0f) cx_n = 0.0f;
+        if (cy_n < 0.0f) cy_n = 0.0f;
+        if (cx_n + cw_n > 1.0f) cw_n = 1.0f - cx_n;
+        if (cy_n + ch_n > 1.0f) ch_n = 1.0f - cy_n;
+
+        int bx0 = fx0 + (int)llround((double)cx_n * (double)fw);
+        int by0 = fy0 + (int)llround((double)cy_n * (double)fh);
+        int bw  = (int)llround((double)cw_n * (double)fw);
+        int bh  = (int)llround((double)ch_n * (double)fh);
+        if (bw < 8) bw = 8;
+        if (bh < 8) bh = 8;
+        RECT br = { bx0, by0, bx0 + bw, by0 + bh };
+        ws->r_insp_scr_crop_box = br;
+
+        COLORREF box_col = RGB(244, 63, 94);
+        rata_fill_rect(s, br, box_col, 0.28f);
+        rata_fill_rect(s, (RECT){ br.left, br.top, br.right, br.top + 2 }, box_col, 0.95f);
+        rata_fill_rect(s, (RECT){ br.left, br.bottom - 2, br.right, br.bottom }, box_col, 0.95f);
+        rata_fill_rect(s, (RECT){ br.left, br.top, br.left + 2, br.bottom }, box_col, 0.95f);
+        rata_fill_rect(s, (RECT){ br.right - 2, br.top, br.right, br.bottom }, box_col, 0.95f);
+
+        const int hr = 5;
+        ws->r_insp_scr_crop_tl = (RECT){ br.left - hr,  br.top - hr,    br.left + hr,  br.top + hr };
+        ws->r_insp_scr_crop_tr = (RECT){ br.right - hr, br.top - hr,    br.right + hr, br.top + hr };
+        ws->r_insp_scr_crop_bl = (RECT){ br.left - hr,  br.bottom - hr, br.left + hr,  br.bottom + hr };
+        ws->r_insp_scr_crop_br = (RECT){ br.right - hr, br.bottom - hr, br.right + hr, br.bottom + hr };
+        rata_draw_circle_aa(s, (float)br.left,  (float)br.top,    3.8f, box_col, 1.0f);
+        rata_draw_circle_aa(s, (float)br.right, (float)br.top,    3.8f, box_col, 1.0f);
+        rata_draw_circle_aa(s, (float)br.left,  (float)br.bottom, 3.8f, box_col, 1.0f);
+        rata_draw_circle_aa(s, (float)br.right, (float)br.bottom, 3.8f, box_col, 1.0f);
+        rata_surface_set_clip(s, ws->r_insp_content);
+    }
+    y += mm_h + 4;
+
+    wchar_t fc_lbl[64];
+    swprintf(fc_lbl, 64, L"Focus: %.0f%%, %.0f%%  \u00B7  Area: %.0f%% \u00D7 %.0f%%",
+             nd->scr_crop_x * 100.0f, nd->scr_crop_y * 100.0f,
+             nd->scr_crop_w * 100.0f, nd->scr_crop_h * 100.0f);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 16 }, fc_lbl, th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    y += 24;
+
+    /* 2) Hue / Saturation / Lightness (Photoshop style) */
+    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
+    y += 10;
+    ws->r_insp_scr_hsl_btn   = (RECT){ px + 12, y, px + 148, y + 22 };
+    ws->r_insp_scr_hsl_reset = (RECT){ px + pw - 66, y, px + pw - 14, y + 22 };
+    rata_fill_round_rect(s, ws->r_insp_scr_hsl_btn, 5.0f,
+                         nd->scr_hsl_on ? th->accent : (PtInRect(&ws->r_insp_scr_hsl_btn, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->scr_hsl_on ? th->accent_hi : th->border, nd->scr_hsl_on ? 0.0f : 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_hsl_reset, 4.0f,
+                         PtInRect(&ws->r_insp_scr_hsl_reset, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_hsl_reset, mpt) ? th->accent : th->border, 0.7f);
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_scr_hsl_btn, L"Hue / Saturation",
+                   nd->scr_hsl_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_hsl_reset, L"Reset", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    y += 26;
+
+    wchar_t hue_lbl[20], sat_lbl[20], lt_lbl[20];
+    swprintf(hue_lbl, 20, L"%+.0f\u00B0", nd->scr_hue);
+    swprintf(sat_lbl, 20, L"%+.0f%%", nd->scr_sat);
+    swprintf(lt_lbl,  20, L"%+.0f%%", nd->scr_light);
+    y = draw_scr_slider_row(ws, th, px, pw, y, L"Hue",   nd->scr_hue,   -180.0f, 180.0f, hue_lbl, nd->scr_hsl_on,
+                            &ws->r_insp_scr_hue_slider, &ws->r_insp_scr_hue_val, mpt);
+    y = draw_scr_slider_row(ws, th, px, pw, y, L"Sat",   nd->scr_sat,   -100.0f, 100.0f, sat_lbl, nd->scr_hsl_on,
+                            &ws->r_insp_scr_sat_slider, &ws->r_insp_scr_sat_val, mpt);
+    y = draw_scr_slider_row(ws, th, px, pw, y, L"Light", nd->scr_light, -100.0f, 100.0f, lt_lbl,  nd->scr_hsl_on,
+                            &ws->r_insp_scr_light_slider, &ws->r_insp_scr_light_val, mpt) + 4;
+
+    /* 3) Light Curve: Input vs Output (Photoshop Curves style) */
+    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
+    y += 10;
+    ws->r_insp_scr_cv_btn   = (RECT){ px + 12, y, px + 148, y + 22 };
+    ws->r_insp_scr_cv_reset = (RECT){ px + pw - 66, y, px + pw - 14, y + 22 };
+    rata_fill_round_rect(s, ws->r_insp_scr_cv_btn, 5.0f,
+                         nd->scr_curve.enabled ? th->accent : (PtInRect(&ws->r_insp_scr_cv_btn, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->scr_curve.enabled ? th->accent_hi : th->border, nd->scr_curve.enabled ? 0.0f : 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_cv_reset, 4.0f,
+                         PtInRect(&ws->r_insp_scr_cv_reset, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_cv_reset, mpt) ? th->accent : th->border, 0.7f);
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_scr_cv_btn, L"Light Curve",
+                   nd->scr_curve.enabled ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_cv_reset, L"Reset", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    y += 28;
+
+    int gx = px + 42;
+    int gw = pw - 56;
+    int gh = 160;
+    RECT pr = { gx, y, gx + gw, y + gh };
+    ws->r_insp_scr_cv_plot = pr;
+    rata_fill_round_rect(s, pr, 6.0f, th->bg_canvas, th->border_strong, 0.85f);
+
+    /* 4x4 grid + diagonal identity line */
+    for (int g = 1; g < 4; ++g) {
+        int vx = pr.left + (g * gw) / 4;
+        int hy = pr.top  + (g * gh) / 4;
+        rata_fill_rect(s, (RECT){ vx, pr.top + 1, vx + 1, pr.bottom - 1 }, th->border, 0.45f);
+        rata_fill_rect(s, (RECT){ pr.left + 1, hy, pr.right - 1, hy + 1 }, th->border, 0.45f);
+    }
+    rata_draw_line_aa(s, (float)pr.left, (float)(pr.bottom - 1), (float)(pr.right - 1), (float)pr.top,
+                      1.2f, th->border_strong, 0.65f);
+
+    const RataEqCurve* cv = &nd->scr_curve;
+    COLORREF cv_col = cv->enabled ? th->accent_hi : th->text_muted;
+    int prev_x = pr.left, prev_y = eq_y_to_py(pr, cv, rata_eq_eval(cv, 0.0f));
+    for (int dx = 1; dx < gw; ++dx) {
+        float xn = (float)dx / (float)(gw > 1 ? gw - 1 : 1);
+        int cur_x = pr.left + dx;
+        int cur_y = eq_y_to_py(pr, cv, rata_eq_eval(cv, xn));
+        rata_draw_line_aa(s, (float)prev_x, (float)prev_y, (float)cur_x, (float)cur_y, 2.2f, cv_col, 0.96f);
+        prev_x = cur_x; prev_y = cur_y;
+    }
+
+    for (int k = 0; k < cv->num_pts; ++k) {
+        float px_k = (float)eq_x_to_px(pr, cv->pts[k].x_norm);
+        float py_k = (float)eq_y_to_py(pr, cv, cv->pts[k].y_db);
+        float dx = (float)mpt.x - px_k, dy = (float)mpt.y - py_k;
+        bool hov = (dx * dx + dy * dy <= 64.0f) || (ws->eq_drag_kind == 2 && ws->eq_drag_pt == k);
+        if (hov) rata_draw_circle_aa(s, px_k, py_k, 7.0f, cv_col, 0.35f);
+        rata_draw_circle_aa(s, px_k, py_k, hov ? 5.0f : 4.0f, hov ? th->text : cv_col, 1.0f);
+    }
+
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 8, pr.top - 2, gx - 4, pr.top + 14 }, L"255", th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 8, pr.top + gh / 2 - 8, gx - 4, pr.top + gh / 2 + 8 }, L"Out", th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 8, pr.bottom - 14, gx - 4, pr.bottom + 2 }, L"0", th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ gx, pr.bottom + 3, gx + 40, pr.bottom + 18 }, L"0", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ gx + 40, pr.bottom + 3, gx + gw - 40, pr.bottom + 18 }, L"Input \x2192 Output", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ gx + gw - 40, pr.bottom + 3, gx + gw, pr.bottom + 18 }, L"255", th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 12, pr.bottom + 20, px + pw - 14, pr.bottom + 36 },
+                   L"Click: add/drag  \u00B7  Dbl-click: linear  \u00B7  R-click: del", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    return pr.bottom + 42;
+}
+
+static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
+                                   int px, int pw, int y, POINT mpt, const wchar_t* sr_lbl) {
+    RataSurface* s = &ws->surf;
+    RataScreenStatus st;
+    rata_screen_get_status(idx, &st);
+    uint32_t rw = 1920u, rh = 1080u;
+    rata_screen_resolve_dims(nd, &rw, &rh);
+
+    draw_preview_widget(ws, th, px, pw, y, st.recording, rw, rh);
+    y += 184;
+
+    /* Record/Stop button + live timer / file status */
+    ws->r_insp_scr_rec = (RECT){ px + 12, y, px + 114, y + 26 };
+    RECT st_box        = (RECT){ px + 120, y, px + pw - 14, y + 26 };
+    COLORREF rec_bg = st.recording
+        ? (PtInRect(&ws->r_insp_scr_rec, mpt) ? RGB(220, 38, 38) : RGB(185, 28, 28))
+        : (PtInRect(&ws->r_insp_scr_rec, mpt) ? RGB(244, 63, 94) : RGB(225, 29, 72));
+    rata_fill_round_rect(s, ws->r_insp_scr_rec, 5.0f, rec_bg, rec_bg, 0.0f);
+    rata_fill_round_rect(s, st_box, 5.0f, th->bg_chrome,
+                         st.has_error ? th->danger : (st.recording ? RGB(244, 63, 94) : th->border), 0.8f);
+
+    wchar_t st_w[96] = L"";
+    if (st.recording) {
+        uint32_t sec = (uint32_t)(st.elapsed_ms / 1000ULL);
+        swprintf(st_w, 96, L"\x25CF %02u:%02u \u00B7 %ux%u \u00B7 %ufps", (unsigned)(sec / 60u), (unsigned)(sec % 60u),
+                 (unsigned)st.out_w, (unsigned)st.out_h, (unsigned)(st.actual_fps ? st.actual_fps : st.fps));
+    } else if (st.last_file[0]) {
+        const wchar_t* bn = wcsrchr(st.last_file, L'\\');
+        _snwprintf(st_w, 95, L"%ls", bn ? (bn + 1) : st.last_file);
+        st_w[95] = L'\0';
+    } else {
+        swprintf(st_w, 96, L"Ready \u00B7 %ux%u @ %u", (unsigned)rw, (unsigned)rh, (unsigned)nd->scr_fps);
+    }
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_scr_rec, st.recording ? L"\x25A0 Stop" : L"\x25CF Record",
+                   RGB(255, 255, 255), ws->f_bold, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, st_box, st_w,
+                   st.has_error ? th->danger : (st.recording ? RGB(244, 63, 94) : th->text_soft),
+                   ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+    y += 32;
+
+    /* Resolution preset + Width x Height */
+    ws->r_insp_scr_res = (RECT){ px + 12,  y, px + 148, y + 22 };
+    ws->r_insp_scr_w   = (RECT){ px + 154, y, px + 228, y + 22 };
+    ws->r_insp_scr_h   = (RECT){ px + 244, y, px + pw - 14, y + 22 };
+    rata_fill_round_rect(s, ws->r_insp_scr_res, 4.0f,
+                         PtInRect(&ws->r_insp_scr_res, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_res, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_w, 4.0f,
+                         PtInRect(&ws->r_insp_scr_w, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_w, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_h, 4.0f,
+                         PtInRect(&ws->r_insp_scr_h, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_h, mpt) ? th->accent : th->border, 0.75f);
+
+    static const wchar_t* const kResLbl[RATA_SCR_RES_COUNT] = {
+        L"Auto", L"480p", L"720p", L"1080p", L"1440p", L"4K", L"Custom"
+    };
+    int ri = (nd->scr_res >= 0 && nd->scr_res < RATA_SCR_RES_COUNT) ? (int)nd->scr_res : 0;
+    wchar_t r_lbl[32], w_lbl[16], h_lbl[16];
+    swprintf(r_lbl, 32, L"Res: %ls \u25BE", kResLbl[ri]);
+    swprintf(w_lbl, 16, L"%u", (unsigned)rw);
+    swprintf(h_lbl, 16, L"%u", (unsigned)rh);
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_scr_res, r_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_w,   w_lbl, th->text,      ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 228, y, px + 244, y + 22 }, L"\x00D7", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_h,   h_lbl, th->text,      ws->f_sm, DT_CENTER | DT_VCENTER);
+    y += 28;
+
+    /* Aspect Ratio + FPS + Quality */
+    ws->r_insp_scr_aspect  = (RECT){ px + 12,  y, px + 114, y + 22 };
+    ws->r_insp_scr_fps     = (RECT){ px + 120, y, px + 206, y + 22 };
+    ws->r_insp_scr_bitrate = (RECT){ px + 212, y, px + pw - 14, y + 22 };
+    rata_fill_round_rect(s, ws->r_insp_scr_aspect, 4.0f,
+                         PtInRect(&ws->r_insp_scr_aspect, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_aspect, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_fps, 4.0f,
+                         PtInRect(&ws->r_insp_scr_fps, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_fps, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_bitrate, 4.0f,
+                         PtInRect(&ws->r_insp_scr_bitrate, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_bitrate, mpt) ? th->accent : th->border, 0.75f);
+
+    static const wchar_t* const kAspLbl[RATA_ASP_COUNT] = {
+        L"Source", L"16:9", L"16:10", L"4:3", L"21:9", L"9:16", L"1:1", L"Free"
+    };
+    int ai = (nd->scr_aspect >= 0 && nd->scr_aspect < RATA_ASP_COUNT) ? (int)nd->scr_aspect : 0;
+    wchar_t a_lbl[24], fps_lbl[24], br_lbl[28];
+    swprintf(a_lbl, 24, L"%ls \u25BE", kAspLbl[ai]);
+    swprintf(fps_lbl, 24, L"%u fps \u25BE", (unsigned)nd->scr_fps);
+    if (nd->scr_bitrate_kbps == 0u) swprintf(br_lbl, 28, L"Qual: Auto \u25BE");
+    else                            swprintf(br_lbl, 28, L"%.1f Mbps \u25BE", (double)nd->scr_bitrate_kbps * 0.001);
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_scr_aspect,  a_lbl,   th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_fps,     fps_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_bitrate, br_lbl,  th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    y += 28;
+
+    /* Output folder + Open folder + Audio Sample Rate */
+    ws->r_insp_scr_dir  = (RECT){ px + 12,  y, px + 148, y + 22 };
+    ws->r_insp_scr_open = (RECT){ px + 154, y, px + 204, y + 22 };
+    ws->r_insp_sr       = (RECT){ px + 210, y, px + pw - 14, y + 22 };
+    rata_fill_round_rect(s, ws->r_insp_scr_dir, 4.0f,
+                         PtInRect(&ws->r_insp_scr_dir, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_dir, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_open, 4.0f,
+                         PtInRect(&ws->r_insp_scr_open, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_open, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_sr, 4.0f,
+                         PtInRect(&ws->r_insp_sr, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_sr, mpt) ? th->accent : th->border, 0.75f);
+
+    wchar_t dir_full[260];
+    rata_screen_get_save_dir(nd, dir_full, 260);
+    const wchar_t* folder_base = wcsrchr(dir_full, L'\\');
+    wchar_t dir_lbl[64];
+    _snwprintf(dir_lbl, 63, L"Dir: %ls", folder_base && folder_base[1] ? (folder_base + 1) : dir_full);
+    dir_lbl[63] = L'\0';
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->r_insp_scr_dir,  dir_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+    rata_draw_text(s->hdc, ws->r_insp_scr_open, L"Open", th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_sr,       sr_lbl,  th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    y += 32;
+
+    /* Connected Screen Placements (one dot-matrix minimap section per connected Screen) */
+    rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
+    y += 10;
+    int wire_idxs[RATA_MAX_LAYOUT_LAYERS];
+    int n_lay = rata_screen_collect_layout_layers(ws->app, idx, wire_idxs, NULL, RATA_MAX_LAYOUT_LAYERS);
+    ws->lay_ui_cnt = 0;
+
+    GdiFlush();
+    wchar_t sec_hdr[48];
+    swprintf(sec_hdr, 48, L"Screen Placements (%d)", n_lay);
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 18 }, sec_hdr, th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
+    y += 22;
+
+    if (n_lay == 0) {
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 26 },
+                       L"Wire Screen nodes to top-left video pin", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        return y + 34;
+    }
+
+    int mm_w = pw - 26;
+    int mm_h = 152;
+    double lay_ar = (double)rw / (double)(rh ? rh : 1080u);
+    int max_fw = mm_w / 2;
+    int max_fh = (mm_h * 58) / 100;
+    int fw = max_fw, fh = (int)llround((double)max_fw / lay_ar);
+    if (fh > max_fh) { fh = max_fh; fw = (int)llround((double)max_fh * lay_ar); }
+    if (fw < 40) fw = 40;
+    if (fh < 32) fh = 32;
+
+    for (int li = 0; li < n_lay && ws->lay_ui_cnt < RATA_MAX_LAYOUT_LAYERS; ++li) {
+        int wi = wire_idxs[li];
+        const RataWire* wr  = &ws->app->wires[wi];
+        const RataNode* src = &ws->app->nodes[wr->src_node];
+        RataLayUiSlot* sl = &ws->lay_ui[ws->lay_ui_cnt++];
+        memset(sl, 0, sizeof(*sl));
+        sl->wire_idx = wi;
+
+        /* Layer header + Black / Hide / Up / Dn / Reset buttons */
+        sl->btn_reset = (RECT){ px + pw - 52,  y, px + pw - 14,  y + 20 };
+        sl->btn_dn    = (RECT){ px + pw - 74,  y, px + pw - 56,  y + 20 };
+        sl->btn_up    = (RECT){ px + pw - 96,  y, px + pw - 78,  y + 20 };
+        sl->btn_hide  = (RECT){ px + pw - 140, y, px + pw - 100, y + 20 };
+        sl->btn_black = (RECT){ px + pw - 186, y, px + pw - 144, y + 20 };
+
+        rata_fill_round_rect(s, sl->btn_black, 4.0f,
+                             wr->vid_black ? RGB(30, 30, 36) : (PtInRect(&sl->btn_black, mpt) ? th->bg_hover : th->bg_chrome),
+                             wr->vid_black ? th->accent_hi : th->border, 0.8f);
+        rata_fill_round_rect(s, sl->btn_hide, 4.0f,
+                             wr->vid_hidden ? th->danger : (PtInRect(&sl->btn_hide, mpt) ? th->bg_hover : th->bg_chrome),
+                             wr->vid_hidden ? th->danger : th->border, 0.8f);
+        rata_fill_round_rect(s, sl->btn_up,    4.0f, PtInRect(&sl->btn_up, mpt) ? th->bg_hover : th->bg_chrome, th->border, 0.7f);
+        rata_fill_round_rect(s, sl->btn_dn,    4.0f, PtInRect(&sl->btn_dn, mpt) ? th->bg_hover : th->bg_chrome, th->border, 0.7f);
+        rata_fill_round_rect(s, sl->btn_reset, 4.0f, PtInRect(&sl->btn_reset, mpt) ? th->bg_hover : th->bg_chrome, th->border, 0.7f);
+
+        GdiFlush();
+        rata_draw_text_utf8(s->hdc, (RECT){ px + 12, y, sl->btn_black.left - 4, y + 20 },
+                            src->name, th->text_soft, ws->f_bold, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        rata_draw_text(s->hdc, sl->btn_black, L"Black", wr->vid_black ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, sl->btn_hide,  L"Hide",  wr->vid_hidden ? RGB(255, 255, 255) : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, sl->btn_up,    L"\x25B2", th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, sl->btn_dn,    L"\x25BC", th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, sl->btn_reset, L"Reset", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        y += 24;
+
+        /* Per-Screen Ratio, Scale, Lock Pos, Lock AR */
+        sl->btn_aspect   = (RECT){ px + 12,  y, px + 106, y + 20 };
+        sl->btn_fit      = (RECT){ px + 110, y, px + 190, y + 20 };
+        sl->btn_lock_pos = (RECT){ px + 194, y, px + 258, y + 20 };
+        sl->btn_lock_ar  = (RECT){ px + 262, y, px + pw - 14, y + 20 };
+        rata_fill_round_rect(s, sl->btn_aspect, 4.0f,
+                             PtInRect(&sl->btn_aspect, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&sl->btn_aspect, mpt) ? th->accent : th->border, 0.7f);
+        rata_fill_round_rect(s, sl->btn_fit, 4.0f,
+                             PtInRect(&sl->btn_fit, mpt) ? th->bg_hover : th->bg_chrome,
+                             PtInRect(&sl->btn_fit, mpt) ? th->accent : th->border, 0.7f);
+        rata_fill_round_rect(s, sl->btn_lock_pos, 4.0f,
+                             wr->vid_lock_pos ? th->accent_soft : (PtInRect(&sl->btn_lock_pos, mpt) ? th->bg_hover : th->bg_chrome),
+                             wr->vid_lock_pos ? th->accent : th->border, 0.75f);
+        rata_fill_round_rect(s, sl->btn_lock_ar, 4.0f,
+                             wr->vid_lock_ar ? th->accent_soft : (PtInRect(&sl->btn_lock_ar, mpt) ? th->bg_hover : th->bg_chrome),
+                             wr->vid_lock_ar ? th->accent : th->border, 0.75f);
+
+        static const wchar_t* const kLayFitLbl[RATA_SCR_FIT_CNT] = { L"Fit", L"Crop", L"Stretch" };
+        int l_ai = (wr->vid_aspect >= 0 && wr->vid_aspect < RATA_ASP_COUNT) ? (int)wr->vid_aspect : 0;
+        int l_fi = (wr->vid_fit >= 0 && wr->vid_fit < RATA_SCR_FIT_CNT) ? (int)wr->vid_fit : 0;
+        wchar_t la_lbl[24], lf_lbl[24];
+        swprintf(la_lbl, 24, L"Ratio:%ls \u25BE", (l_ai == 0) ? L"Src" : kAspLbl[l_ai]);
+        swprintf(lf_lbl, 24, L"%ls \u25BE", kLayFitLbl[l_fi]);
+        GdiFlush();
+        rata_draw_text(s->hdc, sl->btn_aspect,   la_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, sl->btn_fit,      lf_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, sl->btn_lock_pos, L"Lock Pos", wr->vid_lock_pos ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, sl->btn_lock_ar,  L"Lock AR",  wr->vid_lock_ar  ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        y += 24;
+
+        /* Alignment shortcuts: Center, Left, Right, Top, Bottom */
+        int aw_tot = pw - 26;
+        int ab_w   = (aw_tot - 16) / 5;
+        int ax     = px + 12;
+        RECT* ab_ptrs[5] = { &sl->btn_center, &sl->btn_left, &sl->btn_right, &sl->btn_top, &sl->btn_bottom };
+        const wchar_t* ab_lbls[5] = { L"Center", L"Left", L"Right", L"Top", L"Bottom" };
+        for (int b = 0; b < 5; ++b) {
+            int bx1 = (b == 4) ? (px + pw - 14) : (ax + ab_w);
+            *ab_ptrs[b] = (RECT){ ax, y, bx1, y + 20 };
+            rata_fill_round_rect(s, *ab_ptrs[b], 4.0f,
+                                 PtInRect(ab_ptrs[b], mpt) ? th->bg_hover : th->bg_chrome,
+                                 PtInRect(ab_ptrs[b], mpt) ? th->accent : th->border, 0.7f);
+            ax = bx1 + 4;
+        }
+        GdiFlush();
+        for (int b = 0; b < 5; ++b) {
+            rata_draw_text(s->hdc, *ab_ptrs[b], ab_lbls[b],
+                           wr->vid_lock_pos ? th->text_muted : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        }
+        y += 24;
+
+        /* Dot-matrix Minimap (no video preview inside; shows Layout boundary + draggable Screen box) */
+        RECT mm = { px + 12, y, px + 12 + mm_w, y + mm_h };
+        sl->minimap = mm;
+        rata_fill_round_rect(s, mm, 6.0f, th->bg_canvas, th->border_strong, 0.9f);
+
+        RECT mm_clip = mm;
+        if (mm_clip.top < ws->r_insp_content.top) mm_clip.top = ws->r_insp_content.top;
+        if (mm_clip.bottom > ws->r_insp_content.bottom) mm_clip.bottom = ws->r_insp_content.bottom;
+        if (mm_clip.left < ws->r_insp_content.left) mm_clip.left = ws->r_insp_content.left;
+        if (mm_clip.right > ws->r_insp_content.right) mm_clip.right = ws->r_insp_content.right;
+        if (mm_clip.bottom > mm_clip.top && mm_clip.right > mm_clip.left) {
+            rata_surface_set_clip(s, mm_clip);
+            draw_minimap_dot_grid(s, mm, th);
+
+            int fx0 = mm.left + (mm_w - fw) / 2;
+            int fy0 = mm.top  + (mm_h - fh) / 2;
+            RECT fr = { fx0, fy0, fx0 + fw, fy0 + fh };
+            sl->frame_rc = fr;
+            rata_fill_round_rect(s, fr, 2.0f, th->bg_surface, th->border_strong, 0.55f);
+
+            int bx0 = fx0 + (int)llround((double)wr->vid_x * (double)fw);
+            int by0 = fy0 + (int)llround((double)wr->vid_y * (double)fh);
+            int bw  = (int)llround((double)wr->vid_w * (double)fw);
+            int bh  = (int)llround((double)wr->vid_h * (double)fh);
+            if (bw < 10) bw = 10;
+            if (bh < 10) bh = 10;
+            RECT br = { bx0, by0, bx0 + bw, by0 + bh };
+            sl->box_rc = br;
+
+            COLORREF box_fill = wr->vid_black ? RGB(14, 14, 18) : RGB(244, 63, 94);
+            COLORREF box_bdr  = wr->vid_hidden ? th->text_muted : RGB(244, 63, 94);
+            float box_a = wr->vid_hidden ? 0.14f : (wr->vid_black ? 0.85f : 0.32f);
+            rata_fill_rect(s, br, box_fill, box_a);
+            rata_fill_rect(s, (RECT){ br.left, br.top, br.right, br.top + 2 }, box_bdr, 0.95f);
+            rata_fill_rect(s, (RECT){ br.left, br.bottom - 2, br.right, br.bottom }, box_bdr, 0.95f);
+            rata_fill_rect(s, (RECT){ br.left, br.top, br.left + 2, br.bottom }, box_bdr, 0.95f);
+            rata_fill_rect(s, (RECT){ br.right - 2, br.top, br.right, br.bottom }, box_bdr, 0.95f);
+
+            const int hr = 5;
+            sl->corner_tl = (RECT){ br.left - hr,  br.top - hr,    br.left + hr,  br.top + hr };
+            sl->corner_tr = (RECT){ br.right - hr, br.top - hr,    br.right + hr, br.top + hr };
+            sl->corner_bl = (RECT){ br.left - hr,  br.bottom - hr, br.left + hr,  br.bottom + hr };
+            sl->corner_br = (RECT){ br.right - hr, br.bottom - hr, br.right + hr, br.bottom + hr };
+            rata_draw_circle_aa(s, (float)br.left,  (float)br.top,    3.8f, box_bdr, 1.0f);
+            rata_draw_circle_aa(s, (float)br.right, (float)br.top,    3.8f, box_bdr, 1.0f);
+            rata_draw_circle_aa(s, (float)br.left,  (float)br.bottom, 3.8f, box_bdr, 1.0f);
+            rata_draw_circle_aa(s, (float)br.right, (float)br.bottom, 3.8f, box_bdr, 1.0f);
+
+            if (wr->vid_black || wr->vid_hidden) {
+                GdiFlush();
+                rata_draw_text(s->hdc, br, wr->vid_hidden ? L"HIDDEN" : L"BLACK",
+                               th->text, ws->f_sm, DT_CENTER | DT_VCENTER);
+            }
+            rata_surface_set_clip(s, ws->r_insp_content);
+        } else {
+            int fx0 = mm.left + (mm_w - fw) / 2;
+            int fy0 = mm.top  + (mm_h - fh) / 2;
+            sl->frame_rc = (RECT){ fx0, fy0, fx0 + fw, fy0 + fh };
+        }
+        y += mm_h + 4;
+
+        wchar_t pos_lbl[64];
+        swprintf(pos_lbl, 64, L"Pos: %.0f%%, %.0f%%  \u00B7  Size: %.0f%% \u00D7 %.0f%%",
+                 wr->vid_x * 100.0f, wr->vid_y * 100.0f, wr->vid_w * 100.0f, wr->vid_h * 100.0f);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 16 }, pos_lbl, th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        y += 24;
+    }
+    return y + 4;
+}
+
 static void draw_insp_sep(RataSurface* s, const RataTheme* th, int px, int pw, int y) {
     rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
 }
@@ -1820,12 +2986,14 @@ static void draw_insp_sep(RataSurface* s, const RataTheme* th, int px, int pw, i
 static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     int idx = get_active_insp_node(ws);
     if (idx < 0 || ws->w < 500) {
+        rata_screen_preview_sync(-1, NULL);
         SetRectEmpty(&ws->r_insp_panel);
         SetRectEmpty(&ws->r_insp_content);
         return;
     }
 
     const RataNode* nd = &ws->app->nodes[idx];
+    rata_screen_preview_sync(idx, ws->app);
     RataSurface* s = &ws->surf;
     POINT mpt = { ws->mouse_x, ws->mouse_y };
 
@@ -1855,6 +3023,12 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     else if (nd->kind == RATA_NODE_APP) klbl = L"APP";
     else if (nd->kind == RATA_NODE_BUS) klbl = L"APP BUS";
     else if (nd->kind == RATA_NODE_OUTPUT) klbl = L"OUTPUT";
+    else if (nd->kind == RATA_NODE_SCREEN) {
+        if (wcsncmp(nd->dev_id, L"WIN:", 4) == 0)      klbl = L"SCREEN \u00B7 APP";
+        else if (wcsncmp(nd->dev_id, L"CAM:", 4) == 0) klbl = L"CAMERA";
+        else                                           klbl = L"SCREEN";
+    }
+    else if (nd->kind == RATA_NODE_LAYOUT) klbl = L"LAYOUT";
 
     GdiFlush();
     rata_draw_text(s->hdc, (RECT){ px + 12, hy, px + pw - 94, hy + 14 }, klbl, th->accent_hi, ws->f_sm, DT_LEFT | DT_VCENTER);
@@ -1885,7 +3059,61 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     } else {
         swprintf(sr_lbl, 32, L"SR: %.1fk \u25BE", (double)ws->app->cfg.sample_rate * 0.001);
     }
-    if (nd->kind != RATA_NODE_BUS) {
+    SetRectEmpty(&ws->r_insp_scr_rec);
+    SetRectEmpty(&ws->r_insp_scr_res);
+    SetRectEmpty(&ws->r_insp_scr_w);
+    SetRectEmpty(&ws->r_insp_scr_h);
+    SetRectEmpty(&ws->r_insp_scr_aspect);
+    SetRectEmpty(&ws->r_insp_scr_fit);
+    SetRectEmpty(&ws->r_insp_scr_fps);
+    SetRectEmpty(&ws->r_insp_scr_bitrate);
+    SetRectEmpty(&ws->r_insp_scr_cursor);
+    SetRectEmpty(&ws->r_insp_scr_dir);
+    SetRectEmpty(&ws->r_insp_scr_open);
+    SetRectEmpty(&ws->r_insp_scr_crop_mm);
+    SetRectEmpty(&ws->r_insp_scr_crop_frame);
+    SetRectEmpty(&ws->r_insp_scr_crop_box);
+    SetRectEmpty(&ws->r_insp_scr_crop_tl);
+    SetRectEmpty(&ws->r_insp_scr_crop_tr);
+    SetRectEmpty(&ws->r_insp_scr_crop_bl);
+    SetRectEmpty(&ws->r_insp_scr_crop_br);
+    SetRectEmpty(&ws->r_insp_scr_crop_aspect);
+    SetRectEmpty(&ws->r_insp_scr_crop_lock_ar);
+    SetRectEmpty(&ws->r_insp_scr_crop_center);
+    SetRectEmpty(&ws->r_insp_scr_crop_left);
+    SetRectEmpty(&ws->r_insp_scr_crop_right);
+    SetRectEmpty(&ws->r_insp_scr_crop_top);
+    SetRectEmpty(&ws->r_insp_scr_crop_bottom);
+    SetRectEmpty(&ws->r_insp_scr_crop_reset);
+    SetRectEmpty(&ws->r_insp_scr_hsl_btn);
+    SetRectEmpty(&ws->r_insp_scr_hsl_reset);
+    SetRectEmpty(&ws->r_insp_scr_hue_slider);
+    SetRectEmpty(&ws->r_insp_scr_hue_val);
+    SetRectEmpty(&ws->r_insp_scr_sat_slider);
+    SetRectEmpty(&ws->r_insp_scr_sat_val);
+    SetRectEmpty(&ws->r_insp_scr_light_slider);
+    SetRectEmpty(&ws->r_insp_scr_light_val);
+    SetRectEmpty(&ws->r_insp_scr_cv_btn);
+    SetRectEmpty(&ws->r_insp_scr_cv_reset);
+    SetRectEmpty(&ws->r_insp_scr_cv_plot);
+
+    ws->lay_ui_cnt = 0;
+    SetRectEmpty(&ws->r_insp_sr);
+    if (nd->kind == RATA_NODE_SCREEN) {
+        SetRectEmpty(&ws->r_insp_nd_mode);
+        SetRectEmpty(&ws->r_insp_nd_buf);
+        y = render_screen_only_inspector(ws, th, nd, px, pw, y, mpt);
+        rata_surface_clear_clip(s);
+        int total_h = y - y0;
+        int vis_h   = bottom - content_top;
+        ws->insp_max_scroll = (total_h > vis_h) ? (total_h - vis_h) : 0;
+        if (ws->insp_scroll > ws->insp_max_scroll) ws->insp_scroll = ws->insp_max_scroll;
+        return;
+    } else if (nd->kind == RATA_NODE_LAYOUT) {
+        SetRectEmpty(&ws->r_insp_nd_mode);
+        SetRectEmpty(&ws->r_insp_nd_buf);
+        y = render_layout_inspector(ws, th, idx, nd, px, pw, y, mpt, sr_lbl);
+    } else if (nd->kind != RATA_NODE_BUS) {
         ws->r_insp_nd_mode = (RECT){ px + 12,  y, px + 120, y + 22 };
         ws->r_insp_nd_buf  = (RECT){ px + 124, y, px + 206, y + 22 };
         ws->r_insp_sr      = (RECT){ px + 210, y, px + pw - 14, y + 22 };
@@ -1905,6 +3133,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
         rata_draw_text(s->hdc, ws->r_insp_nd_mode, nm_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
         rata_draw_text(s->hdc, ws->r_insp_nd_buf,  nb_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
         rata_draw_text(s->hdc, ws->r_insp_sr,      sr_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        y += 38;
     } else {
         SetRectEmpty(&ws->r_insp_nd_mode);
         SetRectEmpty(&ws->r_insp_nd_buf);
@@ -1914,8 +3143,8 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
                              PtInRect(&ws->r_insp_sr, mpt) ? th->accent : th->border, 0.75f);
         GdiFlush();
         rata_draw_text(s->hdc, ws->r_insp_sr, sr_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        y += 38;
     }
-    y += 38;
     draw_insp_sep(s, th, px, pw, y);
     y += 20;
 
@@ -2146,8 +3375,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     y += 22;
 
     /* 3) Vibrato (LFO pitch modulation right after Auto-Tune) */
-    ws->r_insp_vib_btn         = (RECT){ px + 12, y, px + 122, y + 22 };
-    ws->r_insp_vib_unit        = (RECT){ px + pw - 110, y, px + pw - 14, y + 22 };
+    ws->r_insp_vib_btn         = (RECT){ px + 12, y, px + 104, y + 22 };
+    ws->r_insp_vib_trig_btn    = (RECT){ px + 110, y, px + 216, y + 22 };
+    ws->r_insp_vib_unit        = (RECT){ px + pw - 104, y, px + pw - 14, y + 22 };
     ws->r_insp_vib_min         = (RECT){ px + 46, y + 27, px + 132, y + 47 };
     ws->r_insp_vib_max         = (RECT){ px + pw - 102, y + 27, px + pw - 14, y + 47 };
     ws->r_insp_vib_rate_slider = (RECT){ px + 56, y + 57, px + pw - 86, y + 69 };
@@ -2156,6 +3386,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_fill_round_rect(s, ws->r_insp_vib_btn, 5.0f,
                          nd->vib_on ? th->accent : (PtInRect(&ws->r_insp_vib_btn, mpt) ? th->bg_hover : th->bg_chrome),
                          nd->vib_on ? th->accent_hi : th->border, nd->vib_on ? 0.0f : 0.7f);
+    rata_fill_round_rect(s, ws->r_insp_vib_trig_btn, 4.0f,
+                         nd->vib_trig_on ? th->accent_soft : (PtInRect(&ws->r_insp_vib_trig_btn, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->vib_trig_on ? th->accent : th->border, 0.75f);
     rata_fill_round_rect(s, ws->r_insp_vib_unit, 4.0f,
                          PtInRect(&ws->r_insp_vib_unit, mpt) ? th->bg_hover : th->bg_chrome,
                          PtInRect(&ws->r_insp_vib_unit, mpt) ? th->accent : th->border, 0.75f);
@@ -2182,6 +3415,8 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     GdiFlush();
     rata_draw_text(s->hdc, ws->r_insp_vib_btn, L"Vibrato",
                    nd->vib_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_vib_trig_btn, nd->vib_trig_on ? L"Trig: Audio" : L"Trig: Always",
+                   nd->vib_trig_on ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_vib_unit, vib_unit_lbl,
                    nd->vib_on ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, (RECT){ px + 12, y + 27, px + 44, y + 47 }, L"Min", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
@@ -2191,7 +3426,37 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, (RECT){ px + 12, y + 53, px + 52, y + 73 }, L"Rate", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_vib_rate_val, vib_rate_lbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y = render_insp_mix_row(ws, th, px, pw, y + 80, nd->vib_on, nd->vib_mix, &ws->r_insp_vib_mix_slider, &ws->r_insp_vib_mix_val, mpt) + 21;
+    int after_vib_y = y + 80;
+    if (nd->vib_trig_on) {
+        ws->r_insp_vib_trig_slider = (RECT){ px + 56, y + 83, px + pw - 86, y + 95 };
+        ws->r_insp_vib_trig_val    = (RECT){ px + pw - 80, y + 79, px + pw - 14, y + 99 };
+        ws->r_insp_vib_wait_slider = (RECT){ px + 56, y + 109, px + pw - 86, y + 121 };
+        ws->r_insp_vib_wait_val    = (RECT){ px + pw - 80, y + 105, px + pw - 14, y + 125 };
+
+        rata_fill_round_rect(s, ws->r_insp_vib_trig_val, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vib_trig_val, mpt) ? th->accent : th->border, 0.75f);
+        rata_fill_round_rect(s, ws->r_insp_vib_wait_val, 4.0f, th->bg_chrome, PtInRect(&ws->r_insp_vib_wait_val, mpt) ? th->accent : th->border, 0.75f);
+        draw_insp_slider(ws, th, ws->r_insp_vib_trig_slider, nd->vib_trig_db, -60.0f, 0.0f,
+                         nd->vib_on ? th->accent_hi : th->text_muted);
+        draw_insp_slider(ws, th, ws->r_insp_vib_wait_slider, nd->vib_wait_s, 0.05f, 5.0f,
+                         nd->vib_on ? th->accent_hi : th->text_muted);
+
+        wchar_t vt_lbl[24], vw_lbl[24];
+        swprintf(vt_lbl, 24, L"%.0f dB", nd->vib_trig_db);
+        swprintf(vw_lbl, 24, L"%.2f s", nd->vib_wait_s);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y + 79, px + 52, y + 99 }, L"Thresh", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_vib_trig_val, vt_lbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ px + 12, y + 105, px + 52, y + 125 }, L"Reset", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_vib_wait_val, vw_lbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+        after_vib_y = y + 131;
+    } else {
+        SetRectEmpty(&ws->r_insp_vib_trig_slider);
+        SetRectEmpty(&ws->r_insp_vib_trig_val);
+        SetRectEmpty(&ws->r_insp_vib_wait_slider);
+        SetRectEmpty(&ws->r_insp_vib_wait_val);
+    }
+
+    y = render_insp_mix_row(ws, th, px, pw, after_vib_y, nd->vib_on, nd->vib_mix, &ws->r_insp_vib_mix_slider, &ws->r_insp_vib_mix_val, mpt) + 21;
     draw_insp_sep(s, th, px, pw, y);
     y += 22;
 
@@ -2420,6 +3685,12 @@ static void render_drag_ghost(RataWinState* ws, const RataTheme* th) {
     } else if (ws->panel_drag_kind == RATA_NODE_OUTPUT) {
         ic = RATA_ICON_SPEAKER;
         lbl = "OUTPUT";
+    } else if (ws->panel_drag_kind == RATA_NODE_SCREEN) {
+        ic = RATA_ICON_SCREEN;
+        lbl = "SCREEN";
+    } else if (ws->panel_drag_kind == RATA_NODE_LAYOUT) {
+        ic = RATA_ICON_LAYOUT;
+        lbl = "LAYOUT";
     }
 
     RECT ir = { rc.left + 10, rc.top + 10, rc.left + 30, rc.top + 30 };
@@ -2536,6 +3807,12 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
         ok_lbl = L"Create";
     } else if (ws->modal_mode == MODAL_RENAME_BUS) {
         title  = L"Rename ASIO Bus";
+        ok_lbl = L"Save";
+    } else if (ws->modal_mode == MODAL_NEW_LAYOUT) {
+        title  = L"New Video Layout";
+        ok_lbl = L"Create";
+    } else if (ws->modal_mode == MODAL_RENAME_LAYOUT) {
+        title  = L"Rename Video Layout";
         ok_lbl = L"Save";
     } else if (ws->modal_mode == MODAL_BG_OPACITY) {
         title  = L"Background Opacity (0% \u2013 100%)";
@@ -2726,12 +4003,15 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->insp_node_idx = -1;
             ws->hov_wire      = -1;
             ws->hov_pin_node  = -1;
-            ws->eq_drag_pt    = -1;
+            ws->eq_drag_pt         = -1;
+            ws->lay_drag_wire      = -1;
+            ws->scr_crop_drag_mode = -1;
             ws->f_title = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_bold  = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_reg   = CreateFontW(14, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_sm    = CreateFontW(13, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->watcher = rata_devices_watch_start(hwnd, RATA_MSG_DEV_CHANGE);
+            rata_screen_init_all();
             ws->audio   = rata_audio_start(ws->app);
             start_async_dev_enum(hwnd, &ws->dev_enum_busy);
             if (ws->app->cfg.bg_image_path[0]) {
@@ -2861,10 +4141,24 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     redraw = true;
                 }
                 DWORD now_ms = GetTickCount();
-                if (ws->left_open && ws->left_tab == TAB_APPS && (uint32_t)(now_ms - ws->last_apps_poll) >= 1500u) {
+                if (ws->left_open && (ws->left_tab == TAB_APPS || ws->left_tab == TAB_SCREENS) &&
+                    (uint32_t)(now_ms - ws->last_apps_poll) >= 1500u) {
                     ws->last_apps_poll = now_ms;
-                    rata_devices_enum_apps(&ws->app->devs);
+                    if (ws->left_tab == TAB_APPS) rata_devices_enum_apps(&ws->app->devs);
+                    else                          rata_devices_enum_screens(&ws->app->devs);
                     redraw = true;
+                }
+                uint32_t pv_seq = rata_screen_preview_seq();
+                if (pv_seq != ws->last_scr_pv_seq) {
+                    ws->last_scr_pv_seq = pv_seq;
+                    redraw = true;
+                }
+                for (int k = 0; k < RATA_MAX_NODES; ++k) {
+                    if (ws->app->nodes[k].used && ws->app->nodes[k].kind == RATA_NODE_LAYOUT &&
+                        rata_screen_is_recording(k)) {
+                        redraw = true;
+                        break;
+                    }
                 }
                 if (redraw) InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -2907,6 +4201,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 16: tr = ws->r_insp_at_trig_slider; break;
                         case 17: tr = ws->r_insp_at_wait_slider; break;
                         case 18: tr = ws->r_insp_vib_rate_slider; break;
+                        case 19: tr = ws->r_insp_vib_trig_slider; break;
+                        case 20: tr = ws->r_insp_vib_wait_slider; break;
+                        case 24: tr = ws->r_insp_scr_hue_slider; break;
+                        case 25: tr = ws->r_insp_scr_sat_slider; break;
+                        case 26: tr = ws->r_insp_scr_light_slider; break;
                         default: insp_mix_rects(ws, ws->insp_drag_slider - 9, &tr, NULL); break;
                     }
                     int tw = tr.right - tr.left;
@@ -2953,13 +4252,35 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                 nd->vib_rate_ms = 20.0f + t * 4980.0f;
                             }
                             break;
+                        case 19:
+                            nd->vib_trig_db = -60.0f + t * 60.0f;
+                            break;
+                        case 20:
+                            nd->vib_wait_s = 0.05f + t * 4.95f;
+                            break;
+                        case 24:
+                            nd->scr_hsl_on = true;
+                            nd->scr_hue = -180.0f + t * 360.0f;
+                            break;
+                        case 25:
+                            nd->scr_hsl_on = true;
+                            nd->scr_sat = -100.0f + t * 200.0f;
+                            break;
+                        case 26:
+                            nd->scr_hsl_on = true;
+                            nd->scr_light = -100.0f + t * 200.0f;
+                            break;
                         default: {
                             float* mp = insp_mix_ptr(nd, ws->insp_drag_slider - 9);
                             if (mp) *mp = t;
                             break;
                         }
                     }
-                    rata_audio_sync(ws->audio);
+                    if (ws->insp_drag_slider >= 24 && ws->insp_drag_slider <= 26) {
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                    } else {
+                        rata_audio_sync(ws->audio);
+                    }
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 return 0;
@@ -2969,11 +4290,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0) {
                     RataNode* nd = &ws->app->nodes[sni];
-                    int ek = (ws->eq_drag_kind == 1) ? 1 : 0;
-                    RataEqCurve* ec = (ek == 1) ? &nd->tonal_eq : &nd->eq;
+                    int ek = ws->eq_drag_kind;
+                    RataEqCurve* ec = (ek == 2) ? &nd->scr_curve : ((ek == 1) ? &nd->tonal_eq : &nd->eq);
                     int k = ws->eq_drag_pt;
                     if (k >= 0 && k < ec->num_pts) {
-                        RECT pr = ws->eq_boxes[ek].plot;
+                        RECT pr = (ek == 2) ? ws->r_insp_scr_cv_plot : ws->eq_boxes[ek == 1 ? 1 : 0].plot;
                         int pw = pr.right - pr.left - 1;
                         int ph = pr.bottom - pr.top - 1;
                         if (k > 0 && k < ec->num_pts - 1 && pw > 1) {
@@ -2990,9 +4311,167 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             if (yn > 1.0f) yn = 1.0f;
                             ec->pts[k].y_db = ec->y_min + yn * (ec->y_max - ec->y_min);
                         }
-                        rata_audio_sync(ws->audio);
+                        if (ek == 2) {
+                            sync_screen_node_preview_and_layouts(ws->app, sni);
+                        } else {
+                            rata_audio_sync(ws->audio);
+                        }
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
+                }
+                return 0;
+            }
+
+            if (ws->scr_crop_drag_mode >= 0) {
+                int sni = get_active_insp_node(ws);
+                int fw = ws->scr_crop_frame.right  - ws->scr_crop_frame.left;
+                int fh = ws->scr_crop_frame.bottom - ws->scr_crop_frame.top;
+                if (sni >= 0 && ws->app->nodes[sni].kind == RATA_NODE_SCREEN && fw > 1 && fh > 1) {
+                    RataNode* nd = &ws->app->nodes[sni];
+                    float dx = (float)(x - ws->scr_crop_mx) / (float)fw;
+                    float dy = (float)(y - ws->scr_crop_my) / (float)fh;
+                    float nx = ws->scr_crop_dx, ny = ws->scr_crop_dy;
+                    float nw = ws->scr_crop_dw, nh = ws->scr_crop_dh;
+                    const float min_sz = 0.05f;
+                    bool lock_ar = nd->scr_crop_lock_ar || (nd->scr_crop_aspect != RATA_ASP_FREE);
+                    if (ws->scr_crop_drag_mode == 0) {
+                        nx += dx;
+                        ny += dy;
+                        if (nx < 0.0f) nx = 0.0f;
+                        if (ny < 0.0f) ny = 0.0f;
+                        if (nx + nw > 1.0f) nx = 1.0f - nw;
+                        if (ny + nh > 1.0f) ny = 1.0f - nh;
+                    } else if (lock_ar) {
+                        float ar = get_screen_crop_norm_ar(nd);
+                        if (ar <= 0.01f) ar = (ws->scr_crop_dh > 0.01f) ? (ws->scr_crop_dw / ws->scr_crop_dh) : 1.0f;
+                        if (ar < 0.05f) ar = 0.05f;
+                        float sx = (ws->scr_crop_drag_mode == 1 || ws->scr_crop_drag_mode == 3) ? -dx : dx;
+                        float sy = (ws->scr_crop_drag_mode == 1 || ws->scr_crop_drag_mode == 2) ? -dy : dy;
+                        if (fabsf(sx) >= fabsf(sy) * ar) { nw = ws->scr_crop_dw + sx; nh = nw / ar; }
+                        else                             { nh = ws->scr_crop_dh + sy; nw = nh * ar; }
+                        float rx = ws->scr_crop_dx + ws->scr_crop_dw;
+                        float by = ws->scr_crop_dy + ws->scr_crop_dh;
+                        float max_w = (ws->scr_crop_drag_mode == 1 || ws->scr_crop_drag_mode == 3) ? rx : (1.0f - ws->scr_crop_dx);
+                        float max_h = (ws->scr_crop_drag_mode == 1 || ws->scr_crop_drag_mode == 2) ? by : (1.0f - ws->scr_crop_dy);
+                        if (nw > max_w) { nw = max_w; nh = nw / ar; }
+                        if (nh > max_h) { nh = max_h; nw = nh * ar; }
+                        if (nw < min_sz) { nw = min_sz; nh = nw / ar; }
+                        if (nh < min_sz) { nh = min_sz; nw = nh * ar; }
+                        if (ws->scr_crop_drag_mode == 1)      { nx = rx - nw; ny = by - nh; }
+                        else if (ws->scr_crop_drag_mode == 2) { ny = by - nh; }
+                        else if (ws->scr_crop_drag_mode == 3) { nx = rx - nw; }
+                    } else if (ws->scr_crop_drag_mode == 1) {
+                        float rx = ws->scr_crop_dx + ws->scr_crop_dw;
+                        float by = ws->scr_crop_dy + ws->scr_crop_dh;
+                        nx = ws->scr_crop_dx + dx; if (nx < 0.0f) nx = 0.0f; if (rx - nx < min_sz) nx = rx - min_sz;
+                        ny = ws->scr_crop_dy + dy; if (ny < 0.0f) ny = 0.0f; if (by - ny < min_sz) ny = by - min_sz;
+                        nw = rx - nx; nh = by - ny;
+                    } else if (ws->scr_crop_drag_mode == 2) {
+                        float by = ws->scr_crop_dy + ws->scr_crop_dh;
+                        nw = ws->scr_crop_dw + dx; if (nw < min_sz) nw = min_sz; if (ws->scr_crop_dx + nw > 1.0f) nw = 1.0f - ws->scr_crop_dx;
+                        ny = ws->scr_crop_dy + dy; if (ny < 0.0f) ny = 0.0f; if (by - ny < min_sz) ny = by - min_sz;
+                        nh = by - ny;
+                    } else if (ws->scr_crop_drag_mode == 3) {
+                        float rx = ws->scr_crop_dx + ws->scr_crop_dw;
+                        nx = ws->scr_crop_dx + dx; if (nx < 0.0f) nx = 0.0f; if (rx - nx < min_sz) nx = rx - min_sz;
+                        nw = rx - nx;
+                        nh = ws->scr_crop_dh + dy; if (nh < min_sz) nh = min_sz; if (ws->scr_crop_dy + nh > 1.0f) nh = 1.0f - ws->scr_crop_dy;
+                    } else if (ws->scr_crop_drag_mode == 4) {
+                        nw = ws->scr_crop_dw + dx; if (nw < min_sz) nw = min_sz; if (ws->scr_crop_dx + nw > 1.0f) nw = 1.0f - ws->scr_crop_dx;
+                        nh = ws->scr_crop_dh + dy; if (nh < min_sz) nh = min_sz; if (ws->scr_crop_dy + nh > 1.0f) nh = 1.0f - ws->scr_crop_dy;
+                    }
+                    nd->scr_crop_x = nx;
+                    nd->scr_crop_y = ny;
+                    nd->scr_crop_w = nw;
+                    nd->scr_crop_h = nh;
+                    sync_screen_node_preview_and_layouts(ws->app, sni);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return 0;
+            }
+
+            if (ws->lay_drag_wire >= 0 && ws->lay_drag_wire < RATA_MAX_WIRES &&
+                ws->app->wires[ws->lay_drag_wire].used) {
+                RataWire* wr = &ws->app->wires[ws->lay_drag_wire];
+                int fw = ws->lay_drag_frame.right  - ws->lay_drag_frame.left;
+                int fh = ws->lay_drag_frame.bottom - ws->lay_drag_frame.top;
+                if (fw > 1 && fh > 1 && !wr->vid_lock_pos) {
+                    float dx = (float)(x - ws->lay_drag_mx) / (float)fw;
+                    float dy = (float)(y - ws->lay_drag_my) / (float)fh;
+                    float nx = ws->lay_drag_vx, ny = ws->lay_drag_vy;
+                    float nw = ws->lay_drag_vw, nh = ws->lay_drag_vh;
+                    const float min_sz = 0.08f;
+                    bool lock_ar = wr->vid_lock_ar || (wr->vid_aspect != RATA_ASP_FREE);
+                    if (ws->lay_drag_mode == 0) {
+                        nx += dx;
+                        ny += dy;
+                    } else if (lock_ar) {
+                        float ar = (ws->lay_drag_vh > 0.01f) ? (ws->lay_drag_vw / ws->lay_drag_vh) : 1.0f;
+                        if (wr->vid_aspect != RATA_ASP_FREE && wr->src_node >= 0 && wr->dst_node >= 0) {
+                            uint32_t rw = 1920u, rh = 1080u;
+                            rata_screen_resolve_dims(&ws->app->nodes[wr->dst_node], &rw, &rh);
+                            float tar = rata_screen_get_aspect_float(&ws->app->nodes[wr->src_node], wr->vid_aspect);
+                            if (tar > 0.05f && rw > 1u && rh > 1u) ar = tar * ((float)rh / (float)rw);
+                        }
+                        if (ar < 0.05f) ar = 0.05f;
+                        float sx = (ws->lay_drag_mode == 1 || ws->lay_drag_mode == 3) ? -dx : dx;
+                        float sy = (ws->lay_drag_mode == 1 || ws->lay_drag_mode == 2) ? -dy : dy;
+                        if (fabsf(sx) >= fabsf(sy) * ar) {
+                            nw = ws->lay_drag_vw + sx;
+                            nh = nw / ar;
+                        } else {
+                            nh = ws->lay_drag_vh + sy;
+                            nw = nh * ar;
+                        }
+                        if (nw < min_sz) { nw = min_sz; nh = nw / ar; }
+                        if (nh < min_sz) { nh = min_sz; nw = nh * ar; }
+                        float rx = ws->lay_drag_vx + ws->lay_drag_vw;
+                        float by = ws->lay_drag_vy + ws->lay_drag_vh;
+                        if (ws->lay_drag_mode == 1)      { nx = rx - nw; ny = by - nh; }
+                        else if (ws->lay_drag_mode == 2) { ny = by - nh; }
+                        else if (ws->lay_drag_mode == 3) { nx = rx - nw; }
+                    } else if (ws->lay_drag_mode == 1) {
+                        float rx = ws->lay_drag_vx + ws->lay_drag_vw;
+                        float by = ws->lay_drag_vy + ws->lay_drag_vh;
+                        nx = ws->lay_drag_vx + dx;
+                        ny = ws->lay_drag_vy + dy;
+                        if (rx - nx < min_sz) nx = rx - min_sz;
+                        if (by - ny < min_sz) ny = by - min_sz;
+                        nw = rx - nx;
+                        nh = by - ny;
+                    } else if (ws->lay_drag_mode == 2) {
+                        float by = ws->lay_drag_vy + ws->lay_drag_vh;
+                        nw = ws->lay_drag_vw + dx;
+                        if (nw < min_sz) nw = min_sz;
+                        ny = ws->lay_drag_vy + dy;
+                        if (by - ny < min_sz) ny = by - min_sz;
+                        nh = by - ny;
+                    } else if (ws->lay_drag_mode == 3) {
+                        float rx = ws->lay_drag_vx + ws->lay_drag_vw;
+                        nx = ws->lay_drag_vx + dx;
+                        if (rx - nx < min_sz) nx = rx - min_sz;
+                        nw = rx - nx;
+                        nh = ws->lay_drag_vh + dy;
+                        if (nh < min_sz) nh = min_sz;
+                    } else if (ws->lay_drag_mode == 4) {
+                        nw = ws->lay_drag_vw + dx;
+                        nh = ws->lay_drag_vh + dy;
+                        if (nw < min_sz) nw = min_sz;
+                        if (nh < min_sz) nh = min_sz;
+                    }
+                    if (nx < -1.5f) nx = -1.5f;
+                    if (nx >  1.5f) nx =  1.5f;
+                    if (ny < -1.5f) ny = -1.5f;
+                    if (ny >  1.5f) ny =  1.5f;
+                    if (nw >  2.5f) nw =  2.5f;
+                    if (nh >  2.5f) nh =  2.5f;
+                    wr->vid_x = nx;
+                    wr->vid_y = ny;
+                    wr->vid_w = nw;
+                    wr->vid_h = nh;
+                    int sni = get_active_insp_node(ws);
+                    if (sni >= 0) rata_screen_update_layout_live(sni, ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
                 }
                 return 0;
             }
@@ -3082,6 +4561,32 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt) && PtInRect(&ws->r_insp_content, pt)) {
                     RataNode* nd = &ws->app->nodes[sni];
+                    if (nd->kind == RATA_NODE_SCREEN) {
+                        bool sc_chg = false;
+                        if (PtInRect(&ws->r_insp_scr_hue_slider, pt))        { nd->scr_hue   = 0.0f; sc_chg = true; }
+                        else if (PtInRect(&ws->r_insp_scr_sat_slider, pt))   { nd->scr_sat   = 0.0f; sc_chg = true; }
+                        else if (PtInRect(&ws->r_insp_scr_light_slider, pt)) { nd->scr_light = 0.0f; sc_chg = true; }
+                        else if (PtInRect(&ws->r_insp_scr_cv_plot, pt)) {
+                            RECT pr = ws->r_insp_scr_cv_plot;
+                            RataEqCurve* ec = &nd->scr_curve;
+                            for (int k = 0; k < ec->num_pts; ++k) {
+                                int px_k = eq_x_to_px(pr, ec->pts[k].x_norm);
+                                int py_k = eq_y_to_py(pr, ec, ec->pts[k].y_db);
+                                int dx = pt.x - px_k, dy = pt.y - py_k;
+                                if (dx * dx + dy * dy <= 81) {
+                                    ec->pts[k].y_db = ec->pts[k].x_norm * 255.0f;
+                                    sc_chg = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (sc_chg) {
+                            sync_screen_node_preview_and_layouts(ws->app, sni);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
+                        return 0;
+                    }
                     if (PtInRect(&ws->r_insp_vol_slider, pt)) {
                         nd->gain_db = 0.0f;
                         if (nd->gain_min_db > 0.0f) nd->gain_min_db = 0.0f;
@@ -3129,6 +4634,16 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (PtInRect(&ws->r_insp_vib_rate_slider, pt)) {
                         if (nd->vib_rate_unit == RATA_VIB_BPM) nd->vib_rate_bpm = 120.0f;
                         else                                   nd->vib_rate_ms  = 200.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_vib_trig_slider, pt)) {
+                        nd->vib_trig_db = -40.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_vib_wait_slider, pt)) {
+                        nd->vib_wait_s = 1.0f;
                         rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
                     }
@@ -3264,12 +4779,15 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
-                for (int t = 0; t < 5; ++t) {
+                for (int t = 0; t < 7; ++t) {
                     if (PtInRect(&ws->r_panel_tabs[t], pt)) {
                         ws->left_tab = (RataLeftTab)t;
                         if (ws->left_tab == TAB_APPS) {
                             ws->last_apps_poll = GetTickCount();
                             rata_devices_enum_apps(&ws->app->devs);
+                        } else if (ws->left_tab == TAB_SCREENS) {
+                            ws->last_apps_poll = GetTickCount();
+                            rata_devices_enum_screens(&ws->app->devs);
                         }
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
@@ -3287,9 +4805,19 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
                     }
+                    if (ws->left_tab == TAB_LAYOUTS && idx == -2) {
+                        char def_name[32];
+                        ws->ctx_menu_x = ws->w / 2;
+                        ws->ctx_menu_y = ws->h / 2;
+                        snprintf(def_name, sizeof(def_name), "Layout %u", (unsigned)ws->app->next_layout_id);
+                        open_modal(ws, MODAL_NEW_LAYOUT, -1, def_name);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
                     bool have = false;
                     ws->panel_drag_dev_id[0] = L'\0';
                     ws->panel_drag_bus_id    = 0;
+                    ws->panel_drag_layout_id = 0;
                     if (ws->left_tab == TAB_INPUTS && idx >= 0 && idx < (int)ws->app->devs.num_inputs) {
                         ws->panel_drag_kind = RATA_NODE_INPUT;
                         snprintf(ws->panel_drag_name, sizeof(ws->panel_drag_name), "%s", ws->app->devs.inputs[idx].name);
@@ -3320,6 +4848,16 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         ws->panel_drag_kind = RATA_NODE_OUTPUT;
                         snprintf(ws->panel_drag_name, sizeof(ws->panel_drag_name), "%s", ws->app->devs.outputs[idx].name);
                         wcsncpy(ws->panel_drag_dev_id, ws->app->devs.outputs[idx].id, 255);
+                        have = true;
+                    } else if (ws->left_tab == TAB_SCREENS && idx >= 0 && idx < (int)ws->app->devs.num_screens) {
+                        ws->panel_drag_kind = RATA_NODE_SCREEN;
+                        snprintf(ws->panel_drag_name, sizeof(ws->panel_drag_name), "%s", ws->app->devs.screens[idx].name);
+                        wcsncpy(ws->panel_drag_dev_id, ws->app->devs.screens[idx].id, 255);
+                        have = true;
+                    } else if (ws->left_tab == TAB_LAYOUTS && idx >= 0 && idx < RATA_MAX_LAYOUTS && ws->app->layouts[idx].used) {
+                        ws->panel_drag_kind      = RATA_NODE_LAYOUT;
+                        ws->panel_drag_layout_id = ws->app->layouts[idx].id;
+                        snprintf(ws->panel_drag_name, sizeof(ws->panel_drag_name), "%s", ws->app->layouts[idx].name);
                         have = true;
                     }
                     if (have) {
@@ -3352,13 +4890,389 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 if (!PtInRect(&ws->r_insp_content, pt)) return 0;
 
+                if (nd->kind == RATA_NODE_SCREEN) {
+                    if (PtInRect(&ws->r_insp_scr_cursor, pt)) {
+                        nd->scr_cursor = !nd->scr_cursor;
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_crop_aspect, pt)) {
+                        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_CROP_ASPECT, sni, ws->r_insp_scr_crop_aspect, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_crop_lock_ar, pt)) {
+                        nd->scr_crop_lock_ar = !nd->scr_crop_lock_ar;
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_crop_center, pt) || PtInRect(&ws->r_insp_scr_crop_left, pt) ||
+                        PtInRect(&ws->r_insp_scr_crop_right, pt)  || PtInRect(&ws->r_insp_scr_crop_top, pt)  ||
+                        PtInRect(&ws->r_insp_scr_crop_bottom, pt)) {
+                        if (PtInRect(&ws->r_insp_scr_crop_center, pt)) {
+                            nd->scr_crop_x = (1.0f - nd->scr_crop_w) * 0.5f;
+                            nd->scr_crop_y = (1.0f - nd->scr_crop_h) * 0.5f;
+                        } else if (PtInRect(&ws->r_insp_scr_crop_left, pt)) {
+                            nd->scr_crop_x = 0.0f;
+                        } else if (PtInRect(&ws->r_insp_scr_crop_right, pt)) {
+                            nd->scr_crop_x = 1.0f - nd->scr_crop_w;
+                        } else if (PtInRect(&ws->r_insp_scr_crop_top, pt)) {
+                            nd->scr_crop_y = 0.0f;
+                        } else if (PtInRect(&ws->r_insp_scr_crop_bottom, pt)) {
+                            nd->scr_crop_y = 1.0f - nd->scr_crop_h;
+                        }
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_crop_reset, pt)) {
+                        nd->scr_crop_x = 0.0f; nd->scr_crop_y = 0.0f;
+                        nd->scr_crop_w = 1.0f; nd->scr_crop_h = 1.0f;
+                        apply_screen_crop_aspect(nd);
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_crop_mm, pt)) {
+                        int dmode = -1;
+                        if (PtInRect(&ws->r_insp_scr_crop_tl, pt))      dmode = 1;
+                        else if (PtInRect(&ws->r_insp_scr_crop_tr, pt)) dmode = 2;
+                        else if (PtInRect(&ws->r_insp_scr_crop_bl, pt)) dmode = 3;
+                        else if (PtInRect(&ws->r_insp_scr_crop_br, pt)) dmode = 4;
+                        else if (PtInRect(&ws->r_insp_scr_crop_box, pt)) dmode = 0;
+                        if (dmode >= 0) {
+                            ws->scr_crop_drag_mode = dmode;
+                            ws->scr_crop_dx        = nd->scr_crop_x;
+                            ws->scr_crop_dy        = nd->scr_crop_y;
+                            ws->scr_crop_dw        = nd->scr_crop_w;
+                            ws->scr_crop_dh        = nd->scr_crop_h;
+                            ws->scr_crop_mx        = x;
+                            ws->scr_crop_my        = y;
+                            ws->scr_crop_frame     = ws->r_insp_scr_crop_frame;
+                            SetCapture(hwnd);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                    }
+                    if (PtInRect(&ws->r_insp_scr_hsl_btn, pt)) {
+                        nd->scr_hsl_on = !nd->scr_hsl_on;
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_hsl_reset, pt)) {
+                        nd->scr_hue = 0.0f; nd->scr_sat = 0.0f; nd->scr_light = 0.0f;
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_hue_val, pt)) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_SCR_HUE, "Hue Shift (-180..+180 deg)", nd->scr_hue, 0);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_sat_val, pt)) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_SCR_SAT, "Saturation (-100..+100 %)", nd->scr_sat, 0);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_light_val, pt)) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_SCR_LIGHT, "Lightness (-100..+100 %)", nd->scr_light, 0);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    {
+                        RECT*  scr_sls[3] = { &ws->r_insp_scr_hue_slider, &ws->r_insp_scr_sat_slider, &ws->r_insp_scr_light_slider };
+                        for (int si = 0; si < 3; ++si) {
+                            if (PtInRect(scr_sls[si], pt)) {
+                                int tw = scr_sls[si]->right - scr_sls[si]->left;
+                                float t = (tw > 1) ? ((float)(x - scr_sls[si]->left) / (float)tw) : 0.0f;
+                                if (t < 0.0f) t = 0.0f;
+                                if (t > 1.0f) t = 1.0f;
+                                nd->scr_hsl_on = true;
+                                switch (si) {
+                                    case 0: nd->scr_hue   = -180.0f + t * 360.0f; break;
+                                    case 1: nd->scr_sat   = -100.0f + t * 200.0f; break;
+                                    case 2: nd->scr_light = -100.0f + t * 200.0f; break;
+                                }
+                                ws->insp_drag_slider = 24 + si;
+                                SetCapture(hwnd);
+                                sync_screen_node_preview_and_layouts(ws->app, sni);
+                                InvalidateRect(hwnd, NULL, FALSE);
+                                return 0;
+                            }
+                        }
+                    }
+                    if (PtInRect(&ws->r_insp_scr_cv_btn, pt)) {
+                        nd->scr_curve.enabled = !nd->scr_curve.enabled;
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_cv_reset, pt)) {
+                        bool was_en = nd->scr_curve.enabled;
+                        rata_light_curve_init_default(&nd->scr_curve);
+                        nd->scr_curve.enabled = was_en;
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_cv_plot, pt)) {
+                        RECT pr = ws->r_insp_scr_cv_plot;
+                        RataEqCurve* ec = &nd->scr_curve;
+                        ec->enabled = true;
+                        int hit_k = -1, best_d2 = 100;
+                        for (int k = 0; k < ec->num_pts; ++k) {
+                            int px_k = eq_x_to_px(pr, ec->pts[k].x_norm);
+                            int py_k = eq_y_to_py(pr, ec, ec->pts[k].y_db);
+                            int d2 = (x - px_k) * (x - px_k) + (y - py_k) * (y - py_k);
+                            if (d2 <= best_d2) { best_d2 = d2; hit_k = k; }
+                        }
+                        if (hit_k < 0 && ec->num_pts < RATA_EQ_MAX_PTS) {
+                            int pw = pr.right - pr.left - 1;
+                            int ph = pr.bottom - pr.top - 1;
+                            float xn = (pw > 1) ? ((float)(x - pr.left) / (float)pw) : 0.5f;
+                            float yn = (ph > 1) ? ((float)(pr.bottom - 1 - y) / (float)ph) : 0.5f;
+                            if (xn < 0.01f) xn = 0.01f;
+                            if (xn > 0.99f) xn = 0.99f;
+                            if (yn < 0.0f)  yn = 0.0f;
+                            if (yn > 1.0f)  yn = 1.0f;
+                            float yv = ec->y_min + yn * (ec->y_max - ec->y_min);
+                            int ins = 1;
+                            while (ins < ec->num_pts && ec->pts[ins].x_norm < xn) ins++;
+                            for (int m = ec->num_pts; m > ins; --m) ec->pts[m] = ec->pts[m - 1];
+                            ec->pts[ins] = (RataEqPoint){ xn, yv };
+                            ec->num_pts++;
+                            hit_k = ins;
+                            sync_screen_node_preview_and_layouts(ws->app, sni);
+                        }
+                        if (hit_k >= 0) {
+                            ws->eq_drag_kind = 2;
+                            ws->eq_drag_pt   = hit_k;
+                            SetCapture(hwnd);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
+                        return 0;
+                    }
+                    return 0;
+                }
+
                 /* Node WASAPI Mode / Buffer / Sample Rate selectors */
                 if (PtInRect(&ws->r_insp_sr, pt)) {
                     rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SR, sni, ws->r_insp_sr, ws->w, ws->h, ws->app);
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
-                if (nd->kind != RATA_NODE_BUS) {
+                if (nd->kind == RATA_NODE_LAYOUT) {
+                    if (PtInRect(&ws->r_insp_scr_rec, pt)) {
+                        if (rata_screen_is_recording(sni)) {
+                            rata_screen_stop(sni);
+                            set_toast(ws, L"Recording saved (.mp4)", 2000);
+                        } else {
+                            uint32_t sr = rata_audio_get_sr(ws->audio);
+                            if (rata_screen_start(sni, ws->app, sr)) {
+                                set_toast(ws, L"Layout recording started", 1600);
+                            } else {
+                                set_toast(ws, L"Connect at least one Screen or check save folder", 2400);
+                            }
+                        }
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_res, pt)) {
+                        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_RES, sni, ws->r_insp_scr_res, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_w, pt)) {
+                        if (rata_screen_is_recording(sni)) {
+                            set_toast(ws, L"Stop recording before changing width", 1800);
+                        } else {
+                            uint32_t rw = 1920u, rh = 1080u;
+                            rata_screen_resolve_dims(nd, &rw, &rh);
+                            open_dsp_modal(ws, sni, DSP_PARAM_SCR_W, "Video Width (px)", (float)rw, 0);
+                        }
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_h, pt)) {
+                        if (rata_screen_is_recording(sni)) {
+                            set_toast(ws, L"Stop recording before changing height", 1800);
+                        } else {
+                            uint32_t rw = 1920u, rh = 1080u;
+                            rata_screen_resolve_dims(nd, &rw, &rh);
+                            open_dsp_modal(ws, sni, DSP_PARAM_SCR_H, "Video Height (px)", (float)rh, 0);
+                        }
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_aspect, pt)) {
+                        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_ASPECT, sni, ws->r_insp_scr_aspect, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_fps, pt)) {
+                        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_FPS, sni, ws->r_insp_scr_fps, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_bitrate, pt)) {
+                        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_BITRATE, sni, ws->r_insp_scr_bitrate, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_dir, pt)) {
+                        if (rata_screen_is_recording(sni)) {
+                            set_toast(ws, L"Stop recording before changing save folder", 1800);
+                        } else {
+                            wchar_t sel[260] = L"";
+                            rata_screen_get_save_dir(nd, sel, 260);
+                            if (pick_folder_dialog(hwnd, sel, 260) && sel[0]) {
+                                wcsncpy(nd->scr_out_dir, sel, 259);
+                                nd->scr_out_dir[259] = L'\0';
+                                rata_config_save(ws->app);
+                                set_toast(ws, L"Output folder updated", 1600);
+                            }
+                        }
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_open, pt)) {
+                        wchar_t dir[260];
+                        rata_screen_get_save_dir(nd, dir, 260);
+                        CreateDirectoryW(dir, NULL);
+                        ShellExecuteW(hwnd, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
+                        return 0;
+                    }
+                    for (int li = 0; li < ws->lay_ui_cnt; ++li) {
+                        RataLayUiSlot* sl = &ws->lay_ui[li];
+                        int wi = sl->wire_idx;
+                        if (wi < 0 || wi >= RATA_MAX_WIRES || !ws->app->wires[wi].used) continue;
+                        RataWire* wr = &ws->app->wires[wi];
+                        if (PtInRect(&sl->btn_black, pt)) {
+                            wr->vid_black = !wr->vid_black;
+                            rata_screen_update_layout_live(sni, ws->app);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_hide, pt)) {
+                            wr->vid_hidden = !wr->vid_hidden;
+                            rata_screen_update_layout_live(sni, ws->app);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_up, pt) && li > 0) {
+                            for (int k = 0; k < ws->lay_ui_cnt; ++k) {
+                                int kw = ws->lay_ui[k].wire_idx;
+                                if (kw >= 0 && kw < RATA_MAX_WIRES && ws->app->wires[kw].used) {
+                                    ws->app->wires[kw].vid_z = k;
+                                }
+                            }
+                            int pw = ws->lay_ui[li - 1].wire_idx;
+                            int tmp = wr->vid_z;
+                            wr->vid_z = ws->app->wires[pw].vid_z;
+                            ws->app->wires[pw].vid_z = tmp;
+                            rata_screen_update_layout_live(sni, ws->app);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_dn, pt) && li + 1 < ws->lay_ui_cnt) {
+                            for (int k = 0; k < ws->lay_ui_cnt; ++k) {
+                                int kw = ws->lay_ui[k].wire_idx;
+                                if (kw >= 0 && kw < RATA_MAX_WIRES && ws->app->wires[kw].used) {
+                                    ws->app->wires[kw].vid_z = k;
+                                }
+                            }
+                            int nw = ws->lay_ui[li + 1].wire_idx;
+                            int tmp = wr->vid_z;
+                            wr->vid_z = ws->app->wires[nw].vid_z;
+                            ws->app->wires[nw].vid_z = tmp;
+                            rata_screen_update_layout_live(sni, ws->app);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_aspect, pt)) {
+                            rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_LAYER_ASPECT, wi, sl->btn_aspect, ws->w, ws->h, ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_fit, pt)) {
+                            rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_LAYER_FIT, wi, sl->btn_fit, ws->w, ws->h, ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_lock_pos, pt)) {
+                            wr->vid_lock_pos = !wr->vid_lock_pos;
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_lock_ar, pt)) {
+                            wr->vid_lock_ar = !wr->vid_lock_ar;
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_center, pt) || PtInRect(&sl->btn_left, pt) ||
+                            PtInRect(&sl->btn_right, pt)  || PtInRect(&sl->btn_top, pt)  ||
+                            PtInRect(&sl->btn_bottom, pt)) {
+                            if (wr->vid_lock_pos) {
+                                set_toast(ws, L"Position is locked", 1500);
+                            } else {
+                                if (PtInRect(&sl->btn_center, pt)) {
+                                    wr->vid_x = (1.0f - wr->vid_w) * 0.5f;
+                                    wr->vid_y = (1.0f - wr->vid_h) * 0.5f;
+                                } else if (PtInRect(&sl->btn_left, pt)) {
+                                    wr->vid_x = 0.0f;
+                                } else if (PtInRect(&sl->btn_right, pt)) {
+                                    wr->vid_x = 1.0f - wr->vid_w;
+                                } else if (PtInRect(&sl->btn_top, pt)) {
+                                    wr->vid_y = 0.0f;
+                                } else if (PtInRect(&sl->btn_bottom, pt)) {
+                                    wr->vid_y = 1.0f - wr->vid_h;
+                                }
+                                rata_screen_update_layout_live(sni, ws->app);
+                                rata_config_save(ws->app);
+                            }
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_reset, pt)) {
+                            wr->vid_x = 0.0f;
+                            wr->vid_y = 0.0f;
+                            wr->vid_w = 1.0f;
+                            wr->vid_h = 1.0f;
+                            wr->vid_black  = false;
+                            wr->vid_hidden = false;
+                            apply_wire_container_aspect(ws->app, wi);
+                            rata_screen_update_layout_live(sni, ws->app);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->minimap, pt)) {
+                            int dmode = -1;
+                            if (PtInRect(&sl->corner_tl, pt))      dmode = 1;
+                            else if (PtInRect(&sl->corner_tr, pt)) dmode = 2;
+                            else if (PtInRect(&sl->corner_bl, pt)) dmode = 3;
+                            else if (PtInRect(&sl->corner_br, pt)) dmode = 4;
+                            else if (PtInRect(&sl->box_rc, pt))    dmode = 0;
+                            if (dmode >= 0) {
+                                if (wr->vid_lock_pos) {
+                                    set_toast(ws, L"Position is locked", 1500);
+                                    InvalidateRect(hwnd, NULL, FALSE);
+                                    return 0;
+                                }
+                                ws->lay_drag_wire  = wi;
+                                ws->lay_drag_mode  = dmode;
+                                ws->lay_drag_vx    = wr->vid_x;
+                                ws->lay_drag_vy    = wr->vid_y;
+                                ws->lay_drag_vw    = wr->vid_w;
+                                ws->lay_drag_vh    = wr->vid_h;
+                                ws->lay_drag_mx    = x;
+                                ws->lay_drag_my    = y;
+                                ws->lay_drag_frame = sl->frame_rc;
+                                SetCapture(hwnd);
+                                InvalidateRect(hwnd, NULL, FALSE);
+                                return 0;
+                            }
+                        }
+                    }
+                } else if (nd->kind != RATA_NODE_BUS) {
                     if (PtInRect(&ws->r_insp_nd_mode, pt)) {
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_NODE_MODE, sni, ws->r_insp_nd_mode, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE);
@@ -3583,6 +5497,13 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
+                if (PtInRect(&ws->r_insp_vib_trig_btn, pt)) {
+                    nd->vib_trig_on = !nd->vib_trig_on;
+                    rata_audio_sync(ws->audio);
+                    rata_config_save(ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 if (PtInRect(&ws->r_insp_vib_unit, pt)) {
                     nd->vib_rate_unit = (nd->vib_rate_unit == RATA_VIB_BPM) ? RATA_VIB_MS : RATA_VIB_BPM;
                     rata_audio_sync(ws->audio);
@@ -3624,6 +5545,40 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     rata_audio_sync(ws->audio);
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
+                }
+                if (nd->vib_trig_on) {
+                    if (PtInRect(&ws->r_insp_vib_trig_val, pt)) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_VIB_TRIG, "Vibrato Trigger (dB)", nd->vib_trig_db, 0);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_vib_trig_slider, pt)) {
+                        int tw = ws->r_insp_vib_trig_slider.right - ws->r_insp_vib_trig_slider.left;
+                        float t = (tw > 1) ? ((float)(x - ws->r_insp_vib_trig_slider.left) / (float)tw) : 0.0f;
+                        if (t < 0.0f) t = 0.0f;
+                        if (t > 1.0f) t = 1.0f;
+                        nd->vib_trig_db = -60.0f + t * 60.0f;
+                        ws->insp_drag_slider = 19;
+                        SetCapture(hwnd);
+                        rata_audio_sync(ws->audio);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_vib_wait_val, pt)) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_VIB_WAIT, "Vibrato Reset Wait (s)", nd->vib_wait_s, 2);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_vib_wait_slider, pt)) {
+                        int tw = ws->r_insp_vib_wait_slider.right - ws->r_insp_vib_wait_slider.left;
+                        float t = (tw > 1) ? ((float)(x - ws->r_insp_vib_wait_slider.left) / (float)tw) : 0.0f;
+                        if (t < 0.0f) t = 0.0f;
+                        if (t > 1.0f) t = 1.0f;
+                        nd->vib_wait_s = 0.05f + t * 4.95f;
+                        ws->insp_drag_slider = 20;
+                        SetCapture(hwnd);
+                        rata_audio_sync(ws->audio);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
                 }
 
                 /* 4) Pitch */
@@ -3999,11 +5954,36 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!ws) break;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
 
+            if (ws->scr_crop_drag_mode >= 0) {
+                ws->scr_crop_drag_mode = -1;
+                ReleaseCapture();
+                int sni = get_active_insp_node(ws);
+                if (sni >= 0) sync_screen_node_preview_and_layouts(ws->app, sni);
+                rata_config_save(ws->app);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
+            if (ws->lay_drag_wire >= 0) {
+                ws->lay_drag_wire = -1;
+                ReleaseCapture();
+                int sni = get_active_insp_node(ws);
+                if (sni >= 0) rata_screen_update_layout_live(sni, ws->app);
+                rata_config_save(ws->app);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
             if (ws->insp_drag_slider != 0 || ws->eq_drag_pt >= 0) {
                 ws->insp_drag_slider = 0;
                 ws->eq_drag_pt       = -1;
                 ReleaseCapture();
-                rata_audio_sync(ws->audio);
+                int sni = get_active_insp_node(ws);
+                if (sni >= 0 && ws->app->nodes[sni].kind == RATA_NODE_SCREEN) {
+                    sync_screen_node_preview_and_layouts(ws->app, sni);
+                } else {
+                    rata_audio_sync(ws->audio);
+                }
                 rata_config_save(ws->app);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -4018,8 +5998,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 RECT vp = get_canvas_vp(ws);
                 POINT pt = { x, y };
                 if (drop && PtInRect(&vp, pt) && !PtInRect(&ws->r_bus_panel, pt)) {
+                    uint32_t obj_id = (ws->panel_drag_kind == RATA_NODE_LAYOUT) ? ws->panel_drag_layout_id : ws->panel_drag_bus_id;
                     add_node_at_screen(ws, ws->panel_drag_kind, ws->panel_drag_name,
-                                       ws->panel_drag_dev_id, ws->panel_drag_bus_id, x, y);
+                                       ws->panel_drag_dev_id, obj_id, x, y);
                 }
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -4030,15 +6011,21 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int pn = -1, pi = 0; bool pin_in = false;
                 if (rata_canvas_hit_pin(ws->app, vp, x, y, &pn, &pin_in, &pi) &&
                     pn != ws->wire_src_node && pin_in != ws->wire_src_is_in) {
-                    bool added = false;
-                    if (!ws->wire_src_is_in && pin_in) {
-                        added = rata_canvas_add_wire(ws->app, ws->wire_src_node, ws->wire_src_pin, pn, pi);
-                    } else if (ws->wire_src_is_in && !pin_in) {
-                        added = rata_canvas_add_wire(ws->app, pn, pi, ws->wire_src_node, ws->wire_src_pin);
-                    }
+                    int snode = (!ws->wire_src_is_in && pin_in) ? ws->wire_src_node : pn;
+                    int spin  = (!ws->wire_src_is_in && pin_in) ? ws->wire_src_pin  : pi;
+                    int dnode = (!ws->wire_src_is_in && pin_in) ? pn                : ws->wire_src_node;
+                    int dpin  = (!ws->wire_src_is_in && pin_in) ? pi                : ws->wire_src_pin;
+                    bool added = rata_canvas_add_wire(ws->app, snode, spin, dnode, dpin);
                     if (added) {
+                        if (ws->app->nodes[snode].kind == RATA_NODE_SCREEN &&
+                            ws->app->nodes[dnode].kind == RATA_NODE_LAYOUT) {
+                            rata_screen_update_layout_live(dnode, ws->app);
+                        }
                         rata_audio_sync(ws->audio);
                         rata_config_save(ws->app);
+                    } else if (ws->app->nodes[snode].kind == RATA_NODE_SCREEN ||
+                               (ws->app->nodes[dnode].kind == RATA_NODE_LAYOUT && dpin == 0)) {
+                        set_toast(ws, L"Screen video output connects only to Layout video pin", 2200);
                     }
                 }
                 ws->wiring       = false;
@@ -4111,14 +6098,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->ctx_menu_x = x;
             ws->ctx_menu_y = y;
 
-            /* 1) Right-click on any Bus row in the left Buses floating panel */
-            /* 1) Right-click inside left sidebar (Buses menu) or right inspector (EQ delete point) */
+            /* 1) Right-click inside left sidebar (Buses/Layouts menu) or right inspector (minimap reset / EQ delete point) */
             if (ws->left_open && PtInRect(&ws->r_bus_panel, pt)) {
-                if (ws->left_tab == TAB_BUSES) {
+                if (ws->left_tab == TAB_BUSES || ws->left_tab == TAB_LAYOUTS) {
+                    RataMenuGroup grp = (ws->left_tab == TAB_LAYOUTS) ? RATA_GRP_LAYOUT_CTX : RATA_GRP_BUS_CTX;
                     for (int r = 0; r < ws->panel_row_cnt; ++r) {
                         if (ws->panel_row_item[r] >= 0 && PtInRect(&ws->r_panel_rows[r], pt)) {
-                            int bi = ws->panel_row_item[r];
-                            rata_menu_open_ctx(&ws->menu, RATA_GRP_BUS_CTX, bi, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
+                            int idx = ws->panel_row_item[r];
+                            rata_menu_open_ctx(&ws->menu, grp, idx, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
                             InvalidateRect(hwnd, NULL, FALSE);
                             return 0;
                         }
@@ -4130,6 +6117,60 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
                 if (PtInRect(&ws->r_insp_content, pt)) {
                     RataNode* nd = &ws->app->nodes[sni];
+                    if (nd->kind == RATA_NODE_SCREEN) {
+                        if (PtInRect(&ws->r_insp_scr_crop_mm, pt)) {
+                            nd->scr_crop_x = 0.0f; nd->scr_crop_y = 0.0f;
+                            nd->scr_crop_w = 1.0f; nd->scr_crop_h = 1.0f;
+                            apply_screen_crop_aspect(nd);
+                            sync_screen_node_preview_and_layouts(ws->app, sni);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        RECT pr = ws->r_insp_scr_cv_plot;
+                        RataEqCurve* ec = &nd->scr_curve;
+                        if (PtInRect(&pr, pt) && ec->num_pts > 2) {
+                            for (int k = 1; k < ec->num_pts - 1; ++k) {
+                                int px_k = eq_x_to_px(pr, ec->pts[k].x_norm);
+                                int py_k = eq_y_to_py(pr, ec, ec->pts[k].y_db);
+                                int d2 = (x - px_k) * (x - px_k) + (y - py_k) * (y - py_k);
+                                if (d2 <= 100) {
+                                    for (int m = k; m + 1 < ec->num_pts; ++m) ec->pts[m] = ec->pts[m + 1];
+                                    ec->num_pts--;
+                                    sync_screen_node_preview_and_layouts(ws->app, sni);
+                                    rata_config_save(ws->app);
+                                    InvalidateRect(hwnd, NULL, FALSE);
+                                    return 0;
+                                }
+                            }
+                        }
+                        return 0;
+                    }
+                    if (nd->kind == RATA_NODE_LAYOUT) {
+                        for (int li = 0; li < ws->lay_ui_cnt; ++li) {
+                            RataLayUiSlot* sl = &ws->lay_ui[li];
+                            int wi = sl->wire_idx;
+                            if (wi >= 0 && wi < RATA_MAX_WIRES && ws->app->wires[wi].used &&
+                                PtInRect(&sl->minimap, pt)) {
+                                RataWire* wr = &ws->app->wires[wi];
+                                if (wr->vid_lock_pos) {
+                                    set_toast(ws, L"Position is locked", 1500);
+                                } else {
+                                    wr->vid_x = 0.0f;
+                                    wr->vid_y = 0.0f;
+                                    wr->vid_w = 1.0f;
+                                    wr->vid_h = 1.0f;
+                                    wr->vid_black  = false;
+                                    wr->vid_hidden = false;
+                                    apply_wire_container_aspect(ws->app, wi);
+                                    rata_screen_update_layout_live(sni, ws->app);
+                                    rata_config_save(ws->app);
+                                }
+                                InvalidateRect(hwnd, NULL, FALSE);
+                                return 0;
+                            }
+                        }
+                    }
                     for (int ek = 0; ek < 2; ++ek) {
                         RECT pr = ws->eq_boxes[ek].plot;
                         RataEqCurve* ec = (ek == 1) ? &nd->tonal_eq : &nd->eq;
@@ -4399,6 +6440,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 while (PeekMessageW(&dm, hwnd, RATA_MSG_DEV_READY, RATA_MSG_DEV_READY, PM_REMOVE)) {
                     free((void*)dm.lParam);
                 }
+                rata_screen_shutdown_all();
                 if (ws->audio)   { rata_audio_stop(ws->audio);         ws->audio   = NULL; }
                 if (ws->watcher) { rata_devices_watch_stop(ws->watcher); ws->watcher = NULL; }
                 rata_config_save(ws->app);

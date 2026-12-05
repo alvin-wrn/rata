@@ -19,6 +19,20 @@ static inline void rata_eq_init_default(RataEqCurve* c) {
     c->pts[1]  = (RataEqPoint){ 1.0f, 0.0f };
 }
 
+static inline void rata_light_curve_init_default(RataEqCurve* c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->enabled = false;
+    c->mix     = 1.0f;
+    c->x_min   = 0.0f;
+    c->x_max   = 255.0f;
+    c->y_min   = 0.0f;
+    c->y_max   = 255.0f;
+    c->num_pts = 2;
+    c->pts[0]  = (RataEqPoint){ 0.0f, 0.0f };
+    c->pts[1]  = (RataEqPoint){ 1.0f, 255.0f };
+}
+
 static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     if (!nd) return;
     nd->audio_mode      = RATA_MODE_SHARED;
@@ -42,6 +56,9 @@ static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     nd->vib_rate_unit   = RATA_VIB_MS;
     nd->vib_rate_ms     = 200.0f;
     nd->vib_rate_bpm    = 120.0f;
+    nd->vib_trig_on     = true;
+    nd->vib_trig_db     = -40.0f;
+    nd->vib_wait_s      = 1.0f;
     nd->vib_mix         = 1.0f;
     nd->pitch_on        = false;
     nd->pitch_st        = 0.0f;
@@ -69,6 +86,26 @@ static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     nd->norm_target_db  = -6.0f;
     nd->norm_min_db     = -24.0f;
     nd->norm_max_db     = 0.0f;
+    nd->scr_res          = (nd->kind == RATA_NODE_LAYOUT) ? RATA_SCR_RES_1080P : RATA_SCR_RES_NATIVE;
+    nd->scr_w            = 1920u;
+    nd->scr_h            = 1080u;
+    nd->scr_aspect       = (nd->kind == RATA_NODE_LAYOUT) ? RATA_ASP_16_9 : RATA_ASP_SOURCE;
+    nd->scr_fit          = RATA_SCR_FIT;
+    nd->scr_fps          = 60u;
+    nd->scr_bitrate_kbps = 0u;
+    nd->scr_cursor       = true;
+    nd->scr_out_dir[0]   = L'\0';
+    nd->scr_crop_x       = 0.0f;
+    nd->scr_crop_y       = 0.0f;
+    nd->scr_crop_w       = 1.0f;
+    nd->scr_crop_h       = 1.0f;
+    nd->scr_crop_lock_ar = false;
+    nd->scr_crop_aspect  = RATA_ASP_FREE;
+    nd->scr_hsl_on       = false;
+    nd->scr_hue          = 0.0f;
+    nd->scr_sat          = 0.0f;
+    nd->scr_light        = 0.0f;
+    rata_light_curve_init_default(&nd->scr_curve);
 }
 
 /* Smooth C1 cubic Hermite spline interpolation (no per-segment tension or neighbor-pull). */

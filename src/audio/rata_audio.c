@@ -21,6 +21,7 @@
 #include "rata_autotune.h"
 #include "rata_midi.h"
 #include "rata_devices.h"
+#include "../video/rata_screen.h"
 #include "../common/rata_asio_ipc.h"
 
 #ifndef M_PI
@@ -221,6 +222,8 @@ typedef struct RataNodeDsp {
     RataPitch*    vib_pitch_l;
     RataPitch*    vib_pitch_r;
     double        vib_phase;
+    bool          vib_active;
+    uint64_t      vib_silence_frames;
     RataAutotune* autotune;
 
     float*       tuner_ring;
@@ -1206,16 +1209,51 @@ static void apply_node_vibrato(RataNodeDsp* d, const RataNode* nd, float* lr, ui
     double two_pi = 2.0 * M_PI;
     double sr_d   = (double)(eng_sr ? eng_sr : RATA_DEFAULT_SR);
 
+    if (nd->vib_trig_on) {
+        float peak = 0.0f;
+        for (uint32_t f = 0; f < step; ++f) {
+            float al = fabsf(lr[f * 2u]);
+            float ar = fabsf(lr[f * 2u + 1u]);
+            if (al > peak) peak = al;
+            if (ar > peak) peak = ar;
+        }
+        float trig_db  = clamp_f32(nd->vib_trig_db, -60.0f, 0.0f);
+        float trig_lin = powf(10.0f, trig_db / 20.0f);
+        float wait_s   = clamp_f32(nd->vib_wait_s, 0.05f, 5.0f);
+        uint64_t wait_frames = (uint64_t)llround((double)wait_s * sr_d);
+
+        if (peak >= trig_lin) {
+            if (!d->vib_active) {
+                d->vib_phase  = 0.0;
+                d->vib_active = true;
+            }
+            d->vib_silence_frames = 0;
+        } else if (d->vib_active) {
+            d->vib_silence_frames += step;
+            if (d->vib_silence_frames >= wait_frames) {
+                d->vib_active         = false;
+                d->vib_phase          = 0.0;
+                d->vib_silence_frames = 0;
+            }
+        }
+    } else {
+        d->vib_active         = true;
+        d->vib_silence_frames = 0;
+    }
+
     uint32_t done = 0u;
     float in_l[32], in_r[32], out_l[32], out_r[32];
     while (done < step) {
         uint32_t sub = step - done;
         if (sub > 32u) sub = 32u;
 
-        double ph_step = two_pi * lfo_hz * ((double)sub / sr_d);
-        float st = center + amp * (float)sin(d->vib_phase + 0.5 * ph_step);
-        d->vib_phase += ph_step;
-        while (d->vib_phase >= two_pi) d->vib_phase -= two_pi;
+        float st = 0.0f;
+        if (d->vib_active) {
+            double ph_step = two_pi * lfo_hz * ((double)sub / sr_d);
+            st = center + amp * (float)sin(d->vib_phase + 0.5 * ph_step);
+            d->vib_phase += ph_step;
+            while (d->vib_phase >= two_pi) d->vib_phase -= two_pi;
+        }
 
         for (uint32_t f = 0; f < sub; ++f) {
             in_l[f] = lr[(done + f) * 2u];
@@ -1415,6 +1453,8 @@ static void process_node_dsp(RataAudioEngine* eng, int idx, uint32_t step, uint3
         if (d->vib_pitch_l) rata_pitch_reset(d->vib_pitch_l);
         if (d->vib_pitch_r) rata_pitch_reset(d->vib_pitch_r);
         d->vib_phase = 0.0;
+        d->vib_active = false;
+        d->vib_silence_frames = 0;
     }
 
     /* 4) Pitch Shifter (LAD 112-band quadrature SVF; pre-created outside audio path) */
@@ -1539,6 +1579,28 @@ static int find_bus_slot_by_id(const RataAudioEngine* eng, uint32_t bus_id)
     return -1;
 }
 
+static void sum_incoming_audio_wires(RataAudioEngine* eng, int dst_idx, bool is_layout, uint32_t step)
+{
+    float* db = eng->node_buf[dst_idx];
+    for (int w = 0; w < RATA_MAX_WIRES; w++) {
+        const RataWire* wr = &eng->wires_snap[w];
+        if (!wr->used || wr->muted || wr->dst_node != dst_idx) continue;
+        int sn = wr->src_node;
+        if (sn < 0 || sn >= RATA_MAX_NODES || !eng->nodes_snap[sn].used) continue;
+        if (eng->nodes_snap[sn].muted || eng->nodes_snap[sn].kind == RATA_NODE_SCREEN) continue;
+        if (is_layout && wr->dst_pin == 0) continue; /* Layout pin 0 is video */
+
+        uint32_t sch = (wr->src_pin == 1) ? 1u : 0u;
+        uint32_t dch = is_layout
+            ? ((wr->dst_pin == 2) ? 1u : 0u)
+            : ((wr->dst_pin == 1) ? 1u : 0u);
+        const float* sb = eng->node_buf[sn];
+        for (uint32_t f = 0; f < step; f++) {
+            db[f * 2u + dch] += sb[f * 2u + sch];
+        }
+    }
+}
+
 static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
 {
     uint32_t eng_sr = eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
@@ -1586,7 +1648,21 @@ static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
         }
     }
 
-    /* 3. Collect incoming wires feeding BUS top pins and push ONLY to `to_app` shared memory */
+    /* 3A. Process LAYOUT nodes first so their bottom audio outputs can feed OUTPUT/BUS playback */
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        const RataNode* nd = &eng->nodes_snap[i];
+        if (!nd->used || nd->kind != RATA_NODE_LAYOUT) continue;
+        if (!nd->muted) {
+            sum_incoming_audio_wires(eng, i, true, step);
+        }
+        process_node_dsp(eng, i, step, eng_sr);
+        if (nd->muted) {
+            memset(eng->node_buf[i], 0, step * 2u * sizeof(float));
+        }
+        rata_screen_push_audio(i, eng->node_buf[i], step, eng_sr, nd->muted);
+    }
+
+    /* 3B. Collect incoming wires feeding BUS top pins and push ONLY to `to_app` shared memory */
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         const RataNode* nd = &eng->nodes_snap[i];
         if (!nd->used || nd->kind != RATA_NODE_BUS || nd->muted) continue;
@@ -1600,7 +1676,7 @@ static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
             if (!wr->used || wr->muted || wr->dst_node != i) continue;
             int sn = wr->src_node;
             if (sn < 0 || sn >= RATA_MAX_NODES || !eng->nodes_snap[sn].used) continue;
-            if (eng->nodes_snap[sn].muted) continue;
+            if (eng->nodes_snap[sn].muted || eng->nodes_snap[sn].kind == RATA_NODE_SCREEN) continue;
 
             uint32_t sch = (wr->src_pin == 1) ? 1u : 0u;
             uint32_t dch = mono ? 0u : ((wr->dst_pin == 1) ? 1u : 0u);
@@ -1624,30 +1700,15 @@ static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
         }
     }
 
-    /* 3. Sum wires into active OUTPUT nodes, run node DSP, and push to WASAPI render endpoints */
+    /* 3C. Sum wires into active OUTPUT nodes, run node DSP, and push to render device */
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         const RataNode* nd = &eng->nodes_snap[i];
         if (!nd->used || nd->kind != RATA_NODE_OUTPUT) continue;
-
-        float* db = eng->node_buf[i];
         if (!nd->muted) {
-            for (int w = 0; w < RATA_MAX_WIRES; w++) {
-                const RataWire* wr = &eng->wires_snap[w];
-                if (!wr->used || wr->muted || wr->dst_node != i) continue;
-                int sn = wr->src_node;
-                if (sn < 0 || sn >= RATA_MAX_NODES || !eng->nodes_snap[sn].used) continue;
-                if (eng->nodes_snap[sn].muted) continue;
-
-                uint32_t sch = (wr->src_pin == 1) ? 1u : 0u;
-                uint32_t dch = (wr->dst_pin == 1) ? 1u : 0u;
-                const float* sb = eng->node_buf[sn];
-                for (uint32_t f = 0; f < step; f++) {
-                    db[f * 2u + dch] += sb[f * 2u + sch];
-                }
-            }
+            sum_incoming_audio_wires(eng, i, false, step);
         }
         process_node_dsp(eng, i, step, eng_sr);
-        push_render_resampled(&eng->slots[i], db, step, eng_sr, eng->ren_tmp, nd->muted);
+        push_render_resampled(&eng->slots[i], eng->node_buf[i], step, eng_sr, eng->ren_tmp, nd->muted);
     }
 }
 
@@ -2054,7 +2115,8 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
         const RataNode* nd = &new_nodes[i];
         RataStreamSlot* s  = &eng->slots[i];
 
-        bool want_stream = nd->used && (nd->kind != RATA_NODE_BUS);
+        bool want_stream = nd->used && (nd->kind != RATA_NODE_BUS) &&
+                           (nd->kind != RATA_NODE_SCREEN) && (nd->kind != RATA_NODE_LAYOUT);
         if (!want_stream) {
             if (s->active) slot_close(s);
             continue;

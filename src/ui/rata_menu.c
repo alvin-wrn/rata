@@ -80,6 +80,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Loopback", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Buses",    RATA_ICON_BUS,      true, RATA_GRP_ADD_BUSES,    RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Output",   RATA_ICON_SPEAKER,  true, RATA_GRP_ADD_OUTPUT,   RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Screens",  RATA_ICON_SCREEN,   true, RATA_GRP_ADD_SCREENS,  RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Layouts",  RATA_ICON_LAYOUT,   true, RATA_GRP_ADD_LAYOUTS,  RATA_ACT_NONE, 0);
             break;
 
         case RATA_GRP_ADD_INPUT: {
@@ -162,6 +164,63 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                     add_item(out, out_cnt, wname, RATA_ICON_SPEAKER, true, -1, RATA_ACT_ADD_OUTPUT, (int32_t)i);
                 }
             }
+            break;
+        }
+
+        case RATA_GRP_ADD_SCREENS: {
+            *out_w = 264;
+            if (!st || st->devs.num_screens == 0) {
+                add_item(out, out_cnt, L"(No screens, cameras, or windows)", 0, false, -1, RATA_ACT_NONE, 0);
+                out[0].disabled = true;
+            } else {
+                int prev_kind = -1;
+                for (uint32_t i = 0; i < st->devs.num_screens && *out_cnt < MAX_DYN_ITEMS; ++i) {
+                    const RataScreenTarget* sc = &st->devs.screens[i];
+                    if (prev_kind >= 0 && (int)sc->kind != prev_kind) {
+                        add_sep(out, out_cnt);
+                    }
+                    prev_kind = (int)sc->kind;
+                    wchar_t wname[128];
+                    utf8_to_wide(sc->name, wname, 128);
+                    add_item(out, out_cnt, wname,
+                             sc->kind == RATA_SCR_WINDOW ? RATA_ICON_LAYERS : RATA_ICON_SCREEN,
+                             true, -1, RATA_ACT_ADD_SCREEN, (int32_t)i);
+                }
+            }
+            break;
+        }
+
+        case RATA_GRP_ADD_LAYOUTS: {
+            *out_w = 196;
+            add_item(out, out_cnt, L"Default", RATA_ICON_LAYOUT, true, -1, RATA_ACT_ADD_LAYOUT, 0);
+            if (st) {
+                bool has_custom = false;
+                for (int i = 1; i < RATA_MAX_LAYOUTS; ++i) {
+                    if (st->layouts[i].used) { has_custom = true; break; }
+                }
+                if (has_custom) {
+                    add_sep(out, out_cnt);
+                    for (int i = 1; i < RATA_MAX_LAYOUTS && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
+                        if (!st->layouts[i].used) continue;
+                        wchar_t wname[96];
+                        utf8_to_wide(st->layouts[i].name, wname, 96);
+                        add_item(out, out_cnt, wname, RATA_ICON_LAYOUT, true, -1, RATA_ACT_ADD_LAYOUT, i);
+                    }
+                }
+            }
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"New...", RATA_ICON_PLUS, true, -1, RATA_ACT_ADD_LAYOUT_NEW, 0);
+            break;
+        }
+
+        case RATA_GRP_LAYOUT_CTX: {
+            *out_w = 160;
+            bool is_custom = (st && m && m->target_idx > 0 && m->target_idx < RATA_MAX_LAYOUTS &&
+                              st->layouts[m->target_idx].used && st->layouts[m->target_idx].id != 0u);
+            add_item(out, out_cnt, L"Rename...", RATA_ICON_EDIT,  true, -1, RATA_ACT_LAYOUT_RENAME, 0);
+            if (!is_custom) out[*out_cnt - 1].disabled = true;
+            add_item(out, out_cnt, L"Delete",    RATA_ICON_TRASH, true, -1, RATA_ACT_LAYOUT_DELETE, 0);
+            if (!is_custom) out[*out_cnt - 1].disabled = true;
             break;
         }
 
@@ -372,6 +431,73 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_item(out, out_cnt, lbl, 0, false, -1,
                          (RataMenuAction)(RATA_ACT_NODE_BUF_32 + i), (int32_t)kBufs[i]);
             }
+            break;
+        }
+
+        case RATA_GRP_SCR_RES: {
+            *out_w = 158;
+            static const wchar_t* const kRes[RATA_SCR_RES_COUNT] = {
+                L"Auto (Native)", L"480p", L"720p (HD)", L"1080p (FHD)", L"1440p (QHD)", L"2160p (4K)", L"Custom..."
+            };
+            for (int i = 0; i < RATA_SCR_RES_COUNT; ++i) {
+                add_item(out, out_cnt, kRes[i], 0, false, -1, RATA_ACT_SCR_RES, i);
+            }
+            break;
+        }
+
+        case RATA_GRP_SCR_ASPECT:
+        case RATA_GRP_LAYER_ASPECT:
+        case RATA_GRP_CROP_ASPECT: {
+            *out_w = 152;
+            RataMenuAction act = RATA_ACT_SCR_ASPECT;
+            if (grp == RATA_GRP_LAYER_ASPECT)     act = RATA_ACT_LAYER_ASPECT;
+            else if (grp == RATA_GRP_CROP_ASPECT) act = RATA_ACT_SCR_CROP_ASPECT;
+            static const wchar_t* const kAsp[7] = {
+                L"Source (Auto)", L"16:9 (Wide)", L"16:10", L"4:3 (Classic)", L"21:9 (Ultrawide)", L"9:16 (Vertical)", L"1:1 (Square)"
+            };
+            if (grp == RATA_GRP_LAYER_ASPECT || grp == RATA_GRP_CROP_ASPECT) {
+                add_item(out, out_cnt, L"Free (Custom)", 0, false, -1, act, RATA_ASP_FREE);
+            }
+            for (int i = 0; i < 7; ++i) {
+                add_item(out, out_cnt, kAsp[i], 0, false, -1, act, i);
+            }
+            break;
+        }
+
+        case RATA_GRP_SCR_FIT:
+        case RATA_GRP_LAYER_FIT: {
+            *out_w = 148;
+            RataMenuAction act = (grp == RATA_GRP_LAYER_FIT) ? RATA_ACT_LAYER_FIT : RATA_ACT_SCR_FIT;
+            add_item(out, out_cnt, L"Fit (Letterbox)", 0, false, -1, act, RATA_SCR_FIT);
+            add_item(out, out_cnt, L"Fill (Crop)",     0, false, -1, act, RATA_SCR_CROP);
+            add_item(out, out_cnt, L"Stretch",         0, false, -1, act, RATA_SCR_STRETCH);
+            break;
+        }
+
+        case RATA_GRP_SCR_FPS: {
+            *out_w = 134;
+            static const int kFps[6] = { 15, 24, 30, 48, 60, 120 };
+            for (int i = 0; i < 6; ++i) {
+                wchar_t lbl[24];
+                swprintf(lbl, 24, L"%d fps", kFps[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_SCR_FPS, kFps[i]);
+            }
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Custom...", RATA_ICON_EDIT, true, -1, RATA_ACT_SCR_FPS, -1);
+            break;
+        }
+
+        case RATA_GRP_SCR_BITRATE: {
+            *out_w = 148;
+            static const int kBr[6] = { 0, 4000, 8000, 12000, 20000, 35000 };
+            add_item(out, out_cnt, L"Auto (Adaptive)", 0, false, -1, RATA_ACT_SCR_BITRATE, 0);
+            for (int i = 1; i < 6; ++i) {
+                wchar_t lbl[24];
+                swprintf(lbl, 24, L"%d Mbps", kBr[i] / 1000);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_SCR_BITRATE, kBr[i]);
+            }
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Custom...", RATA_ICON_EDIT, true, -1, RATA_ACT_SCR_BITRATE, -1);
             break;
         }
 
@@ -663,6 +789,12 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
     if (it->routing_val >= 0 && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_BUSES && st->buses[m->target_idx].used) {
         return ((int)st->buses[m->target_idx].routing == it->routing_val);
     }
+    if ((it->action == RATA_ACT_LAYER_ASPECT || it->action == RATA_ACT_LAYER_FIT) &&
+        m && m->target_idx >= 0 && m->target_idx < RATA_MAX_WIRES && st->wires[m->target_idx].used) {
+        const RataWire* wr = &st->wires[m->target_idx];
+        if (it->action == RATA_ACT_LAYER_ASPECT) return (int)wr->vid_aspect == it->param;
+        return (int)wr->vid_fit == it->param;
+    }
     if (m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES && st->nodes[m->target_idx].used) {
         const RataNode* nd = &st->nodes[m->target_idx];
         if (it->action == RATA_ACT_AT_MODE_CHROMATIC) return nd->at_mode == RATA_AT_CHROMATIC;
@@ -684,6 +816,12 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
             uint32_t cur_nb = nd->buf_samples ? nd->buf_samples : 64u;
             return cur_nb == (uint32_t)it->param;
         }
+        if (it->action == RATA_ACT_SCR_RES)         return (int)nd->scr_res == it->param;
+        if (it->action == RATA_ACT_SCR_ASPECT)      return (int)nd->scr_aspect == it->param;
+        if (it->action == RATA_ACT_SCR_CROP_ASPECT) return (int)nd->scr_crop_aspect == it->param;
+        if (it->action == RATA_ACT_SCR_FIT)         return (int)nd->scr_fit == it->param;
+        if (it->action == RATA_ACT_SCR_FPS)     return (it->param > 0 && (int)nd->scr_fps == it->param);
+        if (it->action == RATA_ACT_SCR_BITRATE) return (it->param >= 0 && (int)nd->scr_bitrate_kbps == it->param);
     }
     return false;
 }

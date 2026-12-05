@@ -5,6 +5,8 @@
 #include "ui/rata_window.h"
 
 #include <windows.h>
+#include <objbase.h>
+#include <ole2.h>
 #include <shellapi.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +63,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     if (cli >= 0) return cli;
 
     enable_dpi_awareness();
+    OleInitialize(NULL);
 
     RataAppState app;
     memset(&app, 0, sizeof(app));
@@ -69,5 +72,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 
     int rc = rata_run_app(&app, hInstance, nCmdShow);
     rata_config_save(&app);
+    OleUninitialize();
     return rc;
 }

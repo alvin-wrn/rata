@@ -60,6 +60,10 @@ void rata_state_init_defaults(RataAppState* st) {
         st->buses[0].routing    = RATA_ROUTING_STEREO;
     st->buses[0].registered = false;
     st->next_bus_id         = 1u;
+    st->layouts[0].used     = true;
+    st->layouts[0].id       = 0u;
+    snprintf(st->layouts[0].name, sizeof(st->layouts[0].name), "RATA Default");
+    st->next_layout_id      = 1u;
     st->seq                 = 1u;
 }
 
@@ -93,9 +97,10 @@ void rata_config_load(RataAppState* st) {
     if (!f) return;
 
     char line[1024];
-    int cur_bus  = -1;
-    int cur_node = -1;
-    int cur_wire = -1;
+    int cur_bus    = -1;
+    int cur_layout = -1;
+    int cur_node   = -1;
+    int cur_wire   = -1;
 
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
@@ -103,9 +108,10 @@ void rata_config_load(RataAppState* st) {
         if (!line[0] || line[0] == '#' || line[0] == ';') continue;
 
         if (strncmp(line, "[bus ", 5) == 0) {
-            cur_bus  = atoi(line + 5);
-            cur_node = -1;
-            cur_wire = -1;
+            cur_bus    = atoi(line + 5);
+            cur_layout = -1;
+            cur_node   = -1;
+            cur_wire   = -1;
             if (cur_bus >= 0 && cur_bus < RATA_MAX_BUSES) {
                 memset(&st->buses[cur_bus], 0, sizeof(RataBus));
                 st->buses[cur_bus].used    = true;
@@ -118,10 +124,27 @@ void rata_config_load(RataAppState* st) {
             }
             continue;
         }
+        if (strncmp(line, "[layout ", 8) == 0) {
+            cur_layout = atoi(line + 8);
+            cur_bus    = -1;
+            cur_node   = -1;
+            cur_wire   = -1;
+            if (cur_layout >= 0 && cur_layout < RATA_MAX_LAYOUTS) {
+                memset(&st->layouts[cur_layout], 0, sizeof(RataLayout));
+                st->layouts[cur_layout].used = true;
+                if (cur_layout == 0) {
+                    snprintf(st->layouts[0].name, sizeof(st->layouts[0].name), "RATA Default");
+                }
+            } else {
+                cur_layout = -1;
+            }
+            continue;
+        }
         if (strncmp(line, "[node ", 6) == 0) {
-            cur_node = atoi(line + 6);
-            cur_bus  = -1;
-            cur_wire = -1;
+            cur_node   = atoi(line + 6);
+            cur_bus    = -1;
+            cur_layout = -1;
+            cur_wire   = -1;
             if (cur_node >= 0 && cur_node < RATA_MAX_NODES) {
                 memset(&st->nodes[cur_node], 0, sizeof(RataNode));
                 st->nodes[cur_node].used = true;
@@ -134,12 +157,16 @@ void rata_config_load(RataAppState* st) {
             continue;
         }
         if (strncmp(line, "[wire ", 6) == 0) {
-            cur_wire = atoi(line + 6);
-            cur_bus  = -1;
-            cur_node = -1;
+            cur_wire   = atoi(line + 6);
+            cur_bus    = -1;
+            cur_layout = -1;
+            cur_node   = -1;
             if (cur_wire >= 0 && cur_wire < RATA_MAX_WIRES) {
                 memset(&st->wires[cur_wire], 0, sizeof(RataWire));
-                st->wires[cur_wire].used = true;
+                st->wires[cur_wire].used       = true;
+                st->wires[cur_wire].vid_w      = 1.0f;
+                st->wires[cur_wire].vid_h      = 1.0f;
+                st->wires[cur_wire].vid_aspect = RATA_ASP_FREE;
             } else {
                 cur_wire = -1;
             }
@@ -158,12 +185,18 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "name") == 0)    snprintf(b->name, sizeof(b->name), "%s", v);
             else if (strcmp(k, "routing") == 0) b->routing = (atoi(v) == 1) ? RATA_ROUTING_MONO : RATA_ROUTING_STEREO;
             if (b->id >= st->next_bus_id) st->next_bus_id = b->id + 1u;
+        } else if (cur_layout >= 0) {
+            RataLayout* l = &st->layouts[cur_layout];
+            if (strcmp(k, "id") == 0)        l->id = (uint32_t)atoi(v);
+            else if (strcmp(k, "name") == 0) snprintf(l->name, sizeof(l->name), "%s", v);
+            if (l->id >= st->next_layout_id) st->next_layout_id = l->id + 1u;
         } else if (cur_node >= 0) {
             RataNode* nd = &st->nodes[cur_node];
-            if (strcmp(k, "kind") == 0)        nd->kind = (RataNodeKind)atoi(v);
-            else if (strcmp(k, "name") == 0)   snprintf(nd->name, sizeof(nd->name), "%s", v);
-            else if (strcmp(k, "dev_id") == 0) MultiByteToWideChar(CP_UTF8, 0, v, -1, nd->dev_id, 256);
-            else if (strcmp(k, "bus_id") == 0) nd->bus_id = (uint32_t)atoi(v);
+            if (strcmp(k, "kind") == 0)           nd->kind = (RataNodeKind)atoi(v);
+            else if (strcmp(k, "name") == 0)      snprintf(nd->name, sizeof(nd->name), "%s", v);
+            else if (strcmp(k, "dev_id") == 0)    MultiByteToWideChar(CP_UTF8, 0, v, -1, nd->dev_id, 256);
+            else if (strcmp(k, "bus_id") == 0)    nd->bus_id = (uint32_t)atoi(v);
+            else if (strcmp(k, "layout_id") == 0) nd->layout_id = (uint32_t)atoi(v);
             else if (strcmp(k, "muted") == 0)  nd->muted  = (atoi(v) != 0);
             else if (strcmp(k, "x") == 0)      nd->x = (float)atof(v);
             else if (strcmp(k, "y") == 0)      nd->y = (float)atof(v);
@@ -203,6 +236,9 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "vib_unit") == 0)       nd->vib_rate_unit = (atoi(v) == 1) ? RATA_VIB_BPM : RATA_VIB_MS;
             else if (strcmp(k, "vib_ms") == 0)         { float ms = (float)atof(v); if (ms < 20.0f) ms = 20.0f; if (ms > 5000.0f) ms = 5000.0f; nd->vib_rate_ms = ms; }
             else if (strcmp(k, "vib_bpm") == 0)        { float bp = (float)atof(v); if (bp < 20.0f) bp = 20.0f; if (bp > 300.0f) bp = 300.0f; nd->vib_rate_bpm = bp; }
+            else if (strcmp(k, "vib_trig_on") == 0)    nd->vib_trig_on = (atoi(v) != 0);
+            else if (strcmp(k, "vib_trig") == 0)       { float td = (float)atof(v); if (td < -60.0f) td = -60.0f; if (td > 0.0f) td = 0.0f; nd->vib_trig_db = td; }
+            else if (strcmp(k, "vib_wait") == 0)       { float ws = (float)atof(v); if (ws < 0.05f) ws = 0.05f; if (ws > 5.0f) ws = 5.0f; nd->vib_wait_s = ws; }
             else if (strcmp(k, "vib_mix") == 0)        nd->vib_mix = parse_mix_val(v);
             else if (strcmp(k, "comp_on") == 0)        nd->comp_on = (atoi(v) != 0);
             else if (strcmp(k, "comp_thresh") == 0)    nd->comp_thresh_db = (float)atof(v);
@@ -251,14 +287,61 @@ void rata_config_load(RataAppState* st) {
                         nd->tonal_eq.pts[pi].y_db   = py;
                     }
                 }
+            } else if (strcmp(k, "scr_res") == 0)     { int r = atoi(v); if (r >= 0 && r < RATA_SCR_RES_COUNT) nd->scr_res = (RataScreenResPreset)r; }
+            else if (strcmp(k, "scr_w") == 0)         { uint32_t sw = (uint32_t)atoi(v); if (sw >= 160u && sw <= 7680u) nd->scr_w = sw & ~1u; }
+            else if (strcmp(k, "scr_h") == 0)         { uint32_t sh = (uint32_t)atoi(v); if (sh >= 120u && sh <= 4320u) nd->scr_h = sh & ~1u; }
+            else if (strcmp(k, "scr_aspect") == 0)    { int a = atoi(v); if (a >= 0 && a < RATA_ASP_COUNT) nd->scr_aspect = (RataScreenAspect)a; }
+            else if (strcmp(k, "scr_fit") == 0)       { int ft = atoi(v); if (ft >= 0 && ft < RATA_SCR_FIT_CNT) nd->scr_fit = (RataScreenFit)ft; }
+            else if (strcmp(k, "scr_fps") == 0)       { uint32_t fp = (uint32_t)atoi(v); if (fp >= 5u && fp <= 120u) nd->scr_fps = fp; }
+            else if (strcmp(k, "scr_bitrate") == 0)   { uint32_t br = (uint32_t)atoi(v); if (br <= 100000u) nd->scr_bitrate_kbps = br; }
+            else if (strcmp(k, "scr_cursor") == 0)    nd->scr_cursor = (atoi(v) != 0);
+            else if (strcmp(k, "scr_out_dir") == 0)   MultiByteToWideChar(CP_UTF8, 0, v, -1, nd->scr_out_dir, 260);
+            else if (strcmp(k, "scr_crop_x") == 0)    { float v0 = (float)atof(v); if (v0 >= 0.0f && v0 <= 0.95f) nd->scr_crop_x = v0; }
+            else if (strcmp(k, "scr_crop_y") == 0)    { float v0 = (float)atof(v); if (v0 >= 0.0f && v0 <= 0.95f) nd->scr_crop_y = v0; }
+            else if (strcmp(k, "scr_crop_w") == 0)    { float v0 = (float)atof(v); if (v0 >= 0.05f && v0 <= 1.0f) nd->scr_crop_w = v0; }
+            else if (strcmp(k, "scr_crop_h") == 0)    { float v0 = (float)atof(v); if (v0 >= 0.05f && v0 <= 1.0f) nd->scr_crop_h = v0; }
+            else if (strcmp(k, "scr_crop_lock_ar") == 0) nd->scr_crop_lock_ar = (atoi(v) != 0);
+            else if (strcmp(k, "scr_crop_aspect") == 0)  { int a = atoi(v); if (a >= 0 && a < RATA_ASP_COUNT) nd->scr_crop_aspect = (RataScreenAspect)a; }
+            else if (strcmp(k, "scr_hsl_on") == 0)    nd->scr_hsl_on = (atoi(v) != 0);
+            else if (strcmp(k, "scr_hue") == 0)       { float h = (float)atof(v); if (h < -180.0f) h = -180.0f; if (h > 180.0f) h = 180.0f; nd->scr_hue = h; }
+            else if (strcmp(k, "scr_sat") == 0)       { float s = (float)atof(v); if (s < -100.0f) s = -100.0f; if (s > 100.0f) s = 100.0f; nd->scr_sat = s; }
+            else if (strcmp(k, "scr_light") == 0)     { float l = (float)atof(v); if (l < -100.0f) l = -100.0f; if (l > 100.0f) l = 100.0f; nd->scr_light = l; }
+            else if (strcmp(k, "scv_en") == 0)        nd->scr_curve.enabled = (atoi(v) != 0);
+            else if (strcmp(k, "scv_n") == 0) {
+                int np = atoi(v);
+                if (np >= 2 && np <= RATA_EQ_MAX_PTS) nd->scr_curve.num_pts = np;
+            } else if (strncmp(k, "scv_pt", 6) == 0) {
+                int pi = atoi(k + 6);
+                if (pi >= 0 && pi < RATA_EQ_MAX_PTS) {
+                    float px = 0.0f, py = 0.0f;
+                    if (sscanf(v, "%f,%f", &px, &py) == 2) {
+                        if (px < 0.0f) px = 0.0f;
+                        if (px > 1.0f) px = 1.0f;
+                        if (py < 0.0f) py = 0.0f;
+                        if (py > 255.0f) py = 255.0f;
+                        nd->scr_curve.pts[pi].x_norm = px;
+                        nd->scr_curve.pts[pi].y_db   = py;
+                    }
+                }
             }
         } else if (cur_wire >= 0) {
             RataWire* wr = &st->wires[cur_wire];
-            if (strcmp(k, "src") == 0)        wr->src_node = atoi(v);
-            else if (strcmp(k, "sp") == 0)    wr->src_pin  = atoi(v);
-            else if (strcmp(k, "dst") == 0)   wr->dst_node = atoi(v);
-            else if (strcmp(k, "dp") == 0)    wr->dst_pin  = atoi(v);
-            else if (strcmp(k, "muted") == 0) wr->muted    = (atoi(v) != 0);
+            if (strcmp(k, "src") == 0)             wr->src_node = atoi(v);
+            else if (strcmp(k, "sp") == 0)         wr->src_pin  = atoi(v);
+            else if (strcmp(k, "dst") == 0)        wr->dst_node = atoi(v);
+            else if (strcmp(k, "dp") == 0)         wr->dst_pin  = atoi(v);
+            else if (strcmp(k, "muted") == 0)      wr->muted    = (atoi(v) != 0);
+            else if (strcmp(k, "vid_x") == 0)      wr->vid_x    = (float)atof(v);
+            else if (strcmp(k, "vid_y") == 0)      wr->vid_y    = (float)atof(v);
+            else if (strcmp(k, "vid_w") == 0)      { float vw = (float)atof(v); if (vw >= 0.05f && vw <= 4.0f) wr->vid_w = vw; }
+            else if (strcmp(k, "vid_h") == 0)      { float vh = (float)atof(v); if (vh >= 0.05f && vh <= 4.0f) wr->vid_h = vh; }
+            else if (strcmp(k, "vid_black") == 0)  wr->vid_black  = (atoi(v) != 0);
+            else if (strcmp(k, "vid_hidden") == 0) wr->vid_hidden = (atoi(v) != 0);
+            else if (strcmp(k, "vid_z") == 0)      wr->vid_z      = atoi(v);
+            else if (strcmp(k, "vid_aspect") == 0) { int a = atoi(v); if (a >= 0 && a < RATA_ASP_COUNT) wr->vid_aspect = (RataScreenAspect)a; }
+            else if (strcmp(k, "vid_fit") == 0)    { int ft = atoi(v); if (ft >= 0 && ft < RATA_SCR_FIT_CNT) wr->vid_fit = (RataScreenFit)ft; }
+            else if (strcmp(k, "vid_lock_pos") == 0) wr->vid_lock_pos = (atoi(v) != 0);
+            else if (strcmp(k, "vid_lock_ar") == 0)  wr->vid_lock_ar  = (atoi(v) != 0);
         } else {
             RataViewConfig* cfg = &st->cfg;
             if (strcmp(k, "theme") == 0)               cfg->theme = (atoi(v) == 1) ? RATA_THEME_LIGHT : RATA_THEME_DARK;
@@ -278,6 +361,7 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "win_h") == 0)          cfg->win_h = atoi(v);
             else if (strcmp(k, "win_max") == 0)        cfg->win_max = (atoi(v) != 0);
             else if (strcmp(k, "next_bus_id") == 0)    { uint32_t nb = (uint32_t)atoi(v); if (nb > st->next_bus_id) st->next_bus_id = nb; }
+            else if (strcmp(k, "next_layout_id") == 0) { uint32_t nl = (uint32_t)atoi(v); if (nl > st->next_layout_id) st->next_layout_id = nl; }
         }
     }
 
@@ -287,6 +371,27 @@ void rata_config_load(RataAppState* st) {
         st->buses[0].id   = 0u;
         snprintf(st->buses[0].name, sizeof(st->buses[0].name), "RATA Default");
         st->buses[0].routing = RATA_ROUTING_STEREO;
+    }
+    if (!st->layouts[0].used) {
+        st->layouts[0].used = true;
+        st->layouts[0].id   = 0u;
+        snprintf(st->layouts[0].name, sizeof(st->layouts[0].name), "RATA Default");
+    }
+    /* Prune invalid legacy wires targeting Screen input or connecting Screen to non-Layout */
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        RataWire* wr = &st->wires[w];
+        if (!wr->used) continue;
+        if (wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES ||
+            wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES ||
+            !st->nodes[wr->src_node].used || !st->nodes[wr->dst_node].used) {
+            wr->used = false;
+            continue;
+        }
+        RataNodeKind sk = st->nodes[wr->src_node].kind;
+        RataNodeKind dk = st->nodes[wr->dst_node].kind;
+        if (dk == RATA_NODE_SCREEN) { wr->used = false; continue; }
+        if (sk == RATA_NODE_SCREEN && (dk != RATA_NODE_LAYOUT || wr->dst_pin != 0)) { wr->used = false; continue; }
+        if (sk != RATA_NODE_SCREEN && dk == RATA_NODE_LAYOUT && wr->dst_pin == 0) { wr->used = false; continue; }
     }
     rata_config_clamp(&st->cfg);
 }
@@ -322,6 +427,7 @@ void rata_config_save(const RataAppState* st) {
     fprintf(f, "win_h=%d\n",          (int)cfg->win_h);
     fprintf(f, "win_max=%d\n",        cfg->win_max ? 1 : 0);
     fprintf(f, "next_bus_id=%u\n",    (unsigned)st->next_bus_id);
+    fprintf(f, "next_layout_id=%u\n", (unsigned)st->next_layout_id);
 
     for (int i = 0; i < RATA_MAX_BUSES; ++i) {
         const RataBus* b = &st->buses[i];
@@ -330,13 +436,20 @@ void rata_config_save(const RataAppState* st) {
                 i, (unsigned)b->id, b->name, (int)b->routing);
     }
 
+    for (int i = 0; i < RATA_MAX_LAYOUTS; ++i) {
+        const RataLayout* l = &st->layouts[i];
+        if (!l->used) continue;
+        fprintf(f, "[layout %d]\nid=%u\nname=%s\n",
+                i, (unsigned)l->id, l->name);
+    }
+
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         const RataNode* nd = &st->nodes[i];
         if (!nd->used) continue;
         char dev_u8[512] = "";
         WideCharToMultiByte(CP_UTF8, 0, nd->dev_id, -1, dev_u8, sizeof(dev_u8), NULL, NULL);
-        fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\naudio_mode=%d\nbuf_samples=%u\n",
-                i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h,
+        fprintf(f, "[node %d]\nkind=%d\nname=%s\ndev_id=%s\nbus_id=%u\nlayout_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\naudio_mode=%d\nbuf_samples=%u\n",
+                i, (int)nd->kind, nd->name, dev_u8, (unsigned)nd->bus_id, (unsigned)nd->layout_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h,
                 (int)nd->audio_mode, (unsigned)(nd->buf_samples ? nd->buf_samples : 64u));
         fprintf(f, "vol_on=%d\ngain_db=%.2f\ngain_min_db=%.2f\ngain_max_db=%.2f\ntuner_on=%d\nnorm_on=%d\nnorm_target_db=%.2f\nnorm_min_db=%.2f\nnorm_max_db=%.2f\n",
                 nd->vol_on ? 1 : 0, nd->gain_db, nd->gain_min_db, nd->gain_max_db, nd->tuner_on ? 1 : 0,
@@ -353,9 +466,9 @@ void rata_config_save(const RataAppState* st) {
             fprintf(f, "at_midi_path=%s\nat_midi_trig=%.2f\nat_midi_wait=%.2f\nat_midi_in=%s\nat_kbd_oct=%d\n",
                     mpath_u8, nd->at_midi_trig_db, nd->at_midi_wait_s, nd->at_midi_in_name, nd->at_kbd_oct);
         }
-        fprintf(f, "vib_on=%d\nvib_min=%.2f\nvib_max=%.2f\nvib_unit=%d\nvib_ms=%.1f\nvib_bpm=%.1f\nvib_mix=%.3f\n",
+        fprintf(f, "vib_on=%d\nvib_min=%.2f\nvib_max=%.2f\nvib_unit=%d\nvib_ms=%.1f\nvib_bpm=%.1f\nvib_trig_on=%d\nvib_trig=%.2f\nvib_wait=%.2f\nvib_mix=%.3f\n",
                 nd->vib_on ? 1 : 0, nd->vib_min_st, nd->vib_max_st, (int)nd->vib_rate_unit,
-                nd->vib_rate_ms, nd->vib_rate_bpm, nd->vib_mix);
+                nd->vib_rate_ms, nd->vib_rate_bpm, nd->vib_trig_on ? 1 : 0, nd->vib_trig_db, nd->vib_wait_s, nd->vib_mix);
         fprintf(f, "comp_on=%d\ncomp_thresh=%.2f\ncomp_ratio=%.2f\ncomp_att=%.2f\ncomp_rel=%.2f\ncomp_makeup=%.2f\ncomp_mix=%.3f\n",
                 nd->comp_on ? 1 : 0, nd->comp_thresh_db, nd->comp_ratio, nd->comp_attack_ms, nd->comp_release_ms, nd->comp_makeup_db, nd->comp_mix);
         fprintf(f, "lim_on=%d\nlim_ceil=%.2f\nlim_rel=%.2f\nlim_mix=%.3f\n",
@@ -370,13 +483,33 @@ void rata_config_save(const RataAppState* st) {
         for (int p = 0; p < nd->tonal_eq.num_pts && p < RATA_EQ_MAX_PTS; ++p) {
             fprintf(f, "teq_pt%d=%.5f,%.3f\n", p, nd->tonal_eq.pts[p].x_norm, nd->tonal_eq.pts[p].y_db);
         }
+        {
+            char sdir_u8[1024] = "";
+            if (nd->scr_out_dir[0]) {
+                WideCharToMultiByte(CP_UTF8, 0, nd->scr_out_dir, -1, sdir_u8, sizeof(sdir_u8), NULL, NULL);
+            }
+            fprintf(f, "scr_res=%d\nscr_w=%u\nscr_h=%u\nscr_aspect=%d\nscr_fit=%d\nscr_fps=%u\nscr_bitrate=%u\nscr_cursor=%d\nscr_out_dir=%s\n",
+                    (int)nd->scr_res, (unsigned)nd->scr_w, (unsigned)nd->scr_h, (int)nd->scr_aspect,
+                    (int)nd->scr_fit, (unsigned)nd->scr_fps, (unsigned)nd->scr_bitrate_kbps,
+                    nd->scr_cursor ? 1 : 0, sdir_u8);
+            fprintf(f, "scr_crop_x=%.4f\nscr_crop_y=%.4f\nscr_crop_w=%.4f\nscr_crop_h=%.4f\nscr_crop_lock_ar=%d\nscr_crop_aspect=%d\nscr_hsl_on=%d\nscr_hue=%.2f\nscr_sat=%.2f\nscr_light=%.2f\n",
+                    nd->scr_crop_x, nd->scr_crop_y, nd->scr_crop_w, nd->scr_crop_h, nd->scr_crop_lock_ar ? 1 : 0,
+                    (int)nd->scr_crop_aspect, nd->scr_hsl_on ? 1 : 0, nd->scr_hue, nd->scr_sat, nd->scr_light);
+            fprintf(f, "scv_en=%d\nscv_n=%d\n", nd->scr_curve.enabled ? 1 : 0, nd->scr_curve.num_pts);
+            for (int p = 0; p < nd->scr_curve.num_pts && p < RATA_EQ_MAX_PTS; ++p) {
+                fprintf(f, "scv_pt%d=%.5f,%.2f\n", p, nd->scr_curve.pts[p].x_norm, nd->scr_curve.pts[p].y_db);
+            }
+        }
     }
 
     for (int i = 0; i < RATA_MAX_WIRES; ++i) {
         const RataWire* wr = &st->wires[i];
         if (!wr->used) continue;
-        fprintf(f, "[wire %d]\nsrc=%d\nsp=%d\ndst=%d\ndp=%d\nmuted=%d\n",
-                i, (int)wr->src_node, (int)wr->src_pin, (int)wr->dst_node, (int)wr->dst_pin, wr->muted ? 1 : 0);
+        fprintf(f, "[wire %d]\nsrc=%d\nsp=%d\ndst=%d\ndp=%d\nmuted=%d\nvid_x=%.4f\nvid_y=%.4f\nvid_w=%.4f\nvid_h=%.4f\nvid_black=%d\nvid_hidden=%d\nvid_z=%d\nvid_aspect=%d\nvid_fit=%d\nvid_lock_pos=%d\nvid_lock_ar=%d\n",
+                i, (int)wr->src_node, (int)wr->src_pin, (int)wr->dst_node, (int)wr->dst_pin, wr->muted ? 1 : 0,
+                wr->vid_x, wr->vid_y, wr->vid_w, wr->vid_h,
+                wr->vid_black ? 1 : 0, wr->vid_hidden ? 1 : 0, (int)wr->vid_z,
+                (int)wr->vid_aspect, (int)wr->vid_fit, wr->vid_lock_pos ? 1 : 0, wr->vid_lock_ar ? 1 : 0);
     }
 
     fclose(f);

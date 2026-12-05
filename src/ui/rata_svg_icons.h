@@ -26,6 +26,8 @@ typedef enum RataIconId {
     RATA_ICON_SPEAKER,
     RATA_ICON_EDIT,
     RATA_ICON_TRASH,
+    RATA_ICON_SCREEN,
+    RATA_ICON_LAYOUT,
     RATA_ICON_COUNT
 } RataIconId;
 
