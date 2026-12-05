@@ -140,7 +140,11 @@ typedef struct RataScreenCap {
     ID3D11Device*           d3d_dev;
     ID3D11DeviceContext*    d3d_ctx;
     IDXGIOutputDuplication* dxgi_dup;
-    ID3D11Texture2D*        staging_tex;
+    /* Two staging textures: each grab maps the copy queued on the previous one (already
+     * finished by the GPU) instead of waiting for the copy it just queued. */
+    ID3D11Texture2D*        staging_tex[2];
+    bool                    stag_pending[2];
+    int                     stag_cur;
     uint32_t                stag_w;
     uint32_t                stag_h;
     wchar_t                 dxgi_dev_name[64];
@@ -170,6 +174,8 @@ typedef struct RataScreenCap {
     int                     dirty_n;        /* ...or only these monitor-relative rects */
     RECT                    dirty[32];
     bool                    drawn;          /* source was captured in the last composite */
+    const AsyncSrc*         copied_src;     /* worker whose frame c->dib holds... */
+    LONG                    copied_seq;     /* ...and which of its frames (a->frames) */
 } RataScreenCap;
 
 typedef struct RataScreenRec {
@@ -915,8 +921,11 @@ static bool dib_ensure(DibSurf* d, int w, int h) {
 }
 
 static void release_cap_dxgi(RataScreenCap* c) {
-    if (c->staging_tex) { ID3D11Texture2D_Release(c->staging_tex); c->staging_tex = NULL; }
-    if (c->dxgi_dup)    { IDXGIOutputDuplication_Release(c->dxgi_dup); c->dxgi_dup = NULL; }
+    for (int i = 0; i < 2; i++) {
+        if (c->staging_tex[i]) { ID3D11Texture2D_Release(c->staging_tex[i]); c->staging_tex[i] = NULL; }
+        c->stag_pending[i] = false;
+    }
+    if (c->dxgi_dup)   { IDXGIOutputDuplication_Release(c->dxgi_dup); c->dxgi_dup = NULL; }
     if (c->d3d_ctx)     { ID3D11DeviceContext_Release(c->d3d_ctx); c->d3d_ctx = NULL; }
     if (c->d3d_dev)     { ID3D11Device_Release(c->d3d_dev); c->d3d_dev = NULL; }
     c->stag_w = c->stag_h = 0;
@@ -963,6 +972,7 @@ static void async_src_stop(RataScreenCap* c, AsyncSrc** slot, HANDLE* th, DWORD 
     c->frames_async += InterlockedCompareExchange(&a->frames, 0, 0);
     LONG64 q = InterlockedCompareExchange64(&a->last_qpc, 0, 0);
     if (q > c->last_frame_qpc) c->last_frame_qpc = q;
+    if (c->copied_src == a) c->copied_src = NULL; /* its address may be reused */
     *slot = NULL;
     async_src_release(a);
 }
@@ -1122,14 +1132,44 @@ static void cap_count_view_region(RataScreenCap* c, const RataScreenCap* src, RE
     }
 }
 
+/* Copies staging texture k (a finished desktop copy) into c->dib. */
+static void stag_map_into_dib(RataScreenCap* c, int k) {
+    c->stag_pending[k] = false;
+    int pw = (int)c->stag_w, ph = (int)c->stag_h;
+    if (!c->staging_tex[k] || pw < 64 || ph < 48 || !dib_ensure(&c->dib, pw, ph)) return;
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(ID3D11DeviceContext_Map(c->d3d_ctx, (ID3D11Resource*)c->staging_tex[k], 0, D3D11_MAP_READ, 0, &map))) return;
+    int row_bytes = pw * 4;
+    if ((int)map.RowPitch == row_bytes) {
+        memcpy(c->dib.px, map.pData, (size_t)row_bytes * (size_t)ph);
+    } else {
+        for (int y = 0; y < ph; y++) {
+            memcpy(c->dib.px + (size_t)y * (size_t)row_bytes,
+                   (const uint8_t*)map.pData + (size_t)y * (size_t)map.RowPitch, (size_t)row_bytes);
+        }
+    }
+    ID3D11DeviceContext_Unmap(c->d3d_ctx, (ID3D11Resource*)c->staging_tex[k], 0);
+    c->have_last_frame = true;
+}
+
 static bool acquire_monitor_dxgi_into_dib(RataScreenCap* c, const wchar_t* dev_name, RECT rc) {
     int mw = (int)(rc.right - rc.left);
     int mh = (int)(rc.bottom - rc.top);
-    c->img_new = 0;
+    c->img_new    = 0;
+    c->copied_src = NULL; /* c->dib may be overwritten below: no longer a worker's frame */
     if (mw < 64 || mh < 48) return false;
 
     bool got_px = false;
     if (ensure_cap_dxgi(c, dev_name)) {
+        /* 1) Land the copy queued on the previous grab: the GPU has had a whole tick to
+         *    finish it, so this Map does not stall. */
+        for (int i = 0; i < 2; i++) {
+            int k = c->stag_cur ^ 1 ^ i; /* older first */
+            if (c->stag_pending[k]) {
+                stag_map_into_dib(c, k);
+            }
+        }
+
         IDXGIResource* res = NULL;
         DXGI_OUTDUPL_FRAME_INFO fi;
         memset(&fi, 0, sizeof(fi));
@@ -1140,60 +1180,53 @@ static bool acquire_monitor_dxgi_into_dib(RataScreenCap* c, const wchar_t* dev_n
             got_px = true;
         } else if (SUCCEEDED(hr) && res) {
             bool has_new_img = (fi.AccumulatedFrames > 0u || fi.LastPresentTime.QuadPart != 0 || !c->have_last_frame);
-            if (!has_new_img && c->dib.px) {
+            if (!has_new_img && c->have_last_frame && c->dib.px) {
                 got_px = true;
             } else {
                 ID3D11Texture2D* tex = NULL;
                 if (SUCCEEDED(IDXGIResource_QueryInterface(res, &IID_ID3D11Texture2D, (void**)&tex)) && tex) {
                     D3D11_TEXTURE2D_DESC td;
                     ID3D11Texture2D_GetDesc(tex, &td);
-                    if (!c->staging_tex || c->stag_w != td.Width || c->stag_h != td.Height) {
-                        if (c->staging_tex) ID3D11Texture2D_Release(c->staging_tex);
+                    if (!c->staging_tex[0] || !c->staging_tex[1] || c->stag_w != td.Width || c->stag_h != td.Height) {
                         D3D11_TEXTURE2D_DESC sd = td;
                         sd.Usage          = D3D11_USAGE_STAGING;
                         sd.BindFlags      = 0;
                         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
                         sd.MiscFlags      = 0;
-                        c->staging_tex = NULL;
-                        if (SUCCEEDED(ID3D11Device_CreateTexture2D(c->d3d_dev, &sd, NULL, &c->staging_tex))) {
-                            c->stag_w = td.Width;
-                            c->stag_h = td.Height;
+                        bool ok = true;
+                        for (int i = 0; i < 2; i++) {
+                            if (c->staging_tex[i]) ID3D11Texture2D_Release(c->staging_tex[i]);
+                            c->staging_tex[i]  = NULL;
+                            c->stag_pending[i] = false;
+                            if (FAILED(ID3D11Device_CreateTexture2D(c->d3d_dev, &sd, NULL, &c->staging_tex[i]))) ok = false;
                         }
+                        c->stag_w = ok ? td.Width : 0;
+                        c->stag_h = ok ? td.Height : 0;
                     }
                     int pw = (int)c->stag_w, ph = (int)c->stag_h;
-                    if (c->staging_tex && pw >= 64 && ph >= 48 && dib_ensure(&c->dib, pw, ph)) {
-                        ID3D11DeviceContext_CopyResource(c->d3d_ctx, (ID3D11Resource*)c->staging_tex, (ID3D11Resource*)tex);
-                        D3D11_MAPPED_SUBRESOURCE map;
-                        if (SUCCEEDED(ID3D11DeviceContext_Map(c->d3d_ctx, (ID3D11Resource*)c->staging_tex, 0, D3D11_MAP_READ, 0, &map))) {
-                            int row_bytes = pw * 4;
-                            if ((int)map.RowPitch == row_bytes) {
-                                memcpy(c->dib.px, map.pData, (size_t)row_bytes * (size_t)ph);
-                            } else {
-                                for (int y = 0; y < ph; y++) {
-                                    memcpy(c->dib.px + (size_t)y * (size_t)row_bytes,
-                                           (const uint8_t*)map.pData + (size_t)y * (size_t)map.RowPitch,
-                                           (size_t)row_bytes);
-                                }
+                    int cur = c->stag_cur;
+                    if (c->staging_tex[cur] && pw >= 64 && ph >= 48 && dib_ensure(&c->dib, pw, ph)) {
+                        ID3D11DeviceContext_CopyResource(c->d3d_ctx, (ID3D11Resource*)c->staging_tex[cur], (ID3D11Resource*)tex);
+                        c->stag_pending[cur] = true;
+                        c->stag_cur = cur ^ 1;
+                        /* Very first frame: nothing older to show, so wait for this one. */
+                        if (!c->have_last_frame) stag_map_into_dib(c, cur);
+                        got_px = c->have_last_frame;
+                        /* LastPresentTime is zero when only the pointer moved. */
+                        if (fi.LastPresentTime.QuadPart != 0 || prev_acq_qpc == 0) {
+                            /* AccumulatedFrames counts updates anywhere on the desktop, so
+                             * it is only trusted up to what the time since our previous
+                             * grab allows (~60 Hz): a view polled every frame counts 1. */
+                            LONG n = 1;
+                            if (prev_acq_qpc > 0 && fi.AccumulatedFrames > 1u) {
+                                LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+                                double dt_ms = (double)(c->last_acq_qpc - prev_acq_qpc) * 1000.0 / (double)fq.QuadPart;
+                                LONG lim = (LONG)ceil(dt_ms / 16.7 - 0.25);
+                                if (lim < 1) lim = 1;
+                                n = ((LONG)fi.AccumulatedFrames < lim) ? (LONG)fi.AccumulatedFrames : lim;
                             }
-                            ID3D11DeviceContext_Unmap(c->d3d_ctx, (ID3D11Resource*)c->staging_tex, 0);
-                            got_px = true;
-                            /* LastPresentTime is zero when only the pointer moved. */
-                            if (fi.LastPresentTime.QuadPart != 0 || !c->have_last_frame) {
-                                /* AccumulatedFrames counts updates anywhere on the desktop, so
-                                 * it is only trusted up to what the time since our previous
-                                 * grab allows (~60 Hz): a view polled every frame counts 1. */
-                                LONG n = 1;
-                                if (prev_acq_qpc > 0 && fi.AccumulatedFrames > 1u) {
-                                    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-                                    double dt_ms = (double)(c->last_acq_qpc - prev_acq_qpc) * 1000.0 / (double)fq.QuadPart;
-                                    LONG lim = (LONG)ceil(dt_ms / 16.7 - 0.25);
-                                    if (lim < 1) lim = 1;
-                                    n = ((LONG)fi.AccumulatedFrames < lim) ? (LONG)fi.AccumulatedFrames : lim;
-                                }
-                                c->img_new = n;
-                                collect_dxgi_dirty(c, &fi);
-                            }
-                            c->have_last_frame = true;
+                            c->img_new = n;
+                            collect_dxgi_dirty(c, &fi);
                         }
                     }
                     ID3D11Texture2D_Release(tex);
@@ -1203,6 +1236,8 @@ static bool acquire_monitor_dxgi_into_dib(RataScreenCap* c, const wchar_t* dev_n
             IDXGIOutputDuplication_ReleaseFrame(c->dxgi_dup);
         } else if (hr == DXGI_ERROR_ACCESS_LOST || hr == E_ACCESSDENIED || hr == DXGI_ERROR_INVALID_CALL) {
             release_cap_dxgi(c);
+        } else if (c->have_last_frame && c->dib.px && c->dxgi_dup) {
+            got_px = true;
         }
     }
 
@@ -1822,6 +1857,24 @@ static RECT layer_focus_rect(const RataLayoutLayer* l, int w, int h) {
     return r;
 }
 
+/* Copies the worker's latest frame into c->dib only when it is one c->dib does not hold
+ * yet (a 1080p frame is 8 MB; a 30 fps camera polled at 60 Hz would copy each twice).
+ * Call with a->lock held. */
+static bool async_take_frame(RataScreenCap* c, AsyncSrc* a) {
+    if (!a->ready_valid || !a->ready.px) return false;
+    LONG seq = a->frames;
+    if (c->copied_src == a && c->copied_seq == seq && c->have_last_frame &&
+        c->dib.px && c->dib.w == a->ready.w && c->dib.h == a->ready.h) {
+        return true;
+    }
+    if (!dib_ensure(&c->dib, a->ready.w, a->ready.h)) return false;
+    memcpy(c->dib.px, a->ready.px, (size_t)a->ready.w * (size_t)a->ready.h * 4u);
+    c->copied_src      = a;
+    c->copied_seq      = seq;
+    c->have_last_frame = true;
+    return true;
+}
+
 static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, FrameMonCache* fmc,
                                  const DibSurf** out_surf,
                                  int* out_sx, int* out_sy, int* out_sw, int* out_sh,
@@ -1843,11 +1896,7 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
         AsyncSrc* a = c->cam;
         if (a) {
             EnterCriticalSection(&a->lock);
-            if (a->ready_valid && a->ready.px && dib_ensure(&c->dib, a->ready.w, a->ready.h)) {
-                memcpy(c->dib.px, a->ready.px, (size_t)a->ready.w * (size_t)a->ready.h * 4u);
-                c->have_last_frame = true;
-                copied = true;
-            }
+            copied = async_take_frame(c, a);
             LeaveCriticalSection(&a->lock);
         }
         if ((copied || c->have_last_frame) && c->dib.px && c->dib.w >= 16 && c->dib.h >= 16) {
@@ -1930,12 +1979,10 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
             if (a) {
                 bool copied = false;
                 EnterCriticalSection(&a->lock);
-                if (a->ready_valid && a->ready.px && dib_ensure(&c->dib, a->ready.w, a->ready.h)) {
-                    memcpy(c->dib.px, a->ready.px, (size_t)a->ready.w * (size_t)a->ready.h * 4u);
+                if (async_take_frame(c, a)) {
                     *out_surf = &c->dib;
                     *out_sx = a->cx; *out_sy = a->cy; *out_sw = a->cw; *out_sh = a->ch;
                     *out_ox = a->ox; *out_oy = a->oy;
-                    c->have_last_frame = true;
                     copied = true;
                 }
                 LeaveCriticalSection(&a->lock);
@@ -1947,6 +1994,7 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
         }
 
         int cx = 0, cy = 0, cw = 0, ch = 0, ox = 0, oy = 0;
+        c->copied_src = NULL;
         capture_window_printwindow(hw, &c->dib, &cx, &cy, &cw, &ch, &ox, &oy);
         if (cw < 16 || ch < 16 || !c->dib.px) return false;
         cap_note_sync_if_changed(c, &c->dib);
@@ -2335,10 +2383,17 @@ static void draw_layer_into_dst(DibSurf* dst, const RataLayoutLayer* l, RataScre
 }
 
 static void render_composite_layers(DibSurf* dst, const RataLayoutLayer* layers, int n, RataScreenCap* caps) {
-    bool full_opaque_base = (n > 0 && !layers[0].hidden && !layers[0].black &&
-                             layers[0].x <= 0.001f && layers[0].y <= 0.001f &&
-                             layers[0].x + layers[0].w >= 0.999f && layers[0].y + layers[0].h >= 0.999f &&
-                             layers[0].fit != RATA_SCR_FIT);
+    /* A base view whose box is the whole frame repaints every pixel of it (a Fit view
+     * clears its own letterbox bars, a failed capture fills its box black), so the 8 MB
+     * clear is only needed when the base leaves part of the frame uncovered. */
+    bool full_opaque_base = false;
+    if (n > 0 && !layers[0].hidden) {
+        int bx = (int)llround((double)layers[0].x * (double)dst->w);
+        int by = (int)llround((double)layers[0].y * (double)dst->h);
+        int bw = (int)llround((double)layers[0].w * (double)dst->w);
+        int bh = (int)llround((double)layers[0].h * (double)dst->h);
+        full_opaque_base = (bx <= 0 && by <= 0 && bx + bw >= dst->w && by + bh >= dst->h);
+    }
     if (!full_opaque_base) {
         memset(dst->px, 0, (size_t)dst->w * (size_t)dst->h * 4u);
     }
@@ -2862,8 +2917,18 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
             LONGLONG now_hns = ((now.QuadPart - p->t0.QuadPart) * 10000000LL) / p->freq.QuadPart;
             LONGLONG pts     = now_hns;
             bool     emit    = true;
+            bool     locked  = InterlockedCompareExchange(&r->fps_lock, 0, 0) != 0;
 
-            if (!InterlockedCompareExchange(&r->fps_lock, 0, 0)) {
+            if (locked) {
+                /* FPS Lock: stamp frames on the exact 1/fps grid. Grid slots this loop
+                 * could not fill are repeated by the writer, so the file is constant fps. */
+                LONGLONG slot = (now_hns + frame_dur_hns / 2) / frame_dur_hns;
+                pts = (LONGLONG)(((long double)slot * 10000000.0L) / (long double)r->fps);
+                if (last_emit_pts >= 0 && pts <= last_emit_pts) {
+                    LONGLONG prev_slot = (LONGLONG)(((long double)last_emit_pts * (long double)r->fps) / 10000000.0L + 0.5L);
+                    pts = (LONGLONG)(((long double)(prev_slot + 1) * 10000000.0L) / (long double)r->fps);
+                }
+            } else {
                 /* Which visible views delivered something new since the last tick?
                  * Worker counters are compared as snapshotted before the composite, so a
                  * frame landing mid-composite is picked up (again) on the next tick
@@ -3026,8 +3091,37 @@ static DWORD WINAPI layout_rec_thread(LPVOID param) {
                     IMFSample_AddBuffer(smp, buf);
                     IMFSample_SetSampleTime(smp, pts);
                     if (pend_smp) {
-                        IMFSample_SetSampleDuration(pend_smp, pts - pend_pts);
-                        if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vstream, pend_smp))) written_cnt++;
+                        LONGLONG gap = pts - pend_pts;
+                        bool lock = InterlockedCompareExchange(&r->fps_lock, 0, 0) != 0;
+                        if (lock && gap > frame_dur_hns + frame_dur_hns / 2) {
+                            /* FPS Lock: the capture missed grid slots. Repeat this frame in
+                             * each of them (same buffer, no copy) to keep the file at fps. */
+                            IMFSample_SetSampleDuration(pend_smp, frame_dur_hns);
+                            if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vstream, pend_smp))) written_cnt++;
+                            IMFMediaBuffer* pb = NULL;
+                            if (SUCCEEDED(IMFSample_GetBufferByIndex(pend_smp, 0, &pb)) && pb) {
+                                uint64_t k = 1;
+                                for (;;) {
+                                    LONGLONG t0 = pend_pts + (LONGLONG)((k * 10000000ULL) / r->fps);
+                                    if (t0 + frame_dur_hns / 2 > pts) break;
+                                    LONGLONG t1 = pend_pts + (LONGLONG)(((k + 1) * 10000000ULL) / r->fps);
+                                    if (t1 > pts) t1 = pts;
+                                    IMFSample* dup = NULL;
+                                    if (SUCCEEDED(MFCreateSample(&dup)) && dup) {
+                                        IMFSample_AddBuffer(dup, pb);
+                                        IMFSample_SetSampleTime(dup, t0);
+                                        IMFSample_SetSampleDuration(dup, t1 - t0);
+                                        if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vstream, dup))) written_cnt++;
+                                        IMFSample_Release(dup);
+                                    }
+                                    k++;
+                                }
+                                IMFMediaBuffer_Release(pb);
+                            }
+                        } else {
+                            IMFSample_SetSampleDuration(pend_smp, gap);
+                            if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vstream, pend_smp))) written_cnt++;
+                        }
                         IMFSample_Release(pend_smp);
                     }
                     pend_smp = smp;
