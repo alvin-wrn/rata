@@ -195,8 +195,12 @@ struct RataGpu {
     ID3D11RenderTargetView*  y_rtv;
     ID3D11Texture2D*         uv_tex;
     ID3D11RenderTargetView*  uv_rtv;
-    ID3D11Texture2D*         y_stage;
-    ID3D11Texture2D*         uv_stage;
+    /* Two NV12 readback slots: a frame is copied into one while the CPU reads the
+       previous one from the other, so the CPU never waits for the GPU (submit/fetch) */
+    ID3D11Texture2D*         y_stage[2];
+    ID3D11Texture2D*         uv_stage[2];
+    int                      stage_next;   /* slot the next submit uses */
+    bool                     stage_full[2];
     ID3D11Texture2D*         bgra_stage;
     GpuTex                   scratch;           /* copy of a frame area for post Video Processors */
     GpuTex                   lut;               /* 256 x RATA_MAX_VFX, one Light Curve per row */
@@ -333,8 +337,13 @@ static bool create_targets(RataGpu* g) {
         FAILED(ID3D11Device_CreateRenderTargetView(g->dev, (ID3D11Resource*)g->uv_tex, NULL, &g->uv_rtv))) {
         return false;
     }
-    if (!make_tex(g, w, h, DXGI_FORMAT_R8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &g->y_stage) ||
-        !make_tex(g, w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &g->uv_stage) ||
+    for (int k = 0; k < 2; k++) {
+        if (!make_tex(g, w, h, DXGI_FORMAT_R8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &g->y_stage[k]) ||
+            !make_tex(g, w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &g->uv_stage[k])) {
+            return false;
+        }
+    }
+    if (
         !make_tex(g, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &g->bgra_stage)) {
         return false;
     }
@@ -420,8 +429,10 @@ void rata_gpu_destroy(RataGpu* g) {
     tex_free(&g->cur);
 #define REL(T, p) do { if (p) { T##_Release(p); (p) = NULL; } } while (0)
     REL(ID3D11Texture2D, g->bgra_stage);
-    REL(ID3D11Texture2D, g->uv_stage);
-    REL(ID3D11Texture2D, g->y_stage);
+    for (int k = 0; k < 2; k++) {
+        REL(ID3D11Texture2D, g->uv_stage[k]);
+        REL(ID3D11Texture2D, g->y_stage[k]);
+    }
     REL(ID3D11RenderTargetView, g->uv_rtv);
     REL(ID3D11Texture2D, g->uv_tex);
     REL(ID3D11RenderTargetView, g->y_rtv);
@@ -656,8 +667,11 @@ static bool map_rows(RataGpu* g, ID3D11Texture2D* stage, uint8_t* dst, size_t ro
     return true;
 }
 
-bool rata_gpu_read_nv12(RataGpu* g, uint8_t* nv12) {
-    if (!g || !g->ok || !nv12) return false;
+/* Converts the frame to NV12 and queues its copy into a free readback slot */
+bool rata_gpu_submit_nv12(RataGpu* g) {
+    if (!g || !g->ok) return false;
+    int k = g->stage_next;
+    if (g->stage_full[k]) return false;   /* both slots waiting: fetch first */
     bind_frame(g);
     ID3D11DeviceContext* c = g->ctx;
     ID3D11ShaderResourceView* none[2] = { NULL, NULL };
@@ -684,13 +698,39 @@ bool rata_gpu_read_nv12(RataGpu* g, uint8_t* nv12) {
     ID3D11DeviceContext_OMSetRenderTargets(c, 0, NULL, NULL);
     g->bound = false;
 
-    ID3D11DeviceContext_CopyResource(c, (ID3D11Resource*)g->y_stage, (ID3D11Resource*)g->y_tex);
-    ID3D11DeviceContext_CopyResource(c, (ID3D11Resource*)g->uv_stage, (ID3D11Resource*)g->uv_tex);
-    size_t w = (size_t)g->w;
-    return map_rows(g, g->y_stage, nv12, w, g->h) &&
-           map_rows(g, g->uv_stage, nv12 + w * (size_t)g->h, w, g->h / 2);
+    ID3D11DeviceContext_CopyResource(c, (ID3D11Resource*)g->y_stage[k], (ID3D11Resource*)g->y_tex);
+    ID3D11DeviceContext_CopyResource(c, (ID3D11Resource*)g->uv_stage[k], (ID3D11Resource*)g->uv_tex);
+    ID3D11DeviceContext_Flush(c);         /* start the GPU now, not at the next Map */
+    g->stage_full[k] = true;
+    g->stage_next = k ^ 1;
+    return true;
 }
 
+bool rata_gpu_nv12_pending(const RataGpu* g) {
+    return g && g->ok && (g->stage_full[0] || g->stage_full[1]);
+}
+
+/* Reads the oldest submitted frame (waits only if the GPU has not finished it) */
+bool rata_gpu_fetch_nv12(RataGpu* g, uint8_t* nv12) {
+    if (!g || !g->ok) return false;
+    int k = g->stage_next;                /* the older slot, when both are full */
+    if (!g->stage_full[k]) k ^= 1;
+    if (!g->stage_full[k]) return false;
+    g->stage_full[k] = false;
+    if (!nv12) return true;               /* discarded */
+    size_t w = (size_t)g->w;
+    return map_rows(g, g->y_stage[k], nv12, w, g->h) &&
+           map_rows(g, g->uv_stage[k], nv12 + w * (size_t)g->h, w, g->h / 2);
+}
+
+/* Synchronous: the current frame, now (any queued frame is read first and dropped) */
+bool rata_gpu_read_nv12(RataGpu* g, uint8_t* nv12) {
+    if (!g || !g->ok || !nv12) return false;
+    while (rata_gpu_nv12_pending(g)) {
+        if (!rata_gpu_fetch_nv12(g, nv12)) return false;
+    }
+    return rata_gpu_submit_nv12(g) && rata_gpu_fetch_nv12(g, nv12);
+}
 bool rata_gpu_read_bgra(RataGpu* g, uint8_t* bgra) {
     if (!g || !g->ok || !bgra) return false;
     ID3D11DeviceContext_CopyResource(g->ctx, (ID3D11Resource*)g->bgra_stage, (ID3D11Resource*)g->rt_tex);

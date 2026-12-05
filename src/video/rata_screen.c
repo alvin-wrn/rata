@@ -2598,6 +2598,25 @@ static RataGpu* venc_drop_gpu(RataVencRun* r, RataGpu* gpu, DibSurf* frame, cons
     return NULL;
 }
 
+/* Hands the oldest frame queued on the GPU to the writer; false when the GPU failed */
+static bool venc_emit_queued(RataVencRun* r, RataGpu* gpu, DWORD nv12_sz, LONGLONG pts, LONGLONG now) {
+    IMFMediaBuffer* buf = NULL;
+    BYTE* ptr = NULL;
+    if (FAILED(MFCreateMemoryBuffer(nv12_sz, &buf)) || !buf) return rata_gpu_fetch_nv12(gpu, NULL);
+    if (FAILED(IMFMediaBuffer_Lock(buf, &ptr, NULL, NULL))) {
+        IMFMediaBuffer_Release(buf);
+        return rata_gpu_fetch_nv12(gpu, NULL);
+    }
+    bool ok = rata_gpu_fetch_nv12(gpu, ptr);
+    IMFMediaBuffer_Unlock(buf);
+    if (ok) {
+        IMFMediaBuffer_SetCurrentLength(buf, nv12_sz);
+        r->fn(r->user, buf, pts, now);
+    }
+    IMFMediaBuffer_Release(buf);
+    return ok;
+}
+
 static DWORD WINAPI venc_thread(LPVOID param) {
     RataVencRun* r = (RataVencRun*)param;
     enable_thread_per_monitor_dpi();
@@ -2634,6 +2653,8 @@ static DWORD WINAPI venc_thread(LPVOID param) {
     LONGLONG last_emit_hns = -1;
     LONGLONG last_emit_pts = -1;
     POINT    last_cursor   = { -1000000, -1000000 };
+    LONGLONG queued_pts    = 0;   /* frame waiting in a GPU readback slot */
+    LONGLONG queued_now    = 0;
     uint64_t win_frames    = 0;
     LONGLONG win_start_hns = 0;
     memset(prev_async, 0, sizeof(prev_async));
@@ -2653,6 +2674,14 @@ static DWORD WINAPI venc_thread(LPVOID param) {
                 continue;
             }
             if (wait_hns > 10000LL) { Sleep(1); continue; }
+        }
+
+        /* The frame queued on the last pass: the GPU had a whole frame interval for it, so
+           reading it now does not stall this thread */
+        if (gpu && rata_gpu_nv12_pending(gpu) && !venc_emit_queued(r, gpu, nv12_sz, queued_pts, queued_now)) {
+            rata_gpu_destroy(gpu);
+            gpu = NULL;
+            InterlockedExchange(&r->gpu, 0);
         }
 
         EnterCriticalSection(&r->lock);
@@ -2726,14 +2755,20 @@ static DWORD WINAPI venc_thread(LPVOID param) {
         }
 
         if (emit && SUCCEEDED(hr_mf)) {
+            if (gpu) {
+                /* Queued now, handed over on the next pass (see venc_emit_queued) */
+                if (rata_gpu_submit_nv12(gpu)) {
+                    queued_pts = pts;
+                    queued_now = now_hns;
+                } else {
+                    gpu = venc_drop_gpu(r, gpu, &frame, job, caps, &frame_on_cpu);
+                }
+            }
             IMFMediaBuffer* buf = NULL;
-            if (SUCCEEDED(MFCreateMemoryBuffer(nv12_sz, &buf)) && buf) {
+            if (!gpu && SUCCEEDED(MFCreateMemoryBuffer(nv12_sz, &buf)) && buf) {
                 BYTE* ptr = NULL;
                 if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &ptr, NULL, NULL))) {
-                    if (gpu && !rata_gpu_read_nv12(gpu, ptr)) {
-                        gpu = venc_drop_gpu(r, gpu, &frame, job, caps, &frame_on_cpu);
-                    }
-                    if (!gpu) bgra_to_nv12_bt709(frame.px, (int)r->w, (int)r->h, ptr);
+                    bgra_to_nv12_bt709(frame.px, (int)r->w, (int)r->h, ptr);
                     IMFMediaBuffer_Unlock(buf);
                     IMFMediaBuffer_SetCurrentLength(buf, nv12_sz);
                     r->fn(r->user, buf, pts, now_hns);
@@ -2761,6 +2796,9 @@ static DWORD WINAPI venc_thread(LPVOID param) {
         }
     }
 #undef VENC_NOW_HNS
+
+    /* The last frame is still queued: deliver it before the writer is told to stop */
+    if (gpu && rata_gpu_nv12_pending(gpu) && SUCCEEDED(hr_mf)) venc_emit_queued(r, gpu, nv12_sz, queued_pts, queued_now);
 
     if (timer) CloseHandle(timer);
     if (period_set) timeEndPeriod(1);

@@ -44,6 +44,14 @@ void rata_gpu_apply_fx(RataGpu* g, int x, int y, int w, int h, const RataVideoFx
 bool rata_gpu_read_nv12(RataGpu* g, uint8_t* nv12);
 bool rata_gpu_read_bgra(RataGpu* g, uint8_t* bgra);
 
+/* Pipelined NV12 readback (two slots): submit queues the current frame, fetch reads the
+   oldest queued one. Submitting frame N and fetching frame N-1 a frame later means the
+   CPU does not wait for the GPU. Submit fails while both slots are queued; fetch with a
+   NULL buffer discards the frame. */
+bool rata_gpu_submit_nv12(RataGpu* g);
+bool rata_gpu_fetch_nv12(RataGpu* g, uint8_t* nv12);
+bool rata_gpu_nv12_pending(const RataGpu* g);
+
 /* Why the last rata_gpu_create() returned NULL (diagnostics); "" when it did not */
 const char* rata_gpu_last_error(void);
 
