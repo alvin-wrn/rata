@@ -5884,7 +5884,7 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
     float vr_cur = (nd->vib_rate_unit == RATA_VIB_BPM) ? nd->vib_rate_bpm : nd->vib_rate_ms;
     float vr_min = 20.0f;
     float vr_max = (nd->vib_rate_unit == RATA_VIB_BPM) ? 300.0f : 5000.0f;
-    draw_insp_slider(ws, th, ws->ih.r_insp_vib_rate_slider, vr_cur, vr_min, vr_max,
+    draw_insp_slider(ws, th, ws->ih.r_insp_vib_rate_slider, logf(fmaxf(vr_cur, vr_min)), logf(vr_min), logf(vr_max),
                      nd->vib_on ? th->accent_hi : th->text_muted);
 
     wchar_t vib_unit_lbl[24], vib_min_lbl[24], vib_max_lbl[24], vib_rate_lbl[24];
@@ -7057,6 +7057,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 1:
                             nd->gain_on  = true;
                             nd->gain_db = nd->gain_min_db + t * (nd->gain_max_db - nd->gain_min_db);
+                            if (!(wp & MK_SHIFT) && fabsf(nd->gain_db) < 0.02f * (nd->gain_max_db - nd->gain_min_db)) nd->gain_db = 0.0f;
                             break;
                         case 2:
                             nd->norm_target_db = nd->norm_min_db + t * (nd->norm_max_db - nd->norm_min_db);
@@ -7064,6 +7065,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             break;
                         case 3:
                             nd->pitch_st = nd->pitch_min_st + t * (nd->pitch_max_st - nd->pitch_min_st);
+                            nd->pitch_st = (wp & MK_SHIFT) ? roundf(nd->pitch_st * 100.0f) / 100.0f : roundf(nd->pitch_st);
                             break;
                         case 4:
                             nd->at_strictness = t;
@@ -7087,10 +7089,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             nd->at_midi_wait_s = 0.05f + t * 4.95f;
                             break;
                         case 18:
+                            /* logarithmic: equal travel per octave of rate */
                             if (nd->vib_rate_unit == RATA_VIB_BPM) {
-                                nd->vib_rate_bpm = 20.0f + t * 280.0f;
+                                nd->vib_rate_bpm = roundf(20.0f * powf(300.0f / 20.0f, t));
                             } else {
-                                nd->vib_rate_ms = 20.0f + t * 4980.0f;
+                                nd->vib_rate_ms = roundf(20.0f * powf(5000.0f / 20.0f, t));
                             }
                             break;
                         case 19:
@@ -8525,9 +8528,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (t < 0.0f) t = 0.0f;
                     if (t > 1.0f) t = 1.0f;
                     if (nd->vib_rate_unit == RATA_VIB_BPM) {
-                        nd->vib_rate_bpm = 20.0f + t * 280.0f;
+                        nd->vib_rate_bpm = roundf(20.0f * powf(300.0f / 20.0f, t));
                     } else {
-                        nd->vib_rate_ms = 20.0f + t * 4980.0f;
+                        nd->vib_rate_ms = roundf(20.0f * powf(5000.0f / 20.0f, t));
                     }
                     ws->insp_drag_slider = 18;
                     SetCapture(hwnd);
@@ -8599,6 +8602,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (t < 0.0f) t = 0.0f;
                     if (t > 1.0f) t = 1.0f;
                     nd->pitch_st = nd->pitch_min_st + t * (nd->pitch_max_st - nd->pitch_min_st);
+                    nd->pitch_st = (wp & MK_SHIFT) ? roundf(nd->pitch_st * 100.0f) / 100.0f : roundf(nd->pitch_st);
                     ws->insp_drag_slider = 3;
                     SetCapture(hwnd);
                     rata_audio_sync(ws->audio);
@@ -8789,6 +8793,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (t > 1.0f) t = 1.0f;
                     nd->gain_on  = true;
                     nd->gain_db = nd->gain_min_db + t * (nd->gain_max_db - nd->gain_min_db);
+                    if (!(wp & MK_SHIFT) && fabsf(nd->gain_db) < 0.02f * (nd->gain_max_db - nd->gain_min_db)) nd->gain_db = 0.0f;
                     ws->insp_drag_slider = 1;
                     SetCapture(hwnd);
                     rata_audio_sync(ws->audio);
