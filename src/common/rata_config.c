@@ -357,7 +357,12 @@ static void load_node_key(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "aenc_codec") == 0)     { int c = atoi(v); nd->aenc_codec = (c >= 0 && c < RATA_ACODEC_COUNT) ? (RataAudioCodec)c : RATA_ACODEC_AAC; }
     else if (strcmp(k, "aenc_sr") == 0)        { uint32_t sr = (uint32_t)atoi(v); if (sr >= 8000u && sr <= 192000u) nd->aenc_sample_rate = sr; }
     else if (strcmp(k, "aenc_kbps") == 0)      { uint32_t kb = (uint32_t)atoi(v); if (kb >= 32u && kb <= 512u) nd->aenc_bitrate_kbps = kb; }
-    else if (strcmp(k, "aenc_bits") == 0)      { uint32_t b = (uint32_t)atoi(v); nd->aenc_bits = (b == 24u) ? 24u : 16u; }
+    else if (strcmp(k, "aenc_bits") == 0)      { uint32_t b = (uint32_t)atoi(v); nd->aenc_fmt = (b == 24u) ? 1u : 0u; }   /* older files */
+    else if (strcmp(k, "aenc_fmt") == 0)       { int c = atoi(v); if (c >= 0 && c < 5) nd->aenc_fmt = (uint8_t)c; }
+    else if (strcmp(k, "aenc_dither") == 0)    { int c = atoi(v); if (c >= 0 && c < 3) nd->aenc_dither = (uint8_t)c; }
+    else if (strcmp(k, "aenc_flac") == 0)      { int c = atoi(v); if (c >= 0 && c <= 8) nd->aenc_flac_level = (uint8_t)c; }
+    else if (strcmp(k, "venc_jpeg_q") == 0)    { int c = atoi(v); if (c >= 1 && c <= 100) nd->venc_jpeg_q = (uint8_t)c; }
+    else if (strcmp(k, "venc_jpeg_sub") == 0)  { int c = atoi(v); if (c >= 0 && c < 3) nd->venc_jpeg_sub = (uint8_t)c; }
     /* Export */
     else if (strcmp(k, "exp_mode") == 0)       { int m = atoi(v); nd->exp_mode = (m >= 0 && m < RATA_EXPORT_MODE_COUNT) ? (RataExportMode)m : RATA_EXPORT_SPLIT; }
     else if (strcmp(k, "exp_same_dir") == 0)   nd->exp_same_dir = parse_bool(v);
@@ -652,11 +657,13 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
         fprintf(f, "venc_codec=%d\nscr_res=%d\nscr_w=%u\nscr_h=%u\nscr_aspect=%d\nscr_fit=%d\nscr_fps=%u\nscr_fps_lock=%d\nscr_bitrate=%u\n",
                 (int)nd->venc_codec, (int)nd->scr_res, (unsigned)nd->scr_w, (unsigned)nd->scr_h, (int)nd->scr_aspect,
                 (int)nd->scr_fit, (unsigned)nd->scr_fps, nd->scr_fps_lock ? 1 : 0, (unsigned)nd->scr_bitrate_kbps);
+        fprintf(f, "venc_jpeg_q=%u\nvenc_jpeg_sub=%u\n", (unsigned)nd->venc_jpeg_q, (unsigned)nd->venc_jpeg_sub);
         break;
 
     case RATA_NODE_AUDIO_ENC:
-        fprintf(f, "aenc_codec=%d\naenc_sr=%u\naenc_kbps=%u\naenc_bits=%u\n",
-                (int)nd->aenc_codec, (unsigned)nd->aenc_sample_rate, (unsigned)nd->aenc_bitrate_kbps, (unsigned)nd->aenc_bits);
+        fprintf(f, "aenc_codec=%d\naenc_sr=%u\naenc_kbps=%u\naenc_fmt=%u\naenc_dither=%u\naenc_flac=%u\n",
+                (int)nd->aenc_codec, (unsigned)nd->aenc_sample_rate, (unsigned)nd->aenc_bitrate_kbps, (unsigned)nd->aenc_fmt,
+                (unsigned)nd->aenc_dither, (unsigned)nd->aenc_flac_level);
         break;
 
     case RATA_NODE_EXPORT:

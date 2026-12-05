@@ -61,6 +61,11 @@ echo [RATA] Building bin\rata.exe...
     src\video\rata_screen.c ^
     src\video\rata_gpu.c ^
     src\video\rata_vfx.c ^
+    src\media\rata_mfile.c ^
+    src\media\rata_wav.c ^
+    src\media\rata_flac.c ^
+    src\media\rata_jpeg.c ^
+    src\media\rata_avi.c ^
     src\video\rata_export.c ^
     src\video\rata_stream.c ^
     src\stream\rata_net.c ^

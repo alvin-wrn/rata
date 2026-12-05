@@ -11,6 +11,10 @@
 #include "video/rata_screen.h"
 #include "common/rata_graph.h"
 #include "common/rata_node.h"
+#include "media/rata_avi.h"
+#include "media/rata_flac.h"
+#include "media/rata_jpeg.h"
+#include "media/rata_wav.h"
 
 #include <windows.h>
 #include <mfapi.h>
@@ -32,7 +36,6 @@ static const GUID kVidHEVC  = MF_GUID_FOURCC(0x43564548);
 static const GUID kVidNV12  = MF_GUID_FOURCC(0x3231564E);
 static const GUID kAudAAC   = MF_GUID_FOURCC(0x00001610);
 static const GUID kAudMP3   = MF_GUID_FOURCC(0x00000055);
-static const GUID kAudFLAC  = MF_GUID_FOURCC(0x0000F1AC);
 static const GUID kAudPCM   = MF_GUID_FOURCC(0x00000001);
 static const GUID kTypeVid  = MF_GUID_FOURCC(0x73646976);
 static const GUID kTypeAud  = MF_GUID_FOURCC(0x73647561);
@@ -137,15 +140,18 @@ static void ring_push(AudioRing* rg, const float* lr, uint32_t frames, uint32_t 
 typedef struct AudioOut {
     AudioRing*     ring;
     uint32_t       sr;            /* File sample rate */
-    uint32_t       bits;          /* 16 or 24 */
-    /* Destination: MF sink writer stream or a WAV file */
+    uint32_t       bits;          /* MF encoder input: 16 or 24 */
+    /* Destination: an MF sink writer stream (AAC / MP3 / MP4 audio), one of our own writers
+       (WAV, FLAC, the PCM track of an AVI) */
     IMFSinkWriter* sw;
     DWORD          stream;
-    FILE*          wav;
+    RataWavWriter*  wav;
+    RataFlacWriter* flac;
+    RataAviWriter*  avi;
+    RataPcmConv     avi_conv;     /* float -> the AVI track's PCM format, with dither */
     /* or a live consumer (Stream node): 16-bit stereo packets and their first frame index */
     void         (*pcm_cb)(void* user, const int16_t* lr, uint32_t frames, uint64_t first_frame);
     void*          pcm_user;
-    uint64_t       wav_bytes;
     DWORD          wav_hdr_ms;    /* last header refresh (crash recovery) */
     /* First write failure (disk full, encoder error): nothing more is written or counted */
     bool           io_failed;
@@ -161,7 +167,7 @@ typedef struct AudioOut {
     int            hw;            /* kernel half width, input frames */
     uint32_t       taps_src_sr;   /* source rate the kernel was built for, 0 = none */
 
-    int32_t        pkt[EXP_AUDIO_PKT * 2];
+    float          pkt[EXP_AUDIO_PKT * 2];    /* stereo, still float: each destination converts */
     uint32_t       pkt_fill;
     uint64_t       frames_written;
 
@@ -182,6 +188,12 @@ typedef struct AudioOut {
     int            win_n;
 } AudioOut;
 
+/* Windows error of the last failed call as an HRESULT (never S_OK) */
+static HRESULT last_hr(void) {
+    DWORD e = GetLastError();
+    return e ? HRESULT_FROM_WIN32(e) : E_FAIL;
+}
+
 /* Readable reason for a failed write */
 static void io_fail(AudioOut* a, const char* what, HRESULT hr, int err) {
     if (a->io_failed) return;
@@ -191,29 +203,43 @@ static void io_fail(AudioOut* a, const char* what, HRESULT hr, int err) {
     else                                            snprintf(a->io_err, sizeof(a->io_err), "%s (errno %d)", what, err);
 }
 
+static inline int32_t quantize(float v, uint32_t bits) {
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    return (bits == 24u) ? (int32_t)lrintf(v * 8388607.0f) : (int32_t)lrintf(v * 32767.0f);
+}
+
 static void audio_flush_packet(AudioOut* a) {
     if (a->pkt_fill == 0u) return;
     if (a->io_failed) { a->pkt_fill = 0u; return; }
+    if (a->wav || a->flac || a->avi) {
+        bool ok;
+        if (a->wav)       ok = rata_wav_write(a->wav, a->pkt, a->pkt_fill);
+        else if (a->flac) ok = rata_flac_write(a->flac, a->pkt, a->pkt_fill);
+        else {
+            uint8_t pcm[EXP_AUDIO_PKT * 2u * 8u];
+            size_t n = rata_pcm_convert(&a->avi_conv, a->pkt, a->pkt_fill, pcm);
+            ok = rata_avi_audio(a->avi, pcm, n, a->pkt_fill);
+        }
+        if (!ok) {
+            io_fail(a, "Write error", last_hr(), 0);
+            a->pkt_fill = 0u;
+            return;
+        }
+        a->frames_written += a->pkt_fill;
+        a->pkt_fill = 0u;
+        return;
+    }
     uint32_t bps = a->bits / 8u;
     DWORD bytes = a->pkt_fill * 2u * bps;
     uint8_t tmp[EXP_AUDIO_PKT * 2u * 3u];
     for (uint32_t i = 0; i < a->pkt_fill * 2u; i++) {
-        int32_t v = a->pkt[i];
+        int32_t v = quantize(a->pkt[i], a->bits);
         tmp[i * bps]      = (uint8_t)(v & 0xFF);
         tmp[i * bps + 1u] = (uint8_t)((v >> 8) & 0xFF);
         if (bps == 3u) tmp[i * bps + 2u] = (uint8_t)((v >> 16) & 0xFF);
     }
-    if (a->wav) {
-        errno = 0;
-        size_t put = fwrite(tmp, 1, bytes, a->wav);
-        if (put != bytes) {
-            io_fail(a, "Write error", S_OK, errno);
-            a->wav_bytes += put; /* what reached the file still counts for the header */
-            a->pkt_fill = 0u;
-            return;
-        }
-        a->wav_bytes += bytes;
-    } else if (a->pcm_cb) {
+    if (a->pcm_cb) {
         a->pcm_cb(a->pcm_user, (const int16_t*)(const void*)tmp, a->pkt_fill, a->frames_written);
     } else if (a->sw) {
         HRESULT hr = E_OUTOFMEMORY;
@@ -245,15 +271,9 @@ static void audio_flush_packet(AudioOut* a) {
     a->pkt_fill = 0u;
 }
 
-static inline int32_t quantize(float v, uint32_t bits) {
-    if (v > 1.0f) v = 1.0f;
-    if (v < -1.0f) v = -1.0f;
-    return (bits == 24u) ? (int32_t)lrintf(v * 8388607.0f) : (int32_t)lrintf(v * 32767.0f);
-}
-
 static inline void audio_emit(AudioOut* a, float l, float r) {
-    a->pkt[a->pkt_fill * 2u]      = quantize(l, a->bits);
-    a->pkt[a->pkt_fill * 2u + 1u] = quantize(r, a->bits);
+    a->pkt[a->pkt_fill * 2u]      = l;
+    a->pkt[a->pkt_fill * 2u + 1u] = r;
     if (++a->pkt_fill >= EXP_AUDIO_PKT) audio_flush_packet(a);
 }
 
@@ -514,51 +534,9 @@ static void audio_drain(AudioOut* a) {
     InterlockedExchange(&rg->r, (LONG)ri);
 }
 
-/* ---------------------------------------------------------------------------------------------
-   WAV writer (PCM 16/24-bit, RIFF or RF64)
-   --------------------------------------------------------------------------------------------- */
-
-/* 80-byte header: RIFF/WAVE, a 28-byte JUNK chunk reserved for ds64, fmt and data. Up to
-   4 GiB the file is plain RIFF (readers skip JUNK); past that the JUNK chunk becomes ds64
-   and the file RF64 (EBU Tech 3306), so long recordings keep their real size instead of a
-   clipped 32-bit one. Leaves the file position at the end. */
-#define WAV_HDR_BYTES   80u
-#define WAV_HDR_REFRESH 2000u   /* ms: header rewritten while recording (crash recovery) */
-
-static bool wav_write_header(FILE* f, uint32_t sr, uint32_t bits, uint64_t data_bytes, bool force_rf64) {
-    uint32_t block  = 2u * (bits / 8u);
-    uint64_t riff64 = (uint64_t)(WAV_HDR_BYTES - 8u) + data_bytes;
-    bool     rf64   = force_rf64 || riff64 > 0xFFFFFFFFull;
-    uint8_t  h[WAV_HDR_BYTES];
-    uint32_t v;
-    uint16_t s;
-    uint64_t q;
-    memset(h, 0, sizeof(h));
-    memcpy(h, rf64 ? "RF64" : "RIFF", 4);
-    v = rf64 ? 0xFFFFFFFFu : (uint32_t)riff64;  memcpy(h + 4, &v, 4);
-    memcpy(h + 8, "WAVE", 4);
-    memcpy(h + 12, rf64 ? "ds64" : "JUNK", 4);
-    v = 28u;                                     memcpy(h + 16, &v, 4);
-    if (rf64) {
-        q = riff64;                              memcpy(h + 20, &q, 8);
-        q = data_bytes;                          memcpy(h + 28, &q, 8);
-        q = data_bytes / block;                  memcpy(h + 36, &q, 8);  /* sample frames; table length 0 */
-    }
-    memcpy(h + 48, "fmt ", 4);
-    v = 16u;                                     memcpy(h + 52, &v, 4);
-    s = 1u;                                      memcpy(h + 56, &s, 2);  /* PCM */
-    s = 2u;                                      memcpy(h + 58, &s, 2);  /* stereo */
-    memcpy(h + 60, &sr, 4);
-    v = sr * block;                              memcpy(h + 64, &v, 4);
-    s = (uint16_t)block;                         memcpy(h + 68, &s, 2);
-    s = (uint16_t)bits;                          memcpy(h + 70, &s, 2);
-    memcpy(h + 72, "data", 4);
-    v = rf64 ? 0xFFFFFFFFu : (uint32_t)data_bytes; memcpy(h + 76, &v, 4);
-    if (_fseeki64(f, 0, SEEK_SET) != 0) return false;
-    bool ok = fwrite(h, 1, sizeof(h), f) == sizeof(h);
-    if (_fseeki64(f, 0, SEEK_END) != 0) ok = false;
-    return fflush(f) == 0 && ok;
-}
+/* Our own audio files (WAV with RF64 past 4 GB, FLAC) refresh their header while recording,
+   so a crash or power cut leaves a playable file */
+#define WAV_HDR_REFRESH 2000u   /* ms */
 
 /* ---------------------------------------------------------------------------------------------
    Files and sessions
@@ -573,7 +551,16 @@ typedef struct VFrame {
 typedef struct ExportFile {
     struct ExportSession* sess;
     wchar_t        path[MAX_PATH];
-    bool           is_wav;
+    /* Container: MP4 / M4A / MP3 through Media Foundation, or our own AVI, WAV, FLAC */
+    bool           is_avi, is_wav, is_flac;
+    RataPcmFormat  afmt;          /* WAV / AVI sample format */
+    RataDither     dither;
+    int            flac_level;
+    /* Motion JPEG / uncompressed video (AVI) */
+    uint8_t        jpeg_q, jpeg_sub;
+    RataJpegEnc*   jpeg;
+    uint8_t*       rgb;           /* bottom-up RGB24 frame */
+    uint64_t       vslots;        /* frame slots written (constant rate) */
 
     /* Video (from one Video Encoder run) */
     int            venc;          /* Index into sess->vencs, -1 = none */
@@ -872,10 +859,7 @@ static bool add_audio_stream(IMFSinkWriter* sw, ExportFile* f, DWORD* out_stream
         IMFMediaType_SetGUID(out, &kMtSub, &kAudMP3);
         IMFMediaType_SetUINT32(out, &kMtAudBps, mp3_kbps(f->akbps) * 125u);
         break;
-    case RATA_ACODEC_FLAC:
-        IMFMediaType_SetGUID(out, &kMtSub, &kAudFLAC);
-        IMFMediaType_SetUINT32(out, &kMtAudBits, a->bits);
-        break;
+
     default:
         IMFMediaType_SetGUID(out, &kMtSub, &kAudAAC);
         IMFMediaType_SetUINT32(out, &kMtAudBits, 16u);
@@ -926,8 +910,7 @@ static IMFSinkWriter* open_sink_writer_ex(ExportFile* f, DWORD* vstream, const c
         return NULL;
     }
     if (f->has_audio && !add_audio_stream(sw, f, &f->aout.stream)) {
-        *why = (f->acodec == RATA_ACODEC_MP3) ? "MP3 encoder not available"
-             : (f->acodec == RATA_ACODEC_FLAC) ? "FLAC encoder not available" : "AAC encoder not available";
+        *why = (f->acodec == RATA_ACODEC_MP3) ? "MP3 encoder not available" : "AAC encoder not available";
         IMFSinkWriter_Release(sw);
         return NULL;
     }
@@ -998,29 +981,135 @@ static void file_discard_until_stop(ExportFile* f) {
     }
 }
 
+/* ---- AVI video: Motion JPEG or uncompressed RGB at a constant frame rate ---- */
+
+static inline uint8_t clamp_u8(int v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
+
+/* NV12 (BT.709, 16..235) -> bottom-up BGR rows padded to 4 bytes, as BI_RGB wants */
+static void nv12_to_rgb24_bu(const uint8_t* y, const uint8_t* uv, int w, int h, uint8_t* out) {
+    size_t stride = (size_t)((w * 3 + 3) & ~3);
+    for (int j = 0; j < h; ++j) {
+        const uint8_t* yr = y + (size_t)j * (size_t)w;
+        const uint8_t* cr = uv + (size_t)(j / 2) * (size_t)w;
+        uint8_t* o = out + (size_t)(h - 1 - j) * stride;
+        for (int i = 0; i < w; ++i) {
+            int c = (yr[i] - 16) * 298;
+            int u = cr[i & ~1] - 128, v = cr[(i & ~1) + 1] - 128;
+            o[i * 3]     = clamp_u8((c + 541 * u + 128) >> 8);
+            o[i * 3 + 1] = clamp_u8((c - 55 * u - 136 * v + 128) >> 8);
+            o[i * 3 + 2] = clamp_u8((c + 459 * v + 128) >> 8);
+        }
+        for (size_t k = (size_t)w * 3u; k < stride; ++k) o[k] = 0;
+    }
+}
+
+/* Frame slot (0, 1, 2 ...) of a time in 100 ns units */
+static uint64_t avi_slot(const ExportFile* f, LONGLONG t) {
+    if (t <= 0) return 0;
+    return (uint64_t)((t * (LONGLONG)f->fps + 5000000LL) / 10000000LL);
+}
+
+/* Writes one frame into `count` slots: Motion JPEG repeats the same JPEG (every player and
+   editor shows it), uncompressed RGB repeats with empty chunks (6 MB a copy otherwise) */
+static HRESULT avi_put_frame(ExportFile* f, RataAviWriter* avi, IMFMediaBuffer* buf, uint64_t count) {
+    if (count == 0u) return S_OK;
+    BYTE* p = NULL;
+    DWORD len = 0;
+    if (FAILED(IMFMediaBuffer_Lock(buf, &p, NULL, &len))) return E_FAIL;
+    size_t px = (size_t)f->vw * (size_t)f->vh;
+    HRESULT hr = S_OK;
+    if (len < px * 3u / 2u) {
+        hr = E_UNEXPECTED;
+    } else if (f->jpeg) {
+        const uint8_t* j = NULL;
+        size_t n = rata_jpeg_encode_nv12(f->jpeg, p, (int)f->vw, p + px, (int)f->vw, &j);
+        if (n == 0u) hr = E_OUTOFMEMORY;
+        for (uint64_t k = 0; SUCCEEDED(hr) && k < count; ++k) {
+            if (rata_avi_video(avi, j, n, true)) f->vframes++;
+            else hr = last_hr();
+        }
+    } else {
+        nv12_to_rgb24_bu(p, p + px, (int)f->vw, (int)f->vh, f->rgb);
+        size_t bytes = (size_t)((f->vw * 3u + 3u) & ~3u) * f->vh;
+        if (rata_avi_video(avi, f->rgb, bytes, true)) f->vframes++;
+        else hr = last_hr();
+        for (uint64_t k = 1; SUCCEEDED(hr) && k < count; ++k) {
+            if (rata_avi_video_repeat(avi)) f->vframes++;
+            else hr = last_hr();
+        }
+    }
+    IMFMediaBuffer_Unlock(buf);
+    f->vslots += count;
+    return hr;
+}
+
+/* Opens our own container for the file; false with a reason */
+static bool open_own_writer(ExportFile* f, RataAviWriter** avi, const char** why) {
+    AudioOut* a = &f->aout;
+    if (f->is_avi) {
+        RataAviConfig c;
+        memset(&c, 0, sizeof(c));
+        c.has_video = f->venc >= 0;
+        c.vcodec    = (f->vcodec == RATA_VCODEC_RAW) ? RATA_AVI_RGB24 : RATA_AVI_MJPEG;
+        c.width     = (int)f->vw;
+        c.height    = (int)f->vh;
+        c.fps_num   = f->fps ? f->fps : 30u;
+        c.fps_den   = 1u;
+        c.has_audio = f->has_audio;
+        c.rate      = a->sr;
+        c.channels  = 2;
+        c.afmt      = f->afmt;
+        if (c.has_video) {
+            if (c.vcodec == RATA_AVI_MJPEG) {
+                f->jpeg = rata_jpeg_create((int)f->vw, (int)f->vh, f->jpeg_q, (RataJpegSub)f->jpeg_sub, 0);
+                if (!f->jpeg) { *why = "Out of memory"; return false; }
+            } else {
+                f->rgb = (uint8_t*)malloc((size_t)((f->vw * 3u + 3u) & ~3u) * f->vh);
+                if (!f->rgb) { *why = "Out of memory"; return false; }
+            }
+        }
+        *avi = rata_avi_open(f->path, &c);
+        if (!*avi) { *why = "Cannot create the file"; return false; }
+        if (f->has_audio) {
+            a->avi = *avi;
+            rata_pcm_conv_init(&a->avi_conv, f->afmt, f->dither, 2);
+        }
+        return true;
+    }
+    if (f->is_wav) {
+        a->wav = rata_wav_open(f->path, a->sr, 2, f->afmt, f->dither);
+        if (!a->wav) { *why = "Cannot create the file"; return false; }
+        return true;
+    }
+    RataFlacParams fp = rata_flac_level(f->flac_level);
+    a->flac = rata_flac_open(f->path, a->sr, 2, f->afmt == RATA_PCM_S16 ? 16 : 24, &fp, f->dither);
+    if (!a->flac) { *why = "Cannot create the file"; return false; }
+    return true;
+}
+
 static DWORD WINAPI file_writer_thread(LPVOID param) {
     ExportFile* f = (ExportFile*)param;
     HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HRESULT hr_mf  = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
 
     IMFSinkWriter* sw = NULL;
+    RataAviWriter* avi = NULL;
     DWORD vstream = 0;
     const char* why = "Media Foundation unavailable";
-    if (f->is_wav) {
-        f->aout.wav = _wfopen(f->path, L"wb");
-        if (f->aout.wav && !wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, 0u, false)) {
-            fclose(f->aout.wav);
-            f->aout.wav = NULL;
-        }
-        if (!f->aout.wav) why = "Cannot create the file";
+    bool own = f->is_avi || f->is_wav || f->is_flac;
+    bool opened = false;
+    if (own) {
+        opened = open_own_writer(f, &avi, &why);
         f->aout.wav_hdr_ms = GetTickCount();
     } else if (SUCCEEDED(hr_mf)) {
         sw = open_sink_writer(f, &vstream, &why);
         f->aout.sw = sw;
+        opened = sw != NULL;
     }
-    if (!sw && !f->aout.wav) {
+    if (!opened) {
         file_fail(f, why);
         file_discard_until_stop(f);
+        if (avi) rata_avi_close(avi);
         if (SUCCEEDED(hr_mf)) MFShutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();
         return 1;
@@ -1046,21 +1135,29 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
             if (pts <= last_pts) pts = last_pts + 1000LL;
             last_pts = pts;
             if (pend_buf) {
-                /* A frame is written when the next arrives, so it carries its real
-                   duration; with FPS Lock missed grid slots repeat the frame. */
-                LONGLONG gap = pts - pend_pts;
-                if (locked && gap > frame_dur + frame_dur / 2) {
-                    for (uint64_t k = 0;; k++) {
-                        LONGLONG t0 = pend_pts + (LONGLONG)((k * 10000000ULL) / f->fps);
-                        if (k > 0 && t0 + frame_dur / 2 > pts) break;
-                        LONGLONG t1 = pend_pts + (LONGLONG)(((k + 1) * 10000000ULL) / f->fps);
-                        if (t1 > pts) t1 = pts;
-                        HRESULT hr = write_sample(sw, vstream, pend_buf, t0, t1 - t0, &f->vframes);
+                if (avi) {
+                    /* AVI has a constant frame rate: the frame fills the slots up to the next
+                       one (none when a newer frame replaced it within the same slot) */
+                    uint64_t end = avi_slot(f, pts);
+                    HRESULT hr = avi_put_frame(f, avi, pend_buf, end > f->vslots ? end - f->vslots : 0u);
+                    if (FAILED(hr) && SUCCEEDED(vhr)) vhr = hr;
+                } else {
+                    /* A frame is written when the next arrives, so it carries its real
+                       duration; with FPS Lock missed grid slots repeat the frame. */
+                    LONGLONG gap = pts - pend_pts;
+                    if (locked && gap > frame_dur + frame_dur / 2) {
+                        for (uint64_t k = 0;; k++) {
+                            LONGLONG t0 = pend_pts + (LONGLONG)((k * 10000000ULL) / f->fps);
+                            if (k > 0 && t0 + frame_dur / 2 > pts) break;
+                            LONGLONG t1 = pend_pts + (LONGLONG)(((k + 1) * 10000000ULL) / f->fps);
+                            if (t1 > pts) t1 = pts;
+                            HRESULT hr = write_sample(sw, vstream, pend_buf, t0, t1 - t0, &f->vframes);
+                            if (FAILED(hr) && SUCCEEDED(vhr)) vhr = hr;
+                        }
+                    } else {
+                        HRESULT hr = write_sample(sw, vstream, pend_buf, pend_pts, gap, &f->vframes);
                         if (FAILED(hr) && SUCCEEDED(vhr)) vhr = hr;
                     }
-                } else {
-                    HRESULT hr = write_sample(sw, vstream, pend_buf, pend_pts, gap, &f->vframes);
-                    if (FAILED(hr) && SUCCEEDED(vhr)) vhr = hr;
                 }
                 IMFMediaBuffer_Release(pend_buf);
             }
@@ -1072,14 +1169,13 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
         if (f->aout.wav && !f->aout.io_failed && (DWORD)(GetTickCount() - f->aout.wav_hdr_ms) >= WAV_HDR_REFRESH) {
             /* Keeps the header true, so a crash or power cut leaves a playable file */
             f->aout.wav_hdr_ms = GetTickCount();
-            if (!wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, f->aout.wav_bytes, false)) {
-                io_fail(&f->aout, "Write error", S_OK, errno);
-            }
+            if (!rata_wav_refresh(f->aout.wav)) io_fail(&f->aout, "Write error", last_hr(), 0);
         }
         if (FAILED(vhr) || f->aout.io_failed) {
             char msg[96];
             if (f->aout.io_failed)                snprintf(msg, sizeof(msg), "%s", f->aout.io_err);
             else if (vhr == (HRESULT)0x80070070L) snprintf(msg, sizeof(msg), "Disk full");
+            else if (avi)                         snprintf(msg, sizeof(msg), "Write error (0x%08lX)", (unsigned long)vhr);
             else                                  snprintf(msg, sizeof(msg), "Video encoder error (0x%08lX)", (unsigned long)vhr);
             file_fail(f, msg);
             file_discard_until_stop(f);
@@ -1092,8 +1188,17 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
     bool failed = InterlockedCompareExchange(&f->failed, 0, 0) != 0;
     if (pend_buf) {
         if (!failed) {
-            HRESULT hr = write_sample(sw, vstream, pend_buf, pend_pts, frame_dur, &f->vframes);
-            if (FAILED(hr)) file_fail(f, hr == (HRESULT)0x80070070L ? "Disk full" : "Video encoder error");
+            HRESULT hr;
+            if (avi) {
+                /* the last frame lasts until the stop, like the audio */
+                LONGLONG stop_t = (f->sess->stop_qpc - f->sess->t0_qpc) * 10000000LL / g_qpc_freq;
+                uint64_t end = avi_slot(f, stop_t);
+                if (end <= f->vslots) end = f->vslots + 1u;
+                hr = avi_put_frame(f, avi, pend_buf, end - f->vslots);
+            } else {
+                hr = write_sample(sw, vstream, pend_buf, pend_pts, frame_dur, &f->vframes);
+            }
+            if (FAILED(hr)) file_fail(f, hr == (HRESULT)0x80070070L ? "Disk full" : (avi ? "Write error" : "Video encoder error"));
         }
         IMFMediaBuffer_Release(pend_buf);
     }
@@ -1115,17 +1220,22 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
         }
         IMFSinkWriter_Release(sw);
     }
-    if (f->aout.wav) {
-        bool ok = wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, f->aout.wav_bytes, false);
-        if (fclose(f->aout.wav) != 0) ok = false;
-        f->aout.wav = NULL;
-        if (!ok) file_fail(f, "Cannot finalize the file");
-    }
+    /* Our own containers: indexes and sizes are written now (also after a failure) */
+    bool closed_ok = true;
+    if (avi)          closed_ok = rata_avi_close(avi);
+    if (f->aout.wav)  closed_ok = rata_wav_close(f->aout.wav) && closed_ok;
+    if (f->aout.flac) closed_ok = rata_flac_close(f->aout.flac) && closed_ok;
+    f->aout.avi = NULL;
+    f->aout.wav = NULL;
+    f->aout.flac = NULL;
+    if (!closed_ok) file_fail(f, "Cannot finalize the file");
+    if (f->jpeg) { rata_jpeg_destroy(f->jpeg); f->jpeg = NULL; }
+    free(f->rgb);
+    f->rgb = NULL;
     if (SUCCEEDED(hr_mf)) MFShutdown();
     if (SUCCEEDED(hr_com)) CoUninitialize();
     return 0;
 }
-
 /* Video Encoder thread: hand the frame to every file it feeds */
 static void on_venc_frame(void* user, void* mf_buffer, int64_t pts, int64_t now) {
     VencSlot* vs = (VencSlot*)user;
@@ -1201,19 +1311,35 @@ static void file_set_video(ExportSession* s, ExportFile* f, int fi, const RataNo
     f->fps    = (enc->scr_fps < 5u) ? 5u : (enc->scr_fps > 120u ? 120u : enc->scr_fps);
     f->vkbps  = enc->scr_bitrate_kbps;
     f->vlock  = enc->scr_fps_lock;
+    f->is_avi = rata_video_codec_is_avi(f->vcodec);
+    f->jpeg_q = (enc->venc_jpeg_q >= 1u && enc->venc_jpeg_q <= 100u) ? enc->venc_jpeg_q : 90u;
+    f->jpeg_sub = enc->venc_jpeg_sub < 3u ? enc->venc_jpeg_sub : 1u;
     s->vencs[v].files[s->vencs[v].nfiles++] = fi;
 }
 
-static bool file_set_audio(ExportFile* f, const RataNode* enc, int enc_node, bool force_aac) {
+/* container: the audio file of the encoder's own format (0), the AAC track of an MP4 (1)
+   or the PCM track of an AVI (2) */
+#define AUDIO_OWN_FILE 0
+#define AUDIO_IN_MP4   1
+#define AUDIO_IN_AVI   2
+static bool file_set_audio(ExportFile* f, const RataNode* enc, int enc_node, int container) {
     f->has_audio = true;
     f->audio_enc = enc_node;
-    f->acodec    = force_aac ? RATA_ACODEC_AAC : enc->aenc_codec;
+    f->acodec    = (container == AUDIO_IN_MP4) ? RATA_ACODEC_AAC : enc->aenc_codec;
     f->akbps     = enc->aenc_bitrate_kbps;
     f->aout.ring = &f->ring;
     uint32_t sr  = enc->aenc_sample_rate ? enc->aenc_sample_rate : 48000u;
-    f->aout.sr   = (f->acodec == RATA_ACODEC_AAC || f->acodec == RATA_ACODEC_MP3) ? aac_sr(sr) : sr;
-    f->aout.bits = (f->acodec == RATA_ACODEC_FLAC || f->acodec == RATA_ACODEC_WAV) ? (enc->aenc_bits == 24u ? 24u : 16u) : 16u;
-    f->is_wav    = (f->acodec == RATA_ACODEC_WAV);
+    bool lossy   = container != AUDIO_IN_AVI && (f->acodec == RATA_ACODEC_AAC || f->acodec == RATA_ACODEC_MP3);
+    f->aout.sr   = lossy ? aac_sr(sr) : sr;
+    f->aout.bits = 16u;
+    f->afmt      = (enc->aenc_fmt < RATA_PCM_COUNT) ? (RataPcmFormat)enc->aenc_fmt : RATA_PCM_S24;
+    f->dither    = (enc->aenc_dither < RATA_DITHER_COUNT) ? (RataDither)enc->aenc_dither : RATA_DITHER_TPDF;
+    f->flac_level = enc->aenc_flac_level <= 8u ? enc->aenc_flac_level : 5;
+    if (container == AUDIO_OWN_FILE) {
+        f->is_wav  = (f->acodec == RATA_ACODEC_WAV);
+        f->is_flac = (f->acodec == RATA_ACODEC_FLAC);
+        if (f->is_flac && f->afmt > RATA_PCM_S24) f->afmt = RATA_PCM_S24;
+    }
     f->ring.buf  = (float*)calloc((size_t)EXP_RING_FRAMES * 2u, sizeof(float));
     return f->ring.buf != NULL;
 }
@@ -1263,9 +1389,9 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
             create_dir_tree(dir);
             if (k < nv) {
                 file_set_video(s, f, fi, en, e);
-                make_unique_path(s, fi, dir, name, L".mp4", f->path);
+                make_unique_path(s, fi, dir, name, rata_video_codec_ext(f->vcodec), f->path);
             } else {
-                ok = file_set_audio(f, en, e, false);
+                ok = file_set_audio(f, en, e, AUDIO_OWN_FILE);
                 make_unique_path(s, fi, dir, name, rata_audio_codec_ext(f->acodec), f->path);
             }
         }
@@ -1281,13 +1407,15 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
             create_dir_tree(dir);
             if (nv > 0) file_set_video(s, f, fi, &st->nodes[venc[0]], venc[0]);
             if (na > 0) {
-                /* Mixed track: settings of the first audio encoder; AAC when there is video */
-                ok = file_set_audio(f, &st->nodes[aenc[0]], -1, nv > 0);
+                /* Mixed track: settings of the first audio encoder. With video it is the AAC
+                   track of an MP4, or a PCM track (the encoder's sample format) in an AVI. */
+                int cont = nv == 0 ? AUDIO_OWN_FILE : (f->is_avi ? AUDIO_IN_AVI : AUDIO_IN_MP4);
+                ok = file_set_audio(f, &st->nodes[aenc[0]], -1, cont);
                 f->audio_enc = -1;
                 s->mix_file = fi;
                 for (int k = 0; k < na; k++) s->mix_member[aenc[k]] = true;
             }
-            const wchar_t* ext = (nv > 0) ? L".mp4" : rata_audio_codec_ext(f->acodec);
+            const wchar_t* ext = (nv > 0) ? rata_video_codec_ext(f->vcodec) : rata_audio_codec_ext(f->acodec);
             make_unique_path(s, fi, dir, name, ext, f->path);
         }
     }

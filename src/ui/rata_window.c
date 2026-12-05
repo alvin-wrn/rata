@@ -276,6 +276,10 @@ typedef struct RataInspHits {
     RECT               r_insp_aenc_sr;
     RECT               r_insp_aenc_br;
     RECT               r_insp_aenc_bits;
+    RECT               r_insp_aenc_dither;
+    RECT               r_insp_aenc_flac;
+    RECT               r_insp_venc_q;       /* MJPEG quality slider */
+    RECT               r_insp_venc_sub;     /* MJPEG chroma dropdown */
     RECT               r_insp_exp_rec;
     RECT               r_insp_exp_mode;
     RECT               r_insp_exp_same;
@@ -2386,6 +2390,9 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_AENC_SR:
         case RATA_ACT_AENC_BITRATE:
         case RATA_ACT_AENC_BITS:
+        case RATA_ACT_AENC_DITHER:
+        case RATA_ACT_AENC_FLAC:
+        case RATA_ACT_VENC_JPEG_SUB:
             if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
                 RataNode* nd = &st->nodes[target_idx];
                 if (node_is_recording(st, target_idx)) {
@@ -2404,7 +2411,10 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                     break;
                 case RATA_ACT_AENC_SR:      nd->aenc_sample_rate  = (uint32_t)res.param; break;
                 case RATA_ACT_AENC_BITRATE: nd->aenc_bitrate_kbps = (uint32_t)res.param; break;
-                default:                    nd->aenc_bits         = (uint32_t)res.param; break;
+                case RATA_ACT_AENC_DITHER:  if (res.param >= 0 && res.param < 3) nd->aenc_dither = (uint8_t)res.param; break;
+                case RATA_ACT_AENC_FLAC:    if (res.param >= 0 && res.param <= 8) nd->aenc_flac_level = (uint8_t)res.param; break;
+                case RATA_ACT_VENC_JPEG_SUB: if (res.param >= 0 && res.param < 3) nd->venc_jpeg_sub = (uint8_t)res.param; break;
+                default:                    if (res.param >= 0 && res.param < 5) nd->aenc_fmt = (uint8_t)res.param; break;
                 }
                 rata_config_save(st);
             }
@@ -3914,19 +3924,37 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
     y += 28;
     y = render_frame_size_rows(ws, th, nd, px, pw, y, mpt, true);
 
+    bool mp4 = !rata_video_codec_is_avi(nd->venc_codec);
     ws->ih.r_insp_scr_fps      = (RECT){ px + 12,  y, px + 112, y + 22 };
     ws->ih.r_insp_scr_fps_lock = (RECT){ px + 116, y, px + 176, y + 22 };
-    ws->ih.r_insp_scr_bitrate  = (RECT){ px + 180, y, px + pw - 14, y + 22 };
+    ws->ih.r_insp_scr_bitrate  = mp4 ? (RECT){ px + 180, y, px + pw - 14, y + 22 } : (RECT){ 0, 0, 0, 0 };
     wchar_t fps_lbl[24], br_lbl[32];
     swprintf(fps_lbl, 24, nd->scr_fps_lock ? L"%u fps \u25BE" : L"\u2264%u fps \u25BE", (unsigned)nd->scr_fps);
     if (nd->scr_bitrate_kbps == 0u) swprintf(br_lbl, 32, L"Quality: Auto \u25BE");
     else                            swprintf(br_lbl, 32, L"%.1f Mbps \u25BE", (double)nd->scr_bitrate_kbps * 0.001);
     draw_insp_box(ws, th, ws->ih.r_insp_scr_fps, fps_lbl, false, mpt);
     draw_insp_box(ws, th, ws->ih.r_insp_scr_fps_lock, L"Lock", nd->scr_fps_lock, mpt);
-    draw_insp_box(ws, th, ws->ih.r_insp_scr_bitrate, br_lbl, false, mpt);
+    if (mp4) draw_insp_box(ws, th, ws->ih.r_insp_scr_bitrate, br_lbl, false, mpt);
     y += 30;
-    insp_hint(ws, th, px, pw, y, rec ? L"Recording \u00B7 format settings are locked"
-                                     : L"Wire the output into an Export node to record", rec ? RGB(244, 63, 94) : th->text_muted);
+    ws->ih.r_insp_venc_q = ws->ih.r_insp_venc_sub = (RECT){ 0, 0, 0, 0 };
+    if (nd->venc_codec == RATA_VCODEC_MJPEG) {
+        /* quality: a slider (1..100, granular), chroma: three named choices */
+        wchar_t q_lbl[32], s_lbl[40];
+        swprintf(q_lbl, 32, L"Quality %u", (unsigned)nd->venc_jpeg_q);
+        GdiFlush();
+        rata_draw_text(ws->surf.hdc, (RECT){ px + 12, y, px + 92, y + 22 }, q_lbl, th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
+        ws->ih.r_insp_venc_q = (RECT){ px + 94, y + 5, px + pw - 120, y + 17 };
+        draw_insp_slider(ws, th, ws->ih.r_insp_venc_q, (float)nd->venc_jpeg_q, 1.0f, 100.0f, th->accent);
+        ws->ih.r_insp_venc_sub = (RECT){ px + pw - 112, y, px + pw - 14, y + 22 };
+        swprintf(s_lbl, 40, L"%hs \u25BE", rata_jpeg_sub_name(nd->venc_jpeg_sub));
+        draw_insp_box(ws, th, ws->ih.r_insp_venc_sub, s_lbl, false, mpt);
+        y += 30;
+    }
+    const wchar_t* hint = L"Wire the output into an Export node to record";
+    if (rec) hint = L"Recording \u00B7 format settings are locked";
+    else if (nd->venc_codec == RATA_VCODEC_MJPEG) hint = L"AVI \u00B7 every frame a key frame, ideal for editing";
+    else if (nd->venc_codec == RATA_VCODEC_RAW) hint = L"AVI \u00B7 lossless RGB, about 6 MB per 1080p frame";
+    insp_hint(ws, th, px, pw, y, hint, rec ? RGB(244, 63, 94) : th->text_muted);
     return y + 26;
 }
 
@@ -3944,10 +3972,29 @@ static int render_audio_enc_inspector(RataWinState* ws, const RataTheme* th, int
     y += 28;
 
     bool lossless = (nd->aenc_codec == RATA_ACODEC_FLAC || nd->aenc_codec == RATA_ACODEC_WAV);
+    ws->ih.r_insp_aenc_bits = ws->ih.r_insp_aenc_br = ws->ih.r_insp_aenc_dither = ws->ih.r_insp_aenc_flac = (RECT){ 0, 0, 0, 0 };
     if (lossless) {
-        ws->ih.r_insp_aenc_bits = (RECT){ px + 12, y, px + pw - 14, y + 22 };
-        swprintf(b_lbl, 40, L"Bit depth: %u-bit \u25BE", (unsigned)(nd->aenc_bits == 24u ? 24u : 16u));
+        /* sample format (WAV: int or float; FLAC: 16 / 24-bit) and dither for integer output */
+        int fmt = nd->aenc_fmt;
+        if (nd->aenc_codec == RATA_ACODEC_FLAC && fmt > 1) fmt = 1;
+        bool can_dither = fmt < 2;
+        ws->ih.r_insp_aenc_bits = (RECT){ px + 12, y, can_dither ? px + 12 + half : px + pw - 14, y + 22 };
+        swprintf(b_lbl, 40, L"%hs \u25BE", rata_pcm_fmt_name(fmt));
         draw_insp_box(ws, th, ws->ih.r_insp_aenc_bits, b_lbl, false, mpt);
+        if (can_dither) {
+            wchar_t d_lbl[40];
+            ws->ih.r_insp_aenc_dither = (RECT){ px + 16 + half, y, px + pw - 14, y + 22 };
+            swprintf(d_lbl, 40, L"Dither: %hs \u25BE", rata_dither_name(nd->aenc_dither));
+            draw_insp_box(ws, th, ws->ih.r_insp_aenc_dither, d_lbl, false, mpt);
+        }
+        if (nd->aenc_codec == RATA_ACODEC_FLAC) {
+            y += 28;
+            wchar_t f_lbl[48];
+            ws->ih.r_insp_aenc_flac = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+            swprintf(f_lbl, 48, L"Compression: %u%ls \u25BE", (unsigned)nd->aenc_flac_level,
+                     nd->aenc_flac_level == 0 ? L" (fastest)" : nd->aenc_flac_level == 8 ? L" (smallest)" : L"");
+            draw_insp_box(ws, th, ws->ih.r_insp_aenc_flac, f_lbl, false, mpt);
+        }
     } else {
         ws->ih.r_insp_aenc_br = (RECT){ px + 12, y, px + pw - 14, y + 22 };
         swprintf(b_lbl, 40, L"Bitrate: %u kbps \u25BE", (unsigned)nd->aenc_bitrate_kbps);
@@ -3958,6 +4005,8 @@ static int render_audio_enc_inspector(RataWinState* ws, const RataTheme* th, int
     if (rec) note = L"Recording \u00B7 format settings are locked";
     else if (nd->aenc_codec == RATA_ACODEC_AAC) note = L"AAC uses 44.1 or 48 kHz and 96-192 kbps";
     else if (nd->aenc_codec == RATA_ACODEC_MP3) note = L"MP3 uses 44.1 or 48 kHz and 128-320 kbps";
+    else if (nd->aenc_codec == RATA_ACODEC_FLAC) note = L"Lossless \u00B7 bit-exact, verified with an MD5";
+    else if (nd->aenc_fmt >= 3) note = L"Float keeps overs above 0 dBFS (no clipping)";
     insp_hint(ws, th, px, pw, y, note, rec ? RGB(244, 63, 94) : th->text_muted);
     return y + 26;
 }
@@ -4080,7 +4129,7 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         ws->ih.r_insp_exp_sec_name[i] = (RECT){ px + 12, y, px + pw - 14, y + 22 };
         wchar_t n_lbl[96], wn[64] = L"";
         MultiByteToWideChar(CP_UTF8, 0, ef->name, -1, wn, 64);
-        const wchar_t* ext = is_v ? L".mp4" : rata_audio_codec_ext(en->aenc_codec);
+        const wchar_t* ext = is_v ? rata_video_codec_ext(en->venc_codec) : rata_audio_codec_ext(en->aenc_codec);
         if (wn[0]) swprintf(n_lbl, 96, L"Name: %ls%ls", wn, ext);
         else       swprintf(n_lbl, 96, L"Name: (click to set)");
         draw_insp_box(ws, th, ws->ih.r_insp_exp_sec_name[i], n_lbl, false, mpt);
@@ -6407,6 +6456,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 24: tr = ws->ih.r_insp_vp_hue_slider; break;
                         case 25: tr = ws->ih.r_insp_vp_sat_slider; break;
                         case 26: tr = ws->ih.r_insp_vp_light_slider; break;
+                        case 27: tr = ws->ih.r_insp_venc_q; break;
                         default: insp_mix_rects(ws, ws->insp_drag_slider - 9, &tr, NULL); break;
                     }
                     int tw = tr.right - tr.left;
@@ -6470,6 +6520,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 26:
                             nd->vp_hsl_on = true;
                             nd->vp_light = -100.0f + t * 200.0f;
+                            break;
+                        case 27:
+                            nd->venc_jpeg_q = (uint8_t)(1 + lroundf(t * 99.0f));
                             break;
                         default: {
                             float* mp = insp_mix_ptr(nd, ws->insp_drag_slider - 9);
@@ -7329,11 +7382,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if (nd->kind == RATA_NODE_AUDIO_ENC) {
-                    struct { RECT* r; int grp; } dd[4] = {
+                    struct { RECT* r; int grp; } dd[6] = {
                         { &ws->ih.r_insp_aenc_codec, RATA_GRP_AENC_CODEC }, { &ws->ih.r_insp_aenc_sr, RATA_GRP_AENC_SR },
-                        { &ws->ih.r_insp_aenc_br, RATA_GRP_AENC_BITRATE },  { &ws->ih.r_insp_aenc_bits, RATA_GRP_AENC_BITS }
+                        { &ws->ih.r_insp_aenc_br, RATA_GRP_AENC_BITRATE },  { &ws->ih.r_insp_aenc_bits, RATA_GRP_AENC_BITS },
+                        { &ws->ih.r_insp_aenc_dither, RATA_GRP_AENC_DITHER }, { &ws->ih.r_insp_aenc_flac, RATA_GRP_AENC_FLAC }
                     };
-                    for (int k = 0; k < 4; ++k) {
+                    for (int k = 0; k < 6; ++k) {
                         if (!PtInRect(dd[k].r, pt)) continue;
                         if (node_is_recording(ws->app, sni)) set_toast(ws, L"Stop recording before changing the format", 1800);
                         else rata_menu_open_node_dropdown(&ws->menu, dd[k].grp, sni, *dd[k].r, ws->w, ws->h, ws->app);
@@ -7355,7 +7409,28 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         if (locked) set_toast(ws, L"Stop recording before changing the codec", 1800);
                         else rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_VENC_CODEC, sni, ws->ih.r_insp_venc_codec, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }                    if (nd->kind == RATA_NODE_VIDEO_ENC && PtInRect(&ws->ih.r_insp_venc_sub, pt)) {
+                        if (locked) set_toast(ws, L"Stop recording before changing the codec", 1800);
+                        else rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_VENC_JPEG_SUB, sni, ws->ih.r_insp_venc_sub, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
                     }
+                    if (nd->kind == RATA_NODE_VIDEO_ENC && ws->ih.r_insp_venc_q.right > ws->ih.r_insp_venc_q.left) {
+                        RECT hit = ws->ih.r_insp_venc_q;
+                        InflateRect(&hit, 0, 5);
+                        if (PtInRect(&hit, pt)) {
+                            if (locked) { set_toast(ws, L"Stop recording before changing the codec", 1800); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                            int tw = hit.right - hit.left;
+                            float t = (tw > 1) ? (float)(pt.x - hit.left) / (float)tw : 0.0f;
+                            if (t < 0.0f) t = 0.0f;
+                            if (t > 1.0f) t = 1.0f;
+                            nd->venc_jpeg_q = (uint8_t)(1 + lroundf(t * 99.0f));
+                            ws->insp_drag_slider = 27;
+                            SetCapture(hwnd);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                    }
+
                     if (PtInRect(&ws->ih.r_insp_scr_res, pt)) {
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_RES, sni, ws->ih.r_insp_scr_res, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;

@@ -626,6 +626,16 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             *out_w = 168;
             add_item(out, out_cnt, L"H.264 (AVC)",  0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_H264);
             add_item(out, out_cnt, L"HEVC (H.265)", 0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_HEVC);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Motion JPEG (.avi)",  0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_MJPEG);
+            add_item(out, out_cnt, L"Uncompressed (.avi)", 0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_RAW);
+            break;
+
+        case RATA_GRP_VENC_JPEG_SUB:
+            *out_w = 230;
+            add_item(out, out_cnt, L"4:2:0 (smallest)",           0, false, -1, RATA_ACT_VENC_JPEG_SUB, 0);
+            add_item(out, out_cnt, L"4:2:2 (broadcast, editing)", 0, false, -1, RATA_ACT_VENC_JPEG_SUB, 1);
+            add_item(out, out_cnt, L"4:4:4 (full color)",         0, false, -1, RATA_ACT_VENC_JPEG_SUB, 2);
             break;
 
         case RATA_GRP_AENC_CODEC:
@@ -640,8 +650,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             *out_w = 160;
             int codec = (st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES) ? st->nodes[m->target_idx].aenc_codec : 0;
             bool lossy = (codec == RATA_ACODEC_AAC || codec == RATA_ACODEC_MP3);
-            static const int kSr[4] = { 44100, 48000, 88200, 96000 };
-            for (int i = 0; i < (lossy ? 2 : 4); ++i) {
+            static const int kSr[6] = { 44100, 48000, 88200, 96000, 176400, 192000 };
+            for (int i = 0; i < (lossy ? 2 : 6); ++i) {
                 wchar_t lbl[32];
                 swprintf(lbl, 32, L"%.1f kHz", kSr[i] * 0.001);
                 add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_AENC_SR, kSr[i]);
@@ -664,10 +674,33 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
         }
 
-        case RATA_GRP_AENC_BITS:
-            *out_w = 120;
-            add_item(out, out_cnt, L"16-bit", 0, false, -1, RATA_ACT_AENC_BITS, 16);
-            add_item(out, out_cnt, L"24-bit", 0, false, -1, RATA_ACT_AENC_BITS, 24);
+        case RATA_GRP_AENC_BITS: {
+            /* WAV: every PCM / float format; FLAC: 16 or 24-bit */
+            *out_w = 150;
+            int codec = (st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES) ? st->nodes[m->target_idx].aenc_codec : 0;
+            int n = (codec == RATA_ACODEC_FLAC) ? 2 : 5;
+            for (int i = 0; i < n; ++i) {
+                wchar_t lbl[32];
+                swprintf(lbl, 32, L"%hs", rata_pcm_fmt_name(i));
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_AENC_BITS, i);
+            }
+            break;
+        }
+
+        case RATA_GRP_AENC_DITHER:
+            *out_w = 250;
+            add_item(out, out_cnt, L"Off (plain rounding)",          0, false, -1, RATA_ACT_AENC_DITHER, 0);
+            add_item(out, out_cnt, L"TPDF (flat noise floor)",       0, false, -1, RATA_ACT_AENC_DITHER, 1);
+            add_item(out, out_cnt, L"Shaped (noise moved up high)",  0, false, -1, RATA_ACT_AENC_DITHER, 2);
+            break;
+
+        case RATA_GRP_AENC_FLAC:
+            *out_w = 200;
+            for (int i = 0; i <= 8; ++i) {
+                wchar_t lbl[40];
+                swprintf(lbl, 40, i == 0 ? L"0 (fastest)" : i == 5 ? L"5 (default)" : i == 8 ? L"8 (smallest)" : L"%d", i);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_AENC_FLAC, i);
+            }
             break;
 
         case RATA_GRP_EXP_MODE:

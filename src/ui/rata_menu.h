@@ -107,7 +107,10 @@ typedef enum RataMenuAction {
     RATA_ACT_AENC_CODEC,
     RATA_ACT_AENC_SR,
     RATA_ACT_AENC_BITRATE,
-    RATA_ACT_AENC_BITS,
+    RATA_ACT_AENC_BITS,         /* param: sample format (RataPcmFormat) */
+    RATA_ACT_AENC_DITHER,       /* param: RataDither */
+    RATA_ACT_AENC_FLAC,         /* param: FLAC compression level 0..8 */
+    RATA_ACT_VENC_JPEG_SUB,     /* param: MJPEG chroma subsampling 0..2 */
     RATA_ACT_EXP_MODE,
     RATA_ACT_INSERT_AUDIO_PROC, /* param: RataAudioProcType, inserted on the selected wires */
     RATA_ACT_INSERT_VIDEO_PROC, /* param: RataVideoProcType */
@@ -174,6 +177,9 @@ typedef enum RataMenuGroup {
     RATA_GRP_AENC_SR,
     RATA_GRP_AENC_BITRATE,
     RATA_GRP_AENC_BITS,
+    RATA_GRP_AENC_DITHER,
+    RATA_GRP_AENC_FLAC,
+    RATA_GRP_VENC_JPEG_SUB,
     RATA_GRP_EXP_MODE,
     RATA_GRP_INSERT_AUDIO,    /* Insert > audio processor types */
     RATA_GRP_INSERT_VIDEO,    /* Insert > video processor types */

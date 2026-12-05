@@ -128,15 +128,17 @@ typedef enum RataVideoProcType {
 typedef enum RataAudioCodec {
     RATA_ACODEC_AAC   = 0, /* .m4a (and the audio of .mp4 files) */
     RATA_ACODEC_MP3   = 1, /* .mp3 */
-    RATA_ACODEC_FLAC  = 2, /* .flac */
-    RATA_ACODEC_WAV   = 3, /* .wav (PCM) */
+    RATA_ACODEC_FLAC  = 2, /* .flac (own encoder, lossless) */
+    RATA_ACODEC_WAV   = 3, /* .wav (PCM / float, RF64 past 4 GB) */
     RATA_ACODEC_COUNT = 4
 } RataAudioCodec;
 
 typedef enum RataVideoCodec {
     RATA_VCODEC_H264  = 0,
     RATA_VCODEC_HEVC  = 1,
-    RATA_VCODEC_COUNT = 2
+    RATA_VCODEC_MJPEG = 2, /* Motion JPEG in AVI (own encoder): every frame a key frame, edit-friendly */
+    RATA_VCODEC_RAW   = 3, /* Uncompressed RGB in AVI: lossless, very large */
+    RATA_VCODEC_COUNT = 4
 } RataVideoCodec;
 
 typedef enum RataExportMode {
@@ -380,12 +382,16 @@ typedef struct RataNode {
 
     /* Video Encoder */
     RataVideoCodec      venc_codec;
+    uint8_t             venc_jpeg_q;       /* MJPEG quality 1..100 */
+    uint8_t             venc_jpeg_sub;     /* MJPEG chroma: 0 = 4:2:0, 1 = 4:2:2, 2 = 4:4:4 */
 
     /* Audio Encoder */
     RataAudioCodec      aenc_codec;
     uint32_t            aenc_sample_rate;  /* Output sample rate: 44100 / 48000 / 96000 ... */
     uint32_t            aenc_bitrate_kbps; /* AAC / MP3 bitrate */
-    uint32_t            aenc_bits;         /* FLAC / WAV bit depth: 16 or 24 */
+    uint8_t             aenc_fmt;          /* WAV / AVI sample format (RataPcmFormat): 16 / 24 / 32-bit int, 32 / 64-bit float; FLAC: 16 or 24 */
+    uint8_t             aenc_dither;       /* RataDither: off, TPDF, noise-shaped TPDF (integer formats below 32 bits) */
+    uint8_t             aenc_flac_level;   /* FLAC compression 0 (fastest) .. 8 (smallest) */
 
     /* Export: per-file settings live in the export's section for each encoder */
     RataExportMode      exp_mode;

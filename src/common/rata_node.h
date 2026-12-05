@@ -68,8 +68,26 @@ static inline const wchar_t* rata_audio_codec_ext(int c) {
 }
 
 static inline const char* rata_video_codec_name(int c) {
-    static const char* const names[RATA_VCODEC_COUNT] = { "H.264", "HEVC" };
+    static const char* const names[RATA_VCODEC_COUNT] = { "H.264", "HEVC", "Motion JPEG", "Uncompressed" };
     return (c >= 0 && c < RATA_VCODEC_COUNT) ? names[c] : "H.264";
+}
+
+/* H.264 / HEVC go in MP4, Motion JPEG and uncompressed RGB in AVI (OpenDML) */
+static inline bool rata_video_codec_is_avi(int c) { return c == RATA_VCODEC_MJPEG || c == RATA_VCODEC_RAW; }
+static inline const wchar_t* rata_video_codec_ext(int c) { return rata_video_codec_is_avi(c) ? L".avi" : L".mp4"; }
+
+/* WAV / AVI sample formats (RataPcmFormat order) */
+static inline const char* rata_pcm_fmt_name(int f) {
+    static const char* const names[5] = { "16-bit", "24-bit", "32-bit", "32-bit float", "64-bit float" };
+    return (f >= 0 && f < 5) ? names[f] : "16-bit";
+}
+static inline const char* rata_dither_name(int d) {
+    static const char* const names[3] = { "Off", "TPDF", "Shaped" };
+    return (d >= 0 && d < 3) ? names[d] : "Off";
+}
+static inline const char* rata_jpeg_sub_name(int s) {
+    static const char* const names[3] = { "4:2:0", "4:2:2", "4:4:4" };
+    return (s >= 0 && s < 3) ? names[s] : "4:2:2";
 }
 
 static inline const char* rata_export_mode_name(int m) {
@@ -177,10 +195,14 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->vp_curve.enabled = vproc && pt == RATA_VPROC_CURVE;
 
     nd->venc_codec        = RATA_VCODEC_H264;
+    nd->venc_jpeg_q       = 90u;
+    nd->venc_jpeg_sub     = 1u;      /* 4:2:2 */
     nd->aenc_codec        = RATA_ACODEC_AAC;
     nd->aenc_sample_rate  = 48000u;
     nd->aenc_bitrate_kbps = 192u;
-    nd->aenc_bits         = 16u;
+    nd->aenc_fmt          = 1u;      /* 24-bit */
+    nd->aenc_dither       = 1u;      /* TPDF */
+    nd->aenc_flac_level   = 5u;
 
     nd->exp_mode          = RATA_EXPORT_SPLIT;
     nd->exp_same_dir      = true;

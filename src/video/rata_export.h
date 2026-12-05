@@ -2,8 +2,11 @@
 #define RATA_EXPORT_H
 
 /* Export nodes: Record starts every encoder wired into the node and writes the files.
-   Split  : one file per encoder (video-only .mp4, audio .m4a/.mp3/.flac/.wav).
-   Single : one file with the (only) video encoder and the mix of all audio encoders.
+   Split  : one file per encoder (video-only .mp4 or .avi, audio .m4a/.mp3/.flac/.wav).
+   Single : one file with the (only) video encoder and the mix of all audio encoders:
+            .mp4 with AAC for H.264 / HEVC, .avi with PCM for Motion JPEG / uncompressed.
+   MP4, M4A and MP3 go through Media Foundation; AVI (OpenDML), WAV (RF64) and FLAC are our
+   own writers (src/media).
    Both   : the split files and the single file. */
 
 #include "common/rata_types.h"
