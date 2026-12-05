@@ -50,8 +50,6 @@ static float proc_mix(const RataNode* nd)
     case RATA_APROC_VIBRATO:    return nd->vib_mix;
     case RATA_APROC_PITCH:      return nd->pitch_mix;
     case RATA_APROC_EQ:         return nd->eq.mix;
-    case RATA_APROC_COMPRESSOR: return nd->comp_mix;
-    case RATA_APROC_LIMITER:    return nd->lim_mix;
     default:                    return 1.0f;
     }
 }
@@ -97,17 +95,6 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
         rata_proc_eq_process(d, lr, step);
         break;
 
-    case RATA_APROC_COMPRESSOR:
-        if (byp || !nd->comp_on) { rata_proc_compressor_bypass(d); return; }
-        if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
-        rata_proc_compressor_process(d, nd, lr, step, ctx->sr);
-        break;
-
-    case RATA_APROC_LIMITER:
-        if (byp || !nd->lim_on) { rata_proc_limiter_bypass(d); return; }
-        if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
-        rata_proc_limiter_process(d, nd, lr, step, ctx->sr);
-        break;
 
     case RATA_APROC_NORMALIZE:
         if (byp || !nd->norm_on) { rata_proc_normalize_bypass(d); return; }
@@ -122,8 +109,21 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     default:
         /* Table-driven processors: Mix, latency alignment and tails are handled inside */
         if (!rata_fx_is_fx(nd->proc_type)) return;
-        if (byp || !nd->fx.on || !d->fx) { rata_fx_dsp_bypass(d->fx); return; }
+        if (byp || !nd->fx.on || !d->fx) {
+            rata_fx_dsp_bypass(d->fx);
+            d->comp_gr_db = d->lim_gr_db = 0.0f;
+            d->dyn_in_db = -120.0f;
+            return;
+        }
         rata_fx_dsp_process(d->fx, nd, lr, step);
+        {
+            float in_db, gr_db;
+            if (rata_fx_dsp_meters(d->fx, &in_db, &gr_db)) {
+                d->dyn_in_db = in_db;
+                if (nd->proc_type == RATA_APROC_COMPRESSOR) d->comp_gr_db = gr_db;
+                else                                        d->lim_gr_db  = gr_db;
+            }
+        }
         break;
     }
 

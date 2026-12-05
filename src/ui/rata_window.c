@@ -273,6 +273,7 @@ typedef struct RataInspHits {
     RataEqUiBoxes      eq_box;      /* EQ processor curve */
     /* Table-driven processors, indexed by parameter / curve */
     RECT               fx_on;
+    RECT               fx_dyn;      /* Compressor / Limiter transfer graph */
     RECT               fx_val[RATA_FX_MAX_PARAMS];
     RECT               fx_min[RATA_FX_MAX_PARAMS];
     RECT               fx_max[RATA_FX_MAX_PARAMS];
@@ -4989,6 +4990,217 @@ static int render_fx_wheels(RataWinState* ws, const RataTheme* th, const RataFxS
     return y + ((count + 1) / 2) * cell_h;
 }
 
+/* ---- Compressor / Limiter transfer graph ----------------------------------------------------
+   Input level across, output level up. Compressor: the corner is the threshold (drag it
+   sideways), the segment above it sets the ratio (drag it up and down); makeup and mix move the
+   whole curve. Limiter: the corner is where the input gain meets the ceiling (drag it anywhere:
+   across = how hard it is driven, up = the ceiling). The dot is the live detector level, the bar
+   on the right the gain reduction. */
+static bool dyn_is_graph_node(const RataNode* nd) {
+    return nd->kind == RATA_NODE_AUDIO_PROC &&
+           (nd->proc_type == RATA_APROC_COMPRESSOR || nd->proc_type == RATA_APROC_LIMITER);
+}
+
+static void dyn_range(const RataNode* nd, float* lo, float* hi) {
+    const float* v = nd->fx.val;
+    if (nd->proc_type == RATA_APROC_COMPRESSOR) {
+        float t = v[RATA_CMP_THRESH];
+        *lo = -60.0f; *hi = 0.0f;
+        if (t < -54.0f) *lo = 12.0f * floorf((t - 6.0f) / 12.0f);
+        if (t > -6.0f)  *hi = 12.0f * ceilf((t + 6.0f) / 12.0f);
+    } else {
+        float kx = v[RATA_LIM_CEILING] - v[RATA_LIM_INPUT];
+        *lo = -48.0f; *hi = 6.0f;
+        if (kx < -42.0f) *lo = 12.0f * floorf((kx - 6.0f) / 12.0f);
+        if (kx > 0.0f)   *hi = 6.0f * ceilf((kx + 6.0f) / 6.0f);
+    }
+}
+
+static float dyn_makeup(const float* v) {
+    return v[RATA_CMP_MAKEUP] + ((v[RATA_CMP_AUTO_MAKEUP] >= 0.5f)
+           ? rata_comp_auto_makeup(v[RATA_CMP_THRESH], v[RATA_CMP_RATIO], v[RATA_CMP_KNEE], v[RATA_CMP_RANGE]) : 0.0f);
+}
+
+/* Steady-state output level (dB) for an input level (dB) */
+static float dyn_out_db(const RataNode* nd, float x) {
+    const float* v = nd->fx.val;
+    if (nd->proc_type == RATA_APROC_LIMITER) return rata_lim_curve(x + v[RATA_LIM_INPUT], v[RATA_LIM_CEILING], v[RATA_LIM_KNEE]);
+    float wet = x + rata_comp_curve_gr(x, v[RATA_CMP_THRESH], v[RATA_CMP_RATIO], v[RATA_CMP_KNEE], v[RATA_CMP_RANGE]) + dyn_makeup(v);
+    float m = v[RATA_CMP_MIX] * 0.01f;
+    if (m >= 0.999f) return wet;
+    if (m < 0.0f) m = 0.0f;
+    float lin = m * powf(10.0f, wet / 20.0f) + (1.0f - m) * powf(10.0f, x / 20.0f);
+    return 20.0f * log10f(lin > 1e-9f ? lin : 1e-9f);
+}
+
+static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNode* nd, int px, int pw, int y,
+                            POINT mpt, COLORREF col) {
+    RataSurface* s = &ws->surf;
+    const float* v = nd->fx.val;
+    bool cmp = nd->proc_type == RATA_APROC_COMPRESSOR;
+    int idx = (int)(nd - ws->app->nodes);
+    float lo, hi;
+    dyn_range(nd, &lo, &hi);
+    int side = pw - 74;
+    if (side > 260) side = 260;
+    if (side < 80) side = 80;
+    RECT pr = { px + 38, y, px + 38 + side, y + side };
+    RECT mr = { pr.right + 8, y, pr.right + 22, y + side };
+    ws->ih.fx_dyn = pr;
+    float span = hi - lo, sc = (float)(side - 1) / span;
+#define DYN_X(db) ((float)pr.left + ((db) - lo) * sc)
+#define DYN_Y(db) ((float)pr.bottom - 1.0f - ((db) - lo) * sc)
+
+    rata_fill_round_rect(s, pr, 4.0f, th->bg_canvas, th->border, 0.8f);
+    /* grid every 12 dB (6 dB when the span is short) */
+    float step = (span <= 36.0f) ? 6.0f : 12.0f;
+    GdiFlush();
+    for (float g = ceilf(lo / step) * step; g <= hi + 0.01f; g += step) {
+        int gx = (int)DYN_X(g), gy = (int)DYN_Y(g);
+        bool zero = fabsf(g) < 0.01f;
+        if (gx > pr.left && gx < pr.right - 1) rata_fill_rect(s, (RECT){ gx, pr.top + 1, gx + 1, pr.bottom - 1 }, zero ? th->border_strong : th->border, zero ? 0.9f : 0.45f);
+        if (gy > pr.top && gy < pr.bottom - 1) rata_fill_rect(s, (RECT){ pr.left + 1, gy, pr.right - 1, gy + 1 }, zero ? th->border_strong : th->border, zero ? 0.9f : 0.45f);
+        wchar_t gl[12];
+        swprintf(gl, 12, L"%d", (int)g);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 6, gy - 8, pr.left - 4, gy + 8 }, gl, th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ gx - 20, pr.bottom + 2, gx + 20, pr.bottom + 18 }, gl, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    }
+    /* unity line */
+    rata_draw_line_aa(s, DYN_X(lo), DYN_Y(lo), DYN_X(hi), DYN_Y(hi), 1.0f, th->text_muted, 0.4f);
+
+    /* knee band and corner */
+    float kx = cmp ? v[RATA_CMP_THRESH] : v[RATA_LIM_CEILING] - v[RATA_LIM_INPUT];
+    float kw = cmp ? v[RATA_CMP_KNEE] : v[RATA_LIM_KNEE];
+    if (kw > 0.05f) {
+        float a = fmaxf(lo, kx - 0.5f * kw), b = fminf(hi, kx + 0.5f * kw);
+        if (b > a) rata_fill_rect(s, (RECT){ (int)DYN_X(a), pr.top + 1, (int)DYN_X(b) + 1, pr.bottom - 1 }, col, 0.10f);
+    }
+    if (kx > lo && kx < hi) rata_draw_line_aa(s, DYN_X(kx), (float)pr.top + 2.0f, DYN_X(kx), (float)pr.bottom - 2.0f, 1.0f, col, 0.35f);
+    if (!cmp) {
+        float c = v[RATA_LIM_CEILING];
+        if (c > lo && c < hi) rata_draw_line_aa(s, (float)pr.left + 2.0f, DYN_Y(c), (float)pr.right - 2.0f, DYN_Y(c), 1.0f, col, 0.35f);
+    }
+
+    /* the curve, clipped to the plot */
+    float x_prev = 0.0f, y_prev = 0.0f;
+    for (int k = 0; k <= side - 1; k += 2) {
+        float xin = lo + (float)k / sc;
+        float yo = dyn_out_db(nd, xin);
+        if (yo < lo) yo = lo;
+        if (yo > hi) yo = hi;
+        float qx = DYN_X(xin), qy = DYN_Y(yo);
+        if (k > 0) rata_draw_line_aa(s, x_prev, y_prev, qx, qy, 2.0f, col, 1.0f);
+        x_prev = qx; y_prev = qy;
+    }
+
+    /* handles: the corner, and (compressor) a ratio grip on the upper segment */
+    bool drag = ws->insp_drag_slider == 31;
+    bool hov = PtInRect(&pr, mpt) || drag;
+    float cy_db = cmp ? v[RATA_CMP_THRESH] + dyn_makeup(v) : v[RATA_LIM_CEILING];
+    if (kx >= lo && kx <= hi && cy_db >= lo && cy_db <= hi) {
+        rata_draw_circle_aa(s, DYN_X(kx), DYN_Y(cy_db), 8.0f, col, hov ? 0.35f : 0.2f);
+        rata_draw_circle_aa(s, DYN_X(kx), DYN_Y(cy_db), 5.0f, hov ? th->text : col, 1.0f);
+    }
+    if (cmp && kx < hi - 2.0f) {
+        float gx = kx + 0.6f * (hi - kx), gy = dyn_out_db(nd, gx);
+        if (gy >= lo && gy <= hi) {
+            rata_draw_circle_aa(s, DYN_X(gx), DYN_Y(gy), 4.5f, th->bg_canvas, 1.0f);
+            rata_draw_circle_aa(s, DYN_X(gx), DYN_Y(gy), 4.5f, col, 0.9f);
+            rata_draw_circle_aa(s, DYN_X(gx), DYN_Y(gy), 2.5f, th->bg_canvas, 1.0f);
+        }
+    }
+
+    /* live level and gain reduction */
+    float in_db = -120.0f, comp_gr = 0.0f, lim_gr = 0.0f;
+    rata_audio_get_node_dyn_level(ws->audio, idx, &in_db);
+    rata_audio_get_node_dynamics(ws->audio, idx, &comp_gr, &lim_gr);
+    float gr = cmp ? comp_gr : lim_gr;
+    if (nd->fx.on) {
+        float xin = cmp ? in_db : in_db - v[RATA_LIM_INPUT];
+        if (xin > lo) {
+            if (xin > hi) xin = hi;
+            float yo = dyn_out_db(nd, xin);
+            if (yo < lo) yo = lo;
+            if (yo > hi) yo = hi;
+            rata_draw_circle_aa(s, DYN_X(xin), DYN_Y(yo), 6.0f, th->text, 0.25f);
+            rata_draw_circle_aa(s, DYN_X(xin), DYN_Y(yo), 3.5f, th->text, 1.0f);
+        }
+    } else {
+        gr = 0.0f;
+    }
+    rata_fill_round_rect(s, mr, 3.0f, th->bg_canvas, th->border, 0.8f);
+    const float gr_full = 24.0f;
+    for (int t = 6; t < (int)gr_full; t += 6) {
+        int ty = mr.top + 1 + (int)((float)t / gr_full * (float)(side - 2));
+        rata_fill_rect(s, (RECT){ mr.left + 1, ty, mr.right - 1, ty + 1 }, th->border, 0.6f);
+    }
+    float depth = fminf(1.0f, -gr / gr_full);
+    if (depth > 0.002f) rata_fill_rect(s, (RECT){ mr.left + 2, mr.top + 2, mr.right - 2, mr.top + 2 + (int)(depth * (float)(side - 4)) }, th->accent_hi, 0.9f);
+#undef DYN_X
+#undef DYN_Y
+
+    int yt = pr.bottom + 20;
+    wchar_t rd[96], gt[24];
+    if (cmp) {
+        if (v[RATA_CMP_RATIO] >= 99.5f) swprintf(rd, 96, L"Threshold %.1f dB  \u00B7  Ratio \u221E:1", (double)v[RATA_CMP_THRESH]);
+        else swprintf(rd, 96, L"Threshold %.1f dB  \u00B7  Ratio %.2f:1", (double)v[RATA_CMP_THRESH], (double)v[RATA_CMP_RATIO]);
+    } else {
+        swprintf(rd, 96, L"Input %+.1f dB  \u00B7  Ceiling %.2f dB", (double)v[RATA_LIM_INPUT], (double)v[RATA_LIM_CEILING]);
+    }
+    swprintf(gt, 24, L"GR %.1f", (double)gr);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, yt, px + pw - 70, yt + 18 }, rd, col, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    rata_draw_text(s->hdc, (RECT){ px + pw - 70, yt, px + pw - 14, yt + 18 }, gt, th->text_soft, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ px + 12, yt + 18, px + pw - 14, yt + 36 },
+                   cmp ? L"Drag corner: threshold  \u00B7  above it: ratio  \u00B7  Dbl-click: default"
+                       : L"Drag corner: drive (across) and ceiling (up)  \u00B7  Dbl-click: default",
+                   th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    return yt + 44;
+}
+
+/* Graph drag (insp_drag_slider = 31). The plot range is held for the whole drag. */
+static float g_dyn_lo, g_dyn_hi;
+static int   g_dyn_mode;   /* 0 threshold, 1 ratio, 2 limiter corner */
+
+static void dyn_graph_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start) {
+    const RataFxDef* def = rata_node_fx_def(nd);
+    RECT pr = ws->ih.fx_dyn;
+    int side = pr.right - pr.left;
+    if (!def || side < 8) return;
+    bool cmp = nd->proc_type == RATA_APROC_COMPRESSOR;
+    RataFxSettings* fx = &nd->fx;
+    if (start) dyn_range(nd, &g_dyn_lo, &g_dyn_hi);
+    float sc = (float)(side - 1) / (g_dyn_hi - g_dyn_lo);
+    float xd = g_dyn_lo + (float)(pt.x - pr.left) / sc;
+    float yd = g_dyn_lo + (float)(pr.bottom - 1 - pt.y) / sc;
+    if (cmp) {
+        float t = fx->val[RATA_CMP_THRESH];
+        if (start) {
+            float cy = t + dyn_makeup(fx->val);
+            float dx = (float)pt.x - ((float)pr.left + (t - g_dyn_lo) * sc);
+            float dy = (float)pt.y - ((float)pr.bottom - 1.0f - (cy - g_dyn_lo) * sc);
+            g_dyn_mode = (dx * dx + dy * dy <= 100.0f || xd <= t) ? 0 : 1;
+        }
+        if (g_dyn_mode == 0) {
+            rata_fx_set_value(fx, def, RATA_CMP_THRESH, roundf(xd * 10.0f) / 10.0f);
+        } else {
+            float dx = xd - t, dy = (yd - dyn_makeup(fx->val)) - t;
+            if (dx < 0.5f) return;
+            float r = (dy <= 0.01f * dx) ? 100.0f : dx / dy;
+            if (r < 1.0f) r = 1.0f;
+            if (r > 100.0f) r = 100.0f;
+            rata_fx_set_value(fx, def, RATA_CMP_RATIO, roundf(r * 100.0f) / 100.0f);
+        }
+    } else {
+        g_dyn_mode = 2;
+        float c = yd > 0.0f ? 0.0f : yd;
+        c = roundf(c * 10.0f) / 10.0f;
+        rata_fx_set_value(fx, def, RATA_LIM_CEILING, c);
+        rata_fx_set_value(fx, def, RATA_LIM_INPUT, roundf((fx->val[RATA_LIM_CEILING] - xd) * 10.0f) / 10.0f);
+    }
+}
+
 static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -5004,6 +5216,7 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
     rata_draw_text(s->hdc, (RECT){ px + 182, y, px + pw - 14, y + 22 }, L"Dbl-click slider: default",
                    th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
     y += 30;
+    if (dyn_is_graph_node(nd)) y = render_dyn_graph(ws, th, nd, px, pw, y, mpt, col);
 
     const char* cur_sec = NULL;
     const char* drawn_sec = NULL;
@@ -5191,6 +5404,13 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
         fx_after_edit(hwnd, ws, true);
         return true;
     }
+    if (dyn_is_graph_node(nd) && PtInRect(&ws->ih.fx_dyn, pt)) {
+        dyn_graph_drag(ws, nd, pt, true);
+        ws->insp_drag_slider = 31;
+        SetCapture(hwnd);
+        fx_after_edit(hwnd, ws, false);
+        return true;
+    }
     for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
         const RataFxParamDesc* d = &def->params[i];
         char title[64];
@@ -5329,6 +5549,13 @@ static void fx_insp_drag_point(RataWinState* ws, RataNode* nd, int x, int y) {
 static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) {
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
+    if (dyn_is_graph_node(nd) && PtInRect(&ws->ih.fx_dyn, pt)) {
+        bool cmp = nd->proc_type == RATA_APROC_COMPRESSOR;
+        rata_fx_reset_value(&nd->fx, def, cmp ? RATA_CMP_THRESH : RATA_LIM_INPUT);
+        rata_fx_reset_value(&nd->fx, def, cmp ? RATA_CMP_RATIO : RATA_LIM_CEILING);
+        fx_after_edit(hwnd, ws, true);
+        return true;
+    }
     for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
         if (!PtInRect(&ws->ih.fx_slider[i], pt)) continue;
         rata_fx_reset_value(&nd->fx, def, i);
@@ -6714,8 +6941,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 if (ws->modal_mode != MODAL_NONE && !ws->modal_select_all) redraw = true;
                 int sni = get_active_insp_node(ws);
-                if (sni >= 0 && (ws->app->nodes[sni].tuner_on || ws->app->nodes[sni].comp_on ||
-                                 ws->app->nodes[sni].lim_on ||
+                if (sni >= 0 && (ws->app->nodes[sni].tuner_on ||
+                                 (dyn_is_graph_node(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on) ||
                                  (ws->app->nodes[sni].at_on && ws->app->nodes[sni].at_mode >= RATA_AT_MIDI_FILE))) {
                     redraw = true;
                 }
@@ -6774,6 +7001,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->insp_drag_slider != 0) {
                 int sni = get_active_insp_node(ws);
+                if (sni >= 0 && ws->insp_drag_slider == 31) {
+                    dyn_graph_drag(ws, &ws->app->nodes[sni], (POINT){ x, y }, false);
+                    fx_notify(ws, sni);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 if (sni >= 0 && ws->insp_drag_slider == 30) {
                     lay_fade_drag(ws, sni, (POINT){ x, y });
                     InvalidateRect(hwnd, NULL, FALSE);

@@ -30,6 +30,8 @@ void rata_audio_clear_kbd_notes(RataAudioEngine* eng);
 
 /* Reads the latest compressor and limiter gain reduction (<= 0.0 dB) for node_idx. */
 void rata_audio_get_node_dynamics(RataAudioEngine* eng, int node_idx, float* out_comp_gr_db, float* out_lim_gr_db);
+/* Compressor / Limiter detector level (dB) of the last block */
+void rata_audio_get_node_dyn_level(RataAudioEngine* eng, int node_idx, float* out_in_db);
 
 /* Stops the audio thread and releases all WASAPI streams cleanly. */
 void rata_audio_stop(RataAudioEngine* eng);

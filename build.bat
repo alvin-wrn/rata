@@ -56,6 +56,7 @@ echo [RATA] Building bin\rata.exe...
     src\audio\processors\rata_proc_reverb.c ^
     src\audio\processors\rata_proc_mic.c ^
     src\audio\processors\rata_proc_transient.c ^
+    src\audio\processors\rata_proc_dynamics.c ^
     src\audio\processors\rata_proc_fx.c ^
     src\audio\rata_audio.c ^
     src\video\rata_screen.c ^

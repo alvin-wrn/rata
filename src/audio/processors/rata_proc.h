@@ -34,6 +34,7 @@ typedef struct RataProcState {
     float         comp_gr_db;
     float         lim_gain;
     float         lim_gr_db;
+    float         dyn_in_db;     /* Compressor / Limiter detector level of the last block */
 
     /* Gain / Normalize */
     float         cur_gain;
@@ -121,6 +122,8 @@ int        rata_fx_dsp_type(const RataFxDsp* f);
 uint32_t   rata_fx_dsp_sr(const RataFxDsp* f);
 void       rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step);
 void       rata_fx_dsp_bypass(RataFxDsp* f);   /* Clears tails once, cheap to call every block */
+/* Compressor / Limiter meters of the last block; false for other types */
+bool       rata_fx_dsp_meters(const RataFxDsp* f, float* in_db, float* gr_db);
 /* Frequency response of a Mic Placement setting (dB at each hz[k]), for the inspector */
 void       rata_mic_response(const RataFxSettings* fx, double sr, const float* hz, float* db, int n);
 

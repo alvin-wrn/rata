@@ -39,4 +39,17 @@ void  rata_transient_update(void* p, const RataFxSettings* fx, uint32_t sr);
 void  rata_transient_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
 void  rata_transient_reset(void* p);
 
+void* rata_comp_create(uint32_t sr);
+void  rata_comp_destroy(void* p);
+void  rata_comp_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_comp_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_comp_reset(void* p);
+void  rata_comp_meters(const void* p, float* in_db, float* gr_db);
+
+void* rata_lim_create(uint32_t sr);
+void  rata_lim_destroy(void* p);
+void  rata_lim_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_lim_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_lim_reset(void* p);
+void  rata_lim_meters(const void* p, float* in_db, float* gr_db);
 #endif

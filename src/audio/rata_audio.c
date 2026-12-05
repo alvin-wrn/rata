@@ -1963,6 +1963,12 @@ void rata_audio_get_node_dynamics(RataAudioEngine* eng, int node_idx, float* out
     if (out_lim_gr_db)  *out_lim_gr_db  = d->lim_gr_db;
 }
 
+void rata_audio_get_node_dyn_level(RataAudioEngine* eng, int node_idx, float* out_in_db)
+{
+    if (!out_in_db) return;
+    *out_in_db = (eng && node_idx >= 0 && node_idx < RATA_MAX_NODES) ? eng->dsp[node_idx].dyn_in_db : -120.0f;
+}
+
 void rata_audio_stop(RataAudioEngine* eng)
 {
     if (!eng) return;

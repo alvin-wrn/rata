@@ -247,7 +247,38 @@ static void save_fx(FILE* f, const RataNode* nd) {
    Load
    --------------------------------------------------------------------------------------------- */
 
+/* Files from before the Compressor and Limiter were table-driven: their comp_* / lim_* keys
+   become the table's values (the old compressor had a fixed 2 dB knee, the old limiter no
+   lookahead) */
+static void legacy_dynamics_to_fx(RataNode* nd) {
+    if (nd->kind != RATA_NODE_AUDIO_PROC) return;
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (!def) return;
+    if (nd->proc_type == RATA_APROC_COMPRESSOR) {
+        nd->fx.on = nd->comp_on;
+        rata_fx_set_value(&nd->fx, def, RATA_CMP_THRESH,  nd->comp_thresh_db);
+        rata_fx_set_value(&nd->fx, def, RATA_CMP_RATIO,   nd->comp_ratio);
+        rata_fx_set_value(&nd->fx, def, RATA_CMP_KNEE,    2.0f);
+        rata_fx_set_value(&nd->fx, def, RATA_CMP_ATTACK,  nd->comp_attack_ms);
+        rata_fx_set_value(&nd->fx, def, RATA_CMP_RELEASE, nd->comp_release_ms);
+        rata_fx_set_value(&nd->fx, def, RATA_CMP_MAKEUP,  nd->comp_makeup_db);
+        rata_fx_set_value(&nd->fx, def, RATA_CMP_MIX,     nd->comp_mix * 100.0f);
+    } else if (nd->proc_type == RATA_APROC_LIMITER) {
+        nd->fx.on = nd->lim_on;
+        rata_fx_set_value(&nd->fx, def, RATA_LIM_CEILING,   nd->lim_ceiling_db);
+        rata_fx_set_value(&nd->fx, def, RATA_LIM_RELEASE,   nd->lim_release_ms);
+        rata_fx_set_value(&nd->fx, def, RATA_LIM_LOOKAHEAD, 0.0f);
+    }
+}
+
+static void load_node_key_inner(RataNode* nd, const char* k, const char* v);
+
 static void load_node_key(RataNode* nd, const char* k, const char* v) {
+    load_node_key_inner(nd, k, v);
+    if (strncmp(k, "comp_", 5) == 0 || strncmp(k, "lim_", 4) == 0) legacy_dynamics_to_fx(nd);
+}
+
+static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     if (strcmp(k, "kind") == 0) {
         int kd = atoi(v);
         nd->kind = (kd >= 0 && kd < RATA_NODE_KIND_COUNT) ? (RataNodeKind)kd : RATA_NODE_INPUT;
@@ -613,15 +644,6 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
             break;
         case RATA_APROC_EQ:
             save_curve(f, "eq_", &nd->eq);
-            break;
-        case RATA_APROC_COMPRESSOR:
-            fprintf(f, "comp_on=%d\ncomp_thresh=%.2f\ncomp_ratio=%.2f\ncomp_att=%.2f\ncomp_rel=%.2f\ncomp_makeup=%.2f\ncomp_mix=%.3f\n",
-                    nd->comp_on ? 1 : 0, nd->comp_thresh_db, nd->comp_ratio, nd->comp_attack_ms,
-                    nd->comp_release_ms, nd->comp_makeup_db, nd->comp_mix);
-            break;
-        case RATA_APROC_LIMITER:
-            fprintf(f, "lim_on=%d\nlim_ceil=%.2f\nlim_rel=%.2f\nlim_mix=%.3f\n",
-                    nd->lim_on ? 1 : 0, nd->lim_ceiling_db, nd->lim_release_ms, nd->lim_mix);
             break;
         case RATA_APROC_NORMALIZE:
             fprintf(f, "norm_on=%d\nnorm_target_db=%.2f\nnorm_min_db=%.2f\nnorm_max_db=%.2f\n",

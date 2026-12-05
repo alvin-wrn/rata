@@ -174,6 +174,31 @@ enum {
 };
 enum { RATA_TRS_C_COUNT = 0 };
 
+/* Compressor: static curve (threshold, ratio, soft knee, range), timing (attack, hold,
+   release in the gain-reduction domain), detector (peak to sine-calibrated RMS, sidechain low
+   cut, stereo link, lookahead) and output (makeup, auto makeup, parallel mix) */
+enum {
+    RATA_CMP_THRESH = 0, RATA_CMP_RATIO, RATA_CMP_KNEE, RATA_CMP_RANGE,
+    RATA_CMP_ATTACK, RATA_CMP_HOLD, RATA_CMP_RELEASE,
+    RATA_CMP_DETECT, RATA_CMP_RMS_TIME, RATA_CMP_SC_HPF, RATA_CMP_LINK, RATA_CMP_LOOKAHEAD,
+    RATA_CMP_MAKEUP, RATA_CMP_AUTO_MAKEUP, RATA_CMP_MIX, RATA_CMP_COUNT
+};
+/* Limiter: input gain into a ceiling with a soft knee; lookahead brickwall (no sample above
+   the ceiling), release, stereo link */
+enum {
+    RATA_LIM_INPUT = 0, RATA_LIM_CEILING, RATA_LIM_KNEE, RATA_LIM_RELEASE, RATA_LIM_LOOKAHEAD,
+    RATA_LIM_LINK, RATA_LIM_COUNT
+};
+#define RATA_DYN_MAX_LOOKAHEAD_MS 20.0f
+
+/* Gain reduction (dB, <= 0) of the compressor's static curve for a detector level in dB */
+float rata_comp_curve_gr(float in_db, float thresh, float ratio, float knee, float range);
+/* Auto makeup of a compressor setting (dB) */
+float rata_comp_auto_makeup(float thresh, float ratio, float knee, float range);
+/* Limiter static curve: output level (dB) of an input level (dB, after input gain); never
+   above the ceiling, the knee starts knee / 2 below it */
+float rata_lim_curve(float in_db, float ceiling, float knee);
+
 /* ---- Video processors ----------------------------------------------------------------------
    Same idea as the audio side: one engine per field, every control continuous and combinable.
    Pixel sizes (radii, offsets) are given for a 1080-line picture and scale with the view. */

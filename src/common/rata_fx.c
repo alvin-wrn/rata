@@ -244,6 +244,67 @@ static const RataFxParamDesc kTrsParams[] = {
 };
 typedef char kChk5[(NCH(kTrsParams) == RATA_TRS_COUNT) ? 1 : -1];
 
+/* ---- Compressor ----------------------------------------------------------------------------
+   The transfer graph of the inspector edits threshold and ratio directly; the knee is a dial. */
+static const RataFxParamDesc kCmpParams[] = {
+    NUM("threshold", "Threshold", "dB", 2, 0, -18.0f, -60.0f, 0.0f, -80.0f, 12.0f, -1, 0, "Curve"),
+    NUM("ratio", "Ratio", ":1", 2, 1, 4.0f, 1.0f, 20.0f, 1.0f, 100.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "knee", "Knee", "dB", 1, 0, 6.0f, 0.0f, 24.0f, 0.0f, 48.0f, -1, 0, NULL),
+    NUM("range", "Range (Max Reduction)", "dB", 1, 0, 60.0f, 1.0f, 60.0f, 0.5f, 96.0f, -1, 0, NULL),
+    NUM("attack", "Attack", "ms", 2, 1, 10.0f, 0.1f, 200.0f, 0.01f, 1000.0f, -1, 0, "Timing"),
+    NUM("hold", "Hold", "ms", 0, 0, 0.0f, 0.0f, 500.0f, 0.0f, 5000.0f, -1, 0, NULL),
+    NUM("release", "Release", "ms", 0, 1, 120.0f, 5.0f, 2000.0f, 1.0f, 10000.0f, -1, 0, NULL),
+    NUM("detect", "Detector (Peak-RMS)", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Detector"),
+    NUM("rms_time", "RMS Window", "ms", 1, 1, 10.0f, 1.0f, 100.0f, 0.5f, 1000.0f, RATA_CMP_DETECT, 0, NULL),
+    NUM("sc_low_cut", "Sidechain Low Cut", "Hz", 0, 1, 20.0f, 20.0f, 500.0f, 20.0f, 2000.0f, -1, 0, NULL),
+    NUM("link", "Stereo Link", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("lookahead", "Lookahead", "ms", 2, 0, 0.0f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
+    NUM("makeup", "Makeup", "dB", 2, 0, 0.0f, -12.0f, 24.0f, -48.0f, 48.0f, -1, 0, "Output"),
+    TOG("auto_makeup", "Auto Makeup", 0, -1, 0, NULL),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+};
+typedef char kChk6[(NCH(kCmpParams) == RATA_CMP_COUNT) ? 1 : -1];
+
+/* ---- Limiter -------------------------------------------------------------------------------- */
+static const RataFxParamDesc kLimParams[] = {
+    NUM("input", "Input Gain", "dB", 2, 0, 0.0f, 0.0f, 24.0f, -24.0f, 48.0f, -1, 0, "Limiter"),
+    NUM("ceiling", "Ceiling", "dB", 2, 0, -1.0f, -24.0f, 0.0f, -60.0f, 0.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "knee", "Knee", "dB", 1, 0, 0.0f, 0.0f, 12.0f, 0.0f, 24.0f, -1, 0, NULL),
+    NUM("release", "Release", "ms", 1, 1, 60.0f, 1.0f, 1000.0f, 0.5f, 5000.0f, -1, 0, "Timing"),
+    NUM("lookahead", "Lookahead", "ms", 2, 0, 1.5f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
+    NUM("link", "Stereo Link", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+};
+typedef char kChk7[(NCH(kLimParams) == RATA_LIM_COUNT) ? 1 : -1];
+
+float rata_comp_curve_gr(float x, float t, float r, float w, float range)
+{
+    if (r < 1.0f) r = 1.0f;
+    float s = 1.0f / r - 1.0f, y;
+    float d = x - t;
+    if (w > 0.01f && 2.0f * fabsf(d) <= w) y = x + s * (d + 0.5f * w) * (d + 0.5f * w) / (2.0f * w);
+    else if (2.0f * d < -w || d <= 0.0f)   y = x;
+    else                                   y = t + d / r;
+    float gr = y - x;
+    if (gr > 0.0f) gr = 0.0f;
+    if (range > 0.0f && gr < -range) gr = -range;
+    return gr;
+}
+
+float rata_comp_auto_makeup(float t, float r, float w, float range)
+{
+    return -0.5f * rata_comp_curve_gr(0.0f, t, r, w, range);
+}
+
+float rata_lim_curve(float x, float c, float w)
+{
+    if (w > 0.01f) {
+        float d = x - c;
+        if (2.0f * d < -w) return x;
+        if (2.0f * d <= w) return x - (d + 0.5f * w) * (d + 0.5f * w) / (2.0f * w);
+        return c;
+    }
+    return (x < c) ? x : c;
+}
 /* Every table must have exactly one entry per index */
 typedef char kChk1[(NCH(kOdParams) == RATA_DRV_COUNT && NCH(kDistParams) == RATA_DRV_COUNT && NCH(kFuzzParams) == RATA_DRV_COUNT) ? 1 : -1];
 typedef char kChk2[(NCH(kDrvCurves) == RATA_DRV_C_COUNT && NCH(kDlyParams) == RATA_DLY_COUNT && NCH(kDlyCurves) == RATA_DLY_C_COUNT) ? 1 : -1];
@@ -257,6 +318,8 @@ static const RataFxDef kDefs[] = {    { RATA_APROC_OVERDRIVE,  RATA_DRV_COUNT, k
     { RATA_APROC_REVERB,     RATA_RVB_COUNT, kRvbParams,  RATA_RVB_C_COUNT, kRvbCurves },
     { RATA_APROC_MIC,        RATA_MIC_COUNT, kMicParams,  RATA_MIC_C_COUNT, kMicCurves },
     { RATA_APROC_TRANSIENT,  RATA_TRS_COUNT, kTrsParams,  RATA_TRS_C_COUNT, NULL },
+    { RATA_APROC_COMPRESSOR, RATA_CMP_COUNT, kCmpParams,  0, NULL },
+    { RATA_APROC_LIMITER,    RATA_LIM_COUNT, kLimParams,  0, NULL },
 };
 
 /* ---- Video: Color -------------------------------------------------------------------------
