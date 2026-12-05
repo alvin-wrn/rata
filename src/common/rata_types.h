@@ -89,8 +89,9 @@ typedef enum RataNodeKind {
     RATA_NODE_VIDEO_PROC  = 8,  /* One video processor (RataVideoProcType): 1 in, 1 out */
     RATA_NODE_AUDIO_ENC   = 9,  /* Audio encoding settings: 2 in (L/R), 2 out (to Export) */
     RATA_NODE_VIDEO_ENC   = 10, /* Video encoding settings: 1 in, 1 out (to Export) */
-    RATA_NODE_EXPORT      = 11, /* Writes the connected encoders to files: video in + 2 audio in */
-    RATA_NODE_KIND_COUNT  = 12
+    RATA_NODE_EXPORT      = 11, /* File export: writes the connected encoders to files: video in + 2 audio in */
+    RATA_NODE_STREAM      = 12, /* Stream export: virtual camera and/or RTMP(S) server, same pins as File */
+    RATA_NODE_KIND_COUNT  = 13
 } RataNodeKind;
 
 typedef enum RataAudioProcType {
@@ -132,6 +133,14 @@ typedef enum RataExportMode {
     RATA_EXPORT_BOTH   = 2, /* Split files and the single mixed file */
     RATA_EXPORT_MODE_COUNT = 3
 } RataExportMode;
+
+typedef enum RataStreamService {
+    RATA_STREAM_CUSTOM   = 0, /* Any rtmp:// or rtmps:// server */
+    RATA_STREAM_TWITCH   = 1,
+    RATA_STREAM_YOUTUBE  = 2,
+    RATA_STREAM_FACEBOOK = 3,
+    RATA_STREAM_SERVICE_COUNT = 4
+} RataStreamService;
 
 typedef enum RataScreenSourceKind {
     RATA_SCR_MONITOR = 0,
@@ -251,6 +260,7 @@ typedef struct RataNode {
     uint32_t     bus_id;        /* Used when kind == RATA_NODE_BUS */
     uint32_t     layout_id;     /* Used when kind == RATA_NODE_LAYOUT */
     bool         muted;
+    bool         bypass;        /* Processors: the signal passes through unprocessed, settings kept */
     float        x;
     float        y;
     float        w;
@@ -357,6 +367,13 @@ typedef struct RataNode {
     wchar_t             exp_dir[260];      /* Shared folder (empty = Videos\\RATA) */
     char                exp_mix_name[64];  /* File name of the single mixed file */
     RataExportFile      exp_files[RATA_EXPORT_MAX_FILES]; /* One section per connected encoder */
+
+    /* Stream export */
+    bool                str_vcam;          /* Feed the RATA virtual camera */
+    bool                str_rtmp;          /* Send to a streaming server */
+    RataStreamService   str_service;
+    char                str_server[256];   /* Custom server: rtmp(s)://host[:port]/app */
+    char                str_key[256];      /* Stream key (stored encrypted with DPAPI) */
 } RataNode;
 
 typedef struct RataWire {

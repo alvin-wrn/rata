@@ -112,7 +112,10 @@ typedef enum RataMenuAction {
     RATA_ACT_INSERT_AUDIO_PROC, /* param: RataAudioProcType, inserted on the selected wires */
     RATA_ACT_INSERT_VIDEO_PROC, /* param: RataVideoProcType */
     RATA_ACT_SEL_ALIGN_H,       /* selected nodes on one row */
-    RATA_ACT_SEL_ALIGN_V        /* selected nodes in one column */
+    RATA_ACT_SEL_ALIGN_V,       /* selected nodes in one column */
+    RATA_ACT_ADD_STREAM,
+    RATA_ACT_STR_SERVICE,       /* param: RataStreamService */
+    RATA_ACT_SEL_BYPASS         /* toggles bypass on the selected processors */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -173,7 +176,9 @@ typedef enum RataMenuGroup {
     RATA_GRP_INSERT_AUDIO,    /* Insert > audio processor types */
     RATA_GRP_INSERT_VIDEO,    /* Insert > video processor types */
     RATA_GRP_REPLACE_SRC,     /* Replace > source categories of the target node's media */
-    RATA_GRP_SEL_ALIGN        /* Organize > Align */
+    RATA_GRP_SEL_ALIGN,       /* Organize > Align */
+    RATA_GRP_ADD_EXPORT,      /* Add > Export: File, Stream */
+    RATA_GRP_STR_SERVICE
 } RataMenuGroup;
 
 typedef struct RataMenuResult {
@@ -191,6 +196,7 @@ typedef struct RataMenuState {
     int  target_idx; /* target bus index or node index for contextual menus */
     bool sel_has_nodes;
     bool sel_any_unmuted;
+    int  sel_bypass;     /* -1: no processor selected, 0: offer Bypass, 1: offer Remove Bypass */
     int  sel_node_cnt;  /* selected nodes (wire and selection menus) */
     int  ins_media;     /* RataMedia of the selected wires a processor can be inserted on, 0 = none/mixed */
     int  replace_node;  /* single selected node offered for Replace, -1 = none */

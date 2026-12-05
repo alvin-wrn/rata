@@ -3,6 +3,7 @@
 #include "common/rata_graph.h"
 #include "video/rata_screen.h"
 #include "video/rata_export.h"
+#include "video/rata_stream.h"
 #include "common/rata_node.h"
 
 #include <math.h>
@@ -215,7 +216,7 @@ bool rata_canvas_get_pin_pos(const RataAppState* st, RECT vp, int node_idx, bool
 
     const RataNode* nd = &st->nodes[node_idx];
     float frac = 0.50f;
-    if (is_in && nd->kind == RATA_NODE_EXPORT) {
+    if (is_in && rata_node_is_export(nd->kind)) {
         if (pin_idx == 0)      frac = 0.16f; /* Video pin on left */
         else if (pin_idx == 1) frac = 0.68f; /* Audio L on right */
         else                   frac = 0.86f; /* Audio R on right */
@@ -652,13 +653,19 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         } else if (nd->kind == RATA_NODE_EXPORT) {
             ic = RATA_ICON_EXPORT;
             kind_col = is_dark ? RGB(226, 232, 240) : RGB(51, 65, 85);
-            kind_lbl = "EXPORT";
+            kind_lbl = "FILE EXPORT";
+        } else if (nd->kind == RATA_NODE_STREAM) {
+            ic = RATA_ICON_STREAM;
+            kind_col = is_dark ? RGB(163, 230, 53) : RGB(77, 124, 15);
+            kind_lbl = "STREAM EXPORT";
         }
-        if (nd->muted) kind_col = th->text_muted;
+        bool bypassed = nd->bypass && rata_node_can_bypass(nd->kind);
+        if (nd->muted || bypassed) kind_col = th->text_muted;
 
         RataExportStatus ex_st;
         bool is_rec = (nd->kind == RATA_NODE_EXPORT) && rata_export_is_recording(i);
         if (is_rec) rata_export_get_status(i, &ex_st);
+        bool is_live = (nd->kind == RATA_NODE_STREAM) && rata_stream_is_live(i);
 
         int cw = rc.right - rc.left;
         int ch = rc.bottom - rc.top;
@@ -672,7 +679,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
 
             GdiFlush();
             if (z >= 0.45f) {
-                int badge_reserve = (nd->muted || is_rec) ? 46 : 0;
+                int badge_reserve = (nd->muted || is_rec || is_live) ? 46 : (bypassed ? 60 : 0);
                 int lbl_r = rc.right - pad - badge_reserve;
                 RECT tr_kind = { ir.right + 4, rc.top + pad - 1, lbl_r, rc.top + pad + isz + 2 };
                 rata_draw_text_utf8(s->hdc, tr_kind, kind_lbl, kind_col, f_sm, DT_LEFT | DT_VCENTER);
@@ -685,11 +692,21 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
                     rata_fill_round_rect(s, rr_rec, 4.0f, RGB(220, 38, 38), RGB(220, 38, 38), 0.0f);
                     GdiFlush();
                     rata_draw_text(s->hdc, rr_rec, rec_lbl, RGB(255, 255, 255), f_sm, DT_CENTER | DT_VCENTER);
+                } else if (is_live && cw >= 100) {
+                    RECT lr = { rc.right - pad - 44, rc.top + pad, rc.right - pad, rc.top + pad + 16 };
+                    rata_fill_round_rect(s, lr, 4.0f, RGB(220, 38, 38), RGB(220, 38, 38), 0.0f);
+                    GdiFlush();
+                    rata_draw_text(s->hdc, lr, L"\x25CF LIVE", RGB(255, 255, 255), f_sm, DT_CENTER | DT_VCENTER);
                 } else if (nd->muted && cw >= 100) {
                     RECT mr = { rc.right - pad - 38, rc.top + pad, rc.right - pad, rc.top + pad + 16 };
                     rata_fill_round_rect(s, mr, 4.0f, th->danger, th->danger, 0.0f);
                     GdiFlush();
                     rata_draw_text(s->hdc, mr, L"MUTE", RGB(255, 255, 255), f_sm, DT_CENTER | DT_VCENTER);
+                } else if (bypassed && cw >= 100) {
+                    RECT br = { rc.right - pad - 54, rc.top + pad, rc.right - pad, rc.top + pad + 16 };
+                    rata_fill_round_rect(s, br, 4.0f, RGB(217, 119, 6), RGB(217, 119, 6), 0.0f);
+                    GdiFlush();
+                    rata_draw_text(s->hdc, br, L"BYPASS", RGB(255, 255, 255), f_sm, DT_CENTER | DT_VCENTER);
                 }
 
                 RECT tr_name = { rc.left + pad, rc.top + ch / 2, rc.right - pad, rc.bottom - pad + 2 };

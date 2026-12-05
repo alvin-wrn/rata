@@ -3,6 +3,7 @@
 #include "common/rata_node.h"
 
 #include <windows.h>
+#include <wincrypt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,6 +146,55 @@ static void save_curve(FILE* f, const char* prefix, const RataEqCurve* c) {
 }
 
 /* ---------------------------------------------------------------------------------------------
+   Secrets: stream keys are stored encrypted with DPAPI (current user), as hex
+   --------------------------------------------------------------------------------------------- */
+
+static void secret_encrypt(const char* plain, char* hex, size_t hex_cap) {
+    hex[0] = '\0';
+    if (!plain[0]) return;
+    DATA_BLOB in = { (DWORD)strlen(plain), (BYTE*)plain }, out = { 0, NULL };
+    if (!CryptProtectData(&in, L"RATA", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out)) return;
+    if ((size_t)out.cbData * 2u + 1u <= hex_cap) {
+        static const char dig[] = "0123456789abcdef";
+        for (DWORD i = 0; i < out.cbData; ++i) {
+            hex[i * 2]     = dig[out.pbData[i] >> 4];
+            hex[i * 2 + 1] = dig[out.pbData[i] & 15];
+        }
+        hex[out.cbData * 2] = '\0';
+    }
+    LocalFree(out.pbData);
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void secret_decrypt(const char* hex, char* plain, size_t plain_cap) {
+    plain[0] = '\0';
+    size_t n = strlen(hex);
+    if (n == 0 || (n & 1u)) return;
+    BYTE* buf = (BYTE*)malloc(n / 2);
+    if (!buf) return;
+    for (size_t i = 0; i < n / 2; ++i) {
+        int hi = hex_val(hex[i * 2]), lo = hex_val(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) { free(buf); return; }
+        buf[i] = (BYTE)(hi << 4 | lo);
+    }
+    DATA_BLOB in = { (DWORD)(n / 2), buf }, out = { 0, NULL };
+    if (CryptUnprotectData(&in, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        size_t m = (out.cbData < plain_cap - 1) ? out.cbData : plain_cap - 1;
+        memcpy(plain, out.pbData, m);
+        plain[m] = '\0';
+        SecureZeroMemory(out.pbData, out.cbData);
+        LocalFree(out.pbData);
+    }
+    free(buf);
+}
+
+/* ---------------------------------------------------------------------------------------------
    Load
    --------------------------------------------------------------------------------------------- */
 
@@ -164,6 +214,7 @@ static void load_node_key(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "bus_id") == 0)      nd->bus_id = (uint32_t)atoi(v);
     else if (strcmp(k, "layout_id") == 0)   nd->layout_id = (uint32_t)atoi(v);
     else if (strcmp(k, "muted") == 0)       nd->muted = parse_bool(v);
+    else if (strcmp(k, "bypass") == 0)      nd->bypass = parse_bool(v);
     else if (strcmp(k, "x") == 0)           nd->x = (float)atof(v);
     else if (strcmp(k, "y") == 0)           nd->y = (float)atof(v);
     else if (strcmp(k, "w") == 0)           { float w = (float)atof(v); if (w >= 80.0f) nd->w = w; }
@@ -273,6 +324,12 @@ static void load_node_key(RataNode* nd, const char* k, const char* v) {
             else if (strcmp(us, "_name") == 0) snprintf(ef->name, sizeof(ef->name), "%s", v);
         }
     }
+    /* Stream */
+    else if (strcmp(k, "str_vcam") == 0)       nd->str_vcam = parse_bool(v);
+    else if (strcmp(k, "str_rtmp") == 0)       nd->str_rtmp = parse_bool(v);
+    else if (strcmp(k, "str_service") == 0)    { int s = atoi(v); nd->str_service = (s >= 0 && s < RATA_STREAM_SERVICE_COUNT) ? (RataStreamService)s : RATA_STREAM_CUSTOM; }
+    else if (strcmp(k, "str_server") == 0)     snprintf(nd->str_server, sizeof(nd->str_server), "%s", v);
+    else if (strcmp(k, "str_key") == 0)        secret_decrypt(v, nd->str_key, sizeof(nd->str_key));
 }
 
 static void load_wire_key(RataWire* wr, const char* k, const char* v) {
@@ -326,7 +383,7 @@ void rata_config_load(RataAppState* st) {
     FILE* f = _wfopen(path, L"rb");
     if (!f) return;
 
-    char line[1024];
+    char line[4096];
     int version    = 0;
     int cur_bus    = -1;
     int cur_layout = -1;
@@ -438,6 +495,7 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
     wide_to_utf8(nd->dev_id, u8, sizeof(u8));
     fprintf(f, "name=%s\ndev_id=%s\nbus_id=%u\nlayout_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
             nd->name, u8, (unsigned)nd->bus_id, (unsigned)nd->layout_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h);
+    if (nd->bypass && rata_node_can_bypass(nd->kind)) fprintf(f, "bypass=1\n");
 
     switch (nd->kind) {
     case RATA_NODE_INPUT:
@@ -537,6 +595,14 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
                     fi, (int)ef->enc_node, fi, u8, fi, ef->name);
         }
         break;
+
+    case RATA_NODE_STREAM: {
+        char key_hex[2048];
+        secret_encrypt(nd->str_key, key_hex, sizeof(key_hex));
+        fprintf(f, "str_vcam=%d\nstr_rtmp=%d\nstr_service=%d\nstr_server=%s\nstr_key=%s\n",
+                nd->str_vcam ? 1 : 0, nd->str_rtmp ? 1 : 0, (int)nd->str_service, nd->str_server, key_hex);
+        break;
+    }
 
     default:
         break;

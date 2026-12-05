@@ -734,7 +734,7 @@ static int resolve_fx_chain(const RataAppState* st, const int* procs, int nprocs
     int n = 0;
     for (int i = 0; i < nprocs && n < max; i++) {
         const RataNode* p = &st->nodes[procs[i]];
-        if (!p->used || p->muted || p->kind != RATA_NODE_VIDEO_PROC) continue;
+        if (!p->used || p->muted || p->bypass || p->kind != RATA_NODE_VIDEO_PROC) continue;
         RataVideoFx* fx = &out[n];
         memset(fx, 0, sizeof(*fx));
         fx->type = (RataVideoProcType)p->proc_type;

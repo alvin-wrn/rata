@@ -105,7 +105,13 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Audio",  RATA_ICON_AUDIO,  true, RATA_GRP_ADD_AUDIO, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Video",  RATA_ICON_VIDEO,  true, RATA_GRP_ADD_VIDEO, RATA_ACT_NONE, 0);
             add_sep(out, out_cnt);
-            add_item(out, out_cnt, L"Export", RATA_ICON_EXPORT, true, -1, RATA_ACT_ADD_EXPORT, 0);
+            add_item(out, out_cnt, L"Export", RATA_ICON_EXPORT, true, RATA_GRP_ADD_EXPORT, RATA_ACT_NONE, 0);
+            break;
+
+        case RATA_GRP_ADD_EXPORT:
+            *out_w = 140;
+            add_item(out, out_cnt, L"File",   RATA_ICON_EXPORT, true, -1, RATA_ACT_ADD_EXPORT, 0);
+            add_item(out, out_cnt, L"Stream", RATA_ICON_STREAM, true, -1, RATA_ACT_ADD_STREAM, 0);
             break;
 
         /* Same categories, order and names as the left panel's Audio / Video tabs. */
@@ -355,6 +361,9 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (*out_cnt > 0) add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Organize", RATA_ICON_LAYERS, true, RATA_GRP_SEL_ORG, RATA_ACT_NONE, 0);
             if (!has_nodes) out[*out_cnt - 1].disabled = true;
+            if (m && m->sel_bypass >= 0) {
+                add_item(out, out_cnt, m->sel_bypass ? L"Remove Bypass" : L"Bypass", RATA_ICON_LOOPBACK, true, -1, RATA_ACT_SEL_BYPASS, 0);
+            }
             add_item(out, out_cnt, any_unmuted ? L"Mute" : L"Unmute", RATA_ICON_CLOSE, true, -1, RATA_ACT_SEL_MUTE, 0);
             add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
             break;
@@ -663,6 +672,15 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Both",                         0, false, -1, RATA_ACT_EXP_MODE, RATA_EXPORT_BOTH);
             break;
 
+        case RATA_GRP_STR_SERVICE:
+            *out_w = 150;
+            for (int s = 0; s < RATA_STREAM_SERVICE_COUNT; ++s) {
+                wchar_t nm[32];
+                MultiByteToWideChar(CP_UTF8, 0, rata_stream_service_name(s), -1, nm, 32);
+                add_item(out, out_cnt, nm, 0, false, -1, RATA_ACT_STR_SERVICE, s);
+            }
+            break;
+
         default:
             break;
     }
@@ -845,6 +863,7 @@ void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, 
     m->target_idx      = -1;
     m->sel_has_nodes   = has_nodes;
     m->sel_any_unmuted = any_unmuted;
+    m->sel_bypass      = -1;
     m->hov_row[0]      = -1;
     m->hov_row[1]      = -1;
     m->hov_row[2]      = -1;

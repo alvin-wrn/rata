@@ -35,6 +35,7 @@ typedef enum RataIconId {
     RATA_ICON_SLIDERS,
     RATA_ICON_ENCODER,
     RATA_ICON_EXPORT,
+    RATA_ICON_STREAM,
     RATA_ICON_COUNT
 } RataIconId;
 

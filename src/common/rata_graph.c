@@ -34,7 +34,8 @@ void rata_graph_pin_counts(const RataAppState* st, int node, int* out_in, int* o
         case RATA_NODE_VIDEO_ENC:  nin = nout = 1; break;
         case RATA_NODE_AUDIO_PROC:
         case RATA_NODE_AUDIO_ENC:  nin = nout = 2; break;
-        case RATA_NODE_EXPORT:     nin = 3; break;
+        case RATA_NODE_EXPORT:
+        case RATA_NODE_STREAM:     nin = 3; break;
         default: break;
         }
     }
@@ -51,7 +52,8 @@ RataMedia rata_graph_pin_media(const RataAppState* st, int node, bool is_in, int
     case RATA_NODE_LAYOUT:
     case RATA_NODE_VIDEO_PROC:
     case RATA_NODE_VIDEO_ENC:  return RATA_MEDIA_VIDEO;
-    case RATA_NODE_EXPORT:     return (pin == 0) ? RATA_MEDIA_VIDEO : RATA_MEDIA_AUDIO;
+    case RATA_NODE_EXPORT:
+    case RATA_NODE_STREAM:     return (pin == 0) ? RATA_MEDIA_VIDEO : RATA_MEDIA_AUDIO;
     default:                   return RATA_MEDIA_AUDIO;
     }
 }
@@ -75,10 +77,10 @@ static bool wire_alone_ok(const RataAppState* st, int sn, int sp, int dn, int dp
     RataNodeKind sk = st->nodes[sn].kind;
     RataNodeKind dk = st->nodes[dn].kind;
     if (sk == RATA_NODE_AUDIO_ENC || sk == RATA_NODE_VIDEO_ENC) {
-        if (dk != RATA_NODE_EXPORT) return false;               /* Encoders only feed Export */
+        if (dk != RATA_NODE_EXPORT && dk != RATA_NODE_STREAM) return false; /* Encoders only feed exports */
         if (sk == RATA_NODE_AUDIO_ENC && dp != sp + 1) return false; /* L -> pin 1, R -> pin 2 */
     }
-    if (dk == RATA_NODE_EXPORT) {
+    if (dk == RATA_NODE_EXPORT || dk == RATA_NODE_STREAM) {
         if (dp == 0 && sk != RATA_NODE_VIDEO_ENC) return false;
         if (dp >= 1 && sk != RATA_NODE_AUDIO_ENC) return false;
     }

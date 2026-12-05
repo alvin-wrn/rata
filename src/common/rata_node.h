@@ -18,6 +18,31 @@ static inline bool rata_node_is_encoder(RataNodeKind k) {
     return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC;
 }
 
+/* Nodes that can be bypassed: one input passed straight to its output */
+static inline bool rata_node_can_bypass(RataNodeKind k) {
+    return k == RATA_NODE_AUDIO_PROC || k == RATA_NODE_VIDEO_PROC;
+}
+
+/* File and Stream exports: the destinations encoders feed */
+static inline bool rata_node_is_export(RataNodeKind k) {
+    return k == RATA_NODE_EXPORT || k == RATA_NODE_STREAM;
+}
+
+static inline const char* rata_stream_service_name(int s) {
+    static const char* const names[RATA_STREAM_SERVICE_COUNT] = { "Custom", "Twitch", "YouTube", "Facebook" };
+    return (s >= 0 && s < RATA_STREAM_SERVICE_COUNT) ? names[s] : "Custom";
+}
+
+/* Ingest server of a service (RTMPS where the service offers it); NULL for Custom */
+static inline const char* rata_stream_service_url(int s) {
+    switch (s) {
+    case RATA_STREAM_TWITCH:   return "rtmps://live.twitch.tv:443/app";
+    case RATA_STREAM_YOUTUBE:  return "rtmps://a.rtmps.youtube.com:443/live2";
+    case RATA_STREAM_FACEBOOK: return "rtmps://live-api-s.facebook.com:443/rtmp";
+    default:                   return NULL;
+    }
+}
+
 static inline const char* rata_audio_proc_name(int t) {
     static const char* const names[RATA_APROC_COUNT] = {
         "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain"
@@ -151,6 +176,12 @@ static inline void rata_node_init_defaults(RataNode* nd) {
         nd->exp_files[i].dir[0]   = L'\0';
         nd->exp_files[i].name[0]  = '\0';
     }
+
+    nd->str_vcam          = true;
+    nd->str_rtmp          = false;
+    nd->str_service       = RATA_STREAM_TWITCH;
+    nd->str_server[0]     = '\0';
+    nd->str_key[0]        = '\0';
 }
 
 #endif

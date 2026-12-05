@@ -109,6 +109,6 @@ void  rata_proc_limiter_bypass(RataProcState* d);
 void  rata_proc_normalize_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
 void  rata_proc_normalize_bypass(RataProcState* d);
 
-void  rata_proc_gain_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step);
+void  rata_proc_gain_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, bool on);
 
 #endif

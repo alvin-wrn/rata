@@ -4,12 +4,12 @@
 
 #include <math.h>
 
-void rata_proc_gain_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step)
+void rata_proc_gain_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, bool on)
 {
-    float target = nd->gain_on ? powf(10.0f, nd->gain_db / 20.0f) : 1.0f;
+    float target = on ? powf(10.0f, nd->gain_db / 20.0f) : 1.0f;
     if (!isfinite(target) || target < 0.0f) target = 1.0f;
     if (target > 32.0f) target = 32.0f;
-    if (!nd->gain_on && fabsf(d->cur_gain - 1.0f) <= 0.001f) {
+    if (!on && fabsf(d->cur_gain - 1.0f) <= 0.001f) {
         d->cur_gain = 1.0f;
         return;
     }

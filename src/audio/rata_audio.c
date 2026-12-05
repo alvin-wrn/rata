@@ -959,7 +959,7 @@ static int find_bus_slot_by_id(const RataAudioEngine* eng, uint32_t bus_id)
 static bool node_carries_audio(RataNodeKind k)
 {
     return k != RATA_NODE_SCREEN && k != RATA_NODE_LAYOUT && k != RATA_NODE_VIDEO_PROC &&
-           k != RATA_NODE_VIDEO_ENC && k != RATA_NODE_EXPORT;
+           k != RATA_NODE_VIDEO_ENC && !rata_node_is_export(k);
 }
 
 /* Sums every unmuted audio wire into dst's buffer. Pin 1 is the right channel on both ends;
@@ -1050,7 +1050,7 @@ static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
         case RATA_NODE_AUDIO_PROC:
             if (nd->muted) break;
             sum_incoming_audio_wires(eng, i, buf, false, step);
-            process_audio_proc_node(eng, i, step, eng_sr);
+            process_audio_proc_node(eng, i, step, eng_sr); /* a bypassed node passes its input through */
             break;
 
         case RATA_NODE_AUDIO_ENC:

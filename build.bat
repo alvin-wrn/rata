@@ -53,6 +53,7 @@ echo [RATA] Building bin\rata.exe...
     src\video\rata_screen.c ^
     src\video\rata_gpu.c ^
     src\video\rata_export.c ^
+    src\video\rata_stream.c ^
     src\ui\rata_draw.c ^
     src\ui\rata_svg_icons.c ^
     src\ui\rata_canvas.c ^
@@ -60,7 +61,7 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_window.c ^
     "%STAGE%\rata_res.o" ^
     -o bin\rata.exe ^
-    -lm -luser32 -lgdi32 -lole32 -luuid -lshell32 -ladvapi32 -lavrt -lcomdlg32 -lwindowscodecs -lwinmm -ld3d11 -ldxgi -lmf -lmfplat -lmfreadwrite -lmfuuid -ldwmapi -municode -mwindows
+    -lm -luser32 -lgdi32 -lole32 -luuid -lshell32 -ladvapi32 -lavrt -lcomdlg32 -lwindowscodecs -lwinmm -ld3d11 -ldxgi -lmf -lmfplat -lmfreadwrite -lmfuuid -ldwmapi -lcrypt32 -municode -mwindows
 set "BUILD_ERR=%ERRORLEVEL%"
 
 rmdir /s /q "%STAGE%" 2>nul

@@ -11,6 +11,7 @@
 #include "audio/rata_midi.h"
 #include "video/rata_screen.h"
 #include "video/rata_export.h"
+#include "video/rata_stream.h"
 #include "common/rata_node.h"
 #include "common/rata_graph.h"
 #include "ui/rata_theme.h"
@@ -49,7 +50,9 @@ typedef enum RataModalMode {
     MODAL_RENAME_LAYOUT,
     MODAL_DSP_VAL,
     MODAL_BG_OPACITY,
-    MODAL_EXPORT_NAME
+    MODAL_EXPORT_NAME,
+    MODAL_STREAM_SERVER,
+    MODAL_STREAM_KEY
 } RataModalMode;
 
 typedef enum RataDspParamId {
@@ -269,6 +272,12 @@ typedef struct RataInspHits {
     RECT               r_insp_exp_mix_name;
     RECT               r_insp_exp_sec_dir[RATA_EXPORT_MAX_FILES];
     RECT               r_insp_exp_sec_name[RATA_EXPORT_MAX_FILES];
+    RECT               r_insp_str_go;
+    RECT               r_insp_str_vcam;
+    RECT               r_insp_str_rtmp;
+    RECT               r_insp_str_service;
+    RECT               r_insp_str_server;
+    RECT               r_insp_str_key;
 } RataInspHits;
 
 typedef struct RataWinState {
@@ -328,7 +337,7 @@ typedef struct RataWinState {
     int                modal_node_idx;
     int                modal_param_id;
     char               modal_title[64];
-    char               modal_buf[48];
+    char               modal_buf[256];
     bool               modal_select_all;
     RECT               r_modal_box;
     RECT               r_modal_input;
@@ -689,6 +698,7 @@ static void delete_node_and_wires(RataWinState* ws, int node_idx) {
     if (st->nodes[node_idx].kind == RATA_NODE_EXPORT) {
         rata_export_stop(node_idx);   /* files are finalized in the background */
     }
+    if (st->nodes[node_idx].kind == RATA_NODE_STREAM) rata_stream_stop(node_idx);
     st->nodes[node_idx].used = false;
     ws->sel_nodes[node_idx]  = false;
     if (ws->insp_node_idx == node_idx) {
@@ -849,10 +859,12 @@ static bool node_is_recording(const RataAppState* st, int node_idx) {
     if (!st || node_idx < 0 || node_idx >= RATA_MAX_NODES || !st->nodes[node_idx].used) return false;
     const RataNode* nd = &st->nodes[node_idx];
     if (nd->kind == RATA_NODE_EXPORT) return rata_export_is_recording(node_idx);
+    if (nd->kind == RATA_NODE_STREAM) return rata_stream_is_live(node_idx);
     if (!rata_node_is_encoder(nd->kind)) return false;
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
         const RataWire* wr = &st->wires[w];
-        if (wr->used && wr->src_node == node_idx && rata_export_is_recording(wr->dst_node)) return true;
+        if (wr->used && wr->src_node == node_idx &&
+            (rata_export_is_recording(wr->dst_node) || rata_stream_is_live(wr->dst_node))) return true;
     }
     return false;
 }
@@ -902,7 +914,7 @@ static RataMedia wire_insert_media(const RataAppState* st, int w) {
     const RataWire* wr = &st->wires[w];
     if (!wr->used || wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES ||
         wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) return RATA_MEDIA_NONE;
-    if (rata_node_is_encoder(st->nodes[wr->src_node].kind) || st->nodes[wr->dst_node].kind == RATA_NODE_EXPORT) {
+    if (rata_node_is_encoder(st->nodes[wr->src_node].kind) || rata_node_is_export(st->nodes[wr->dst_node].kind)) {
         return RATA_MEDIA_NONE;
     }
     return rata_graph_pin_media(st, wr->src_node, false, wr->src_pin);
@@ -1168,6 +1180,70 @@ static void open_modal(RataWinState* ws, RataModalMode mode, int bus_idx, const 
     snprintf(ws->modal_buf, sizeof(ws->modal_buf), "%s", init_txt ? init_txt : "");
 }
 
+/* Truncating copy (the modal buffer is larger than most fields it fills) */
+static void copy_trunc(char* dst, size_t cap, const char* src) {
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static bool modal_is_wide(const RataWinState* ws) {
+    return ws->modal_mode == MODAL_STREAM_SERVER || ws->modal_mode == MODAL_STREAM_KEY;
+}
+
+static size_t modal_max_len(const RataWinState* ws) {
+    if (ws->modal_mode == MODAL_ZOOM || ws->modal_mode == MODAL_BG_OPACITY) return 3u;
+    if (modal_is_wide(ws)) return sizeof(ws->modal_buf) - 1u;
+    return 44u;
+}
+
+static bool modal_char_allowed(const RataWinState* ws, wchar_t ch) {
+    if (ch < 32 || ch >= 127) return false;
+    switch (ws->modal_mode) {
+    case MODAL_ZOOM:
+    case MODAL_BG_OPACITY:    return ch >= L'0' && ch <= L'9';
+    case MODAL_DSP_VAL:       return (ch >= L'0' && ch <= L'9') || ch == L'-' || ch == L'.';
+    case MODAL_EXPORT_NAME:   return wcschr(L"<>:\"/\\|?*", ch) == NULL; /* characters Windows forbids in file names */
+    case MODAL_STREAM_SERVER: return ch != L' ';
+    case MODAL_STREAM_KEY:    return ch != L' ';
+    default:                  return ch != L'=' && ch != L'[' && ch != L']';
+    }
+}
+
+/* Appends typed or pasted characters, dropping the ones the field does not take */
+static void modal_insert_text(RataWinState* ws, const wchar_t* txt) {
+    if (ws->modal_select_all) {
+        ws->modal_buf[0] = '\0';
+        ws->modal_select_all = false;
+    }
+    size_t max_len = modal_max_len(ws);
+    size_t len = strlen(ws->modal_buf);
+    for (; *txt && len < max_len; ++txt) {
+        if (!modal_char_allowed(ws, *txt)) continue;
+        ws->modal_buf[len++] = (char)*txt;
+    }
+    ws->modal_buf[len] = '\0';
+}
+
+static void modal_paste(HWND hwnd, RataWinState* ws) {
+    if (!OpenClipboard(hwnd)) return;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t* txt = h ? (const wchar_t*)GlobalLock(h) : NULL;
+    if (txt) {
+        /* Trim surrounding whitespace and line breaks of copied keys and URLs */
+        while (*txt == L' ' || *txt == L'\t' || *txt == L'\r' || *txt == L'\n') ++txt;
+        wchar_t tmp[256];
+        size_t n = 0;
+        while (txt[n] && n < 255) { tmp[n] = txt[n]; ++n; }
+        while (n > 0 && (tmp[n - 1] == L' ' || tmp[n - 1] == L'\t' || tmp[n - 1] == L'\r' || tmp[n - 1] == L'\n')) --n;
+        tmp[n] = L'\0';
+        modal_insert_text(ws, tmp);
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+}
+
 static double round_half_up_val(double v, int decimals) {
     double sc = 1.0;
     for (int i = 0; i < decimals; ++i) sc *= 10.0;
@@ -1216,7 +1292,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         }
     } else if (ws->modal_mode == MODAL_NEW_BUS) {
         char name[48];
-        snprintf(name, sizeof(name), "%s", ws->modal_buf);
+        copy_trunc(name, sizeof(name), ws->modal_buf);
         size_t l = strlen(name);
         while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
         if (name[0]) {
@@ -1244,7 +1320,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         if (idx >= 0 && idx < RATA_MAX_BUSES && st->buses[idx].used) {
             RataBus* b = &st->buses[idx];
             char new_name[48];
-            snprintf(new_name, sizeof(new_name), "%s", ws->modal_buf);
+            copy_trunc(new_name, sizeof(new_name), ws->modal_buf);
             size_t l = strlen(new_name);
             while (l > 0 && new_name[l - 1] == ' ') new_name[--l] = '\0';
             if (new_name[0] && strcmp(new_name, b->name) != 0) {
@@ -1269,7 +1345,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         }
     } else if (ws->modal_mode == MODAL_NEW_LAYOUT) {
         char name[48];
-        snprintf(name, sizeof(name), "%s", ws->modal_buf);
+        copy_trunc(name, sizeof(name), ws->modal_buf);
         size_t l = strlen(name);
         while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
         if (name[0]) {
@@ -1295,7 +1371,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         if (idx >= 0 && idx < RATA_MAX_LAYOUTS && st->layouts[idx].used) {
             RataLayout* lay = &st->layouts[idx];
             char new_name[48];
-            snprintf(new_name, sizeof(new_name), "%s", ws->modal_buf);
+            copy_trunc(new_name, sizeof(new_name), ws->modal_buf);
             size_t l = strlen(new_name);
             while (l > 0 && new_name[l - 1] == ' ') new_name[--l] = '\0';
             if (new_name[0] && strcmp(new_name, lay->name) != 0) {
@@ -1558,13 +1634,22 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
             rata_audio_sync(ws->audio);
             rata_config_save(st);
         }
+    } else if (ws->modal_mode == MODAL_STREAM_SERVER || ws->modal_mode == MODAL_STREAM_KEY) {
+        int ni = ws->modal_node_idx;
+        if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used && st->nodes[ni].kind == RATA_NODE_STREAM) {
+            RataNode* nd = &st->nodes[ni];
+            if (ws->modal_mode == MODAL_STREAM_SERVER) snprintf(nd->str_server, sizeof(nd->str_server), "%s", ws->modal_buf);
+            else                                       snprintf(nd->str_key, sizeof(nd->str_key), "%s", ws->modal_buf);
+            rata_config_save(st);
+        }
+        SecureZeroMemory(ws->modal_buf, sizeof(ws->modal_buf));
     } else if (ws->modal_mode == MODAL_EXPORT_NAME) {
         int ni = ws->modal_node_idx;
         int sec = ws->modal_param_id;
         if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used && st->nodes[ni].kind == RATA_NODE_EXPORT) {
             RataNode* nd = &st->nodes[ni];
             char name[64];
-            snprintf(name, sizeof(name), "%s", ws->modal_buf);
+            copy_trunc(name, sizeof(name), ws->modal_buf);
             size_t l = strlen(name);
             while (l > 0 && (name[l - 1] == ' ' || name[l - 1] == '.')) name[--l] = '\0';
             if (sec < 0) {
@@ -1820,6 +1905,25 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             bool aud = (res.action == RATA_ACT_INSERT_AUDIO_PROC);
             int pt = (int)res.param;
             if (pt >= 0 && pt < (aud ? RATA_APROC_COUNT : RATA_VPROC_COUNT)) insert_processors(ws, aud, pt);
+            break;
+        }
+        case RATA_ACT_SEL_BYPASS: {
+            bool any_off = false;
+            for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                const RataNode* nd = &st->nodes[i];
+                if (nd->used && ws->sel_nodes[i] && rata_node_can_bypass(nd->kind) && !nd->bypass) any_off = true;
+            }
+            bool vid = false;
+            for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                RataNode* nd = &st->nodes[i];
+                if (!nd->used || !ws->sel_nodes[i] || !rata_node_can_bypass(nd->kind)) continue;
+                nd->bypass = any_off;
+                vid = vid || (nd->kind == RATA_NODE_VIDEO_PROC);
+            }
+            if (vid) refresh_video_node(st, ws->insp_node_idx); /* preview stays on the inspected node */
+            rata_audio_sync(ws->audio);
+            rata_config_save(st);
+            set_toast(ws, any_off ? L"Bypassed \u00B7 the signal passes through unchanged" : L"Bypass removed", 1600);
             break;
         }
         case RATA_ACT_SEL_MUTE: {
@@ -2099,10 +2203,13 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         }
         case RATA_ACT_ADD_AUDIO_ENC:
         case RATA_ACT_ADD_VIDEO_ENC:
-        case RATA_ACT_ADD_EXPORT: {
+        case RATA_ACT_ADD_EXPORT:
+        case RATA_ACT_ADD_STREAM: {
             RataNodeKind k = (res.action == RATA_ACT_ADD_AUDIO_ENC) ? RATA_NODE_AUDIO_ENC
-                           : (res.action == RATA_ACT_ADD_VIDEO_ENC) ? RATA_NODE_VIDEO_ENC : RATA_NODE_EXPORT;
-            const char* base = (k == RATA_NODE_AUDIO_ENC) ? "Audio Encoder" : (k == RATA_NODE_VIDEO_ENC) ? "Video Encoder" : "Export";
+                           : (res.action == RATA_ACT_ADD_VIDEO_ENC) ? RATA_NODE_VIDEO_ENC
+                           : (res.action == RATA_ACT_ADD_STREAM)    ? RATA_NODE_STREAM : RATA_NODE_EXPORT;
+            const char* base = (k == RATA_NODE_AUDIO_ENC) ? "Audio Encoder" : (k == RATA_NODE_VIDEO_ENC) ? "Video Encoder"
+                             : (k == RATA_NODE_STREAM) ? "Stream" : "File";
             char nm[64];
             unique_node_name(st, base, nm, sizeof(nm));
             add_node_at_screen_ex(ws, k, 0, nm, NULL, 0, ws->ctx_menu_x, ws->ctx_menu_y);
@@ -2176,6 +2283,13 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used &&
                 st->nodes[target_idx].kind == RATA_NODE_EXPORT && res.param >= 0 && res.param < RATA_EXPORT_MODE_COUNT) {
                 st->nodes[target_idx].exp_mode = (RataExportMode)res.param;
+                rata_config_save(st);
+            }
+            break;
+        case RATA_ACT_STR_SERVICE:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used &&
+                st->nodes[target_idx].kind == RATA_NODE_STREAM && res.param >= 0 && res.param < RATA_STREAM_SERVICE_COUNT) {
+                st->nodes[target_idx].str_service = (RataStreamService)res.param;
                 rata_config_save(st);
             }
             break;
@@ -2291,6 +2405,58 @@ static void handle_export_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
     }
     InvalidateRect(hwnd, NULL, FALSE);
 }
+/* Stream node inspector clicks */
+static void handle_stream_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) {
+    RataAppState* st = ws->app;
+    RataNode* nd = &st->nodes[idx];
+    bool live = rata_stream_is_live(idx);
+
+    if (PtInRect(&ws->ih.r_insp_str_go, pt)) {
+        if (live) {
+            rata_stream_stop(idx);
+            set_toast(ws, L"Stream ended", 1400);
+        } else {
+            char msg[160] = "";
+            if (rata_stream_start(idx, st, msg, sizeof(msg))) {
+                set_toast(ws, L"Live", 1400);
+            } else {
+                wchar_t wm[160];
+                MultiByteToWideChar(CP_UTF8, 0, msg[0] ? msg : "Cannot go live", -1, wm, 160);
+                set_toast(ws, wm, 2600);
+            }
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
+    bool hit_any = PtInRect(&ws->ih.r_insp_str_vcam, pt) || PtInRect(&ws->ih.r_insp_str_rtmp, pt) ||
+                   PtInRect(&ws->ih.r_insp_str_service, pt) || PtInRect(&ws->ih.r_insp_str_server, pt) ||
+                   PtInRect(&ws->ih.r_insp_str_key, pt);
+    if (!hit_any) return;
+    if (live) {
+        set_toast(ws, L"End the stream before changing its settings", 1800);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
+    if (PtInRect(&ws->ih.r_insp_str_vcam, pt)) {
+        nd->str_vcam = !nd->str_vcam;
+        rata_config_save(st);
+    } else if (PtInRect(&ws->ih.r_insp_str_rtmp, pt)) {
+        nd->str_rtmp = !nd->str_rtmp;
+        rata_config_save(st);
+    } else if (PtInRect(&ws->ih.r_insp_str_service, pt)) {
+        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_STR_SERVICE, idx, ws->ih.r_insp_str_service, ws->w, ws->h, st);
+    } else if (PtInRect(&ws->ih.r_insp_str_server, pt)) {
+        ws->modal_node_idx = idx;
+        snprintf(ws->modal_title, sizeof(ws->modal_title), "Server URL (rtmp:// or rtmps://)");
+        open_modal(ws, MODAL_STREAM_SERVER, -1, nd->str_server);
+    } else if (PtInRect(&ws->ih.r_insp_str_key, pt)) {
+        ws->modal_node_idx = idx;
+        snprintf(ws->modal_title, sizeof(ws->modal_title), "Stream key (Ctrl+V to paste)");
+        open_modal(ws, MODAL_STREAM_KEY, -1, nd->str_key);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 static void draw_tb_logo(RataSurface* s, int dx, int dy) {
     if (!s || !s->px) return;
     for (int sy = 0; sy < RATA_TB_LOGO_SIZE; ++sy) {
@@ -3774,6 +3940,125 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
     }
     return y + 8;
 }
+static const wchar_t* link_state_text(RataStreamLinkState s) {
+    switch (s) {
+    case RATA_LINK_STARTING: return L"starting";
+    case RATA_LINK_ON:       return L"on";
+    case RATA_LINK_RETRYING: return L"reconnecting";
+    case RATA_LINK_ERROR:    return L"error";
+    default:                 return L"off";
+    }
+}
+
+/* Stream node: Go Live / End, virtual camera, server (service, URL, key) */
+static int render_stream_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
+                                   int px, int pw, int y, POINT mpt) {
+    RataSurface* s = &ws->surf;
+    RataStreamStatus ss;
+    rata_stream_get_status(idx, &ss);
+    bool live = ss.live;
+
+    /* Go Live / End + status */
+    ws->ih.r_insp_str_go = (RECT){ px + 12, y, px + 114, y + 26 };
+    RECT st_box = { px + 120, y, px + pw - 14, y + 26 };
+    bool hov = PtInRect(&ws->ih.r_insp_str_go, mpt);
+    COLORREF go_bg = live ? (hov ? RGB(220, 38, 38) : RGB(185, 28, 28)) : (hov ? RGB(132, 204, 22) : RGB(101, 163, 13));
+    rata_fill_round_rect(s, ws->ih.r_insp_str_go, 5.0f, go_bg, go_bg, 0.0f);
+    rata_fill_round_rect(s, st_box, 5.0f, th->bg_chrome, ss.has_error ? th->danger : (live ? RGB(132, 204, 22) : th->border), 0.8f);
+    char check_msg[160] = "";
+    bool ready = rata_stream_check(ws->app, idx, check_msg, sizeof(check_msg));
+    wchar_t st_w[200] = L"";
+    if (live) {
+        uint32_t sec = (uint32_t)(ss.elapsed_ms / 1000ULL);
+        wchar_t parts[120] = L"";
+        if (nd->str_vcam) {
+            wchar_t p[48];
+            swprintf(p, 48, L" \u00B7 Camera %ls (%u)", link_state_text(ss.vcam), (unsigned)ss.vcam_clients);
+            wcscat(parts, p);
+        }
+        if (nd->str_rtmp) {
+            wchar_t p[64];
+            if (ss.rtmp == RATA_LINK_ON) swprintf(p, 64, L" \u00B7 Server %u kbps", (unsigned)ss.rtmp_kbps);
+            else                         swprintf(p, 64, L" \u00B7 Server %ls", link_state_text(ss.rtmp));
+            wcscat(parts, p);
+        }
+        swprintf(st_w, 200, L"\x25CF %02u:%02u:%02u%ls", (unsigned)(sec / 3600u), (unsigned)((sec / 60u) % 60u),
+                 (unsigned)(sec % 60u), parts);
+    } else if (ss.status_text[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, ss.status_text, -1, st_w, 200);
+    } else {
+        swprintf(st_w, 200, ready ? L"Ready" : L"Not ready");
+    }
+    GdiFlush();
+    rata_draw_text(s->hdc, ws->ih.r_insp_str_go, live ? L"\x25A0 End" : L"\x25CF Go Live",
+                   RGB(255, 255, 255), ws->f_bold, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, st_box, st_w, ss.has_error ? th->danger : (live ? RGB(163, 230, 53) : th->text_soft),
+                   ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+    y += 32;
+    if (!live && !ready && check_msg[0]) {
+        wchar_t wm[160];
+        MultiByteToWideChar(CP_UTF8, 0, check_msg, -1, wm, 160);
+        insp_hint(ws, th, px, pw, y, wm, RGB(251, 191, 36));
+        y += 22;
+    }
+
+    /* Virtual camera */
+    draw_insp_sep(s, th, px, pw, y + 4);
+    y += 12;
+    ws->ih.r_insp_str_vcam = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+    draw_insp_box(ws, th, ws->ih.r_insp_str_vcam, nd->str_vcam ? L"\x2713 Virtual Camera \u00B7 RATA Camera" : L"Virtual Camera \u00B7 RATA Camera",
+                  nd->str_vcam, mpt);
+    y += 26;
+    {
+        char why[96] = "";
+        wchar_t hint[120];
+        if (!rata_stream_vcam_supported(why, sizeof(why))) {
+            MultiByteToWideChar(CP_UTF8, 0, why, -1, hint, 120);
+            insp_hint(ws, th, px, pw, y, hint, RGB(251, 191, 36));
+        } else {
+            insp_hint(ws, th, px, pw, y, L"Pick \u201CRATA Camera\u201D in Meet, Teams, Zoom, Discord...", th->text_muted);
+        }
+        y += 22;
+    }
+
+    /* Server */
+    draw_insp_sep(s, th, px, pw, y + 4);
+    y += 12;
+    int half = (pw - 30) / 2;
+    ws->ih.r_insp_str_rtmp    = (RECT){ px + 12, y, px + 12 + half, y + 22 };
+    ws->ih.r_insp_str_service = (RECT){ px + 16 + half, y, px + pw - 14, y + 22 };
+    draw_insp_box(ws, th, ws->ih.r_insp_str_rtmp, nd->str_rtmp ? L"\x2713 Server" : L"Server", nd->str_rtmp, mpt);
+    wchar_t sv_lbl[48];
+    swprintf(sv_lbl, 48, L"%ls \u25BE", wtxt(rata_stream_service_name(nd->str_service)));
+    draw_insp_box(ws, th, ws->ih.r_insp_str_service, sv_lbl, false, mpt);
+    y += 28;
+
+    wchar_t u_lbl[300];
+    if (nd->str_service == RATA_STREAM_CUSTOM) {
+        ws->ih.r_insp_str_server = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+        wchar_t wu[260] = L"";
+        MultiByteToWideChar(CP_UTF8, 0, nd->str_server, -1, wu, 260);
+        swprintf(u_lbl, 300, wu[0] ? L"URL: %ls" : L"URL: (click to set)", wu);
+        draw_insp_box(ws, th, ws->ih.r_insp_str_server, u_lbl, false, mpt);
+        y += 28;
+    } else {
+        ws->ih.r_insp_str_server = (RECT){ 0, 0, 0, 0 };
+        wchar_t wu[260] = L"";
+        MultiByteToWideChar(CP_UTF8, 0, rata_stream_service_url(nd->str_service), -1, wu, 260);
+        insp_hint(ws, th, px, pw, y, wu, th->text_muted);
+        y += 22;
+    }
+    ws->ih.r_insp_str_key = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+    size_t kl = strlen(nd->str_key);
+    if (kl) swprintf(u_lbl, 300, L"Key: \x2022\x2022\x2022\x2022\x2022\x2022\x2022\x2022 (%u chars)", (unsigned)kl);
+    else    swprintf(u_lbl, 300, nd->str_service == RATA_STREAM_CUSTOM ? L"Key: (optional, click to set)" : L"Key: (click to set)");
+    draw_insp_box(ws, th, ws->ih.r_insp_str_key, u_lbl, false, mpt);
+    y += 28;
+    insp_hint(ws, th, px, pw, y, L"The key is stored encrypted for your Windows user", th->text_muted);
+    y += 22;
+    return y + 8;
+}
+
 /* Audio Processor: type selector, then the controls of that processor only */
 static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
                                        int px, int pw, int y, POINT mpt) {
@@ -4358,7 +4643,8 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     else if (nd->kind == RATA_NODE_VIDEO_PROC) klbl = L"VIDEO PROCESSOR";
     else if (nd->kind == RATA_NODE_AUDIO_ENC)  klbl = L"AUDIO ENCODER";
     else if (nd->kind == RATA_NODE_VIDEO_ENC)  klbl = L"VIDEO ENCODER";
-    else if (nd->kind == RATA_NODE_EXPORT)     klbl = L"EXPORT";
+    else if (nd->kind == RATA_NODE_EXPORT)     klbl = L"FILE EXPORT";
+    else if (nd->kind == RATA_NODE_STREAM)     klbl = L"STREAM EXPORT";
     GdiFlush();
     rata_draw_text(s->hdc, (RECT){ px + 12, hy, px + pw - 94, hy + 14 }, klbl, th->accent_hi, ws->f_sm, DT_LEFT | DT_VCENTER);
     rata_draw_text_utf8(s->hdc, (RECT){ px + 12, hy + 14, px + pw - 12, hy + 34 }, nd->name, th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
@@ -4381,6 +4667,11 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     memset(&ws->ih, 0, sizeof(ws->ih));
     ws->lay_ui_cnt = 0;
 
+    if (nd->bypass && rata_node_can_bypass(nd->kind)) {
+        insp_hint(ws, th, px, pw, y, L"Bypassed \u00B7 the signal passes through unchanged", RGB(217, 119, 6));
+        y += 22;
+    }
+
     switch (nd->kind) {
     case RATA_NODE_SCREEN:     y = render_screen_only_inspector(ws, th, nd, px, pw, y, mpt);     break;
     case RATA_NODE_LAYOUT:     y = render_layout_inspector(ws, th, idx, nd, px, pw, y, mpt);     break;
@@ -4391,6 +4682,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     case RATA_NODE_EXPORT:
         if (rata_export_sync_sections(ws->app, idx)) rata_config_save(ws->app);
         y = render_export_inspector(ws, th, idx, nd, px, pw, y, mpt);
+        break;
+    case RATA_NODE_STREAM:
+        y = render_stream_inspector(ws, th, idx, nd, px, pw, y, mpt);
         break;
     case RATA_NODE_BUS: {
         /* Buses run at the engine rate */
@@ -4555,7 +4849,7 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     rata_fill_rect(s, (RECT){ 0, RATA_TB_H, ws->w, ws->h - RATA_SB_H }, RGB(0, 0, 0),
                    (ws->app->cfg.theme == RATA_THEME_DARK) ? 0.45f : 0.25f);
 
-    int mw = 296, mh = 142;
+    int mw = modal_is_wide(ws) ? 460 : 296, mh = 142;
     int mx = (ws->w - mw) / 2;
     int my = (ws->h - mh) / 2;
     ws->r_modal_box    = (RECT){ mx, my, mx + mw, my + mh };
@@ -4596,14 +4890,27 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     } else if (ws->modal_mode == MODAL_BG_OPACITY) {
         title  = L"Background Opacity (0% \u2013 100%)";
         ok_lbl = L"Apply";
-    } else if (ws->modal_mode == MODAL_DSP_VAL || ws->modal_mode == MODAL_EXPORT_NAME) {
+    } else if (ws->modal_mode == MODAL_DSP_VAL || ws->modal_mode == MODAL_EXPORT_NAME || modal_is_wide(ws)) {
         MultiByteToWideChar(CP_UTF8, 0, ws->modal_title, -1, wtitle, 70);
-        ok_lbl = (ws->modal_mode == MODAL_EXPORT_NAME) ? L"Save" : L"Apply";
+        ok_lbl = (ws->modal_mode == MODAL_DSP_VAL) ? L"Apply" : L"Save";
     }
 
-    wchar_t ibuf[64] = L"";
-    MultiByteToWideChar(CP_UTF8, 0, ws->modal_buf, -1, ibuf, 56);
-    if (ws->modal_mode == MODAL_ZOOM || ws->modal_mode == MODAL_BG_OPACITY) wcscat(ibuf, L"%");
+    wchar_t ibuf_all[260] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, ws->modal_buf, -1, ibuf_all, 256);
+    if (ws->modal_mode == MODAL_STREAM_KEY) {
+        size_t n = wcslen(ibuf_all);   /* masked: the key is never shown */
+        for (size_t i = 0; i < n; ++i) ibuf_all[i] = L'\x2022';
+    }
+    if (ws->modal_mode == MODAL_ZOOM || ws->modal_mode == MODAL_BG_OPACITY) wcscat(ibuf_all, L"%");
+    /* Long text: show the tail that fits, ending at the caret */
+    const wchar_t* ibuf = ibuf_all;
+    {
+        int avail = (ws->r_modal_input.right - ws->r_modal_input.left) - 24;
+        HGDIOBJ of = SelectObject(s->hdc, ws->f_bold);
+        SIZE ext = { 0, 0 };
+        while (*ibuf && GetTextExtentPoint32W(s->hdc, ibuf, (int)wcslen(ibuf), &ext) && ext.cx > avail) ++ibuf;
+        SelectObject(s->hdc, of);
+    }
 
     GdiFlush();
     rata_draw_text(s->hdc, (RECT){ mx + 18, my + 14, mx + mw - 18, my + 38 }, title, th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
@@ -4944,8 +5251,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if ((uint32_t)(now_ms - last_rec_ui_ms) >= 200u) {
                     for (int k = 0; k < RATA_MAX_NODES; ++k) {
                         RataExportStatus es;
-                        if (ws->app->nodes[k].used && ws->app->nodes[k].kind == RATA_NODE_EXPORT &&
-                            (rata_export_get_status(k, &es), es.recording || es.finishing)) {
+                        if (ws->app->nodes[k].used &&
+                            ((ws->app->nodes[k].kind == RATA_NODE_EXPORT && (rata_export_get_status(k, &es), es.recording || es.finishing)) ||
+                             (ws->app->nodes[k].kind == RATA_NODE_STREAM && rata_stream_is_live(k)))) {
                             last_rec_ui_ms = now_ms;
                             redraw = true;
                             break;
@@ -5920,6 +6228,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     handle_export_click(hwnd, ws, sni, pt);
                     return 0;
                 }
+                if (nd->kind == RATA_NODE_STREAM) {
+                    handle_stream_click(hwnd, ws, sni, pt);
+                    return 0;
+                }
                 if (nd->kind == RATA_NODE_LAYOUT || nd->kind == RATA_NODE_VIDEO_ENC) {
                     bool locked = node_is_recording(ws->app, sni);
                     if (PtInRect(&ws->ih.r_insp_venc_codec, pt)) {
@@ -6846,6 +7158,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     bool added = rata_canvas_add_wire(ws->app, snode, spin, dnode, dpin);
                     if (added) {
                         if (ws->app->nodes[dnode].kind == RATA_NODE_EXPORT) rata_export_sync_sections(ws->app, dnode);
+                        /* A live Stream re-reads its encoders on the next frame (see rata_stream.c) */
                         rata_export_update_live(ws->app);
                         rata_audio_sync(ws->audio);
                         rata_config_save(ws->app);
@@ -6854,8 +7167,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         RataMedia dm = rata_graph_pin_media(ws->app, dnode, true, dpin);
                         const RataNode* dn = &ws->app->nodes[dnode];
                         if (sm != dm)                            set_toast(ws, L"Audio and video pins cannot be connected", 2200);
-                        else if (dn->kind == RATA_NODE_EXPORT)   set_toast(ws, L"Export accepts only encoders: video on the left pin, audio L/R on the right pins", 2600);
-                        else if (rata_node_is_encoder(ws->app->nodes[snode].kind)) set_toast(ws, L"Encoders connect only to an Export node", 2200);
+                        else if (rata_node_is_export(dn->kind))  set_toast(ws, L"Exports accept only encoders: video on the left pin, audio L/R on the right pins", 2600);
+                        else if (rata_node_is_encoder(ws->app->nodes[snode].kind)) set_toast(ws, L"Encoders connect only to a File or Stream export", 2200);
                         else                                     set_toast(ws, L"This connection is not allowed", 1800);
                     }
                 }
@@ -7077,6 +7390,17 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     ws->menu.sel_node_cnt = sel_n_cnt;
                     ws->menu.ins_media    = ins_media;
+                    {
+                        /* Bypass is offered while a processor is selected; Remove Bypass once all are bypassed */
+                        int can = 0, on = 0;
+                        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                            const RataNode* sn = &ws->app->nodes[i];
+                            if (!sn->used || !ws->sel_nodes[i] || !rata_node_can_bypass(sn->kind)) continue;
+                            can++;
+                            if (sn->bypass) on++;
+                        }
+                        ws->menu.sel_bypass = (can == 0) ? -1 : (on == can ? 1 : 0);
+                    }
                     ws->menu.replace_node = single_n;
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
@@ -7129,6 +7453,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ws->modal_mode != MODAL_NONE) {
                 if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'A') {
                     ws->modal_select_all = true;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'V') {
+                    modal_paste(hwnd, ws);
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
@@ -7248,29 +7577,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         size_t len = strlen(ws->modal_buf);
                         if (len > 0) ws->modal_buf[len - 1] = '\0';
                     }
-                } else if (ch >= 32 && ch < 127) {
-                    bool allow = false;
-                    if (ws->modal_mode == MODAL_ZOOM || ws->modal_mode == MODAL_BG_OPACITY) {
-                        allow = (ch >= L'0' && ch <= L'9');
-                    } else if (ws->modal_mode == MODAL_DSP_VAL) {
-                        allow = ((ch >= L'0' && ch <= L'9') || ch == L'-' || ch == L'.');
-                    } else if (ws->modal_mode == MODAL_EXPORT_NAME) {
-                        allow = (wcschr(L"<>:\"/\\|?*", ch) == NULL); /* characters Windows forbids in file names */
-                    } else {
-                        allow = (ch != L'=' && ch != L'[' && ch != L']');
-                    }
-                    if (allow) {
-                        if (ws->modal_select_all) {
-                            ws->modal_buf[0] = '\0';
-                            ws->modal_select_all = false;
-                        }
-                        size_t max_len = (ws->modal_mode == MODAL_ZOOM || ws->modal_mode == MODAL_BG_OPACITY) ? 3u : 44u;
-                        size_t len = strlen(ws->modal_buf);
-                        if (len < max_len) {
-                            ws->modal_buf[len]     = (char)ch;
-                            ws->modal_buf[len + 1] = '\0';
-                        }
-                    }
+                } else if (modal_char_allowed(ws, ch)) {
+                    wchar_t one[2] = { ch, L'\0' };
+                    modal_insert_text(ws, one);
                 }
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -7289,6 +7598,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 while (PeekMessageW(&dm, hwnd, RATA_MSG_DEV_READY, RATA_MSG_DEV_READY, PM_REMOVE)) {
                     free((void*)dm.lParam);
                 }
+                rata_stream_shutdown_all();
                 rata_export_shutdown_all();
                 rata_screen_shutdown_all();
                 if (ws->audio)   { rata_audio_stop(ws->audio);         ws->audio   = NULL; }

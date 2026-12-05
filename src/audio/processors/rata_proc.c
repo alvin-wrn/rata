@@ -62,58 +62,60 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
 
     float mix = proc_mix(nd);
     bool use_mix = (mix < 0.9999f) && ctx->dry_tmp;
+    /* Node bypass: every processor takes its own 'off' path, so its state resets the same way */
+    bool byp = nd->bypass;
 
     switch (nd->proc_type) {
     case RATA_APROC_TUNER:
         /* Analysis only: audio passes through unchanged */
-        if (nd->tuner_on) rata_proc_tuner_process(d, lr, step, ctx->sr);
+        if (nd->tuner_on && !byp) rata_proc_tuner_process(d, lr, step, ctx->sr);
         else              rata_proc_tuner_bypass(d);
         return;
 
     case RATA_APROC_AUTOTUNE:
-        if (!nd->at_on || !d->autotune) { rata_proc_autotune_bypass(d); return; }
+        if (byp || !nd->at_on || !d->autotune) { rata_proc_autotune_bypass(d); return; }
         if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
         rata_proc_autotune_process(d, nd, lr, step, ctx);
         break;
 
     case RATA_APROC_VIBRATO:
-        if (!nd->vib_on || !d->vib_pitch_l) { rata_proc_vibrato_bypass(d); return; }
+        if (byp || !nd->vib_on || !d->vib_pitch_l) { rata_proc_vibrato_bypass(d); return; }
         if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
         rata_proc_vibrato_process(d, nd, lr, step, ctx->sr);
         break;
 
     case RATA_APROC_PITCH:
-        if (!nd->pitch_on || !d->pitch_l) { rata_proc_pitch_bypass(d); return; }
+        if (byp || !nd->pitch_on || !d->pitch_l) { rata_proc_pitch_bypass(d); return; }
         if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
         rata_proc_pitch_process(d, nd, lr, step);
         break;
 
     case RATA_APROC_EQ:
-        if (!nd->eq.enabled || !d->eq_active) return;
+        if (byp || !nd->eq.enabled || !d->eq_active) return;
         if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
         rata_proc_eq_process(d, lr, step);
         break;
 
     case RATA_APROC_COMPRESSOR:
-        if (!nd->comp_on) { rata_proc_compressor_bypass(d); return; }
+        if (byp || !nd->comp_on) { rata_proc_compressor_bypass(d); return; }
         if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
         rata_proc_compressor_process(d, nd, lr, step, ctx->sr);
         break;
 
     case RATA_APROC_LIMITER:
-        if (!nd->lim_on) { rata_proc_limiter_bypass(d); return; }
+        if (byp || !nd->lim_on) { rata_proc_limiter_bypass(d); return; }
         if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
         rata_proc_limiter_process(d, nd, lr, step, ctx->sr);
         break;
 
     case RATA_APROC_NORMALIZE:
-        if (!nd->norm_on) { rata_proc_normalize_bypass(d); return; }
+        if (byp || !nd->norm_on) { rata_proc_normalize_bypass(d); return; }
         rata_proc_normalize_process(d, nd, lr, step, ctx->sr);
         break;
 
     case RATA_APROC_GAIN:
         /* Gain ramps back to unity on its own when bypassed (no clicks) */
-        rata_proc_gain_process(d, nd, lr, step);
+        rata_proc_gain_process(d, nd, lr, step, nd->gain_on && !byp);
         break;
 
     default:
