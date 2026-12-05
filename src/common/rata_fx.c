@@ -12,14 +12,17 @@
 #define NCH(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 #define NUM(k, l, u, dc, lg, d, lo, hi, hl, hh, vp, vm, sec) \
-    { k, l, u, RATA_FXP_NUM, lg, dc, d, lo, hi, hl, hh, NULL, 0, vp, vm, sec }
+    { k, l, u, RATA_FXP_NUM, lg, dc, d, lo, hi, hl, hh, NULL, 0, vp, vm, sec, RATA_FXW_SLIDER }
+/* Same as NUM with a non-slider control (RataFxWidget) */
+#define NUMW(w, k, l, u, dc, lg, d, lo, hi, hl, hh, vp, vm, sec) \
+    { k, l, u, RATA_FXP_NUM, lg, dc, d, lo, hi, hl, hh, NULL, 0, vp, vm, sec, w }
 #define CHO(k, l, arr, d, vp, vm, sec) \
-    { k, l, "", RATA_FXP_CHOICE, 0, 0, (float)(d), 0.0f, (float)(NCH(arr) - 1), 0.0f, (float)(NCH(arr) - 1), arr, (uint8_t)NCH(arr), vp, vm, sec }
+    { k, l, "", RATA_FXP_CHOICE, 0, 0, (float)(d), 0.0f, (float)(NCH(arr) - 1), 0.0f, (float)(NCH(arr) - 1), arr, (uint8_t)NCH(arr), vp, vm, sec, RATA_FXW_SLIDER }
 #define TOG(k, l, d, vp, vm, sec) \
-    { k, l, "", RATA_FXP_TOGGLE, 0, 0, (float)(d), 0.0f, 1.0f, 0.0f, 1.0f, NULL, 0, vp, vm, sec }
+    { k, l, "", RATA_FXP_TOGGLE, 0, 0, (float)(d), 0.0f, 1.0f, 0.0f, 1.0f, NULL, 0, vp, vm, sec, RATA_FXW_SLIDER }
 /* Entry a processor does not use: never shown, the DSP sees its neutral default */
 #define HID(k, d) \
-    { k, k, "", RATA_FXP_NUM, 0, 0, (float)(d), (float)(d) - 1.0f, (float)(d) + 1.0f, -1000.0f, 1000.0f, NULL, 0, -2, 0, NULL }
+    { k, k, "", RATA_FXP_NUM, 0, 0, (float)(d), (float)(d) - 1.0f, (float)(d) + 1.0f, -1000.0f, 1000.0f, NULL, 0, -2, 0, NULL, RATA_FXW_SLIDER }
 
 const char* const rata_fx_div_names[RATA_FX_DIV_COUNT] = {
     "4/1", "2/1", "1/1", "1/2.", "1/2", "1/2T", "1/4.", "1/4", "1/4T", "1/8.",
@@ -61,7 +64,7 @@ static const char* const kPad[]      = { "0 dB", "-10 dB", "-20 dB" };
     NUM("coupling", "Stage Coupling", "Hz", 0, 1, CPL, 5.0f, 500.0f, 1.0f, 2000.0f, RATA_DRV_STAGES, 0xEu, NULL),    \
     NUM("rolloff", "Stage Rolloff", "Hz", 0, 1, ROL, 1000.0f, 20000.0f, 200.0f, 22000.0f, RATA_DRV_STAGES, 0xEu, NULL), \
     TOG("invert", "Invert Between Stages", 1, RATA_DRV_STAGES, 0xEu, NULL),                                            \
-    NUM("knee", "Knee (Soft-Hard)", "%", 0, 0, KNEE, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Clipping Curve"), \
+    NUMW(RATA_FXW_DIAL, "knee", "Knee (Soft-Hard)", "%", 0, 0, KNEE, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Clipping Curve"), \
     NUM("asymmetry", "Asymmetry", "%", 0, 0, ASYM, -100.0f, 100.0f, -100.0f, 100.0f, -1, 0, NULL),     \
     NUM("even", "Even Harmonics", "%", 0, 0, EVEN, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),           \
     NUM("bias", "Bias", "%", 0, 0, BIAS, -100.0f, 100.0f, -100.0f, 100.0f, -1, 0, NULL),               \
@@ -79,7 +82,7 @@ static const char* const kPad[]      = { "0 dB", "-10 dB", "-20 dB" };
     NUM("gate_release", "Gate Release", "ms", 0, 1, 80.0f, 5.0f, 1000.0f, 1.0f, 5000.0f, -1, 0, NULL), \
     TOG("power", "Power Stage", PWR, -1, 0, "Power Stage"),                                             \
     NUM("power_drive", "Power Drive", "dB", 2, 0, 6.0f, -12.0f, 30.0f, -24.0f, 48.0f, RATA_DRV_POWER, 0x2u, NULL),  \
-    NUM("power_knee", "Power Knee", "%", 0, 0, 35.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_DRV_POWER, 0x2u, NULL),      \
+    NUMW(RATA_FXW_DIAL, "power_knee", "Power Knee", "%", 0, 0, 35.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_DRV_POWER, 0x2u, NULL), \
     NUM("power_crossover", "Power Crossover", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_DRV_POWER, 0x2u, NULL), \
     NUM("bass", "Bass", "dB", 2, 0, BASS, -15.0f, 15.0f, -24.0f, 24.0f, -1, 0, "Tone Stack"),          \
     NUM("bass_freq", "Bass Freq", "Hz", 0, 1, 120.0f, 30.0f, 500.0f, 20.0f, 1000.0f, -1, 0, NULL),     \
@@ -127,7 +130,7 @@ static const RataFxParamDesc kDlyParams[] = {
     NUM("diffusion_size", "Diffusion Size", "%", 0, 1, 100.0f, 25.0f, 400.0f, 10.0f, 800.0f, -1, 0, NULL),
     NUM("mod_rate", "Wow Rate", "Hz", 2, 1, 0.6f, 0.05f, 10.0f, 0.01f, 40.0f, -1, 0, "Modulation"),
     NUM("mod_depth", "Wow Depth", "ms", 2, 0, 0.0f, 0.0f, 10.0f, 0.0f, 50.0f, -1, 0, NULL),
-    NUM("mod_phase", "Stereo Phase", "\xC2\xB0", 0, 0, 90.0f, 0.0f, 180.0f, 0.0f, 180.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "mod_phase", "Stereo Phase", "\xC2\xB0", 0, 0, 90.0f, 0.0f, 180.0f, 0.0f, 180.0f, -1, 0, NULL),
     NUM("flutter_rate", "Flutter Rate", "Hz", 2, 1, 7.0f, 2.0f, 30.0f, 1.0f, 80.0f, -1, 0, NULL),
     NUM("flutter_depth", "Flutter Depth", "ms", 3, 0, 0.0f, 0.0f, 1.0f, 0.0f, 5.0f, -1, 0, NULL),
     NUM("drift", "Random Drift", "ms", 2, 0, 0.0f, 0.0f, 10.0f, 0.0f, 50.0f, -1, 0, NULL),
@@ -197,9 +200,9 @@ static const RataFxParamDesc kMicParams[] = {
     NUM("air_gain", "Air", "dB", 2, 0, 0.0f, -6.0f, 9.0f, -12.0f, 18.0f, -1, 0, NULL),
     NUM("hf_rolloff", "HF Roll-off", "Hz", 0, 1, 14000.0f, 4000.0f, 20000.0f, 1000.0f, 22000.0f, -1, 0, NULL),
     NUM("speaker", "Speaker Size", "in", 1, 0, 12.0f, 6.0f, 18.0f, 3.0f, 21.0f, -1, 0, "Placement"),
-    NUM("position", "Position (Cap-Edge)", "%", 0, 0, 30.0f, 0.0f, 100.0f, 0.0f, 150.0f, -1, 0, NULL),
-    NUM("distance", "Distance", "cm", 2, 1, 2.5f, 0.5f, 100.0f, 0.2f, 500.0f, -1, 0, NULL),
-    NUM("angle", "Off-Axis Angle", "\xC2\xB0", 1, 0, 0.0f, 0.0f, 90.0f, 0.0f, 180.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_PAD, "position", "Position (Cap-Edge)", "%", 0, 0, 30.0f, 0.0f, 100.0f, 0.0f, 150.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_PAD_Y, "distance", "Distance", "cm", 2, 1, 2.5f, 0.5f, 100.0f, 0.2f, 500.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "angle", "Mic Angle", "\xC2\xB0", 1, 0, 0.0f, -90.0f, 90.0f, -90.0f, 90.0f, -1, 0, NULL),
     TOG("needs_phantom", "Needs Phantom", 0, -1, 0, "Electronics"),
     NUM("phantom_min", "Phantom Minimum", "V", 2, 0, 11.0f, 5.0f, 48.0f, 1.0f, 60.0f, RATA_MIC_NEEDS_PHANTOM, 0x2u, NULL),
     NUM("phantom", "Phantom Power", "V", 2, 0, 48.0f, 0.0f, 48.0f, 0.0f, 60.0f, RATA_MIC_NEEDS_PHANTOM, 0x2u, NULL),
@@ -263,14 +266,14 @@ static const RataFxDef kDefs[] = {    { RATA_APROC_OVERDRIVE,  RATA_DRV_COUNT, k
    vibrance and the hue / luma curves, then the output range. */
 static const char* const kRange[] = { "Full (0-255)", "Limited (16-235)" };
 #define WHEEL(k, l, sec) \
-    NUM(k, l, "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, sec), \
-    NUM(k "_r", l " R", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL), \
-    NUM(k "_g", l " G", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL), \
-    NUM(k "_b", l " B", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL)
+    NUMW(RATA_FXW_WHEEL, k, l, "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, sec), \
+    NUMW(RATA_FXW_WHEEL_CH, k "_r", l " R", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL), \
+    NUMW(RATA_FXW_WHEEL_CH, k "_g", l " G", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL), \
+    NUMW(RATA_FXW_WHEEL_CH, k "_b", l " B", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL)
 static const RataFxParamDesc kVccParams[] = {
     NUM("exposure", "Exposure", "EV", 2, 0, 0.0f, -4.0f, 4.0f, -10.0f, 10.0f, -1, 0, "Exposure & Balance"),
-    NUM("temperature", "Temperature", "", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
-    NUM("tint", "Tint", "", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_PAD, "temperature", "Temperature", "", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_PAD_Y, "tint", "Tint", "", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
     NUM("contrast", "Contrast", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 400.0f, -1, 0, "Tone"),
     NUM("pivot", "Contrast Pivot", "", 3, 0, 0.5f, 0.1f, 0.9f, 0.0f, 1.0f, -1, 0, NULL),
     NUM("shadows", "Shadows", "%", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
@@ -285,7 +288,7 @@ static const RataFxParamDesc kVccParams[] = {
     WHEEL("offset", "Offset", NULL),
     NUM("saturation", "Saturation", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 300.0f, -1, 0, "Color"),
     NUM("vibrance", "Vibrance", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 200.0f, -1, 0, NULL),
-    NUM("hue", "Hue Rotation", "\xC2\xB0", 2, 0, 0.0f, -180.0f, 180.0f, -180.0f, 180.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "hue", "Hue Rotation", "\xC2\xB0", 2, 0, 0.0f, -180.0f, 180.0f, -180.0f, 180.0f, -1, 0, NULL),
     CHO("range", "Output Range", kRange, 0, -1, 0, "Output"),
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
@@ -326,7 +329,7 @@ static const char* const kKeyView[] = { "Composite", "Matte", "Source" };
 static const char* const kKeyBg[]   = { "Transparent", "Color" };
 static const RataFxParamDesc kVkyParams[] = {
     CHO("mode", "Key Mode", kKeyMode, 0, -1, 0, "Key"),
-    NUM("key_hue", "Key Hue", "\xC2\xB0", 2, 0, 120.0f, 0.0f, 360.0f, 0.0f, 360.0f, RATA_VKY_MODE, 1u << 0, NULL),
+    NUMW(RATA_FXW_DIAL, "key_hue", "Key Hue", "\xC2\xB0", 2, 0, 120.0f, 0.0f, 360.0f, 0.0f, 360.0f, RATA_VKY_MODE, 1u << 0, NULL),
     NUM("key_saturation", "Min Saturation", "%", 2, 0, 20.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VKY_MODE, 1u << 0, NULL),
     NUM("tolerance", "Hue Width", "\xC2\xB0", 2, 0, 35.0f, 1.0f, 120.0f, 0.5f, 180.0f, RATA_VKY_MODE, 1u << 0, NULL),
     NUM("softness", "Hue Softness", "\xC2\xB0", 2, 0, 20.0f, 0.0f, 90.0f, 0.0f, 180.0f, RATA_VKY_MODE, 1u << 0, NULL),
@@ -373,14 +376,14 @@ static const char* const kEdge[] = { "Black", "Transparent", "Stretch Edge", "Mi
 static const RataFxParamDesc kVtrParams[] = {
     TOG("flip_h", "Flip Horizontal", 0, -1, 0, "Orientation"),
     TOG("flip_v", "Flip Vertical", 0, -1, 0, NULL),
-    NUM("rotate", "Rotation", "\xC2\xB0", 2, 0, 0.0f, -180.0f, 180.0f, -360.0f, 360.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "rotate", "Rotation", "\xC2\xB0", 2, 0, 0.0f, -180.0f, 180.0f, -180.0f, 180.0f, -1, 0, NULL),
     NUM("zoom", "Zoom", "%", 2, 1, 100.0f, 25.0f, 400.0f, 1.0f, 2000.0f, -1, 0, "Scale"),
     NUM("zoom_x", "Stretch X", "%", 2, 1, 100.0f, 25.0f, 400.0f, 1.0f, 2000.0f, -1, 0, NULL),
     NUM("zoom_y", "Stretch Y", "%", 2, 1, 100.0f, 25.0f, 400.0f, 1.0f, 2000.0f, -1, 0, NULL),
-    NUM("pan_x", "Position X", "%", 2, 0, 0.0f, -100.0f, 100.0f, -400.0f, 400.0f, -1, 0, "Position"),
-    NUM("pan_y", "Position Y", "%", 2, 0, 0.0f, -100.0f, 100.0f, -400.0f, 400.0f, -1, 0, NULL),
-    NUM("skew_x", "Skew X", "\xC2\xB0", 2, 0, 0.0f, -45.0f, 45.0f, -80.0f, 80.0f, -1, 0, NULL),
-    NUM("skew_y", "Skew Y", "\xC2\xB0", 2, 0, 0.0f, -45.0f, 45.0f, -80.0f, 80.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_PAD, "pan_x", "Position X", "%", 2, 0, 0.0f, -100.0f, 100.0f, -400.0f, 400.0f, -1, 0, "Position"),
+    NUMW(RATA_FXW_PAD_Y, "pan_y", "Position Y", "%", 2, 0, 0.0f, -100.0f, 100.0f, -400.0f, 400.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_PAD, "skew_x", "Skew X", "\xC2\xB0", 2, 0, 0.0f, -45.0f, 45.0f, -80.0f, 80.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_PAD_Y, "skew_y", "Skew Y", "\xC2\xB0", 2, 0, 0.0f, -45.0f, 45.0f, -80.0f, 80.0f, -1, 0, NULL),
     CHO("edge", "Outside Picture", kEdge, 0, -1, 0, "Edges"),
 };
 typedef char kChkV1[(NCH(kVccParams) == RATA_VCC_COUNT && NCH(kVccCurves) == RATA_VCC_C_COUNT && NCH(kVdtParams) == RATA_VDT_COUNT) ? 1 : -1];

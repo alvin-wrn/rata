@@ -4472,6 +4472,295 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
     return pr.bottom + 44;
 }
 
+/* ---- Non-slider controls (RataFxWidget) -------------------------------------------------
+   Dial angles: degrees, 0 = up, clockwise positive. */
+
+static bool fx_dial_geometric(const RataFxParamDesc* d) {
+    return d->unit && strcmp(d->unit, "\xC2\xB0") == 0 && (d->hard_hi - d->hard_lo) <= 360.001f;
+}
+
+static void fx_dial_pt(float cx, float cy, float r, float a_deg, float* x, float* y) {
+    float a = a_deg * 3.14159265f / 180.0f;
+    *x = cx + r * sinf(a);
+    *y = cy - r * cosf(a);
+}
+
+static COLORREF fx_hue_col(float hue_deg, float sat, float val) {
+    float h6 = fmodf(hue_deg / 60.0f, 6.0f);
+    if (h6 < 0.0f) h6 += 6.0f;
+    float xx = 1.0f - fabsf(fmodf(h6, 2.0f) - 1.0f), r = 0, g = 0, b = 0;
+    int sx = (int)h6;
+    if (sx == 0) { r = 1; g = xx; } else if (sx == 1) { r = xx; g = 1; } else if (sx == 2) { g = 1; b = xx; }
+    else if (sx == 3) { g = xx; b = 1; } else if (sx == 4) { r = xx; b = 1; } else { r = 1; b = xx; }
+    r = val * (1.0f - sat + sat * r); g = val * (1.0f - sat + sat * g); b = val * (1.0f - sat + sat * b);
+    return RGB((int)(r * 255.0f + 0.5f), (int)(g * 255.0f + 0.5f), (int)(b * 255.0f + 0.5f));
+}
+
+static void fx_arc(RataSurface* s, float cx, float cy, float r, float a0, float a1, float thick, COLORREF col, float alpha) {
+    if (a1 < a0) { float t = a0; a0 = a1; a1 = t; }
+    int n = (int)ceilf((a1 - a0) / 4.0f);
+    if (n < 1) n = 1;
+    float px0, py0;
+    fx_dial_pt(cx, cy, r, a0, &px0, &py0);
+    for (int k = 1; k <= n; ++k) {
+        float px1, py1;
+        fx_dial_pt(cx, cy, r, a0 + (a1 - a0) * (float)k / (float)n, &px1, &py1);
+        rata_draw_line_aa(s, px0, py0, px1, py1, thick, col, alpha);
+        px0 = px1; py0 = py1;
+    }
+}
+
+static float fx_ang_dist(float a, float b) {
+    float d = fmodf(fabsf(a - b), 360.0f);
+    return d > 180.0f ? 360.0f - d : d;
+}
+
+/* Value of a direction dial under the mouse (nearest end when outside its range) */
+static float fx_dial_value_at(const RataFxParamDesc* d, RECT dr, POINT pt) {
+    float cx = (float)(dr.left + dr.right) * 0.5f, cy = (float)(dr.top + dr.bottom) * 0.5f;
+    float a = atan2f((float)pt.x - cx, -((float)pt.y - cy)) * 180.0f / 3.14159265f;
+    if (d->hard_lo >= 0.0f && a < 0.0f) a += 360.0f;
+    if (a < d->hard_lo || a > d->hard_hi) a = (fx_ang_dist(a, d->hard_lo) <= fx_ang_dist(a, d->hard_hi)) ? d->hard_lo : d->hard_hi;
+    return a;
+}
+
+static int render_fx_dial(RataWinState* ws, const RataTheme* th, const RataFxSettings* fx, const RataFxParamDesc* d,
+                          int i, int px, int pw, int y, POINT mpt, COLORREF col) {
+    RataSurface* s = &ws->surf;
+    wchar_t vtxt[48];
+    rata_fx_format_value(d, fx->val[i], vtxt, 48);
+    bool geo = fx_dial_geometric(d);
+    const float R = 28.0f;
+    float cx = (float)(px + pw - 14) - R - 8.0f, cy = (float)y + R + 6.0f;
+    RECT dr = { (int)(cx - R - 5.0f), (int)(cy - R - 5.0f), (int)(cx + R + 6.0f), (int)(cy + R + 6.0f) };
+    ws->ih.fx_slider[i] = dr;
+    ws->ih.fx_val[i] = (RECT){ px + 12, y + 28, px + 104, y + 48 };
+    fx_draw_valbox(ws, th, ws->ih.fx_val[i], vtxt, col, mpt);
+    if (!geo) {
+        wchar_t mn[24], mx[24];
+        fx_fmt_short(fx->lo[i], d->unit, mn, 24);
+        fx_fmt_short(fx->hi[i], d->unit, mx, 24);
+        ws->ih.fx_min[i] = (RECT){ px + 12, y + 52, px + 56, y + 70 };
+        ws->ih.fx_max[i] = (RECT){ px + 60, y + 52, px + 104, y + 70 };
+        fx_draw_valbox(ws, th, ws->ih.fx_min[i], mn, th->text_muted, mpt);
+        fx_draw_valbox(ws, th, ws->ih.fx_max[i], mx, th->text_muted, mpt);
+    }
+    bool hov = PtInRect(&dr, mpt) || ws->insp_drag_slider == 100 + i;
+    rata_draw_circle_aa(s, cx, cy, R, hov ? th->border_strong : th->border, 1.0f);
+    rata_draw_circle_aa(s, cx, cy, R - 1.3f, th->bg_canvas, 1.0f);
+    float a_val;
+    if (geo) {
+        a_val = fx->val[i];
+        bool full = (d->hard_hi - d->hard_lo) >= 359.0f;
+        if (strstr(d->key, "hue") && d->hard_lo >= 0.0f) {
+            /* hue picker: the ring shows the hue each direction selects */
+            for (int a = 0; a < 360; a += 6) fx_arc(s, cx, cy, R - 5.0f, (float)a, (float)(a + 7), 5.0f, fx_hue_col((float)a, 1.0f, 0.95f), 0.95f);
+        } else if (strstr(d->key, "hue")) {
+            /* hue rotation: where red ends up */
+            for (int a = -180; a < 180; a += 6) fx_arc(s, cx, cy, R - 5.0f, (float)a, (float)(a + 7), 4.0f, fx_hue_col((float)a, 0.75f, 0.85f), 0.8f);
+        } else if (!full) {
+            fx_arc(s, cx, cy, R - 5.0f, d->hard_lo, d->hard_hi, 3.0f, th->border, 0.9f);
+            fx_arc(s, cx, cy, R - 5.0f, (d->hard_lo <= 0.0f && d->hard_hi >= 0.0f) ? 0.0f : d->hard_lo, a_val, 3.0f, col, 0.95f);
+        } else {
+            fx_arc(s, cx, cy, R - 5.0f, -180.0f, 180.0f, 2.0f, th->border, 0.9f);
+        }
+        for (int t = 0; t < 360; t += 45) {
+            float x0, y0, x1, y1;
+            fx_dial_pt(cx, cy, R - 1.5f, (float)t, &x0, &y0);
+            fx_dial_pt(cx, cy, R + 3.0f, (float)t, &x1, &y1);
+            rata_draw_line_aa(s, x0, y0, x1, y1, 1.0f, th->text_muted, (t % 90) ? 0.5f : 0.9f);
+        }
+    } else {
+        float t = rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]);
+        a_val = -135.0f + 270.0f * t;
+        fx_arc(s, cx, cy, R - 5.0f, -135.0f, 135.0f, 3.0f, th->border, 0.9f);
+        fx_arc(s, cx, cy, R - 5.0f, -135.0f, a_val, 3.0f, col, 0.95f);
+    }
+    float ex, ey;
+    fx_dial_pt(cx, cy, R - 10.0f, a_val, &ex, &ey);
+    rata_draw_line_aa(s, cx, cy, ex, ey, 2.5f, hov ? th->text : col, 1.0f);
+    rata_draw_circle_aa(s, cx, cy, 3.5f, hov ? th->text : col, 1.0f);
+    rata_draw_circle_aa(s, ex, ey, 3.5f, hov ? th->text : col, 1.0f);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y + 2, dr.left - 8, y + 24 }, wtxt(d->label), th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    rata_draw_text(s->hdc, (RECT){ px + 110, y + 28, dr.left - 6, y + 70 },
+                   geo ? L"Drag around" : L"Drag up / down", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    return dr.bottom + 6;
+}
+
+/* Two parameters (X = i, Y = i + 1) on one field */
+static int render_fx_pad(RataWinState* ws, const RataTheme* th, const RataFxSettings* fx, const RataFxDef* def,
+                         int i, int px, int pw, int y, POINT mpt, COLORREF col) {
+    RataSurface* s = &ws->surf;
+    const RataFxParamDesc* dx = &def->params[i];
+    const RataFxParamDesc* dy = &def->params[i + 1];
+    for (int k = 0; k < 2; ++k) {
+        const RataFxParamDesc* d = k ? dy : dx;
+        wchar_t vtxt[48], lb[80];
+        rata_fx_format_value(d, fx->val[i + k], vtxt, 48);
+        swprintf(lb, 80, L"%ls  (%ls)", wtxt(d->label), k ? L"Y" : L"X");
+        ws->ih.fx_val[i + k] = (RECT){ px + pw - 104, y + 1, px + pw - 14, y + 21 };
+        fx_draw_valbox(ws, th, ws->ih.fx_val[i + k], vtxt, col, mpt);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 110, y + 22 }, lb, th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 26;
+    }
+    int gx = px + 12;
+    RECT pr = { gx + 48, y + 2, px + pw - 14, y + 142 };
+    int w = pr.right - pr.left, h = pr.bottom - pr.top;
+    ws->ih.fx_slider[i] = pr;
+    ws->ih.fx_max[i + 1] = (RECT){ gx, pr.top, gx + 44, pr.top + 18 };
+    ws->ih.fx_min[i + 1] = (RECT){ gx, pr.bottom - 18, gx + 44, pr.bottom };
+    ws->ih.fx_min[i]     = (RECT){ pr.left, pr.bottom + 4, pr.left + 56, pr.bottom + 22 };
+    ws->ih.fx_max[i]     = (RECT){ pr.right - 56, pr.bottom + 4, pr.right, pr.bottom + 22 };
+    rata_fill_round_rect(s, pr, 6.0f, th->bg_canvas, th->border, 0.9f);
+
+    if (strcmp(dx->key, "temperature") == 0) {
+        /* what a neutral grey becomes under each balance */
+        for (int cy = pr.top + 2; cy < pr.bottom - 2; cy += 6) {
+            for (int cxp = pr.left + 2; cxp < pr.right - 2; cxp += 6) {
+                float tx = (float)(cxp + 3 - pr.left) / (float)w, ty = (float)(pr.bottom - cy - 3) / (float)h;
+                float t = rata_fx_from_norm(dx, tx, fx->lo[i], fx->hi[i]) * 0.01f;
+                float m = rata_fx_from_norm(dy, ty, fx->lo[i + 1], fx->hi[i + 1]) * 0.01f;
+                float r = fmaxf(0.0f, 1.0f + 0.25f * t), g = fmaxf(0.0f, 1.0f - 0.25f * m), b = fmaxf(0.0f, 1.0f - 0.25f * t);
+                float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                float k = 0.55f / (l > 0.05f ? l : 0.05f);
+                COLORREF c = RGB((int)fminf(255.0f, r * k * 255.0f), (int)fminf(255.0f, g * k * 255.0f), (int)fminf(255.0f, b * k * 255.0f));
+                rata_fill_rect(s, (RECT){ cxp, cy, cxp + 6 < pr.right - 2 ? cxp + 6 : pr.right - 2, cy + 6 < pr.bottom - 2 ? cy + 6 : pr.bottom - 2 }, c, 0.55f);
+            }
+        }
+    } else if (strcmp(dx->key, "position") == 0) {
+        /* the speaker seen from the side: the mic moves along the cone and away from it */
+        RECT spk = { pr.left + 2, pr.bottom - 9, pr.right - 2, pr.bottom - 3 };
+        rata_fill_rect(s, spk, th->border_strong, 0.9f);
+        float t_edge = rata_fx_to_norm(dx, 100.0f, fx->lo[i], fx->hi[i]);
+        int xe = pr.left + (int)(t_edge * (float)w);
+        if (xe < pr.right - 2) rata_fill_rect(s, (RECT){ xe, pr.bottom - 13, pr.right - 2, pr.bottom - 3 }, th->text_muted, 0.6f);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ pr.left + 6, pr.bottom - 30, pr.left + 80, pr.bottom - 12 }, L"Cap", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+        if (xe > pr.left + 60 && xe <= pr.right) {
+            rata_draw_text(s->hdc, (RECT){ xe - 60, pr.bottom - 30, xe - 4, pr.bottom - 12 }, L"Edge", th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+        }
+    }
+    for (int k = 1; k < 4; ++k) {
+        rata_fill_rect(s, (RECT){ pr.left + w * k / 4, pr.top + 1, pr.left + w * k / 4 + 1, pr.bottom - 1 }, th->border, 0.45f);
+        rata_fill_rect(s, (RECT){ pr.left + 1, pr.top + h * k / 4, pr.right - 1, pr.top + h * k / 4 + 1 }, th->border, 0.45f);
+    }
+    if (fx->lo[i] < 0.0f && fx->hi[i] > 0.0f) {
+        int zx = pr.left + (int)(rata_fx_to_norm(dx, 0.0f, fx->lo[i], fx->hi[i]) * (float)w);
+        rata_fill_rect(s, (RECT){ zx, pr.top + 1, zx + 1, pr.bottom - 1 }, th->border_strong, 0.8f);
+    }
+    if (fx->lo[i + 1] < 0.0f && fx->hi[i + 1] > 0.0f) {
+        int zy = pr.bottom - (int)(rata_fx_to_norm(dy, 0.0f, fx->lo[i + 1], fx->hi[i + 1]) * (float)h);
+        rata_fill_rect(s, (RECT){ pr.left + 1, zy, pr.right - 1, zy + 1 }, th->border_strong, 0.8f);
+    }
+    float tx = rata_fx_to_norm(dx, fx->val[i], fx->lo[i], fx->hi[i]);
+    float ty = rata_fx_to_norm(dy, fx->val[i + 1], fx->lo[i + 1], fx->hi[i + 1]);
+    float qx = (float)pr.left + 1.0f + tx * (float)(w - 2), qy = (float)pr.bottom - 1.0f - ty * (float)(h - 2);
+    bool hov = PtInRect(&pr, mpt) || ws->insp_drag_slider == 100 + i;
+    rata_draw_line_aa(s, qx, (float)pr.top + 2.0f, qx, (float)pr.bottom - 2.0f, 1.0f, col, 0.35f);
+    rata_draw_line_aa(s, (float)pr.left + 2.0f, qy, (float)pr.right - 2.0f, qy, 1.0f, col, 0.35f);
+    rata_draw_circle_aa(s, qx, qy, 8.0f, col, hov ? 0.35f : 0.2f);
+    rata_draw_circle_aa(s, qx, qy, 5.0f, hov ? th->text : col, 1.0f);
+
+    wchar_t a[24], b[24], c[24], e[24];
+    fx_fmt_short(fx->hi[i + 1], dy->unit, a, 24);
+    fx_fmt_short(fx->lo[i + 1], dy->unit, b, 24);
+    fx_fmt_short(fx->lo[i], dx->unit, c, 24);
+    fx_fmt_short(fx->hi[i], dx->unit, e, 24);
+    fx_draw_valbox(ws, th, ws->ih.fx_max[i + 1], a, th->text_muted, mpt);
+    fx_draw_valbox(ws, th, ws->ih.fx_min[i + 1], b, th->text_muted, mpt);
+    fx_draw_valbox(ws, th, ws->ih.fx_min[i], c, th->text_muted, mpt);
+    fx_draw_valbox(ws, th, ws->ih.fx_max[i], e, th->text_muted, mpt);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ pr.left + 60, pr.bottom + 4, pr.right - 60, pr.bottom + 22 }, L"Drag  ·  Dbl-click: default",
+                   th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+    return pr.bottom + 30;
+}
+
+/* Wheel geometry: the chroma of (R, G, B) as a point. Red is up, green lower left, blue lower right. */
+static void fx_wheel_point(const RataFxSettings* fx, int ch, float* ox, float* oy) {
+    float r = fx->val[ch], g = fx->val[ch + 1], b = fx->val[ch + 2];
+    float x = r - 0.5f * (g + b), yv = (g - b) * 0.8660254f;
+    float scale = fmaxf(fx->hi[ch], 0.05f);
+    float mag = sqrtf(x * x + yv * yv) / scale, ang = atan2f(yv, x);   /* ang = hue */
+    if (mag > 1.0f) mag = 1.0f;
+    *ox = mag * cosf(ang + 1.5707963f);
+    *oy = mag * sinf(ang + 1.5707963f);   /* up positive */
+}
+
+static void fx_wheel_set(RataFxSettings* fx, const RataFxDef* def, int ch, float ux, float uy) {
+    float mag = sqrtf(ux * ux + uy * uy);
+    if (mag > 1.0f) { ux /= mag; uy /= mag; mag = 1.0f; }
+    float ang = atan2f(uy, ux) - 1.5707963f;
+    float scale = fmaxf(fx->hi[ch], 0.05f);
+    float x = mag * scale * cosf(ang), yv = mag * scale * sinf(ang);
+    float m = (fx->val[ch] + fx->val[ch + 1] + fx->val[ch + 2]) / 3.0f;
+    rata_fx_set_value(fx, def, ch,     m + 2.0f * x / 3.0f);
+    rata_fx_set_value(fx, def, ch + 1, m - x / 3.0f + yv / 1.7320508f);
+    rata_fx_set_value(fx, def, ch + 2, m - x / 3.0f - yv / 1.7320508f);
+}
+
+/* `count` consecutive wheel groups (master + R, G, B) starting at parameter `first`, two per row */
+static int render_fx_wheels(RataWinState* ws, const RataTheme* th, const RataFxSettings* fx, const RataFxDef* def,
+                            int first, int count, int px, int pw, int y, POINT mpt, COLORREF col) {
+    RataSurface* s = &ws->surf;
+    int cw = (pw - 26) / 2;
+    int D = cw - 24;
+    if (D > 116) D = 116;
+    int cell_h = 22 + D + 8 + 26 + 26 + 10;
+    for (int g = 0; g < count; ++g) {
+        int i = first + 4 * g;
+        const RataFxParamDesc* d = &def->params[i];
+        int x0 = px + 12 + (g % 2) * cw, y0 = y + (g / 2) * cell_h;
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ x0, y0, x0 + cw - 6, y0 + 20 }, wtxt(d->label), th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        float R = (float)D * 0.5f, cx = (float)(x0 + (cw - 6) / 2), cy = (float)(y0 + 22) + R;
+        RECT wr = { (int)(cx - R - 2.0f), (int)(cy - R - 2.0f), (int)(cx + R + 3.0f), (int)(cy + R + 3.0f) };
+        ws->ih.fx_slider[i + 1] = wr;
+        /* disk: hue by direction, saturation by distance */
+        for (int py = wr.top; py < wr.bottom; ++py) {
+            for (int pxx = wr.left; pxx < wr.right; ++pxx) {
+                float ddx = (float)pxx + 0.5f - cx, ddy = cy - ((float)py + 0.5f);
+                float dist = sqrtf(ddx * ddx + ddy * ddy);
+                if (dist > R + 0.5f) continue;
+                float cov = (dist > R - 0.5f) ? (R + 0.5f - dist) : 1.0f;
+                float hue = (atan2f(ddy, ddx) - 1.5707963f) * 180.0f / 3.14159265f;
+                float sat = dist / R;
+                rata_blend_px(s, pxx, py, fx_hue_col(hue, 0.7f * sat, 0.30f + 0.25f * sat), cov);
+            }
+        }
+        rata_draw_line_aa(s, cx - R + 4.0f, cy, cx + R - 4.0f, cy, 1.0f, th->border_strong, 0.5f);
+        rata_draw_line_aa(s, cx, cy - R + 4.0f, cx, cy + R - 4.0f, 1.0f, th->border_strong, 0.5f);
+        float ux, uy;
+        fx_wheel_point(fx, i + 1, &ux, &uy);
+        float qx = cx + ux * R, qy = cy - uy * R;
+        bool hov = PtInRect(&wr, mpt) || ws->insp_drag_slider == 100 + i + 1;
+        rata_draw_line_aa(s, cx, cy, qx, qy, 1.5f, th->text, 0.6f);
+        rata_draw_circle_aa(s, qx, qy, hov ? 6.5f : 5.5f, th->text, 1.0f);
+        rata_draw_circle_aa(s, qx, qy, hov ? 4.5f : 3.5f, col, 1.0f);
+
+        /* master */
+        int yb = y0 + 22 + D + 8;
+        wchar_t vt[48];
+        rata_fx_format_value(d, fx->val[i], vt, 48);
+        ws->ih.fx_slider[i] = (RECT){ x0 + 2, yb + 6, x0 + cw - 66, yb + 16 };
+        ws->ih.fx_val[i] = (RECT){ x0 + cw - 60, yb, x0 + cw - 8, yb + 20 };
+        draw_insp_slider(ws, th, ws->ih.fx_slider[i], rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]), 0.0f, 1.0f, col);
+        fx_draw_valbox(ws, th, ws->ih.fx_val[i], vt, col, mpt);
+        /* channels */
+        int bw = (cw - 14) / 3;
+        static const wchar_t* kCh[3] = { L"R", L"G", L"B" };
+        for (int k = 0; k < 3; ++k) {
+            wchar_t ct[32];
+            swprintf(ct, 32, L"%ls %+.2f", kCh[k], (double)fx->val[i + 1 + k]);
+            ws->ih.fx_val[i + 1 + k] = (RECT){ x0 + k * (bw + 2), yb + 26, x0 + k * (bw + 2) + bw, yb + 46 };
+            fx_draw_valbox(ws, th, ws->ih.fx_val[i + 1 + k], ct, th->text_soft, mpt);
+        }
+    }
+    return y + ((count + 1) / 2) * cell_h;
+}
+
 static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -4481,7 +4770,8 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
     COLORREF col = fx->on ? th->accent_hi : th->text_muted;
 
     ws->ih.fx_on = (RECT){ px + 12, y, px + 176, y + 22 };
-    fx_draw_btn(ws, th, ws->ih.fx_on, wtxt(rata_audio_proc_name(nd->proc_type)), fx->on, mpt);
+    fx_draw_btn(ws, th, ws->ih.fx_on, wtxt(nd->kind == RATA_NODE_VIDEO_PROC ? rata_video_proc_name(nd->proc_type)
+                                                                             : rata_audio_proc_name(nd->proc_type)), fx->on, mpt);
     GdiFlush();
     rata_draw_text(s->hdc, (RECT){ px + 182, y, px + pw - 14, y + 22 }, L"Dbl-click slider: default",
                    th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
@@ -4500,6 +4790,18 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
             rata_fill_rect(s, (RECT){ px + 12, y + 19, px + pw - 14, y + 20 }, th->border, 0.8f);
             y += 26;
             drawn_sec = cur_sec;
+        }
+        if (d->kind == RATA_FXP_NUM) {
+            if (d->ui == RATA_FXW_PAD_Y || d->ui == RATA_FXW_WHEEL_CH) continue;   /* drawn with their leader */
+            if (d->ui == RATA_FXW_DIAL) { y = render_fx_dial(ws, th, fx, d, i, px, pw, y, mpt, col); continue; }
+            if (d->ui == RATA_FXW_PAD && i + 1 < def->n_params) { y = render_fx_pad(ws, th, fx, def, i, px, pw, y, mpt, col) + 4; continue; }
+            if (d->ui == RATA_FXW_WHEEL && i + 3 < def->n_params) {
+                int cnt = 0;
+                while (i + 4 * cnt + 3 < def->n_params && def->params[i + 4 * cnt].ui == RATA_FXW_WHEEL) cnt++;
+                y = render_fx_wheels(ws, th, fx, def, i, cnt, px, pw, y, mpt, col) + 4;
+                i += 4 * cnt - 1;
+                continue;
+            }
         }
         wchar_t vtxt[48];
         rata_fx_format_value(d, fx->val[i], vtxt, 48);
@@ -4613,6 +4915,44 @@ static void fx_after_edit(HWND hwnd, RataWinState* ws, bool save) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+/* Sets parameter i (and its partners) from the mouse, by its control: slider, dial, pad or
+   color wheel (i = first channel). start: the button just went down. */
+static float g_fx_drag_norm0;
+static int   g_fx_drag_y0;
+
+static void fx_drag_param(RataWinState* ws, RataNode* nd, int i, POINT pt, bool start) {
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (!def || i < 0 || i >= def->n_params || i >= RATA_FX_MAX_PARAMS) return;
+    const RataFxParamDesc* d = &def->params[i];
+    RataFxSettings* fx = &nd->fx;
+    RECT r = ws->ih.fx_slider[i];
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 1 || h <= 1) return;
+    if (d->ui == RATA_FXW_DIAL) {
+        if (fx_dial_geometric(d)) {
+            rata_fx_set_value(fx, def, i, fx_dial_value_at(d, r, pt));
+        } else {
+            if (start) { g_fx_drag_norm0 = rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]); g_fx_drag_y0 = pt.y; }
+            float t = g_fx_drag_norm0 + (float)(g_fx_drag_y0 - pt.y) / 200.0f;
+            t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+            rata_fx_set_value(fx, def, i, rata_fx_from_norm(d, t, fx->lo[i], fx->hi[i]));
+        }
+    } else if (d->ui == RATA_FXW_PAD && i + 1 < def->n_params) {
+        float tx = (float)(pt.x - r.left - 1) / (float)(w - 2), ty = (float)(r.bottom - 1 - pt.y) / (float)(h - 2);
+        tx = tx < 0.0f ? 0.0f : (tx > 1.0f ? 1.0f : tx);
+        ty = ty < 0.0f ? 0.0f : (ty > 1.0f ? 1.0f : ty);
+        rata_fx_set_value(fx, def, i, rata_fx_from_norm(d, tx, fx->lo[i], fx->hi[i]));
+        rata_fx_set_value(fx, def, i + 1, rata_fx_from_norm(&def->params[i + 1], ty, fx->lo[i + 1], fx->hi[i + 1]));
+    } else if (d->ui == RATA_FXW_WHEEL_CH && i + 2 < def->n_params) {
+        float R = (float)(w - 5) * 0.5f;
+        float cx = (float)(r.left + r.right) * 0.5f, cy = (float)(r.top + r.bottom) * 0.5f;
+        fx_wheel_set(fx, def, i, ((float)pt.x - cx) / R, (cy - (float)pt.y) / R);
+    } else {
+        float t = (float)(pt.x - r.left) / (float)w;
+        rata_fx_set_value(fx, def, i, rata_fx_from_norm(d, t, fx->lo[i], fx->hi[i]));
+    }
+}
+
 /* Left button inside the inspector of a table-driven processor; true when handled */
 static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, POINT pt) {
     const RataFxDef* def = rata_node_fx_def(nd);
@@ -4650,10 +4990,7 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
             return true;
         }
         if (PtInRect(&ws->ih.fx_slider[i], pt)) {
-            RECT tr = ws->ih.fx_slider[i];
-            int tw = tr.right - tr.left;
-            float t = (tw > 1) ? ((float)(pt.x - tr.left) / (float)tw) : 0.0f;
-            rata_fx_set_value(fx, def, i, rata_fx_from_norm(d, t, fx->lo[i], fx->hi[i]));
+            fx_drag_param(ws, nd, i, pt, true);
             ws->insp_drag_slider = 100 + i;
             SetCapture(hwnd);
             fx_after_edit(hwnd, ws, false);
@@ -4727,15 +5064,8 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
 }
 
 /* Slider drag (insp_drag_slider = 100 + parameter) */
-static void fx_insp_drag_slider(RataWinState* ws, RataNode* nd, int x) {
-    const RataFxDef* def = rata_node_fx_def(nd);
-    int i = ws->insp_drag_slider - 100;
-    if (!def || i < 0 || i >= def->n_params || i >= RATA_FX_MAX_PARAMS) return;
-    RECT tr = ws->ih.fx_slider[i];
-    int tw = tr.right - tr.left;
-    if (tw <= 1) return;
-    float t = (float)(x - tr.left) / (float)tw;
-    rata_fx_set_value(&nd->fx, def, i, rata_fx_from_norm(&def->params[i], t, nd->fx.lo[i], nd->fx.hi[i]));
+static void fx_insp_drag_slider(RataWinState* ws, RataNode* nd, POINT pt) {
+    fx_drag_param(ws, nd, ws->insp_drag_slider - 100, pt, false);
 }
 
 /* Curve point drag (eq_drag_kind = 10 + curve) */
@@ -4774,6 +5104,13 @@ static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) 
     for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
         if (!PtInRect(&ws->ih.fx_slider[i], pt)) continue;
         rata_fx_reset_value(&nd->fx, def, i);
+        /* a pad resets its point, a wheel its three channels */
+        int ui = def->params[i].ui;
+        if (ui == RATA_FXW_PAD && i + 1 < def->n_params) rata_fx_reset_value(&nd->fx, def, i + 1);
+        if (ui == RATA_FXW_WHEEL_CH && i + 2 < def->n_params) {
+            rata_fx_reset_value(&nd->fx, def, i + 1);
+            rata_fx_reset_value(&nd->fx, def, i + 2);
+        }
         fx_after_edit(hwnd, ws, true);
         return true;
     }
@@ -6047,7 +6384,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ws->insp_drag_slider != 0) {
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && ws->insp_drag_slider >= 100) {
-                    fx_insp_drag_slider(ws, &ws->app->nodes[sni], x);
+                    fx_insp_drag_slider(ws, &ws->app->nodes[sni], (POINT){ x, y });
                     fx_notify(ws, sni);
                     InvalidateRect(hwnd, NULL, FALSE);
                 } else if (sni >= 0) {

@@ -41,7 +41,27 @@ typedef struct RataFxParamDesc {
                                       (-1 = always, -2 = never) */
     uint32_t           vis_m;
     const char*        section;    /* Section title drawn before this parameter (NULL = none) */
+    uint8_t            ui;         /* RataFxWidget: how the inspector presents it */
 } RataFxParamDesc;
+
+/* Inspector control of a parameter, chosen for the clearest, most direct handling:
+   - SLIDER: value box, slider between editable min / max.
+   - DIAL: rotary control. A parameter in degrees whose hard range fits one turn is shown as
+     the real direction (mic angle, rotation, hue: drag around the centre); anything else
+     sweeps 270 degrees over its min / max (drag up / down).
+   - PAD: two consecutive parameters (this one = X, the next = Y, marked PAD_Y) edited as
+     one point on a 2D field (position, white balance, mic placement).
+   - WHEEL: color wheel for a master value and its R, G, B offsets (the next three
+     parameters, marked WHEEL_CH): the wheel sets the balance between channels, a slider
+     the master. Consecutive wheels share a grid. */
+typedef enum RataFxWidget {
+    RATA_FXW_SLIDER = 0,
+    RATA_FXW_DIAL,
+    RATA_FXW_PAD,
+    RATA_FXW_PAD_Y,
+    RATA_FXW_WHEEL,
+    RATA_FXW_WHEEL_CH
+} RataFxWidget;
 
 typedef struct RataFxCurveDesc {
     const char* key;

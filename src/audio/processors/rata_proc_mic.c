@@ -75,7 +75,7 @@ static void mic_design(const RataFxSettings* fx, double fs, MicDesign* m)
 
     double B     = clampd(v[RATA_MIC_PATTERN] * 0.01, 0.0, 1.0);    /* pressure-gradient part */
     double A     = 1.0 - B;
-    double th    = clampd(v[RATA_MIC_ANGLE], 0.0, 180.0) * M_PI / 180.0;
+    double th    = clampd(fabs(v[RATA_MIC_ANGLE]), 0.0, 90.0) * M_PI / 180.0;   /* symmetric: -90..90 */
     double cth   = cos(th);
     double sth   = sin(th < M_PI * 0.5 ? th : M_PI * 0.5);
     double a_d   = clampd(v[RATA_MIC_DIAPHRAGM], 0.05, 10.0) * 0.005;           /* radius, m */
