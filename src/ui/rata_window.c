@@ -1221,7 +1221,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
         if (name[0]) {
             int slot = -1;
-            for (int i = 1; i < RATA_MAX_BUSES; ++i) {
+            for (int i = 0; i < RATA_MAX_BUSES; ++i) {
                 if (!st->buses[i].used) { slot = i; break; }
             }
             if (slot < 0) {
@@ -1241,7 +1241,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         }
     } else if (ws->modal_mode == MODAL_RENAME_BUS) {
         int idx = ws->modal_bus_idx;
-        if (idx >= 1 && idx < RATA_MAX_BUSES && st->buses[idx].used) {
+        if (idx >= 0 && idx < RATA_MAX_BUSES && st->buses[idx].used) {
             RataBus* b = &st->buses[idx];
             char new_name[48];
             snprintf(new_name, sizeof(new_name), "%s", ws->modal_buf);
@@ -1750,12 +1750,12 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             }
             break;
         case RATA_ACT_BUS_RENAME:
-            if (target_idx >= 1 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
+            if (target_idx >= 0 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
                 open_modal(ws, MODAL_RENAME_BUS, target_idx, st->buses[target_idx].name);
             }
             break;
         case RATA_ACT_BUS_DELETE:
-            if (target_idx >= 1 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
+            if (target_idx >= 0 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
                 RataBus* b = &st->buses[target_idx];
                 if (b->registered && !rata_asio_unregister_bus(hwnd, b)) {
                     set_toast(ws, L"Could not unregister bus before deleting", 2400);
@@ -3667,8 +3667,10 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         uint32_t sec = (uint32_t)(es.elapsed_ms / 1000ULL);
         const wchar_t* rend = (es.gpu_encoders && es.cpu_encoders) ? L" \u00B7 GPU+CPU" :
                               es.gpu_encoders ? L" \u00B7 GPU" : (es.cpu_encoders ? L" \u00B7 CPU" : L"");
-        swprintf(st_w, 200, L"\x25CF %02u:%02u:%02u \u00B7 %d file%ls%ls", (unsigned)(sec / 3600u), (unsigned)((sec / 60u) % 60u),
-                 (unsigned)(sec % 60u), es.num_files, es.num_files == 1 ? L"" : L"s", rend);
+        wchar_t av[32] = L"";
+        if (es.av_valid) swprintf(av, 32, L" \u00B7 A/V %+.1f ms", (double)es.av_offset_us / 1000.0);
+        swprintf(st_w, 200, L"\x25CF %02u:%02u:%02u \u00B7 %d file%ls%ls%ls", (unsigned)(sec / 3600u), (unsigned)((sec / 60u) % 60u),
+                 (unsigned)(sec % 60u), es.num_files, es.num_files == 1 ? L"" : L"s", rend, av);
     } else if (es.status_text[0]) {
         MultiByteToWideChar(CP_UTF8, 0, es.status_text, -1, st_w, 200);
     } else {

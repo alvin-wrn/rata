@@ -206,7 +206,7 @@ typedef struct RataDeviceList {
 
 typedef struct RataBus {
     bool           used;
-    uint32_t       id;          /* 0 = RATA Default; >= 1 = user-created in creation order */
+    uint32_t       id;          /* >= 1, in creation order (0 = the old "RATA Default" of older configs) */
     char           name[48];
     RataBusRouting routing;     /* Stereo (default) or Mono */
     bool           registered;  /* Live Windows ASIO registry state */

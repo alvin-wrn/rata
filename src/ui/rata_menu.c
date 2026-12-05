@@ -178,24 +178,16 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_ADD_BUSES: {
             *out_w = 196;
-            /* Always start with Default, followed by user-created buses in creation order, then New... */
-            add_item(out, out_cnt, L"Default", RATA_ICON_BUS, true, -1, RATA_ACT_ADD_BUS, 0);
-            if (st) {
-                bool has_custom = false;
-                for (int i = 1; i < RATA_MAX_BUSES; ++i) {
-                    if (st->buses[i].used) { has_custom = true; break; }
-                }
-                if (has_custom) {
-                    add_sep(out, out_cnt);
-                    for (int i = 1; i < RATA_MAX_BUSES && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
-                        if (!st->buses[i].used) continue;
-                        wchar_t wname[96];
-                        utf8_to_wide(st->buses[i].name, wname, 96);
-                        add_item(out, out_cnt, wname, RATA_ICON_BUS, true, -1, RATA_ACT_ADD_BUS, i);
-                    }
-                }
+            /* The buses that exist (none by default), in creation order, then New... */
+            bool any = false;
+            for (int i = 0; st && i < RATA_MAX_BUSES && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
+                if (!st->buses[i].used) continue;
+                wchar_t wname[96];
+                utf8_to_wide(st->buses[i].name, wname, 96);
+                add_item(out, out_cnt, wname, RATA_ICON_BUS, true, -1, RATA_ACT_ADD_BUS, i);
+                any = true;
             }
-            add_sep(out, out_cnt);
+            if (any) add_sep(out, out_cnt);
             add_item(out, out_cnt, L"New...", RATA_ICON_PLUS, true, -1, RATA_ACT_ADD_BUS_NEW, 0);
             break;
         }
@@ -310,7 +302,6 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             *out_w = 156;
             int bi = (m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_BUSES && st->buses[m->target_idx].used)
                    ? m->target_idx : -1;
-            bool is_def = (bi >= 0 && st->buses[bi].id == 0u);
             bool is_reg = (bi >= 0 && st->buses[bi].registered);
 
             add_item(out, out_cnt, L"Routing", RATA_ICON_LOOPBACK, true, RATA_GRP_BUS_ROUTING, RATA_ACT_NONE, 0);
@@ -320,10 +311,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_item(out, out_cnt, L"Register",   RATA_ICON_BUS,   true, -1, RATA_ACT_BUS_REGISTER,   0);
             }
             add_item(out, out_cnt, L"Rename", RATA_ICON_EDIT, true, -1, RATA_ACT_BUS_RENAME, 0);
-            if (is_def) out[*out_cnt - 1].disabled = true;
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_BUS_DELETE, 0);
-            if (is_def) out[*out_cnt - 1].disabled = true;
             break;
         }
 

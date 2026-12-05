@@ -59,11 +59,8 @@ void rata_state_init_defaults(RataAppState* st) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
     rata_config_init_defaults(&st->cfg);
-    st->buses[0].used       = true;
-    st->buses[0].id         = 0u;
-    snprintf(st->buses[0].name, sizeof(st->buses[0].name), "RATA Default");
-    st->buses[0].routing    = RATA_ROUTING_STEREO;
-    st->buses[0].registered = false;
+    /* No ASIO bus by default: RATA is not only audio, so buses are created when needed.
+       Ids start at 1 (0 was the old "RATA Default", still loaded from older configs). */
     st->next_bus_id         = 1u;
     st->next_layout_id      = 1u;
     st->seq                 = 1u;
@@ -417,12 +414,7 @@ void rata_config_load(RataAppState* st) {
     }
     fclose(f);
 
-    if (!st->buses[0].used) {
-        st->buses[0].used = true;
-        st->buses[0].id   = 0u;
-        snprintf(st->buses[0].name, sizeof(st->buses[0].name), "RATA Default");
-        st->buses[0].routing = RATA_ROUTING_STEREO;
-    }
+
     if (version < RATA_CONFIG_VERSION) {
         /* The old graph is gone; the engine rate goes back to Auto (per-node rates now). */
         st->cfg.sample_rate = 0u;

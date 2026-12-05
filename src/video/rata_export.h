@@ -18,6 +18,9 @@ typedef struct RataExportStatus {
     int      num_files;
     int      gpu_encoders;       /* Video Encoders composing on the GPU / on the CPU */
     int      cpu_encoders;
+    bool     av_valid;           /* Video and audio present and measured */
+    int      av_offset_us;       /* Largest absolute A/V offset of the audio tracks (+ = audio late) */
+    int      av_start_us;        /* Offset found on the first audio block, before aligning */
     char     status_text[160];
 } RataExportStatus;
 

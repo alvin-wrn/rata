@@ -34,7 +34,7 @@ The library and configuration inspector can be hidden whenever they aren't neede
 
 There is even a light theme, for those brave enough to use one.
 
-![RATA Workspace](assets/rata-workspace.jpg)
+![RATA Workspace](assets/rata-workspace.png)
 
 ## Everything is connected
 

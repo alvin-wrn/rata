@@ -53,6 +53,10 @@ static const GUID kMtAudBps = { 0x1aab75c8, 0xcfef, 0x451c, { 0xab, 0x95, 0xac, 
 static const GUID kMtAudBlk = { 0x322de230, 0x9eeb, 0x43bd, { 0xab, 0x7a, 0xff, 0x41, 0x22, 0x51, 0x54, 0x1d } };
 static const GUID kMtIndep  = { 0xc9173739, 0x5e56, 0x461c, { 0xb7, 0x13, 0x46, 0xfb, 0x99, 0x5c, 0xb9, 0x5f } };
 static const GUID kRwHw     = { 0xa634a91c, 0x822b, 0x41b9, { 0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0 } };
+/* Fragmented MP4: moov up front, then self-contained fragments, so a crash or power cut
+   leaves a file playable up to the last fragment (a classic MP4 has no index until Finalize) */
+static const GUID kTcContainer  = { 0x150ff23f, 0x4abc, 0x478b, { 0xac, 0x4f, 0xe1, 0x91, 0x6f, 0xba, 0x1c, 0xca } };
+static const GUID kTcFMPEG4     = { 0x9ba876f1, 0x419f, 0x4b77, { 0xa1, 0xe0, 0x35, 0x95, 0x9d, 0x9d, 0x40, 0x04 } };
 static const GUID kSwNoThrottle = { 0x08b845d8, 0x2b74, 0x4afe, { 0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f } };
 
 #define EXP_RING_FRAMES  131072u   /* ~2.7 s at 48 kHz: absorbs writer stalls */
@@ -76,7 +80,29 @@ typedef struct AudioRing {
     volatile LONG   gap_frames;
     volatile LONG   gap_pos;
     volatile LONG64 dropped_total;
+    /* Arrival stamp of the newest block: ring position after it and the QPC time it was
+       pushed. Seqlock (odd while written): the writer measures the absolute A/V offset. */
+    volatile LONG   stamp_seq;
+    volatile LONG   stamp_w;
+    volatile LONG64 stamp_qpc;
 } AudioRing;
+
+static void ring_stamp(AudioRing* rg, uint32_t wi) {
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    InterlockedIncrement(&rg->stamp_seq);
+    InterlockedExchange(&rg->stamp_w, (LONG)wi);
+    InterlockedExchange64(&rg->stamp_qpc, q.QuadPart);
+    InterlockedIncrement(&rg->stamp_seq);
+}
+
+static bool ring_read_stamp(AudioRing* rg, uint32_t* w, LONGLONG* qpc) {
+    LONG s1 = InterlockedCompareExchange(&rg->stamp_seq, 0, 0);
+    if (s1 == 0 || (s1 & 1)) return false;
+    *w   = (uint32_t)InterlockedCompareExchange(&rg->stamp_w, 0, 0);
+    *qpc = InterlockedCompareExchange64(&rg->stamp_qpc, 0, 0);
+    return InterlockedCompareExchange(&rg->stamp_seq, 0, 0) == s1;
+}
 
 static void ring_push(AudioRing* rg, const float* lr, uint32_t frames, uint32_t sr, bool silent) {
     if (!rg->buf || frames == 0u) return;
@@ -94,6 +120,7 @@ static void ring_push(AudioRing* rg, const float* lr, uint32_t frames, uint32_t 
     }
     MemoryBarrier();
     InterlockedExchange(&rg->w, (LONG)wi);
+    ring_stamp(rg, wi);
     if (n < frames) {
         LONG lost = (LONG)(frames - n);
         if (InterlockedCompareExchange(&rg->gap_frames, 0, 0) == 0) InterlockedExchange(&rg->gap_pos, (LONG)wi);
@@ -120,20 +147,35 @@ typedef struct AudioOut {
     bool           io_failed;
     char           io_err[96];
 
-    double         resamp_pos;
-    float          prev_l, prev_r;
-    bool           have_prev;
+    /* Windowed-sinc resampler (see rs_*). Input positions are absolute frame counts of
+       everything fed to it (ring audio and inserted silence); hist[0] is frame hist_base. */
+    float*         hist;          /* RS_HIST_CAP stereo frames */
+    uint32_t       hist_n;
+    int64_t        hist_base;
+    double         next_pos;      /* input position of the next output frame */
+    float*         taps;          /* (RS_PHASES + 1) rows of 2 * hw floats */
+    int            hw;            /* kernel half width, input frames */
+    uint32_t       taps_src_sr;   /* source rate the kernel was built for, 0 = none */
+
     int32_t        pkt[EXP_AUDIO_PKT * 2];
     uint32_t       pkt_fill;
     uint64_t       frames_written;
 
-    /* Video pts come from QPC, audio pts from the sample count of the device clock: the
-       resample ratio is trimmed so audio follows QPC time (see drift_update). */
+    /* Video pts are QPC time since t0. Every audio block carries the QPC time it arrived;
+       the writer measures where that block lands in the file against that time (absolute
+       offset), aligns it once at the start and then trims the resample ratio so it stays
+       there (see audio_sync). */
     LONGLONG       t0_qpc;
     LONGLONG       last_qpc;
-    uint64_t       t0_out;
-    double         ema, e0, corr, integ;
+    double         ema, corr, integ;
     bool           armed;
+    volatile LONG  off_us;        /* smoothed absolute A/V offset, microseconds */
+    volatile LONG  start_off_us;  /* offset measured on the first block, before aligning */
+    volatile LONG  off_valid;
+    LONGLONG       last_stamp;
+    double         win_max;       /* largest offset of the current window */
+    LONGLONG       win_qpc;
+    int            win_n;
 } AudioOut;
 
 /* Readable reason for a failed write */
@@ -209,110 +251,261 @@ static inline void audio_emit(AudioOut* a, float l, float r) {
     if (++a->pkt_fill >= EXP_AUDIO_PKT) audio_flush_packet(a);
 }
 
-/* Silence; the interpolator restarts from zero so the gap has no click at its end. */
-static void audio_emit_silence(AudioOut* a, uint64_t n) {
-    for (uint64_t i = 0; i < n; i++) audio_emit(a, 0.0f, 0.0f);
-    a->prev_l = a->prev_r = 0.0f;
-    a->have_prev = true;
+/* ---- Resampler: Kaiser-windowed sinc, a polyphase table with linear interpolation between
+   phases. The cutoff follows the lower of the two rates, so downsampling does not alias.
+   Positions are absolute input frames, so the sync code knows where any input frame lands
+   in the file (audio_out_time). ---- */
+#define RS_ZEROS     48          /* sinc zero crossings on each side of the kernel */
+#define RS_PHASES    256
+#define RS_MAX_HW    256         /* longest half width (downsampling by more than ~5x) */
+#define RS_HIST_CAP  8192u       /* stereo frames */
+#define RS_BETA      9.0         /* Kaiser window: ~90 dB stopband */
+#define RS_CUTOFF    0.94        /* of the lower Nyquist: flat to ~0.88, stopband at ~1.0 */
+
+static double bessel_i0(double x) {
+    double sum = 1.0, term = 1.0, q = x * x / 4.0;
+    for (int k = 1; k < 200; k++) {
+        term *= q / ((double)k * (double)k);
+        sum += term;
+        if (term < sum * 1e-17) break;
+    }
+    return sum;
 }
 
-/* Linear-interpolating resampler over `n` ring frames (ratio 1.0 = samples unchanged). */
-static void audio_resample(AudioOut* a, uint32_t* ri_io, uint32_t n, double ratio) {
-    uint32_t ri = *ri_io;
+/* Kernel for src_sr -> a->sr; the history is kept, so the source rate may change mid-file */
+static bool rs_setup(AudioOut* a, uint32_t src_sr) {
+    if (!a->hist) {
+        a->hist = (float*)calloc((size_t)RS_HIST_CAP * 2u, sizeof(float));
+        if (!a->hist) return false;
+        a->hist_n    = RS_MAX_HW;          /* silence before the first frame */
+        a->hist_base = -(int64_t)RS_MAX_HW;
+        a->next_pos  = 0.0;
+    }
+    double r  = (double)src_sr / (double)a->sr;          /* input frames per output frame */
+    double fc = (r > 1.0 ? 1.0 / r : 1.0) * RS_CUTOFF;   /* fraction of the input Nyquist */
+    int hw = (int)ceil((double)RS_ZEROS / fc);
+    if (hw > RS_MAX_HW) hw = RS_MAX_HW;
+    int len = 2 * hw;
+    float* t = (float*)malloc((size_t)(RS_PHASES + 1) * (size_t)len * sizeof(float));
+    if (!t) return false;
+    double i0b = bessel_i0(RS_BETA);
+    for (int ph = 0; ph <= RS_PHASES; ph++) {
+        double frac = (double)ph / (double)RS_PHASES;
+        float* row = t + (size_t)ph * (size_t)len;
+        double c[2 * RS_MAX_HW], sum = 0.0;
+        for (int j = 0; j < len; j++) {
+            double x  = (double)(j - hw + 1) - frac;      /* tap distance from the output point */
+            double u  = x / (double)hw;
+            double w  = (u <= -1.0 || u >= 1.0) ? 0.0 : bessel_i0(RS_BETA * sqrt(1.0 - u * u)) / i0b;
+            double sx = 3.14159265358979323846 * fc * x;
+            c[j] = ((fabs(sx) < 1e-12) ? 1.0 : sin(sx) / sx) * w;
+            sum += c[j];
+        }
+        for (int j = 0; j < len; j++) row[j] = (float)(c[j] / sum);   /* unity gain at DC */
+    }
+    free(a->taps);
+    a->taps = t;
+    a->hw = hw;
+    a->taps_src_sr = src_sr;
+    return true;
+}
+
+/* Emits every output frame the history can complete, then drops history no longer needed */
+static void rs_run(AudioOut* a, double ratio) {
+    const int hw = a->hw, len = 2 * hw;
+    const int64_t end = a->hist_base + (int64_t)a->hist_n;
+    for (;;) {
+        double  fl = floor(a->next_pos);
+        int64_t i0 = (int64_t)fl;
+        if (i0 + hw >= end) break;
+        double fp = (a->next_pos - fl) * (double)RS_PHASES;
+        int    ph = (int)fp;
+        if (ph >= RS_PHASES) ph = RS_PHASES - 1;
+        float  mu = (float)(fp - (double)ph);
+        const float* k0 = a->taps + (size_t)ph * (size_t)len;
+        const float* k1 = k0 + len;
+        const float* x  = a->hist + (size_t)(i0 - hw + 1 - a->hist_base) * 2u;
+        float l = 0.0f, r = 0.0f;
+        for (int j = 0; j < len; j++) {
+            float c = k0[j] + mu * (k1[j] - k0[j]);
+            l += c * x[2 * j];
+            r += c * x[2 * j + 1];
+        }
+        audio_emit(a, l, r);
+        a->next_pos += ratio;
+    }
+    int64_t keep = (int64_t)floor(a->next_pos) - RS_MAX_HW + 1;
+    if (keep > a->hist_base) {
+        int64_t drop = keep - a->hist_base;
+        if (drop > (int64_t)a->hist_n) drop = (int64_t)a->hist_n;
+        a->hist_n -= (uint32_t)drop;
+        memmove(a->hist, a->hist + (size_t)drop * 2u, (size_t)a->hist_n * 2u * sizeof(float));
+        a->hist_base += drop;
+    }
+}
+
+/* Feeds `n` input frames: from the ring at *ri_io, or silence when ri_io is NULL */
+static void rs_feed(AudioOut* a, uint32_t* ri_io, uint64_t n, double ratio) {
+    uint32_t ri = ri_io ? *ri_io : 0u;
     const float* rb = a->ring->buf;
     while (n > 0) {
-        uint32_t idx = ri & EXP_RING_MASK;
-        float cl = rb[idx * 2u], cr = rb[idx * 2u + 1u];
-        ri = (ri + 1u) & EXP_RING_MASK;
-        n--;
-        if (!a->have_prev) {
-            a->prev_l = cl; a->prev_r = cr; a->have_prev = true;
-            continue;
+        uint32_t space = RS_HIST_CAP - a->hist_n;
+        uint32_t k = (n < (uint64_t)space) ? (uint32_t)n : space;
+        float* dst = a->hist + (size_t)a->hist_n * 2u;
+        if (!ri_io) {
+            memset(dst, 0, (size_t)k * 2u * sizeof(float));
+        } else {
+            for (uint32_t i = 0; i < k; i++) {
+                uint32_t idx = ri & EXP_RING_MASK;
+                dst[2u * i]      = rb[idx * 2u];
+                dst[2u * i + 1u] = rb[idx * 2u + 1u];
+                ri = (ri + 1u) & EXP_RING_MASK;
+            }
         }
-        while (a->resamp_pos < 1.0) {
-            float t = (float)a->resamp_pos;
-            audio_emit(a, a->prev_l + t * (cl - a->prev_l), a->prev_r + t * (cr - a->prev_r));
-            a->resamp_pos += ratio;
-        }
-        a->resamp_pos -= 1.0;
-        a->prev_l = cl; a->prev_r = cr;
+        a->hist_n += k;
+        n -= k;
+        rs_run(a, ratio);
     }
-    *ri_io = ri;
+    if (ri_io) *ri_io = ri;
 }
 
-/* Keeps the audio timeline on the QPC clock: the settled offset e0 (device latency) is
-   kept, slow drift is removed by trimming the resample ratio (at most 0.1%), a large
-   deficit (audio stopped arriving) is filled with silence so later audio stays in sync. */
-static void audio_drift_update(AudioOut* a) {
-    LARGE_INTEGER now, freq;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&freq);
-    uint64_t out_pos = a->frames_written + a->pkt_fill;
-    if (a->last_qpc == 0) {
-        a->last_qpc = now.QuadPart;
-        a->t0_out   = out_pos;
-        if (a->t0_qpc == 0) a->t0_qpc = now.QuadPart;
-        return;
-    }
-    double real_s = (double)(now.QuadPart - a->t0_qpc) / (double)freq.QuadPart;
-    double dt_s   = (double)(now.QuadPart - a->last_qpc) / (double)freq.QuadPart;
-    a->last_qpc = now.QuadPart;
-    double e = (double)(out_pos - a->t0_out) / (double)a->sr - real_s;
+/* Input frames still inside the kernel reach the file (end of recording) */
+static void rs_flush(AudioOut* a) {
+    if (a->taps) rs_feed(a, NULL, (uint64_t)a->hw, (double)a->taps_src_sr / (double)a->sr * (1.0 + a->corr));
+}
 
-    if (real_s < 0.5) { a->ema = e; return; }
-    double k = dt_s / 2.0;
-    if (k > 1.0) k = 1.0;
-    a->ema += (e - a->ema) * k;
+/* File time (s) at which absolute input frame `in_pos` lands */
+static double audio_out_time(const AudioOut* a, double in_pos, double ratio) {
+    return ((double)(a->frames_written + a->pkt_fill) + (in_pos - a->next_pos) / ratio) / (double)a->sr;
+}
+
+/* Absolute A/V sync. `off` is file time minus arrival time of a block (> 0: audio late).
+   A block can only arrive late (the audio thread was delayed), never early, so each 0.5 s
+   window keeps its largest offset as the measurement. The first block aligns the start
+   (silence in front, or the early part dropped); a window that moved more than 10 ms
+   (a stall, a device change) or any block past 250 ms is fixed at once; slow drift is
+   removed by trimming the resample ratio (at most 0.1%).
+   `exact` is false for the bound used while no audio arrives: it may only fill silence. */
+#define SYNC_WINDOW_S  0.5
+#define SYNC_STEP_S    0.010
+static void audio_sync(AudioOut* a, double off, bool exact, LONGLONG now, double qpf,
+                       uint32_t src_sr, uint32_t* ri, uint32_t* avail, double ratio) {
+    double fix = 0.0;   /* seconds: > 0 insert silence, < 0 drop input */
     if (!a->armed) {
-        if (real_s < 2.0) return;
-        a->e0 = a->ema;
+        if (!exact) return;
+        InterlockedExchange(&a->start_off_us, (LONG)llround(off * 1e6));
+        if (fabs(off) > 0.001) fix = -off;
+        a->ema = off + fix;
         a->armed = true;
-    }
-    double err = e - a->e0;
-    if (err < -0.25) {
-        audio_emit_silence(a, (uint64_t)llround(-err * (double)a->sr));
-        a->ema = a->e0;
+        a->last_qpc = now;
+        a->win_n = 0;
+    } else if (off < -0.25 || (exact && off > 0.25)) {
+        fix = -off;
+        a->ema = 0.0;
         a->corr = 0.0;
-        return;
+        a->win_n = 0;
+        if (exact) a->last_qpc = now;
+    } else if (exact) {
+        if (a->win_n == 0 || off > a->win_max) a->win_max = off;
+        if (a->win_n++ == 0) a->win_qpc = now;
+        if ((double)(now - a->win_qpc) / qpf >= SYNC_WINDOW_S) {
+            double m  = a->win_max;
+            double dt = (double)(now - a->last_qpc) / qpf;
+            a->win_n = 0;
+            a->last_qpc = now;
+            if (fabs(m - a->ema) > SYNC_STEP_S) {
+                fix = -m;
+                a->ema = 0.0;
+            } else {
+                double k = dt / 2.0;
+                if (k > 1.0) k = 1.0;
+                a->ema += (m - a->ema) * k;
+                a->integ += a->ema * dt / 3600.0;
+                if (a->integ >  0.001) a->integ =  0.001;
+                if (a->integ < -0.001) a->integ = -0.001;
+                double corr = a->ema / 30.0 + a->integ;
+                if (corr >  0.001) corr =  0.001;
+                if (corr < -0.001) corr = -0.001;
+                a->corr = corr;
+            }
+        }
     }
-    if (err > 0.25) {
-        a->e0 = e; a->ema = e; a->corr = 0.0;
-        return;
+    if (fix > 0.0) {
+        rs_feed(a, NULL, (uint64_t)llround(fix * (double)src_sr), ratio);
+    } else if (fix < 0.0) {
+        uint64_t n = (uint64_t)llround(-fix * (double)src_sr);
+        if (n > *avail) n = *avail;
+        *ri = (*ri + (uint32_t)n) & EXP_RING_MASK;
+        *avail -= (uint32_t)n;
     }
-    double perr = a->ema - a->e0;
-    a->integ += perr * dt_s / 3600.0;
-    if (a->integ >  0.001) a->integ =  0.001;
-    if (a->integ < -0.001) a->integ = -0.001;
-    double corr = perr / 30.0 + a->integ;
-    if (corr >  0.001) corr =  0.001;
-    if (corr < -0.001) corr = -0.001;
-    a->corr = corr;
+    if (exact) {
+        InterlockedExchange(&a->off_us, (LONG)llround(a->ema * 1e6));
+        InterlockedExchange(&a->off_valid, 1);
+    }
+}
+
+/* End of recording: audio that stopped arriving is completed with silence up to the stop
+   time, so every track lasts the whole session */
+static void audio_pad_to(AudioOut* a, LONGLONG stop_qpc) {
+    if (a->io_failed || !a->taps || stop_qpc <= a->t0_qpc) return;
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    double ratio  = (double)a->taps_src_sr / (double)a->sr * (1.0 + a->corr);
+    double in_abs = (double)(a->hist_base + (int64_t)a->hist_n);
+    double short_s = (double)(stop_qpc - a->t0_qpc) / (double)freq.QuadPart - audio_out_time(a, in_abs, ratio);
+    if (short_s > 0.0) rs_feed(a, NULL, (uint64_t)llround(short_s * (double)a->taps_src_sr), ratio);
 }
 
 static void audio_drain(AudioOut* a) {
+    if (a->io_failed) return;
     AudioRing* rg = a->ring;
     uint32_t src_sr = (uint32_t)InterlockedCompareExchange(&rg->push_sr, 0, 0);
     if (src_sr < 8000u) src_sr = a->sr;
+    if (src_sr != a->taps_src_sr && !rs_setup(a, src_sr)) {
+        io_fail(a, "Out of memory", E_OUTOFMEMORY, 0);
+        return;
+    }
     double ratio = (double)src_sr / (double)a->sr * (1.0 + a->corr);
 
     LONG     gap = InterlockedCompareExchange(&rg->gap_frames, 0, 0);
     uint32_t ri  = (uint32_t)InterlockedCompareExchange(&rg->r, 0, 0);
     uint32_t wi  = (uint32_t)InterlockedCompareExchange(&rg->w, 0, 0);
     uint32_t avail = (wi - ri) & EXP_RING_MASK;
-    if (avail == 0u && gap <= 0) { audio_drift_update(a); return; }
+
+    /* Measured before consuming, so a start or jump correction lands in front of the block */
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    double   qpf    = (double)freq.QuadPart;
+    double   in_abs = (double)(a->hist_base + (int64_t)a->hist_n);
+    uint32_t sw;
+    LONGLONG sq;
+    if (gap <= 0 && ring_read_stamp(rg, &sw, &sq) && sq != a->last_stamp) {
+        uint32_t ahead = (sw - ri) & EXP_RING_MASK;
+        if (ahead <= avail && sq >= a->t0_qpc) {
+            a->last_stamp = sq;
+            double off = audio_out_time(a, in_abs + (double)ahead, ratio) - (double)(sq - a->t0_qpc) / qpf;
+            audio_sync(a, off, true, now.QuadPart, qpf, src_sr, &ri, &avail, ratio);
+        }
+    } else if (gap <= 0 && avail == 0u && a->armed) {
+        /* Nothing arrived: the next frame lands no earlier than now */
+        double off = audio_out_time(a, in_abs, ratio) - (double)(now.QuadPart - a->t0_qpc) / qpf;
+        audio_sync(a, off, false, now.QuadPart, qpf, src_sr, &ri, &avail, ratio);
+    }
+
     if (gap > 0) {
+        /* Ring overflow: the lost frames become silence at the point they were lost */
         uint32_t gp = (uint32_t)InterlockedCompareExchange(&rg->gap_pos, 0, 0);
         uint32_t before = (gp - ri) & EXP_RING_MASK;
         if (before > avail) before = avail;
-        audio_resample(a, &ri, before, ratio);
+        rs_feed(a, &ri, before, ratio);
         avail -= before;
-        audio_emit_silence(a, (uint64_t)llround((double)gap / ratio));
+        rs_feed(a, NULL, (uint64_t)gap, ratio);
         InterlockedExchangeAdd(&rg->gap_frames, -gap);
     }
-    audio_resample(a, &ri, avail, ratio);
+    rs_feed(a, &ri, avail, ratio);
     MemoryBarrier();
     InterlockedExchange(&rg->r, (LONG)ri);
-    audio_drift_update(a);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -703,12 +896,18 @@ static bool add_audio_stream(IMFSinkWriter* sw, ExportFile* f, DWORD* out_stream
     return SUCCEEDED(hr);
 }
 
-static IMFSinkWriter* open_sink_writer(ExportFile* f, DWORD* vstream, const char** why) {
+static bool path_is_mp4(const wchar_t* path) {
+    const wchar_t* ext = wcsrchr(path, L'.');
+    return ext && (_wcsicmp(ext, L".mp4") == 0 || _wcsicmp(ext, L".m4a") == 0);
+}
+
+static IMFSinkWriter* open_sink_writer_ex(ExportFile* f, DWORD* vstream, const char** why, bool fragmented) {
     IMFAttributes* attr = NULL;
-    MFCreateAttributes(&attr, 2);
+    MFCreateAttributes(&attr, 3);
     if (attr) {
         IMFAttributes_SetUINT32(attr, &kRwHw, 1);
         IMFAttributes_SetUINT32(attr, &kSwNoThrottle, 1);
+        if (fragmented) IMFAttributes_SetGUID(attr, &kTcContainer, &kTcFMPEG4);
     }
     IMFSinkWriter* sw = NULL;
     HRESULT hr = MFCreateSinkWriterFromURL(f->path, NULL, attr, &sw);
@@ -734,6 +933,15 @@ static IMFSinkWriter* open_sink_writer(ExportFile* f, DWORD* vstream, const char
         return NULL;
     }
     return sw;
+}
+
+static IMFSinkWriter* open_sink_writer(ExportFile* f, DWORD* vstream, const char** why) {
+    if (path_is_mp4(f->path)) {
+        IMFSinkWriter* sw = open_sink_writer_ex(f, vstream, why, true);
+        if (sw) return sw;
+        DeleteFileW(f->path);   /* our own empty attempt; retried as a classic MP4 */
+    }
+    return open_sink_writer_ex(f, vstream, why, false);
 }
 
 /* ---- Writer thread ---- */
@@ -826,6 +1034,9 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
         while (vq_pop(f, &fr)) {
             any = true;
             LONGLONG pts = fr.pts;
+            /* The first frame covers the encoder start-up from t0: a video-only file would
+               otherwise be rebased to its first frame and drift from the split audio files */
+            if (last_pts < 0) pts = 0;
             if (pts <= last_pts) pts = last_pts + 1000LL;
             last_pts = pts;
             if (pend_buf) {
@@ -882,6 +1093,8 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
     }
     if (f->has_audio && !failed) {
         audio_drain(&f->aout);
+        audio_pad_to(&f->aout, f->sess->stop_qpc);
+        rs_flush(&f->aout);
         audio_flush_packet(&f->aout);
         if (f->aout.io_failed) file_fail(f, f->aout.io_err);
     }
@@ -937,6 +1150,8 @@ static void file_free(ExportFile* f) {
     while (vq_pop(f, &fr)) IMFMediaBuffer_Release(fr.buf);
     DeleteCriticalSection(&f->vq_lock);
     if (f->ring.buf) { free(f->ring.buf); f->ring.buf = NULL; }
+    free(f->aout.hist);  f->aout.hist = NULL;
+    free(f->aout.taps);  f->aout.taps = NULL;
     if (f->thread) { CloseHandle(f->thread); f->thread = NULL; }
 }
 
@@ -1180,6 +1395,16 @@ void rata_export_get_status(int export_node, RataExportStatus* out) {
             if (rata_venc_uses_gpu(s->vencs[v].run)) out->gpu_encoders++;
             else                                     out->cpu_encoders++;
         }
+        for (int i = 0; i < s->nfiles && s->nvencs > 0; i++) {
+            AudioOut* a = &s->files[i].aout;
+            if (!s->files[i].has_audio || !InterlockedCompareExchange(&a->off_valid, 0, 0)) continue;
+            int off = (int)InterlockedCompareExchange(&a->off_us, 0, 0);
+            if (!out->av_valid || abs(off) > abs(out->av_offset_us)) {
+                out->av_offset_us = off;
+                out->av_start_us  = (int)InterlockedCompareExchange(&a->start_off_us, 0, 0);
+            }
+            out->av_valid = true;
+        }
         for (int i = 0; i < s->nfiles; i++) {
             if (InterlockedCompareExchange(&s->files[i].failed, 0, 0)) {
                 any_failed = true;
@@ -1197,7 +1422,10 @@ void rata_export_update_live(const RataAppState* st) {
         ExportSession* s = &g_sess[i];
         if (!s->running || s->stopping) continue;
         for (int v = 0; v < s->nvencs; v++) {
-            if (s->vencs[v].run && st->nodes[s->vencs[v].node].used) rata_venc_update_live(s->vencs[v].run, st);
+            /* A deleted encoder keeps recording its last sources; a node that reuses the slot
+               is not it, so it does not take over */
+            const RataNode* en = &st->nodes[s->vencs[v].node];
+            if (s->vencs[v].run && en->used && en->kind == RATA_NODE_VIDEO_ENC) rata_venc_update_live(s->vencs[v].run, st);
         }
     }
 }
