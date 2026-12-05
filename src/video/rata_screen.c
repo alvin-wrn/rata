@@ -410,6 +410,67 @@ void rata_screen_set_cached_cam_dims(const wchar_t* dev_id, uint32_t w, uint32_t
     cam_cache_set_dims(dev_id, w, h);
 }
 
+/* Cameras already probed once for their size, and number of capture workers that
+ * currently hold each camera open (so the device list never opens it concurrently). */
+typedef struct CamUseEntry {
+    wchar_t dev_id[256];
+    bool    probed;
+    LONG    open_cnt;
+} CamUseEntry;
+
+static CamUseEntry      g_cam_use[16];
+static int              g_cam_use_cnt = 0;
+static CRITICAL_SECTION g_cam_use_lock;
+static LONG             g_cam_use_lock_state = 0; /* 0 = uninit, 1 = initializing, 2 = ready */
+
+static void cam_use_lock(void) {
+    if (InterlockedCompareExchange(&g_cam_use_lock_state, 0, 0) != 2) {
+        if (InterlockedCompareExchange(&g_cam_use_lock_state, 1, 0) == 0) {
+            InitializeCriticalSection(&g_cam_use_lock);
+            InterlockedExchange(&g_cam_use_lock_state, 2);
+        } else {
+            while (InterlockedCompareExchange(&g_cam_use_lock_state, 0, 0) != 2) Sleep(0);
+        }
+    }
+    EnterCriticalSection(&g_cam_use_lock);
+}
+
+static CamUseEntry* cam_use_find(const wchar_t* dev_id, bool create) {
+    for (int i = 0; i < g_cam_use_cnt; i++) {
+        if (_wcsicmp(g_cam_use[i].dev_id, dev_id) == 0) return &g_cam_use[i];
+    }
+    if (!create || g_cam_use_cnt >= 16) return NULL;
+    CamUseEntry* e = &g_cam_use[g_cam_use_cnt++];
+    memset(e, 0, sizeof(*e));
+    wcsncpy(e->dev_id, dev_id, 255);
+    e->dev_id[255] = L'\0';
+    return e;
+}
+
+static void cam_use_mark_open(const wchar_t* dev_id, bool open) {
+    if (!dev_id || !dev_id[0]) return;
+    cam_use_lock();
+    CamUseEntry* e = cam_use_find(dev_id, true);
+    if (e) {
+        if (open) { e->open_cnt++; e->probed = true; }
+        else if (e->open_cnt > 0) e->open_cnt--;
+    }
+    LeaveCriticalSection(&g_cam_use_lock);
+}
+
+bool rata_screen_cam_probe_claim(const wchar_t* dev_id) {
+    if (!dev_id || !dev_id[0]) return false;
+    bool ok = false;
+    cam_use_lock();
+    CamUseEntry* e = cam_use_find(dev_id, true);
+    if (e && !e->probed && e->open_cnt == 0) {
+        e->probed = true;
+        ok = true;
+    }
+    LeaveCriticalSection(&g_cam_use_lock);
+    return ok;
+}
+
 static void get_source_native_size(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h) {
     uint32_t sw = 1920u, sh = 1080u;
     if (dev_id && wcsncmp(dev_id, L"CAM:", 4) == 0) {
@@ -1183,7 +1244,8 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
         wchar_t target_id[256];
         wcsncpy(target_id, c->cam_dev_id, 255);
         target_id[255] = L'\0';
-        int attempt = 0;
+        int   attempt    = 0;
+        DWORD backoff_ms = 250u;
 
         while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
             IMFMediaSource*  src    = NULL;
@@ -1196,13 +1258,21 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
             attempt++;
 
             if (!cam_open_source(target_id, use_vp, prefer_devsrc, &src, &reader, &cam_w, &cam_h, &stride, &sub)) {
-                Sleep(150);
+                /* Back off exponentially (250 ms .. 4 s): re-enumerating and activating a
+                 * busy or disconnected camera every 150 ms kept Wi-Fi cameras (iVCam)
+                 * renegotiating and starved the device. Wake early on stop. */
+                for (DWORD waited = 0; waited < backoff_ms && !InterlockedCompareExchange(&c->cam_stop, 0, 0); waited += 50u) {
+                    Sleep(50);
+                }
+                if (backoff_ms < 4000u) backoff_ms *= 2u;
                 continue;
             }
+            cam_use_mark_open(target_id, true);
             cam_cache_set_dims(target_id, cam_w, cam_h);
-            int  null_ticks  = 0;
-            bool saw_nonzero = false;
-            int  zero_frames = 0;
+            DWORD last_smp_ms = GetTickCount();
+            bool  saw_nonzero = false;
+            bool  got_frame   = false;
+            int   zero_frames = 0;
 
             while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
                 IMFSample* smp = NULL;
@@ -1218,12 +1288,15 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                     cam_cache_set_dims(target_id, cam_w, cam_h);
                 }
                 if (!smp) {
-                    null_ticks++;
-                    if (null_ticks > 45) break;
-                    Sleep(20);
+                    /* Stream ticks / gaps: Wi-Fi cameras routinely stall for a second or two.
+                     * Tearing the device down after ~1 s (as before) forced iVCam to reconnect
+                     * to the phone again and again; only give up after a long silence. */
+                    if ((DWORD)(GetTickCount() - last_smp_ms) > 8000u) break;
+                    Sleep(15);
                     continue;
                 }
-                null_ticks = 0;
+                last_smp_ms = GetTickCount();
+                if (!got_frame) { got_frame = true; backoff_ms = 250u; }
 
                 IMFMediaBuffer* buf = NULL;
                 if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(smp, &buf)) && buf) {
@@ -1241,17 +1314,22 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                         if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &kIID_IMF2DBuffer, (void**)&b2d)) && b2d) {
                             if (SUCCEEDED(IMF2DBuffer_Lock2D(b2d, &sptr, &spitch)) && sptr) {
                                 int abs_sp = (spitch < 0) ? (int)(-spitch) : (int)spitch;
+                                /* Lock2D returns the TOP row; with a negative pitch (bottom-up)
+                                 * the other rows live at lower addresses. The RGB helpers expect
+                                 * the lowest-address row plus a positive stride and flip
+                                 * themselves, so rebase instead of reading past the buffer. */
+                                const BYTE* low_ptr = (spitch < 0) ? (sptr + (ptrdiff_t)(ih - 1) * (ptrdiff_t)spitch) : sptr;
                                 if (is_rgb32 && abs_sp >= iw * 4) {
-                                    cam_copy_bgra_opaque(sptr, abs_sp, local.px, iw, ih, spitch < 0);
+                                    cam_copy_bgra_opaque(low_ptr, abs_sp, local.px, iw, ih, spitch < 0);
                                     decoded = true;
-                                } else if (is_yuy2 && abs_sp >= iw * 2) {
+                                } else if (is_yuy2 && abs_sp >= iw * 2 && spitch > 0) {
                                     cam_yuy2_to_bgra(sptr, abs_sp, local.px, iw, ih);
                                     decoded = true;
-                                } else if (is_nv12 && abs_sp >= iw) {
+                                } else if (is_nv12 && abs_sp >= iw && spitch > 0) {
                                     cam_nv12_to_bgra(sptr, abs_sp, local.px, iw, ih);
                                     decoded = true;
                                 } else if (is_rgb24 && abs_sp >= iw * 3) {
-                                    cam_rgb24_to_bgra(sptr, abs_sp, local.px, iw, ih, spitch < 0);
+                                    cam_rgb24_to_bgra(low_ptr, abs_sp, local.px, iw, ih, spitch < 0);
                                     decoded = true;
                                 }
                                 IMF2DBuffer_Unlock2D(b2d);
@@ -1305,7 +1383,9 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                                 for (size_t pi = 0; pi < total_px; pi += step_px) {
                                     if ((p32[pi] & 0x00FFFFFFu) > 0x060606u) { saw_nonzero = true; break; }
                                 }
-                                if (!saw_nonzero && ++zero_frames >= 18 && attempt < 4) {
+                                /* Virtual/Wi-Fi cameras send black frames while they connect.
+                                 * Try the alternate pipeline only once, after ~3 s of black. */
+                                if (!saw_nonzero && ++zero_frames >= 90 && attempt < 2) {
                                     retry_mode = true;
                                 }
                             }
@@ -1323,7 +1403,14 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
             IMFSourceReader_Release(reader);
             IMFMediaSource_Shutdown(src);
             IMFMediaSource_Release(src);
-            if (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) Sleep(120);
+            cam_use_mark_open(target_id, false);
+            if (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
+                DWORD pause_ms = got_frame ? 300u : backoff_ms;
+                for (DWORD waited = 0; waited < pause_ms && !InterlockedCompareExchange(&c->cam_stop, 0, 0); waited += 50u) {
+                    Sleep(50);
+                }
+                if (!got_frame && backoff_ms < 4000u) backoff_ms *= 2u;
+            }
         }
         MFShutdown();
     }
@@ -2491,11 +2578,28 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
     RataScreenCap* caps = (RataScreenCap*)calloc(RATA_MAX_LAYOUT_LAYERS, sizeof(RataScreenCap));
     DibSurf pv_surf = {0};
     RataLayoutLayer local_layers[RATA_MAX_LAYOUT_LAYERS];
+    DWORD idle_since_ms = 0;
+    bool  idle_armed    = false;
 
     while (!InterlockedCompareExchange(&g_pv.stop_req, 0, 0)) {
         LONG tidx = InterlockedCompareExchange(&g_pv.target_node, 0, 0);
         bool rel  = (InterlockedCompareExchange(&g_pv.release_req, 0, 0) != 0);
-        if (rel || tidx < 0 || tidx >= RATA_MAX_NODES || rata_screen_is_recording((int)tidx)) {
+        bool rec  = (tidx >= 0 && tidx < RATA_MAX_NODES && rata_screen_is_recording((int)tidx));
+        if (!rel && !rec && (tidx < 0 || tidx >= RATA_MAX_NODES)) {
+            /* Preview merely deselected (another node clicked): keep cameras open for a
+             * few seconds so quickly switching back does not close and reopen the device,
+             * which is slow and makes Wi-Fi cameras reconnect. Recording and explicit
+             * release requests still free the device immediately. */
+            DWORD now_ms = GetTickCount();
+            if (!idle_armed) { idle_armed = true; idle_since_ms = now_ms; }
+            if ((DWORD)(now_ms - idle_since_ms) < 6000u) {
+                WaitForSingleObject(g_pv.wake_ev, 140);
+                continue;
+            }
+        } else if (!rel && !rec) {
+            idle_armed = false;
+        }
+        if (rel || rec || tidx < 0 || tidx >= RATA_MAX_NODES) {
             if (caps) {
                 for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) {
                     release_cap_dxgi(&caps[k]);

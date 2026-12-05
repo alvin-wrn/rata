@@ -35,6 +35,11 @@ typedef struct RataLayoutLayer {
 
 bool rata_screen_get_cached_cam_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h);
 void rata_screen_set_cached_cam_dims(const wchar_t* dev_id, uint32_t w, uint32_t h);
+/* Returns true only the first time it is called for a camera, and never while RATA is
+ * capturing from it: opening a camera just to read its size is expensive (Wi-Fi/virtual
+ * cameras such as iVCam renegotiate with the phone) and must not be repeated on every
+ * device-list refresh. */
+bool rata_screen_cam_probe_claim(const wchar_t* dev_id);
 
 void rata_screen_eval_light_curve_lut(const RataEqCurve* curve, uint8_t out_lut[256]);
 float rata_screen_get_aspect_float(const RataNode* screen_nd, RataScreenAspect asp);

@@ -427,7 +427,11 @@ static void enum_screen_cameras(RataDeviceList* out) {
                             _snwprintf(t->id, 255, L"CAM:%ls", id_src);
                             t->id[255] = L'\0';
                             uint32_t cw = 0, ch = 0;
-                            if (!rata_screen_get_cached_cam_dims(t->id, &cw, &ch)) {
+                            /* This list refreshes every 1.5 s while a video tab is open: open the
+                             * camera to read its size at most once per session, and never while
+                             * RATA is already capturing from it (that stalled Wi-Fi cameras). */
+                            if (!rata_screen_get_cached_cam_dims(t->id, &cw, &ch) &&
+                                rata_screen_cam_probe_claim(t->id)) {
                                 IMFMediaSource* src = NULL;
                                 if (SUCCEEDED(IMFActivate_ActivateObject(acts[i], &IID_IMFMediaSource, (void**)&src)) && src) {
                                     IMFSourceReader* rdr = NULL;

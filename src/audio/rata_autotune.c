@@ -29,6 +29,9 @@ struct RataAutotune {
     float       det_midi;
     bool        voiced;
     float       cur_st;
+    float       hold_st;        /* last voiced correction, held across short dropouts */
+    uint32_t    unvoiced_samps; /* samples since the last voiced detection */
+    bool        hold_valid;
     bool        r_needs_reset;
 
     /* MIDI File / MIDI Input / Keyboard target state */
@@ -158,6 +161,9 @@ void rata_autotune_reset(RataAutotune* at) {
     at->det_midi         = 57.0f;
     at->voiced           = false;
     at->cur_st           = 0.0f;
+    at->hold_st          = 0.0f;
+    at->unvoiced_samps   = 0u;
+    at->hold_valid       = false;
     at->r_needs_reset    = false;
     at->midi_playing     = false;
     at->midi_cursor      = 0u;
@@ -335,6 +341,30 @@ static void detect_pitch_fast(RataAutotune* at) {
         if (min_v > 0.21f) {
             at->voiced = false;
             return;
+        }
+    }
+
+    /* Sub-harmonic guard: a periodic voice also dips at 2T, 3T, 4T. Both the tracking
+     * branch and the global-minimum fallback can lock onto such a multiple (typically
+     * right after a consonant or breath), which makes the corrector shift the voice up
+     * by +12/+19/+24 st (high-pitched squeaks that are not in the MIDI). Prefer the
+     * shortest lag whose dip is about as deep as the chosen one. */
+    {
+        float best_v = cmnd[best_tau];
+        float accept = best_v + 0.06f;
+        if (accept < 0.16f) accept = 0.16f;
+        if (accept > 0.26f) accept = 0.26f;
+        for (int k = 5; k >= 2; --k) {
+            int tc = (best_tau + k / 2) / k;
+            if (tc < min_lag) continue;
+            int w  = (int)((float)tc * 0.07f) + 2;
+            int q0 = tc - w; if (q0 < min_lag) q0 = min_lag;
+            int q1 = tc + w; if (q1 > hi_lag)  q1 = hi_lag;
+            float lv = 1e9f; int lt = -1;
+            for (int tau = q0; tau <= q1; ++tau) {
+                if (cmnd[tau] < lv) { lv = cmnd[tau]; lt = tau; }
+            }
+            if (lt > 0 && lv <= accept) { best_tau = lt; break; }
         }
     }
 
@@ -528,22 +558,55 @@ void rata_autotune_process_stereo_ext(RataAutotune* at, float* lr, uint32_t fram
                 active_target = true;
             }
         }
-        if (hard_snap && active_target) {
-            at->cur_st = target_st;
+        /* Short voicing dropouts (consonants, breath, note transitions) must not release
+         * the correction: releasing toward 0 st for 2-3 hops and snapping back produced
+         * audible warbles/crackle, worst near 100% strictness. Hold the last correction. */
+        const uint32_t hold_len = (uint32_t)(0.090f * at->sr);
+        if (active_target) {
+            at->hold_st        = target_st;
+            at->hold_valid     = true;
+            at->unvoiced_samps = 0u;
+        } else if (at->hold_valid && at->unvoiced_samps < hold_len &&
+                   (at->mode < RATA_AT_MIDI_FILE || at->last_tgt_midi >= 0)) {
+            target_st      = at->hold_st;
+            cur_tau_ms     = tau_ms;
+            active_target  = true;
+            at->unvoiced_samps += chunk;
         } else {
-            float alpha = 1.0f - expf(-(float)chunk / (0.001f * cur_tau_ms * at->sr));
-            at->cur_st += alpha * (target_st - at->cur_st);
-            if (fabsf(at->cur_st) < 0.002f && target_st == 0.0f) at->cur_st = 0.0f;
+            at->hold_valid = false;
         }
 
-        rata_pitch_set_params(at->pitch_l, at->cur_st, false);
-        rata_pitch_process(at->pitch_l, in_l, out_l, chunk);
+        /* Glide in small sub-blocks so the shift never jumps in one 128-sample step.
+         * Even "hard snap" uses a ~1.5 ms time constant: perceptually instantaneous,
+         * but it removes the waveform discontinuity that sounded like scratching. */
+        float eff_tau_ms = (hard_snap && active_target) ? 1.5f : cur_tau_ms;
+        if (eff_tau_ms < 1.5f) eff_tau_ms = 1.5f;
+        const uint32_t SUB = 32u;
+        for (uint32_t so = 0u; so < chunk; so += SUB) {
+            uint32_t sn = (chunk - so < SUB) ? (chunk - so) : SUB;
+            float alpha = 1.0f - expf(-(float)sn / (0.001f * eff_tau_ms * at->sr));
+            at->cur_st += alpha * (target_st - at->cur_st);
+            if (fabsf(at->cur_st) < 0.002f && target_st == 0.0f) at->cur_st = 0.0f;
 
-        /* Always advance L and R pitch engines symmetrically so silent/mono passages
-         * never reset only pitch_r and cause right-ear filter transients. */
+            /* rata_pitch switches to a different exact-octave algorithm at exactly
+             * +-12/+-24 st; a gliding corrector must never land on those values. */
+            float st_apply = at->cur_st;
+            float a_st = fabsf(st_apply);
+            if (fabsf(a_st - 12.0f) < 0.004f || fabsf(a_st - 24.0f) < 0.004f) {
+                st_apply += (st_apply >= 0.0f) ? 0.005f : -0.005f;
+            }
+
+            rata_pitch_set_params(at->pitch_l, st_apply, false);
+            rata_pitch_process(at->pitch_l, in_l + so, out_l + so, sn);
+            /* Always advance L and R pitch engines symmetrically so silent/mono passages
+             * never reset only pitch_r and cause right-ear filter transients. */
+            if (at->pitch_r) {
+                rata_pitch_set_params(at->pitch_r, st_apply, false);
+                rata_pitch_process(at->pitch_r, in_r + so, out_r + so, sn);
+            }
+        }
+
         if (at->pitch_r) {
-            rata_pitch_set_params(at->pitch_r, at->cur_st, false);
-            rata_pitch_process(at->pitch_r, in_r, out_r, chunk);
             for (uint32_t f = 0; f < chunk; ++f) {
                 lr[(done + f) * 2u]      = out_l[f];
                 lr[(done + f) * 2u + 1u] = out_r[f];
