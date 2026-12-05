@@ -364,6 +364,11 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (m && m->sel_bypass >= 0) {
                 add_item(out, out_cnt, m->sel_bypass ? L"Remove Bypass" : L"Bypass", RATA_ICON_LOOPBACK, true, -1, RATA_ACT_SEL_BYPASS, 0);
             }
+            if (m && m->sel_cam >= 0) {
+                *out_w = 182;
+                add_item(out, out_cnt, m->sel_cam ? L"Unregister Camera" : L"Register Camera",
+                         m->sel_cam ? RATA_ICON_CLOSE : RATA_ICON_STREAM, true, -1, RATA_ACT_SEL_CAM_REG, 0);
+            }
             add_item(out, out_cnt, any_unmuted ? L"Mute" : L"Unmute", RATA_ICON_CLOSE, true, -1, RATA_ACT_SEL_MUTE, 0);
             add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
             break;
@@ -864,6 +869,7 @@ void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, 
     m->sel_has_nodes   = has_nodes;
     m->sel_any_unmuted = any_unmuted;
     m->sel_bypass      = -1;
+    m->sel_cam         = -1;
     m->hov_row[0]      = -1;
     m->hov_row[1]      = -1;
     m->hov_row[2]      = -1;

@@ -13,6 +13,10 @@ bool rata_asio_register_bus(HWND parent_hwnd, const RataBus* bus);
 bool rata_asio_unregister_bus(HWND parent_hwnd, const RataBus* bus);
 bool rata_asio_rename_bus(HWND parent_hwnd, uint32_t bus_id, const char* old_name, const char* new_name);
 
+/* Runs this rata.exe elevated (one UAC prompt) with `params` and waits up to 15 s, keeping
+   the window painted. True when the elevated run exited with 0. Also used for the cameras. */
+bool rata_run_elevated_self(HWND parent_hwnd, const wchar_t* params);
+
 /* Direct non-elevated/worker entrypoints used when running elevated via CLI */
 bool rata_asio_reg_direct(uint32_t bus_id, const char* bus_name);
 bool rata_asio_unreg_direct(uint32_t bus_id, const char* bus_name);

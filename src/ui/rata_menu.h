@@ -115,7 +115,8 @@ typedef enum RataMenuAction {
     RATA_ACT_SEL_ALIGN_V,       /* selected nodes in one column */
     RATA_ACT_ADD_STREAM,
     RATA_ACT_STR_SERVICE,       /* param: RataStreamService */
-    RATA_ACT_SEL_BYPASS         /* toggles bypass on the selected processors */
+    RATA_ACT_SEL_BYPASS,        /* toggles bypass on the selected processors */
+    RATA_ACT_SEL_CAM_REG        /* registers / unregisters the selected Stream nodes' cameras */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -197,6 +198,7 @@ typedef struct RataMenuState {
     bool sel_has_nodes;
     bool sel_any_unmuted;
     int  sel_bypass;     /* -1: no processor selected, 0: offer Bypass, 1: offer Remove Bypass */
+    int  sel_cam;        /* -1: no Stream node selected, 0: offer Register Camera, 1: offer Unregister Camera */
     int  sel_node_cnt;  /* selected nodes (wire and selection menus) */
     int  ins_media;     /* RataMedia of the selected wires a processor can be inserted on, 0 = none/mixed */
     int  replace_node;  /* single selected node offered for Replace, -1 = none */

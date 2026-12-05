@@ -149,7 +149,7 @@ static void restore_foreground(HWND hwnd) {
     }
 }
 
-static bool run_elevated_cmd(HWND parent_hwnd, const wchar_t* params) {
+bool rata_run_elevated_self(HWND parent_hwnd, const wchar_t* params) {
     wchar_t exe[MAX_PATH] = L"";
     GetModuleFileNameW(NULL, exe, MAX_PATH);
 
@@ -210,7 +210,7 @@ bool rata_asio_register_bus(HWND parent_hwnd, const RataBus* bus) {
     wchar_t wname[96], params[256];
     utf8_to_wide(bus->name, wname, 96);
     swprintf(params, 256, L"--reg-bus %u \"%ls\"", (unsigned)bus->id, wname);
-    run_elevated_cmd(parent_hwnd, params);
+    rata_run_elevated_self(parent_hwnd, params);
     return rata_asio_is_bus_registered(bus);
 }
 
@@ -221,7 +221,7 @@ bool rata_asio_unregister_bus(HWND parent_hwnd, const RataBus* bus) {
     wchar_t wname[96], params[256];
     utf8_to_wide(bus->name, wname, 96);
     swprintf(params, 256, L"--unreg-bus %u \"%ls\"", (unsigned)bus->id, wname);
-    run_elevated_cmd(parent_hwnd, params);
+    rata_run_elevated_self(parent_hwnd, params);
     return !rata_asio_is_bus_registered(bus);
 }
 
@@ -241,6 +241,6 @@ bool rata_asio_rename_bus(HWND parent_hwnd, uint32_t bus_id, const char* old_nam
     utf8_to_wide(old_name, wold, 96);
     utf8_to_wide(new_name, wnew, 96);
     swprintf(params, 384, L"--rename-bus %u \"%ls\" \"%ls\"", (unsigned)bus_id, wold, wnew);
-    run_elevated_cmd(parent_hwnd, params);
+    rata_run_elevated_self(parent_hwnd, params);
     return rata_asio_is_bus_registered(&probe);
 }

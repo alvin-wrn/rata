@@ -36,16 +36,27 @@ typedef struct RataStreamStatus {
 /* Whether this Windows build can host the virtual camera, and why not ("" when it can) */
 bool rata_stream_vcam_supported(char* why, size_t why_cap);
 
-/* Whether the RATA Camera source is installed; elsewhere tells it points to a RataCam64.dll
-   other than the one next to this rata.exe (folder moved: reinstall) */
-bool rata_stream_vcam_installed(bool* out_elsewhere);
+/* Each Stream node has its own virtual camera, registered in Windows when the node is
+   created (one UAC prompt, like an ASIO bus) and unregistered when it is deleted or from
+   its context menu. The camera is named after the node ("RATA <node name>"). */
 
-/* Installs or removes the RATA Camera source (one UAC prompt). False if declined/failed. */
-bool rata_stream_vcam_install(HWND owner, bool uninstall);
+/* Reads every Stream node's camera registration (str_cam_reg) from the registry */
+void rata_stream_sync_cameras(RataAppState* st);
+
+/* Registers or unregisters the cameras of the given Stream nodes with one UAC prompt at
+   most, then refreshes str_cam_reg. True when all ended in the wanted state. */
+bool rata_stream_cam_register(HWND owner, RataAppState* st, const int* nodes, int n, bool unregister);
+
+/* Name the camera of a Stream node shows in apps (without " (Windows Virtual Camera)") */
+void rata_stream_cam_name(const RataNode* nd, wchar_t* out, size_t cap);
 
 /* Checks the node can go live: a Video Encoder wired in, at least one destination on, and a
    valid server and key for RTMP. On failure writes a short reason to msg. */
 bool rata_stream_check(const RataAppState* st, int node, char* msg, size_t msg_cap);
+
+/* Video bit rate sent to a server: the Video Encoder's own setting, or for Auto one
+   picked from the size and frame rate within what the service ingests */
+uint32_t rata_stream_video_kbps(const RataNode* stream, const RataNode* venc, uint32_t w, uint32_t h, uint32_t fps);
 
 bool rata_stream_start(int node, const RataAppState* st, char* msg, size_t msg_cap);
 void rata_stream_stop(int node);

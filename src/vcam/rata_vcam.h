@@ -1,12 +1,18 @@
 #ifndef RATA_VCAM_H
 #define RATA_VCAM_H
 
-/* RATA side of the virtual camera: publishes NV12 frames in the shared section and keeps a
-   session virtual camera ("RATA Camera") registered with Windows while it is open. */
+/* RATA side of the virtual cameras: one per Stream node, told apart by a camera id
+   (1..65535). Registering a camera writes its CLSID (pointing to RataCam64.dll) in HKLM,
+   once, like an ASIO bus; going live publishes NV12 frames in the camera's shared section
+   and keeps a session virtual camera registered with Windows while it is open. */
 
 #include <windows.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+#ifndef RATA_VCAM_MAX_ID
+#define RATA_VCAM_MAX_ID 0xFFFFu   /* camera ids are 1..65535 */
+#endif
 
 typedef struct RataVcam RataVcam;
 
@@ -23,22 +29,34 @@ typedef struct RataVcamStats {
 /* Whether this Windows build has the virtual camera API (Windows 11) */
 bool rata_vcam_api_available(void);
 
-/* Whether the RATA Camera source DLL is registered (HKLM). `path` gets the registered DLL
-   path, if any. */
-bool rata_vcam_source_registered(wchar_t* path, size_t path_cap);
+typedef enum RataVcamReg {
+    RATA_VCAM_UNREGISTERED = 0,
+    RATA_VCAM_REGISTERED,        /* points to the RataCam64.dll next to this rata.exe */
+    RATA_VCAM_REG_ELSEWHERE      /* points to another (moved or missing) RataCam64.dll */
+} RataVcamReg;
 
 /* Path of the source DLL next to rata.exe */
 void rata_vcam_dll_path(wchar_t* path, size_t path_cap);
 
-/* Registers (or unregisters) the source DLL with regsvr32 through a UAC prompt and waits
-   for it. Returns false if the prompt was declined or registration failed. */
-bool rata_vcam_install(HWND owner, bool uninstall);
+void        rata_vcam_format_clsid(uint32_t cam_id, wchar_t* out, size_t cap);
+RataVcamReg rata_vcam_reg_state(uint32_t cam_id);
 
-/* Creates the shared section for w x h NV12 frames (w, h even) and, if `with_camera`,
-   registers and starts the session virtual camera. Must be called on a thread with COM
-   (MTA) and Media Foundation started. On failure returns NULL and a reason in `err`. */
-RataVcam* rata_vcam_open(uint32_t w, uint32_t h, uint32_t fps_num, uint32_t fps_den, bool with_camera,
-                         char* err, size_t err_cap);
+/* Writes / deletes the HKLM keys of the given cameras (needs administrator rights: used by
+   the elevated "rata.exe --reg-cam / --unreg-cam id..." run). Registering also removes the
+   single-camera key of the first builds. */
+bool rata_vcam_reg_direct(const uint32_t* ids, int n);
+bool rata_vcam_unreg_direct(const uint32_t* ids, int n);
+
+/* Registers or unregisters the given cameras, with one UAC prompt for all of them when the
+   process is not elevated. True when every camera ended in the wanted state. */
+bool rata_vcam_register(HWND owner, const uint32_t* ids, int n, bool unregister);
+
+/* Creates camera `cam_id`'s shared section for w x h NV12 frames (w, h even) and, if
+   `with_camera`, adds and starts the session virtual camera named `name`. Must be called
+   on a thread with COM (MTA) and Media Foundation started. On failure returns NULL and a
+   reason in `err`. */
+RataVcam* rata_vcam_open(uint32_t cam_id, const wchar_t* name, uint32_t w, uint32_t h, uint32_t fps_num,
+                         uint32_t fps_den, bool with_camera, char* err, size_t err_cap);
 
 /* Publishes one frame: NV12 with a luma pitch of `pitch` bytes (rows of the chroma plane
    follow the luma plane at height * pitch). Lock-free, never blocks. */

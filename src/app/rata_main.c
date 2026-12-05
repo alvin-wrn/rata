@@ -2,6 +2,8 @@
 #include "common/rata_config.h"
 #include "common/rata_asio_reg.h"
 #include "audio/rata_devices.h"
+#include "vcam/rata_vcam.h"
+#include "video/rata_stream.h"
 #include "ui/rata_window.h"
 
 #include <windows.h>
@@ -49,6 +51,16 @@ static int handle_cli_args(void) {
         wide_to_utf8(argv[4], new_n, sizeof(new_n));
         bool ok = rata_asio_unreg_direct(id, old_n) && rata_asio_reg_direct(id, new_n);
         rc = ok ? 0 : 1;
+    } else if (argc >= 3 && (wcscmp(argv[1], L"--reg-cam") == 0 || wcscmp(argv[1], L"--unreg-cam") == 0)) {
+        /* Virtual cameras of Stream nodes: --reg-cam / --unreg-cam id [id...] */
+        uint32_t ids[64];
+        int n = 0;
+        for (int i = 2; i < argc && n < 64; ++i) {
+            long v = wcstol(argv[i], NULL, 10);
+            if (v > 0 && v <= 0xFFFF) ids[n++] = (uint32_t)v;
+        }
+        bool reg = wcscmp(argv[1], L"--reg-cam") == 0;
+        rc = (n > 0 && (reg ? rata_vcam_reg_direct(ids, n) : rata_vcam_unreg_direct(ids, n))) ? 0 : 1;
     }
 
     LocalFree(argv);
@@ -69,6 +81,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     memset(&app, 0, sizeof(app));
     rata_config_load(&app);
     rata_asio_sync_registry(&app);
+    rata_stream_sync_cameras(&app);
 
     int rc = rata_run_app(&app, hInstance, nCmdShow);
     rata_config_save(&app);

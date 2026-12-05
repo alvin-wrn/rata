@@ -4,7 +4,7 @@
 /* Frame exchange between RATA (writer, user session) and the RATA Camera media source
    (reader, loaded by the Windows Camera Frame Server service in session 0).
 
-   RATA creates the section "Local\RataCamFrames" (= "Session\<id>\RataCamFrames") with a
+   RATA creates the section "Local\RataCamFrames_<cam>" (= "Session\<id>\RataCamFrames_<cam>") with a
    DACL that lets LocalService and SYSTEM read it; the media source opens it through the
    "Session\<id>\" prefix. Frames are NV12, tightly packed (stride = width), in a ring of
    RATA_VCAM_SLOTS slots. Each slot carries its own sequence number: 0 while it is being
@@ -12,7 +12,9 @@
 
 #include <stdint.h>
 
-#define RATA_VCAM_SECTION     L"RataCamFrames"
+/* One camera per Stream node, told apart by its id (1..65535): section "RataCamFrames_<id>",
+   CLSID {1E7A4D04-<id as 4 hex digits>-4DFE-BBAD-E7368C0FD594}. */
+#define RATA_VCAM_SECTION_FMT L"RataCamFrames_%u"
 #define RATA_VCAM_MAGIC       0x4D414352u   /* 'RCAM' */
 #define RATA_VCAM_VERSION     1u
 #define RATA_VCAM_SLOTS       3
@@ -20,11 +22,17 @@
 #define RATA_VCAM_MAX_W       3840u
 #define RATA_VCAM_MAX_H       2160u
 
-/* CLSID of the media source (RataCam64.dll), "{1E7A4D04-E128-4DFE-BBAD-E7368C0FD594}" */
-#define RATA_VCAM_CLSID_STR   L"{1E7A4D04-E128-4DFE-BBAD-E7368C0FD594}"
-#define RATA_VCAM_CLSID_INIT  { 0x1E7A4D04, 0xE128, 0x4DFE, { 0xBB, 0xAD, 0xE7, 0x36, 0x8C, 0x0F, 0xD5, 0x94 } }
-
-#define RATA_VCAM_NAME        L"RATA Camera"
+/* CLSID family of the media source (RataCam64.dll); Data2 carries the camera id */
+#define RATA_VCAM_CLSID_FMT   L"{1E7A4D04-%04X-4DFE-BBAD-E7368C0FD594}"
+#define RATA_VCAM_CLSID_D1    0x1E7A4D04u
+#define RATA_VCAM_CLSID_D3    0x4DFEu
+#define RATA_VCAM_CLSID_D4    { 0xBB, 0xAD, 0xE7, 0x36, 0x8C, 0x0F, 0xD5, 0x94 }
+/* Single-camera CLSID of the first builds (registered by DllRegisterServer); removed on
+   the next registration */
+#define RATA_VCAM_LEGACY_CLSID_STR L"{1E7A4D04-E128-4DFE-BBAD-E7368C0FD594}"
+#ifndef RATA_VCAM_MAX_ID
+#define RATA_VCAM_MAX_ID      0xFFFFu
+#endif
 
 typedef struct RataVcamHeader {
     uint32_t          magic;

@@ -374,6 +374,8 @@ typedef struct RataNode {
     RataStreamService   str_service;
     char                str_server[256];   /* Custom server: rtmp(s)://host[:port]/app */
     char                str_key[256];      /* Stream key (stored encrypted with DPAPI) */
+    uint32_t            str_cam_id;        /* Virtual camera id (1..65535), its own CLSID */
+    uint8_t             str_cam_reg;       /* RataVcamReg, read from the registry (not saved) */
 } RataNode;
 
 typedef struct RataWire {
@@ -425,6 +427,7 @@ typedef struct RataAppState {
     uint32_t          next_bus_id;
     RataLayout        layouts[RATA_MAX_LAYOUTS];
     uint32_t          next_layout_id;
+    uint32_t          next_cam_id;       /* Next virtual camera id for a new Stream node */
     RataNode          nodes[RATA_MAX_NODES];
     RataWire          wires[RATA_MAX_WIRES];
     RataDeviceList    devs;

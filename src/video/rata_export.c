@@ -142,6 +142,9 @@ typedef struct AudioOut {
     IMFSinkWriter* sw;
     DWORD          stream;
     FILE*          wav;
+    /* or a live consumer (Stream node): 16-bit stereo packets and their first frame index */
+    void         (*pcm_cb)(void* user, const int16_t* lr, uint32_t frames, uint64_t first_frame);
+    void*          pcm_user;
     uint64_t       wav_bytes;
     DWORD          wav_hdr_ms;    /* last header refresh (crash recovery) */
     /* First write failure (disk full, encoder error): nothing more is written or counted */
@@ -210,6 +213,8 @@ static void audio_flush_packet(AudioOut* a) {
             return;
         }
         a->wav_bytes += bytes;
+    } else if (a->pcm_cb) {
+        a->pcm_cb(a->pcm_user, (const int16_t*)(const void*)tmp, a->pkt_fill, a->frames_written);
     } else if (a->sw) {
         HRESULT hr = E_OUTOFMEMORY;
         IMFMediaBuffer* buf = NULL;
@@ -1432,8 +1437,72 @@ void rata_export_update_live(const RataAppState* st) {
     }
 }
 
+/* ---------------------------------------------------------------------------------------------
+   Live audio feeds (Stream nodes): the same ring, resampler and A/V sync as a file track,
+   delivering 16-bit packets to a callback instead of a writer
+   --------------------------------------------------------------------------------------------- */
+#define FEED_MAX 16
+struct RataAudioFeed {
+    int           slot;
+    int           enc_node;
+    AudioRing     ring;
+    AudioOut      out;
+};
+static RataAudioFeed* volatile g_feeds[FEED_MAX];
+static volatile LONG           g_feed_busy[FEED_MAX];   /* audio thread inside slot i: set before reading it */
+
+RataAudioFeed* rata_audio_feed_create(int enc_node, uint32_t out_sr, int64_t t0_qpc,
+                                      void (*cb)(void*, const int16_t*, uint32_t, uint64_t), void* user) {
+    if (enc_node < 0 || enc_node >= RATA_MAX_NODES || !cb) return NULL;
+    RataAudioFeed* f = (RataAudioFeed*)calloc(1, sizeof(RataAudioFeed));
+    if (!f) return NULL;
+    f->enc_node     = enc_node;
+    f->ring.buf     = (float*)calloc((size_t)EXP_RING_FRAMES * 2u, sizeof(float));
+    f->out.ring     = &f->ring;
+    f->out.sr       = out_sr;
+    f->out.bits     = 16u;
+    f->out.t0_qpc   = (LONGLONG)t0_qpc;
+    f->out.pcm_cb   = cb;
+    f->out.pcm_user = user;
+    if (!f->ring.buf) { free(f); return NULL; }
+    for (int i = 0; i < FEED_MAX; i++) {
+        f->slot = i;
+        if (InterlockedCompareExchangePointer((PVOID volatile*)&g_feeds[i], f, NULL) == NULL) return f;
+    }
+    free(f->ring.buf);
+    free(f);
+    return NULL;
+}
+
+void rata_audio_feed_drain(RataAudioFeed* f) {
+    if (f && !f->out.io_failed) audio_drain(&f->out);
+}
+
+void rata_audio_feed_destroy(RataAudioFeed* f) {
+    if (!f) return;
+    InterlockedCompareExchangePointer((PVOID volatile*)&g_feeds[f->slot], NULL, f);
+    while (InterlockedCompareExchange(&g_feed_busy[f->slot], 0, 0)) Sleep(0);   /* a push in flight ends */
+    free(f->ring.buf);
+    free(f->out.hist);
+    free(f->out.taps);
+    free(f);
+}
+
+static void feeds_push(int enc_node, const float* lr, uint32_t frames, uint32_t sr, bool muted) {
+    for (int i = 0; i < FEED_MAX; i++) {
+        if (!g_feeds[i]) continue;
+        InterlockedExchange(&g_feed_busy[i], 1);
+        /* destroy() clears the slot, then waits for busy to drop: a feed read here stays valid */
+        RataAudioFeed* f = (RataAudioFeed*)InterlockedCompareExchangePointer((PVOID volatile*)&g_feeds[i], NULL, NULL);
+        if (f && f->enc_node == enc_node) ring_push(&f->ring, lr, frames, sr, muted);
+        InterlockedExchange(&g_feed_busy[i], 0);
+    }
+}
+
 void rata_export_push_audio(int enc_node, const float* lr, uint32_t frames, uint32_t sr, bool muted) {
-    if (!g_exp_inited || enc_node < 0 || enc_node >= RATA_MAX_NODES || frames == 0u || frames > EXP_MAX_STEP) return;
+    if (enc_node < 0 || enc_node >= RATA_MAX_NODES || frames == 0u || frames > EXP_MAX_STEP) return;
+    feeds_push(enc_node, lr, frames, sr, muted);
+    if (!g_exp_inited) return;
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         ExportSession* s = &g_sess[i];
         if (!InterlockedCompareExchange(&s->active, 0, 0)) continue;

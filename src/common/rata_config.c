@@ -64,6 +64,7 @@ void rata_state_init_defaults(RataAppState* st) {
        Ids start at 1 (0 was the old "RATA Default", still loaded from older configs). */
     st->next_bus_id         = 1u;
     st->next_layout_id      = 1u;
+    st->next_cam_id         = 1u;
     st->seq                 = 1u;
 }
 
@@ -330,6 +331,7 @@ static void load_node_key(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "str_service") == 0)    { int s = atoi(v); nd->str_service = (s >= 0 && s < RATA_STREAM_SERVICE_COUNT) ? (RataStreamService)s : RATA_STREAM_CUSTOM; }
     else if (strcmp(k, "str_server") == 0)     snprintf(nd->str_server, sizeof(nd->str_server), "%s", v);
     else if (strcmp(k, "str_key") == 0)        secret_decrypt(v, nd->str_key, sizeof(nd->str_key));
+    else if (strcmp(k, "str_cam_id") == 0)     { long c = atol(v); nd->str_cam_id = (c > 0 && c <= 0xFFFF) ? (uint32_t)c : 0u; }
 }
 
 static void load_wire_key(RataWire* wr, const char* k, const char* v) {
@@ -372,6 +374,26 @@ static void load_view_key(RataAppState* st, const char* k, const char* v, int* v
     else if (strcmp(k, "win_max") == 0)        cfg->win_max = parse_bool(v);
     else if (strcmp(k, "next_bus_id") == 0)    { uint32_t nb = (uint32_t)atoi(v); if (nb > st->next_bus_id) st->next_bus_id = nb; }
     else if (strcmp(k, "next_layout_id") == 0) { uint32_t nl = (uint32_t)atoi(v); if (nl > st->next_layout_id) st->next_layout_id = nl; }
+    else if (strcmp(k, "next_cam_id") == 0)    { uint32_t nc = (uint32_t)atoi(v); if (nc > st->next_cam_id && nc <= 0xFFFFu) st->next_cam_id = nc; }
+}
+
+/* Every Stream node owns a distinct camera id; nodes from older configs (or a clash) get
+   a fresh one, never reusing an id handed out before */
+static void assign_camera_ids(RataAppState* st) {
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        RataNode* nd = &st->nodes[i];
+        if (nd->used && nd->kind == RATA_NODE_STREAM && nd->str_cam_id >= st->next_cam_id) st->next_cam_id = nd->str_cam_id + 1u;
+    }
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        RataNode* nd = &st->nodes[i];
+        if (!nd->used || nd->kind != RATA_NODE_STREAM) continue;
+        bool clash = false;
+        for (int j = 0; j < i; ++j) {
+            const RataNode* o = &st->nodes[j];
+            if (o->used && o->kind == RATA_NODE_STREAM && o->str_cam_id == nd->str_cam_id) clash = true;
+        }
+        if ((nd->str_cam_id == 0 || clash) && st->next_cam_id <= 0xFFFFu) nd->str_cam_id = st->next_cam_id++;
+    }
 }
 
 void rata_config_load(RataAppState* st) {
@@ -482,6 +504,7 @@ void rata_config_load(RataAppState* st) {
         if (st->layouts[i].used && st->layouts[i].id == 0u) st->layouts[i].used = false;
     }
     rata_graph_prune_invalid(st);
+    assign_camera_ids(st);
     rata_config_clamp(&st->cfg);
 }
 
@@ -599,8 +622,9 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
     case RATA_NODE_STREAM: {
         char key_hex[2048];
         secret_encrypt(nd->str_key, key_hex, sizeof(key_hex));
-        fprintf(f, "str_vcam=%d\nstr_rtmp=%d\nstr_service=%d\nstr_server=%s\nstr_key=%s\n",
-                nd->str_vcam ? 1 : 0, nd->str_rtmp ? 1 : 0, (int)nd->str_service, nd->str_server, key_hex);
+        fprintf(f, "str_vcam=%d\nstr_rtmp=%d\nstr_service=%d\nstr_server=%s\nstr_key=%s\nstr_cam_id=%u\n",
+                nd->str_vcam ? 1 : 0, nd->str_rtmp ? 1 : 0, (int)nd->str_service, nd->str_server, key_hex,
+                (unsigned)nd->str_cam_id);
         break;
     }
 
@@ -638,6 +662,7 @@ void rata_config_save(const RataAppState* st) {
     fprintf(f, "win_max=%d\n",        cfg->win_max ? 1 : 0);
     fprintf(f, "next_bus_id=%u\n",    (unsigned)st->next_bus_id);
     fprintf(f, "next_layout_id=%u\n", (unsigned)st->next_layout_id);
+    fprintf(f, "next_cam_id=%u\n",    (unsigned)st->next_cam_id);
 
     for (int i = 0; i < RATA_MAX_BUSES; ++i) {
         const RataBus* b = &st->buses[i];

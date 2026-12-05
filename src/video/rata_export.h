@@ -48,4 +48,14 @@ void rata_export_update_live(const RataAppState* st);
 void rata_export_push_audio(int enc_node, const float* interleaved_lr, uint32_t frames, uint32_t sr, bool muted);
 void rata_export_audio_step_end(uint32_t frames, uint32_t sr);
 
+/* Live audio of one Audio Encoder node for a Stream node: resampled to out_sr and kept in
+   sync with video pts measured from t0_qpc, like a file track. `cb` gets 16-bit stereo
+   packets of 1024 frames from rata_audio_feed_drain (call it from the consumer thread). */
+typedef struct RataAudioFeed RataAudioFeed;
+RataAudioFeed* rata_audio_feed_create(int enc_node, uint32_t out_sr, int64_t t0_qpc,
+                                      void (*cb)(void* user, const int16_t* lr, uint32_t frames, uint64_t first_frame),
+                                      void* user);
+void rata_audio_feed_drain(RataAudioFeed* f);
+void rata_audio_feed_destroy(RataAudioFeed* f);
+
 #endif

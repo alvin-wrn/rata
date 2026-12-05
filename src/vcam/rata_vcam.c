@@ -1,6 +1,7 @@
 #define COBJMACROS
 #include "vcam/rata_vcam.h"
 #include "vcam/rata_vcam_shared.h"
+#include "common/rata_asio_reg.h"
 
 #include <mfapi.h>
 #include <mfidl.h>
@@ -57,44 +58,95 @@ void rata_vcam_dll_path(wchar_t* path, size_t cap) {
     swprintf(path, cap, L"%lsRataCam64.dll", exe);
 }
 
-bool rata_vcam_source_registered(wchar_t* path, size_t cap) {
-    if (path && cap) path[0] = L'\0';
-    wchar_t key[128], val[MAX_PATH] = L"";
-    swprintf(key, 128, L"Software\\Classes\\CLSID\\%ls\\InprocServer32", RATA_VCAM_CLSID_STR);
+void rata_vcam_format_clsid(uint32_t cam_id, wchar_t* out, size_t cap) {
+    swprintf(out, cap, RATA_VCAM_CLSID_FMT, (unsigned)(cam_id & 0xFFFFu));
+}
+
+static void clsid_key(uint32_t cam_id, wchar_t* key, size_t cap) {
+    wchar_t c[48];
+    rata_vcam_format_clsid(cam_id, c, 48);
+    swprintf(key, cap, L"Software\\Classes\\CLSID\\%ls", c);
+}
+
+RataVcamReg rata_vcam_reg_state(uint32_t cam_id) {
+    if (cam_id == 0 || cam_id > RATA_VCAM_MAX_ID) return RATA_VCAM_UNREGISTERED;
+    wchar_t key[128], val[MAX_PATH] = L"", mine[MAX_PATH];
+    clsid_key(cam_id, key, 112);
+    wcscat(key, L"\\InprocServer32");
     DWORD sz = sizeof(val);
-    LONG e = RegGetValueW(HKEY_LOCAL_MACHINE, key, NULL, RRF_RT_REG_SZ, NULL, val, &sz);
-    if (e != ERROR_SUCCESS) return false;
-    if (path && cap) { wcsncpy(path, val, cap - 1); path[cap - 1] = L'\0'; }
-    return GetFileAttributesW(val) != INVALID_FILE_ATTRIBUTES;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, NULL, RRF_RT_REG_SZ, NULL, val, &sz) != ERROR_SUCCESS) return RATA_VCAM_UNREGISTERED;
+    rata_vcam_dll_path(mine, MAX_PATH);
+    if (_wcsicmp(val, mine) != 0 || GetFileAttributesW(val) == INVALID_FILE_ATTRIBUTES) return RATA_VCAM_REG_ELSEWHERE;
+    return RATA_VCAM_REGISTERED;
 }
 
-bool rata_vcam_install(HWND owner, bool uninstall) {
-    wchar_t dll[MAX_PATH], args[MAX_PATH + 16], sys[MAX_PATH], exe[MAX_PATH];
+static bool reg_one(uint32_t cam_id, const wchar_t* dll) {
+    wchar_t key[128], desc[48];
+    clsid_key(cam_id, key, 128);
+    swprintf(desc, 48, L"RATA Camera Source %u", (unsigned)cam_id);
+    HKEY k = NULL, ki = NULL;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_WRITE | KEY_WOW64_64KEY, NULL, &k, NULL) != ERROR_SUCCESS) return false;
+    RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE*)desc, (DWORD)((wcslen(desc) + 1) * sizeof(wchar_t)));
+    LONG e = RegCreateKeyExW(k, L"InprocServer32", 0, NULL, 0, KEY_WRITE | KEY_WOW64_64KEY, NULL, &ki, NULL);
+    if (e == ERROR_SUCCESS) {
+        e = RegSetValueExW(ki, NULL, 0, REG_SZ, (const BYTE*)dll, (DWORD)((wcslen(dll) + 1) * sizeof(wchar_t)));
+        if (e == ERROR_SUCCESS) e = RegSetValueExW(ki, L"ThreadingModel", 0, REG_SZ, (const BYTE*)L"Both", sizeof(L"Both"));
+        RegCloseKey(ki);
+    }
+    RegCloseKey(k);
+    return e == ERROR_SUCCESS;
+}
+
+bool rata_vcam_reg_direct(const uint32_t* ids, int n) {
+    wchar_t dll[MAX_PATH];
     rata_vcam_dll_path(dll, MAX_PATH);
-    if (!uninstall && GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) return false;
-    GetSystemDirectoryW(sys, MAX_PATH);
-    swprintf(exe, MAX_PATH, L"%ls\\regsvr32.exe", sys);
-    swprintf(args, MAX_PATH + 16, uninstall ? L"/s /u \"%ls\"" : L"/s \"%ls\"", dll);
-    SHELLEXECUTEINFOW sei;
-    memset(&sei, 0, sizeof(sei));
-    sei.cbSize       = sizeof(sei);
-    sei.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-    sei.hwnd         = owner;
-    sei.lpVerb       = L"runas";
-    sei.lpFile       = exe;
-    sei.lpParameters = args;
-    sei.nShow        = SW_HIDE;
-    if (!ShellExecuteExW(&sei) || !sei.hProcess) return false;   /* declined */
-    WaitForSingleObject(sei.hProcess, 30000);
-    DWORD code = 1;
-    GetExitCodeProcess(sei.hProcess, &code);
-    CloseHandle(sei.hProcess);
-    bool reg = rata_vcam_source_registered(NULL, 0);
-    return code == 0 && (uninstall ? !reg : reg);
+    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) return false;
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] == 0 || ids[i] > RATA_VCAM_MAX_ID || !reg_one(ids[i], dll)) ok = false;
+    }
+    if (ok) {
+        wchar_t legacy[128];
+        swprintf(legacy, 128, L"Software\\Classes\\CLSID\\%ls", RATA_VCAM_LEGACY_CLSID_STR);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, legacy);   /* absent on most machines */
+    }
+    return ok;
 }
 
-RataVcam* rata_vcam_open(uint32_t w, uint32_t h, uint32_t fps_num, uint32_t fps_den, bool with_camera,
-                         char* err, size_t err_cap) {
+bool rata_vcam_unreg_direct(const uint32_t* ids, int n) {
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        wchar_t key[128];
+        clsid_key(ids[i], key, 128);
+        LONG e = RegDeleteTreeW(HKEY_LOCAL_MACHINE, key);
+        if (e != ERROR_SUCCESS && e != ERROR_FILE_NOT_FOUND) ok = false;
+    }
+    return ok;
+}
+
+static bool all_in_state(const uint32_t* ids, int n, bool unregister) {
+    for (int i = 0; i < n; ++i) {
+        RataVcamReg r = rata_vcam_reg_state(ids[i]);
+        if (unregister ? (r != RATA_VCAM_UNREGISTERED) : (r != RATA_VCAM_REGISTERED)) return false;
+    }
+    return true;
+}
+
+bool rata_vcam_register(HWND owner, const uint32_t* ids, int n, bool unregister) {
+    if (!ids || n <= 0) return true;
+    if (all_in_state(ids, n, unregister)) return true;
+    /* Already elevated (or HKLM writable): no prompt */
+    if (unregister ? rata_vcam_unreg_direct(ids, n) : rata_vcam_reg_direct(ids, n)) {
+        if (all_in_state(ids, n, unregister)) return true;
+    }
+    wchar_t params[512];
+    int len = swprintf(params, 512, unregister ? L"--unreg-cam" : L"--reg-cam");
+    for (int i = 0; i < n && len > 0 && len < 490; ++i) len += swprintf(params + len, (size_t)(512 - len), L" %u", (unsigned)ids[i]);
+    rata_run_elevated_self(owner, params);
+    return all_in_state(ids, n, unregister);
+}
+RataVcam* rata_vcam_open(uint32_t cam_id, const wchar_t* cam_name, uint32_t w, uint32_t h, uint32_t fps_num,
+                         uint32_t fps_den, bool with_camera, char* err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
     w &= ~1u; h &= ~1u;
     if (w < 64 || h < 64 || w > RATA_VCAM_MAX_W || h > RATA_VCAM_MAX_H) {
@@ -112,14 +164,15 @@ RataVcam* rata_vcam_open(uint32_t w, uint32_t h, uint32_t fps_num, uint32_t fps_
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
     ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)(A;;GRGW;;;LS)(A;;GRGW;;;SY)",
                                                          SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL);
-    wchar_t name[64];
-    swprintf(name, 64, L"Local\\%ls", RATA_VCAM_SECTION);
+    wchar_t name[64], sec[40];
+    swprintf(sec, 40, RATA_VCAM_SECTION_FMT, (unsigned)cam_id);
+    swprintf(name, 64, L"Local\\%ls", sec);
     v->map = CreateFileMappingW(INVALID_HANDLE_VALUE, sa.lpSecurityDescriptor ? &sa : NULL, PAGE_READWRITE,
                                 (DWORD)(total >> 32), (DWORD)total, name);
     DWORD gle = GetLastError();
     if (sa.lpSecurityDescriptor) LocalFree(sa.lpSecurityDescriptor);
     if (!v->map || gle == ERROR_ALREADY_EXISTS) {
-        snprintf(err, err_cap, gle == ERROR_ALREADY_EXISTS ? "The camera is already in use by another Stream node"
+        snprintf(err, err_cap, gle == ERROR_ALREADY_EXISTS ? "This camera is already live in another RATA window"
                                                            : "Cannot create the camera buffer (error %lu)", (unsigned long)gle);
         if (v->map) CloseHandle(v->map);
         free(v);
@@ -154,8 +207,10 @@ RataVcam* rata_vcam_open(uint32_t w, uint32_t h, uint32_t fps_num, uint32_t fps_
 
     if (with_camera) {
         CreateVcFn create = load_create(&v->sensor_dll);
+        wchar_t clsid[48];
+        rata_vcam_format_clsid(cam_id, clsid, 48);
         HRESULT hr = create ? create(0 /* SoftwareCameraSource */, 0 /* Session */, 0 /* CurrentUser */,
-                                     RATA_VCAM_NAME, RATA_VCAM_CLSID_STR, NULL, 0, &v->cam)
+                                     (cam_name && cam_name[0]) ? cam_name : L"RATA Camera", clsid, NULL, 0, &v->cam)
                             : E_NOTIMPL;
         if (SUCCEEDED(hr)) {
             /* The object must really be an IMFVirtualCamera before slots are called by index */

@@ -27,7 +27,12 @@
 
 /* ---- GUIDs not in the toolchain headers (values checked against a camera and the
         Frame Server binaries) -------------------------------------------------------- */
-static const GUID kClsidRataCam     = RATA_VCAM_CLSID_INIT;
+/* RATA_VCAM_CLSID_FMT with Data2 = camera id */
+static uint32_t cam_id_from_clsid(REFCLSID c) {
+    static const BYTE d4[8] = RATA_VCAM_CLSID_D4;
+    if (c->Data1 != RATA_VCAM_CLSID_D1 || c->Data3 != RATA_VCAM_CLSID_D3 || memcmp(c->Data4, d4, 8) != 0) return 0;
+    return c->Data2;   /* 0 is never a camera id */
+}
 static const GUID kAttrStreamCat    = { 0x2939E7B8, 0xA62E, 0x4579, { 0xB6, 0x74, 0xD4, 0x07, 0x3D, 0xFA, 0xBB, 0xBA } }; /* MF_DEVICESTREAM_STREAM_CATEGORY */
 static const GUID kAttrStreamId     = { 0x11BD5120, 0xD124, 0x446B, { 0x88, 0xE6, 0x17, 0x06, 0x02, 0x57, 0xFF, 0xF9 } }; /* MF_DEVICESTREAM_STREAM_ID */
 static const GUID kAttrFsShared     = { 0x1CB378E9, 0xB279, 0x41D4, { 0xAF, 0x97, 0x34, 0xA2, 0x43, 0xE6, 0x83, 0x20 } }; /* MF_DEVICESTREAM_FRAMESERVER_SHARED */
@@ -86,6 +91,7 @@ typedef struct RcSource {
     IMFAttributes*              attrs;
     RcStream*                   stream;
     uint32_t                    w, h, fps_n, fps_d, frame_bytes;
+    uint32_t                    cam_id;          /* which Stream node's section to read */
     /* Frames from RATA */
     HANDLE                      map;
     RataVcamHeader*             hdr;
@@ -114,6 +120,7 @@ typedef struct RcActivate {
     volatile LONG          ref;
     IMFAttributes*         attrs;
     IMFMediaSource*        src;
+    uint32_t               cam_id;
 } RcActivate;
 
 #define SRC_FROM_SVC(p) ((RcSource*)((char*)(p) - offsetof(RcSource, svcVtbl)))
@@ -140,7 +147,9 @@ static void src_try_open(RcSource* s) {
         if (pass >= 0 && sid == first) continue;
         if (sid == 0xFFFFFFFFu) continue;
         wchar_t name[96];
-        swprintf(name, 96, L"Session\\%lu\\%ls", (unsigned long)sid, RATA_VCAM_SECTION);
+        wchar_t sec[40];
+        swprintf(sec, 40, RATA_VCAM_SECTION_FMT, (unsigned)s->cam_id);
+        swprintf(name, 96, L"Session\\%lu\\%ls", (unsigned long)sid, sec);
         HANDLE m = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
         if (!m) m = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
         if (!m) continue;
@@ -586,13 +595,14 @@ static HRESULT STDMETHODCALLTYPE ks_Unsupported(RcKsControl* p, void* a, ULONG b
 static const RcKsControlVtbl kKsVtbl = { ks_QueryInterface, ks_AddRef, ks_Release, ks_Unsupported, ks_Unsupported, ks_Unsupported };
 
 /* ---- Source creation ----------------------------------------------------------------- */
-static HRESULT source_create(IMFMediaSource** out) {
+static HRESULT source_create(uint32_t cam_id, IMFMediaSource** out) {
     RcSource* s = (RcSource*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(RcSource));
     if (!s) return E_OUTOFMEMORY;
     s->lpVtbl  = &kSourceVtbl;
     s->svcVtbl = &kSvcVtbl;
     s->ksVtbl  = &kKsVtbl;
     s->ref     = 1;
+    s->cam_id  = cam_id;
     InitializeCriticalSection(&s->cs);
     MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
     InterlockedIncrement(&g_objects);
@@ -717,7 +727,7 @@ static HRESULT STDMETHODCALLTYPE act_ActivateObject(IMFActivate* p, REFIID riid,
     if (!ppv) return E_POINTER;
     *ppv = NULL;
     if (!ACT(p)->src) {
-        HRESULT hr = source_create(&ACT(p)->src);
+        HRESULT hr = source_create(ACT(p)->cam_id, &ACT(p)->src);
         if (FAILED(hr)) return hr;
     }
     return IMFMediaSource_QueryInterface(ACT(p)->src, riid, ppv);
@@ -745,11 +755,12 @@ static const IMFActivateVtbl kActivateVtbl = {
     act_ActivateObject, act_ShutdownObject, act_DetachObject
 };
 
-static HRESULT activate_create(REFIID riid, void** ppv) {
+static HRESULT activate_create(uint32_t cam_id, REFIID riid, void** ppv) {
     RcActivate* a = (RcActivate*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(RcActivate));
     if (!a) return E_OUTOFMEMORY;
     a->lpVtbl = &kActivateVtbl;
     a->ref    = 1;
+    a->cam_id = cam_id;
     HRESULT hr = MFCreateAttributes(&a->attrs, 4);
     if (FAILED(hr)) { HeapFree(GetProcessHeap(), 0, a); return hr; }
     InterlockedIncrement(&g_objects);
@@ -759,20 +770,38 @@ static HRESULT activate_create(REFIID riid, void** ppv) {
 }
 
 /* ---- Class factory and DLL exports --------------------------------------------------- */
+/* One factory per request, carrying the camera id taken from the CLSID */
+typedef struct RcFactory {
+    const IClassFactoryVtbl* lpVtbl;
+    volatile LONG            ref;
+    uint32_t                 cam_id;
+} RcFactory;
+#define CF(p) ((RcFactory*)(p))
+
 static HRESULT STDMETHODCALLTYPE cf_QueryInterface(IClassFactory* p, REFIID riid, void** ppv) {
     if (!ppv) return E_POINTER;
-    if (guid_eq(riid, &IID_IUnknown) || guid_eq(riid, &IID_IClassFactory)) { *ppv = p; return S_OK; }
+    if (guid_eq(riid, &IID_IUnknown) || guid_eq(riid, &IID_IClassFactory)) {
+        InterlockedIncrement(&CF(p)->ref);
+        *ppv = p;
+        return S_OK;
+    }
     *ppv = NULL;
     return E_NOINTERFACE;
 }
-static ULONG STDMETHODCALLTYPE cf_AddRef(IClassFactory* p)  { (void)p; return 2; }
-static ULONG STDMETHODCALLTYPE cf_Release(IClassFactory* p) { (void)p; return 1; }
+static ULONG STDMETHODCALLTYPE cf_AddRef(IClassFactory* p) { return (ULONG)InterlockedIncrement(&CF(p)->ref); }
+static ULONG STDMETHODCALLTYPE cf_Release(IClassFactory* p) {
+    LONG r = InterlockedDecrement(&CF(p)->ref);
+    if (r == 0) {
+        HeapFree(GetProcessHeap(), 0, p);
+        InterlockedDecrement(&g_objects);
+    }
+    return (ULONG)r;
+}
 static HRESULT STDMETHODCALLTYPE cf_CreateInstance(IClassFactory* p, IUnknown* outer, REFIID riid, void** ppv) {
-    (void)p;
     if (!ppv) return E_POINTER;
     *ppv = NULL;
     if (outer) return CLASS_E_NOAGGREGATION;
-    return activate_create(riid, ppv);
+    return activate_create(CF(p)->cam_id, riid, ppv);
 }
 static HRESULT STDMETHODCALLTYPE cf_LockServer(IClassFactory* p, BOOL lock) {
     (void)p;
@@ -780,7 +809,6 @@ static HRESULT STDMETHODCALLTYPE cf_LockServer(IClassFactory* p, BOOL lock) {
     return S_OK;
 }
 static const IClassFactoryVtbl kFactoryVtbl = { cf_QueryInterface, cf_AddRef, cf_Release, cf_CreateInstance, cf_LockServer };
-static IClassFactory g_factory = { (IClassFactoryVtbl*)&kFactoryVtbl };
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID res) {
     (void)res;
@@ -794,39 +822,21 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID res) {
 __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
     if (!ppv) return E_POINTER;
     *ppv = NULL;
-    if (!guid_eq(clsid, &kClsidRataCam)) return CLASS_E_CLASSNOTAVAILABLE;
-    return cf_QueryInterface(&g_factory, riid, ppv);
+    uint32_t id = cam_id_from_clsid(clsid);
+    if (id == 0) return CLASS_E_CLASSNOTAVAILABLE;
+    RcFactory* f = (RcFactory*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(RcFactory));
+    if (!f) return E_OUTOFMEMORY;
+    f->lpVtbl = &kFactoryVtbl;
+    f->ref    = 1;
+    f->cam_id = id;
+    InterlockedIncrement(&g_objects);
+    HRESULT hr = cf_QueryInterface((IClassFactory*)f, riid, ppv);
+    cf_Release((IClassFactory*)f);
+    return hr;
 }
 
 __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow(void) {
     return (g_objects == 0 && g_locks == 0) ? S_OK : S_FALSE;
 }
 
-/* HKLM\Software\Classes\CLSID\{...}\InprocServer32 (the Frame Server reads the machine
-   hive, so registration needs administrator rights once) */
-__declspec(dllexport) HRESULT WINAPI DllRegisterServer(void) {
-    wchar_t path[MAX_PATH], key[128];
-    if (!GetModuleFileNameW(g_hinst, path, MAX_PATH)) return HRESULT_FROM_WIN32(GetLastError());
-    swprintf(key, 128, L"Software\\Classes\\CLSID\\%ls", RATA_VCAM_CLSID_STR);
-    HKEY k = NULL, ki = NULL;
-    LONG e = RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL);
-    if (e != ERROR_SUCCESS) return HRESULT_FROM_WIN32(e);
-    const wchar_t* nm = L"RATA Camera Source";
-    RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE*)nm, (DWORD)((wcslen(nm) + 1) * sizeof(wchar_t)));
-    e = RegCreateKeyExW(k, L"InprocServer32", 0, NULL, 0, KEY_WRITE, NULL, &ki, NULL);
-    if (e == ERROR_SUCCESS) {
-        const wchar_t* tm = L"Both";
-        RegSetValueExW(ki, NULL, 0, REG_SZ, (const BYTE*)path, (DWORD)((wcslen(path) + 1) * sizeof(wchar_t)));
-        e = RegSetValueExW(ki, L"ThreadingModel", 0, REG_SZ, (const BYTE*)tm, (DWORD)((wcslen(tm) + 1) * sizeof(wchar_t)));
-        RegCloseKey(ki);
-    }
-    RegCloseKey(k);
-    return HRESULT_FROM_WIN32(e);
-}
-
-__declspec(dllexport) HRESULT WINAPI DllUnregisterServer(void) {
-    wchar_t key[128];
-    swprintf(key, 128, L"Software\\Classes\\CLSID\\%ls", RATA_VCAM_CLSID_STR);
-    LONG e = RegDeleteTreeW(HKEY_LOCAL_MACHINE, key);
-    return (e == ERROR_SUCCESS || e == ERROR_FILE_NOT_FOUND) ? S_OK : HRESULT_FROM_WIN32(e);
-}
+/* Registration is written by rata.exe (--reg-cam / --unreg-cam), one CLSID per camera */

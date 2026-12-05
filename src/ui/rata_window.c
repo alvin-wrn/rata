@@ -12,6 +12,7 @@
 #include "video/rata_screen.h"
 #include "video/rata_export.h"
 #include "video/rata_stream.h"
+#include "vcam/rata_vcam.h"
 #include "common/rata_node.h"
 #include "common/rata_graph.h"
 #include "ui/rata_theme.h"
@@ -712,6 +713,25 @@ static void delete_node_and_wires(RataWinState* ws, int node_idx) {
             ws->sel_wires[w]  = false;
         }
     }
+}
+
+/* The registered cameras of the Stream nodes about to be deleted (`single`, or the
+   selection when -1) are unregistered first, with one UAC prompt; if Windows declines,
+   nothing is deleted, like a registered ASIO bus */
+static bool release_cameras(HWND hwnd, RataWinState* ws, int single) {
+    RataAppState* st = ws->app;
+    int nodes[64], n = 0;
+    for (int i = 0; i < RATA_MAX_NODES && n < 64; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        bool pick = (single >= 0) ? (i == single) : ws->sel_nodes[i];
+        if (pick && nd->used && nd->kind == RATA_NODE_STREAM && nd->str_cam_reg != RATA_VCAM_UNREGISTERED) nodes[n++] = i;
+    }
+    if (n == 0) return true;
+    for (int i = 0; i < n; ++i) rata_stream_stop(nodes[i]);   /* the camera leaves Windows first */
+    if (rata_stream_cam_register(hwnd, st, nodes, n, true)) return true;
+    set_toast(ws, n == 1 ? L"The camera could not be unregistered: the Stream node was kept"
+                         : L"The cameras could not be unregistered: nothing was deleted", 2600);
+    return false;
 }
 
 static bool pick_folder_dialog(HWND owner, wchar_t* out, size_t cap) {
@@ -1876,6 +1896,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             break;
         case RATA_ACT_NODE_DELETE:
             if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
+                if (!release_cameras(hwnd, ws, target_idx)) break;
                 delete_node_and_wires(ws, target_idx);
                 rata_audio_sync(ws->audio);
                 rata_config_save(st);
@@ -1927,6 +1948,31 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             set_toast(ws, any_off ? L"Bypassed \u00B7 the signal passes through unchanged" : L"Bypass removed", 1600);
             break;
         }
+        case RATA_ACT_SEL_CAM_REG: {
+            int nodes[64], n = 0;
+            bool all_reg = true, any_live = false;
+            for (int i = 0; i < RATA_MAX_NODES && n < 64; ++i) {
+                const RataNode* nd = &st->nodes[i];
+                if (!nd->used || !ws->sel_nodes[i] || nd->kind != RATA_NODE_STREAM) continue;
+                nodes[n++] = i;
+                if (nd->str_cam_reg != RATA_VCAM_REGISTERED) all_reg = false;
+                if (rata_stream_is_live(i)) any_live = true;
+            }
+            if (n == 0) break;
+            if (all_reg && any_live) {
+                set_toast(ws, L"End the stream before unregistering its camera", 2000);
+                break;
+            }
+            for (int i = 0; i < n; ++i) {   /* registering: assign ids missing for any reason */
+                RataNode* nd = &st->nodes[nodes[i]];
+                if (!nd->str_cam_id && st->next_cam_id <= RATA_VCAM_MAX_ID) nd->str_cam_id = st->next_cam_id++;
+            }
+            bool ok = rata_stream_cam_register(hwnd, st, nodes, n, all_reg);
+            if (all_reg) set_toast(ws, ok ? L"Camera unregistered (the node stays)" : L"Could not unregister the camera (permission declined?)", 2400);
+            else         set_toast(ws, ok ? L"Camera registered" : L"Camera not registered (permission declined?)", 2400);
+            rata_config_save(st);
+            break;
+        }
         case RATA_ACT_SEL_MUTE: {
             bool any_unmuted = false;
             for (int i = 0; i < RATA_MAX_NODES; ++i) {
@@ -1946,6 +1992,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             break;
         }
         case RATA_ACT_SEL_DELETE: {
+            if (!release_cameras(hwnd, ws, -1)) break;
             for (int w = 0; w < RATA_MAX_WIRES; ++w) {
                 if (st->wires[w].used && ws->sel_wires[w]) {
                     st->wires[w].used = false;
@@ -2213,7 +2260,28 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                              : (k == RATA_NODE_STREAM) ? "Stream" : "File";
             char nm[64];
             unique_node_name(st, base, nm, sizeof(nm));
-            add_node_at_screen_ex(ws, k, 0, nm, NULL, 0, ws->ctx_menu_x, ws->ctx_menu_y);
+            int slot = add_node_at_screen_ex(ws, k, 0, nm, NULL, 0, ws->ctx_menu_x, ws->ctx_menu_y);
+            if (k == RATA_NODE_STREAM && slot >= 0) {
+                /* Every Stream node brings its own camera, registered now (like an ASIO bus) */
+                RataNode* nd = &st->nodes[slot];
+                if (st->next_cam_id <= RATA_VCAM_MAX_ID) nd->str_cam_id = st->next_cam_id++;
+                rata_config_save(st);
+                char why[96];
+                if (!rata_stream_vcam_supported(why, sizeof(why))) {
+                    set_toast(ws, L"Stream added \u00B7 the virtual camera needs Windows 11", 2600);
+                } else {
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    UpdateWindow(hwnd);
+                    wchar_t cn[80], msg[160];
+                    rata_stream_cam_name(nd, cn, 80);
+                    if (rata_stream_cam_register(hwnd, st, &slot, 1, false)) {
+                        swprintf(msg, 160, L"Camera registered \u00B7 apps list it as \u201C%ls\u201D while live", cn);
+                        set_toast(ws, msg, 3000);
+                    } else {
+                        set_toast(ws, L"Camera not registered \u00B7 right-click the node > Register Camera", 3000);
+                    }
+                }
+            }
             break;
         }
         case RATA_ACT_APROC_TYPE:
@@ -2430,16 +2498,15 @@ static void handle_stream_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
         return;
     }
     if (PtInRect(&ws->ih.r_insp_str_install, pt)) {
-        if (live) {
-            set_toast(ws, L"End the stream first", 1600);
+        bool reg = nd->str_cam_reg == RATA_VCAM_REGISTERED;
+        if (live && reg) {
+            set_toast(ws, L"End the stream before unregistering its camera", 1800);
         } else {
-            bool elsewhere = false;
-            bool installed = rata_stream_vcam_installed(&elsewhere) && !elsewhere;
-            set_toast(ws, installed ? L"Removing RATA Camera..." : L"Installing RATA Camera...", 1200);
-            UpdateWindow(hwnd);
-            bool ok = rata_stream_vcam_install(hwnd, installed);
-            if (installed) set_toast(ws, ok ? L"RATA Camera removed" : L"RATA Camera was not removed", 2200);
-            else           set_toast(ws, ok ? L"RATA Camera installed" : L"RATA Camera was not installed (permission declined?)", 2600);
+            if (!nd->str_cam_id && st->next_cam_id <= RATA_VCAM_MAX_ID) nd->str_cam_id = st->next_cam_id++;
+            bool ok = rata_stream_cam_register(hwnd, st, &idx, 1, reg);
+            if (reg) set_toast(ws, ok ? L"Camera unregistered (the node stays)" : L"Could not unregister the camera (permission declined?)", 2400);
+            else     set_toast(ws, ok ? L"Camera registered" : L"Camera not registered (permission declined?)", 2400);
+            rata_config_save(st);
         }
         InvalidateRect(hwnd, NULL, FALSE);
         return;
@@ -3994,7 +4061,9 @@ static int render_stream_inspector(RataWinState* ws, const RataTheme* th, int id
         }
         if (nd->str_rtmp) {
             wchar_t p[64];
-            if (ss.rtmp == RATA_LINK_ON) swprintf(p, 64, L" \u00B7 Server %u kbps", (unsigned)ss.rtmp_kbps);
+            if (ss.rtmp == RATA_LINK_ON && ss.rtmp_dropped)
+                swprintf(p, 64, L" \u00B7 Server %u kbps \u00B7 %u dropped", (unsigned)ss.rtmp_kbps, (unsigned)ss.rtmp_dropped);
+            else if (ss.rtmp == RATA_LINK_ON) swprintf(p, 64, L" \u00B7 Server %u kbps", (unsigned)ss.rtmp_kbps);
             else                         swprintf(p, 64, L" \u00B7 Server %ls", link_state_text(ss.rtmp));
             wcscat(parts, p);
         }
@@ -4017,35 +4086,44 @@ static int render_stream_inspector(RataWinState* ws, const RataTheme* th, int id
         insp_hint(ws, th, px, pw, y, wm, RGB(251, 191, 36));
         y += 22;
     }
+    if (live && nd->str_rtmp && ss.rtmp != RATA_LINK_ON && ss.status_text[0]) {
+        /* Connecting, reconnecting or the server's refusal */
+        wchar_t wm[160];
+        MultiByteToWideChar(CP_UTF8, 0, ss.status_text, -1, wm, 160);
+        insp_hint(ws, th, px, pw, y, wm, ss.rtmp == RATA_LINK_STARTING ? th->text_soft : RGB(251, 191, 36));
+        y += 22;
+    }
 
     /* Virtual camera */
     draw_insp_sep(s, th, px, pw, y + 4);
     y += 12;
+    wchar_t cam_nm[80], cam_lbl[120];
+    rata_stream_cam_name(nd, cam_nm, 80);
+    swprintf(cam_lbl, 120, nd->str_vcam ? L"\x2713 Virtual Camera \u00B7 %ls" : L"Virtual Camera \u00B7 %ls", cam_nm);
     ws->ih.r_insp_str_vcam = (RECT){ px + 12, y, px + pw - 14, y + 22 };
-    draw_insp_box(ws, th, ws->ih.r_insp_str_vcam, nd->str_vcam ? L"\x2713 Virtual Camera \u00B7 RATA Camera" : L"Virtual Camera \u00B7 RATA Camera",
-                  nd->str_vcam, mpt);
+    draw_insp_box(ws, th, ws->ih.r_insp_str_vcam, cam_lbl, nd->str_vcam, mpt);
     y += 26;
+    ws->ih.r_insp_str_install = (RECT){ 0, 0, 0, 0 };
     {
         char why[96] = "";
-        wchar_t hint[120];
-        bool elsewhere = false;
+        wchar_t hint[160];
         if (!rata_stream_vcam_supported(why, sizeof(why))) {
             MultiByteToWideChar(CP_UTF8, 0, why, -1, hint, 120);
             insp_hint(ws, th, px, pw, y, hint, RGB(251, 191, 36));
             y += 22;
-        } else if (!rata_stream_vcam_installed(&elsewhere) || elsewhere) {
+        } else if (nd->str_cam_reg != RATA_VCAM_REGISTERED) {
             ws->ih.r_insp_str_install = (RECT){ px + 12, y, px + pw - 14, y + 22 };
             draw_insp_box(ws, th, ws->ih.r_insp_str_install,
-                          elsewhere ? L"\u26A0 Reinstall RATA Camera (folder moved)" : L"Install RATA Camera (administrator, once)", false, mpt);
+                          nd->str_cam_reg == RATA_VCAM_REG_ELSEWHERE ? L"\u26A0 Register Camera again (RATA moved)" : L"Register Camera (Windows asks once)",
+                          false, mpt);
             y += 26;
-            insp_hint(ws, th, px, pw, y, L"Windows asks for permission to register the camera", th->text_muted);
-            y += 22;
         } else {
-            insp_hint(ws, th, px, pw, y, L"Pick \u201CRATA Camera\u201D in Meet, Teams, Zoom, Discord...", th->text_muted);
+            swprintf(hint, 160, L"Pick \u201C%ls\u201D in Meet, Teams, Zoom, Discord...", cam_nm);
+            insp_hint(ws, th, px, pw, y, hint, th->text_muted);
             y += 20;
             ws->ih.r_insp_str_install = (RECT){ px + pw - 90, y, px + pw - 14, y + 18 };
             GdiFlush();
-            rata_draw_text(s->hdc, ws->ih.r_insp_str_install, L"Uninstall",
+            rata_draw_text(s->hdc, ws->ih.r_insp_str_install, L"Unregister",
                            PtInRect(&ws->ih.r_insp_str_install, mpt) ? th->danger : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
             if (live && nd->str_vcam) {
                 wchar_t cs[96];
@@ -7436,6 +7514,15 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             if (sn->bypass) on++;
                         }
                         ws->menu.sel_bypass = (can == 0) ? -1 : (on == can ? 1 : 0);
+                        /* Register Camera while a selected Stream node's camera is not; Unregister once all are */
+                        int ns = 0, reg = 0;
+                        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                            const RataNode* sn = &ws->app->nodes[i];
+                            if (!sn->used || !ws->sel_nodes[i] || sn->kind != RATA_NODE_STREAM) continue;
+                            ns++;
+                            if (sn->str_cam_reg == RATA_VCAM_REGISTERED) reg++;
+                        }
+                        ws->menu.sel_cam = (ns == 0 || !rata_stream_vcam_supported(NULL, 0)) ? -1 : (reg == ns ? 1 : 0);
                     }
                     ws->menu.replace_node = single_n;
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -7515,6 +7602,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if (wp == VK_DELETE) {
+                    if (!release_cameras(hwnd, ws, -1)) {
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
                     bool changed = false;
                     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
                         if (ws->app->wires[w].used && ws->sel_wires[w]) {
