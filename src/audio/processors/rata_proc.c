@@ -1,4 +1,5 @@
 #include "rata_proc.h"
+#include "../../common/rata_fx.h"
 
 #include <math.h>
 #include <string.h>
@@ -119,7 +120,11 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
         break;
 
     default:
-        return;
+        /* Table-driven processors: Mix, latency alignment and tails are handled inside */
+        if (!rata_fx_is_fx(nd->proc_type)) return;
+        if (byp || !nd->fx.on || !d->fx) { rata_fx_dsp_bypass(d->fx); return; }
+        rata_fx_dsp_process(d->fx, nd, lr, step);
+        break;
     }
 
     if (use_mix) rata_proc_blend_dry_wet(lr, ctx->dry_tmp, step, mix);

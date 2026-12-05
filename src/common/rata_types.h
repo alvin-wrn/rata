@@ -104,7 +104,14 @@ typedef enum RataAudioProcType {
     RATA_APROC_LIMITER    = 6,
     RATA_APROC_NORMALIZE  = 7,
     RATA_APROC_GAIN       = 8,
-    RATA_APROC_COUNT      = 9
+    RATA_APROC_OVERDRIVE  = 9,
+    RATA_APROC_DISTORTION = 10,
+    RATA_APROC_FUZZ       = 11,
+    RATA_APROC_DELAY      = 12,
+    RATA_APROC_REVERB     = 13,
+    RATA_APROC_MIC        = 14, /* Mic placement in front of a speaker */
+    RATA_APROC_TRANSIENT  = 15, /* Transient shaper (attack / sustain) */
+    RATA_APROC_COUNT      = 16
 } RataAudioProcType;
 
 typedef enum RataVideoProcType {
@@ -243,6 +250,19 @@ typedef struct RataEqCurve {
     RataEqPoint pts[RATA_EQ_MAX_PTS];
 } RataEqCurve;
 
+/* Settings of the table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic):
+   every parameter has a value and its own editable range; see common/rata_fx.h */
+#define RATA_FX_MAX_PARAMS 64
+#define RATA_FX_MAX_CURVES 4
+
+typedef struct RataFxSettings {
+    bool        on;                         /* The processor's bypass switch (true = active) */
+    float       val[RATA_FX_MAX_PARAMS];
+    float       lo[RATA_FX_MAX_PARAMS];     /* Slider range, editable within the parameter's hard limits */
+    float       hi[RATA_FX_MAX_PARAMS];
+    RataEqCurve curve[RATA_FX_MAX_CURVES];  /* .enabled switches the EQ-type curves */
+} RataFxSettings;
+
 #define RATA_EXPORT_MAX_FILES 8
 
 /* File settings of one encoder connected to an Export node */
@@ -324,6 +344,7 @@ typedef struct RataNode {
     float        norm_target_db;
     float        norm_min_db;
     float        norm_max_db;
+    RataFxSettings fx;          /* Overdrive / Distortion / Fuzz / Delay / Reverb / Mic */
 
     /* Video frame settings.
        Screen: scr_cursor + Focus Area (scr_crop_*).

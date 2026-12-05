@@ -23,6 +23,7 @@
 #include "../common/rata_asio_ipc.h"
 #include "../common/rata_graph.h"
 #include "../common/rata_node.h"
+#include "../common/rata_fx.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -231,6 +232,12 @@ struct RataAudioEngine {
     RataMidiSeq*    active_midi[RATA_MAX_NODES];
     RataMidiSeq*    retire_midi[RATA_MAX_NODES];
     wchar_t         loaded_midi_path[RATA_MAX_NODES][260];
+    /* Table-driven processors: staged / retired instances, and the type and rate of the last
+       instance prepared for a slot (the UI thread never reads the live pointer) */
+    RataFxDsp*      staged_fx[RATA_MAX_NODES];
+    RataFxDsp*      retire_fx[RATA_MAX_NODES];
+    volatile LONG   fx_made_type[RATA_MAX_NODES];
+    volatile LONG   fx_made_sr[RATA_MAX_NODES];
 
     volatile LONG   kbd_notes[RATA_MAX_NODES][4];
     volatile LONG   midi_in_notes[RATA_MAX_NODES][4];
@@ -1254,6 +1261,15 @@ static void adopt_staged_dsp(RataAudioEngine* eng, int i)
         }
     }
 
+    RataFxDsp* sfx = (RataFxDsp*)InterlockedExchangePointer((PVOID*)&eng->staged_fx[i], NULL);
+    if (sfx) {
+        RataFxDsp* old = d->fx;
+        d->fx = sfx;
+        if (old && InterlockedCompareExchangePointer((PVOID*)&eng->retire_fx[i], old, NULL) != NULL) {
+            rata_fx_dsp_destroy(old);
+        }
+    }
+
     float* str = (float*)InterlockedExchangePointer((PVOID*)&eng->staged_tuner[i], NULL);
     if (str) {
         if (!d->tuner_ring) {
@@ -1268,9 +1284,22 @@ static void adopt_staged_dsp(RataAudioEngine* eng, int i)
     }
 }
 
+static void retire_node_fx(RataAudioEngine* eng, int i)
+{
+    RataProcState* d = &eng->dsp[i];
+    if (d->fx) {
+        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_fx[i], d->fx, NULL) != NULL) {
+            rata_fx_dsp_destroy(d->fx);
+        }
+        d->fx = NULL;
+    }
+    InterlockedExchange(&eng->fx_made_type[i], -1);
+}
+
 static void retire_node_dsp(RataAudioEngine* eng, int i)
 {
     RataProcState* d = &eng->dsp[i];
+    retire_node_fx(eng, i);
     if (d->tuner_ring) {
         if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_tuner[i], d->tuner_ring, NULL) != NULL) {
             free(d->tuner_ring);
@@ -1335,6 +1364,8 @@ static void drain_retired_dsp(RataAudioEngine* eng)
         if (at) rata_autotune_destroy(at);
         RataMidiSeq* ms = (RataMidiSeq*)InterlockedExchangePointer((PVOID*)&eng->retire_midi[i], NULL);
         if (ms) rata_midi_free_seq(ms);
+        RataFxDsp* fx = (RataFxDsp*)InterlockedExchangePointer((PVOID*)&eng->retire_fx[i], NULL);
+        if (fx) rata_fx_dsp_destroy(fx);
     }
 }
 
@@ -1351,6 +1382,8 @@ static void audio_engine_free_resources(RataAudioEngine* eng)
         if (eng->staged_vib_r[i])   { rata_pitch_destroy(eng->staged_vib_r[i]);       eng->staged_vib_r[i]   = NULL; }
         if (eng->staged_at[i])      { rata_autotune_destroy(eng->staged_at[i]);       eng->staged_at[i]      = NULL; }
         if (eng->staged_midi[i])    { rata_midi_free_seq(eng->staged_midi[i]);        eng->staged_midi[i]    = NULL; }
+        if (eng->staged_fx[i])      { rata_fx_dsp_destroy(eng->staged_fx[i]);         eng->staged_fx[i]      = NULL; }
+        if (eng->dsp[i].fx)         { rata_fx_dsp_destroy(eng->dsp[i].fx);            eng->dsp[i].fx         = NULL; }
         if (eng->active_midi[i])    { rata_midi_free_seq(eng->active_midi[i]);        eng->active_midi[i]    = NULL; }
 
         if (eng->dsp[i].tuner_ring) { free(eng->dsp[i].tuner_ring);                   eng->dsp[i].tuner_ring = NULL; }
@@ -1460,6 +1493,7 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
                 }
                 d->vib_pitch_r = NULL;
             }
+            retire_node_fx(eng, i);
         }
         /* A node slot reused by another node (or processor type) starts from clean state */
         if (eng->nodes_snap[i].used && new_nodes[i].used &&
@@ -1468,6 +1502,12 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
         }
         adopt_staged_dsp(eng, i);
         const RataNode* nd = &new_nodes[i];
+        /* An instance made for another processor type or rate is dropped (a new one is staged) */
+        if (eng->dsp[i].fx && (!nd->used || nd->kind != RATA_NODE_AUDIO_PROC ||
+                               rata_fx_dsp_type(eng->dsp[i].fx) != nd->proc_type ||
+                               rata_fx_dsp_sr(eng->dsp[i].fx) != target_sr)) {
+            retire_node_fx(eng, i);
+        }
         if (!nd->used) {
             retire_node_dsp(eng, i);
         } else {
@@ -1487,6 +1527,13 @@ static void sync_streams_if_needed(RataAudioEngine* eng)
                 if (need_pitch) {
                     if (!eng->dsp[i].pitch_l) eng->dsp[i].pitch_l = rata_pitch_create(target_sr);
                     if (!eng->dsp[i].pitch_r) eng->dsp[i].pitch_r = rata_pitch_create(target_sr);
+                }
+                if (nd->kind == RATA_NODE_AUDIO_PROC && rata_fx_is_fx(nd->proc_type) && !eng->dsp[i].fx) {
+                    eng->dsp[i].fx = rata_fx_dsp_create(nd->proc_type, target_sr, &nd->fx);
+                    if (eng->dsp[i].fx) {
+                        InterlockedExchange(&eng->fx_made_type[i], nd->proc_type);
+                        InterlockedExchange(&eng->fx_made_sr[i], (LONG)target_sr);
+                    }
                 }
             }
             sync_node_midi_in(eng, i, nd);
@@ -1741,6 +1788,32 @@ static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at
     if (need_pitch) {
         if (prepare_pitch_pair(&d->pitch_l, &d->pitch_r, &eng->staged_pitch_l[i], &eng->staged_pitch_r[i], prep_sr, direct_init)) {
             staged_any = true;
+        }
+    }
+
+    /* Table-driven processors (type and settings read from the shared state, like the MIDI path) */
+    if (eng->st && eng->st->nodes[i].used && eng->st->nodes[i].kind == RATA_NODE_AUDIO_PROC &&
+        rata_fx_is_fx(eng->st->nodes[i].proc_type)) {
+        const RataNode* fnd = &eng->st->nodes[i];
+        LONG mt = InterlockedCompareExchange(&eng->fx_made_type[i], 0, 0);
+        LONG ms = InterlockedCompareExchange(&eng->fx_made_sr[i], 0, 0);
+        bool have = direct_init ? (d->fx != NULL) : (mt == fnd->proc_type && (uint32_t)ms == prep_sr);
+        if (!have && !eng->staged_fx[i]) {
+            RataFxDsp* fx = rata_fx_dsp_create(fnd->proc_type, prep_sr, &fnd->fx);
+            if (fx) {
+                if (direct_init) {
+                    d->fx = fx;
+                } else if (InterlockedCompareExchangePointer((PVOID*)&eng->staged_fx[i], fx, NULL) == NULL) {
+                    staged_any = true;
+                } else {
+                    rata_fx_dsp_destroy(fx);
+                    fx = NULL;
+                }
+                if (fx) {
+                    InterlockedExchange(&eng->fx_made_type[i], fnd->proc_type);
+                    InterlockedExchange(&eng->fx_made_sr[i], (LONG)prep_sr);
+                }
+            }
         }
     }
 

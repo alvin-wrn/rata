@@ -57,6 +57,9 @@ typedef struct RataProcState {
     volatile LONG at_status_midi;
     volatile LONG at_status_has_file;
 
+    /* Overdrive / Distortion / Fuzz / Delay / Reverb / Mic */
+    struct RataFxDsp* fx;
+
     /* Tuner */
     float*        tuner_ring;
     int           tuner_rpos;
@@ -99,6 +102,27 @@ void  rata_proc_pitch_bypass(RataProcState* d);
 
 void  rata_proc_eq_update(RataProcState* d, const RataEqCurve* c, uint32_t sr); /* Outside the audio block */
 void  rata_proc_eq_process(RataProcState* d, float* lr, uint32_t step);
+
+/* EQ bank of a drawn curve (RATA_EQ_BANDS biquads), shared with the other processors' curves.
+   design() returns false when the curve is off or flat (the bank is then left untouched). */
+bool   rata_eq_bank_design(RataEqBiquad* bq, const RataEqCurve* c, uint32_t sr);
+void   rata_eq_bank_process(RataEqBiquad* bq, float* lr, uint32_t step);
+float  rata_eq_bank_tick(RataEqBiquad* bq, int ch, float x);
+void   rata_eq_bank_flush(RataEqBiquad* bq);
+double rata_eq_bank_mag_db(const RataEqBiquad* bq, double f, double sr);
+
+/* Table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic, Transient):
+   one heap instance per node, created outside the audio thread for the engine's sample rate
+   and the node's current settings (init may be NULL for defaults). */
+typedef struct RataFxDsp RataFxDsp;
+RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* init);
+void       rata_fx_dsp_destroy(RataFxDsp* f);
+int        rata_fx_dsp_type(const RataFxDsp* f);
+uint32_t   rata_fx_dsp_sr(const RataFxDsp* f);
+void       rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step);
+void       rata_fx_dsp_bypass(RataFxDsp* f);   /* Clears tails once, cheap to call every block */
+/* Frequency response of a Mic Placement setting (dB at each hz[k]), for the inspector */
+void       rata_mic_response(const RataFxSettings* fx, double sr, const float* hz, float* db, int n);
 
 void  rata_proc_compressor_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
 void  rata_proc_compressor_bypass(RataProcState* d);

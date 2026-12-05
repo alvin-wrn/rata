@@ -116,7 +116,8 @@ typedef enum RataMenuAction {
     RATA_ACT_ADD_STREAM,
     RATA_ACT_STR_SERVICE,       /* param: RataStreamService */
     RATA_ACT_SEL_BYPASS,        /* toggles bypass on the selected processors */
-    RATA_ACT_SEL_CAM_REG        /* registers / unregisters the selected Stream nodes' cameras */
+    RATA_ACT_SEL_CAM_REG,       /* registers / unregisters the selected Stream nodes' cameras */
+    RATA_ACT_FX_CHOICE          /* param: (parameter index << 8) | choice, on the target node */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -179,7 +180,8 @@ typedef enum RataMenuGroup {
     RATA_GRP_REPLACE_SRC,     /* Replace > source categories of the target node's media */
     RATA_GRP_SEL_ALIGN,       /* Organize > Align */
     RATA_GRP_ADD_EXPORT,      /* Add > Export: File, Stream */
-    RATA_GRP_STR_SERVICE
+    RATA_GRP_STR_SERVICE,
+    RATA_GRP_FX_CHOICE        /* choices of parameter fx_param of the target node */
 } RataMenuGroup;
 
 typedef struct RataMenuResult {
@@ -202,6 +204,7 @@ typedef struct RataMenuState {
     int  sel_node_cnt;  /* selected nodes (wire and selection menus) */
     int  ins_media;     /* RataMedia of the selected wires a processor can be inserted on, 0 = none/mixed */
     int  replace_node;  /* single selected node offered for Replace, -1 = none */
+    int  fx_param;      /* RATA_GRP_FX_CHOICE: parameter whose choices are listed */
 
     /* Active cascading path: up to 4 open levels */
     int  hov_row[4];
@@ -213,6 +216,7 @@ typedef struct RataMenuState {
 void rata_menu_open(RataMenuState* m, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_dropdown(RataMenuState* m, int group, RECT anchor, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_node_dropdown(RataMenuState* m, int group, int node_idx, RECT anchor, int client_w, int client_h, const RataAppState* st);
+void rata_menu_open_fx_choice(RataMenuState* m, int node_idx, int param, RECT anchor, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_ctx(RataMenuState* m, int group, int target_idx, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_close(RataMenuState* m);

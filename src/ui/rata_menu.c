@@ -677,6 +677,22 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Both",                         0, false, -1, RATA_ACT_EXP_MODE, RATA_EXPORT_BOTH);
             break;
 
+        case RATA_GRP_FX_CHOICE: {
+            *out_w = 190;
+            if (!st || !m || m->target_idx < 0 || m->target_idx >= RATA_MAX_NODES) break;
+            const RataNode* fnd = &st->nodes[m->target_idx];
+            const RataFxDef* def = rata_fx_def(fnd->proc_type);
+            if (!def || m->fx_param < 0 || m->fx_param >= def->n_params) break;
+            const RataFxParamDesc* d = &def->params[m->fx_param];
+            int cur = (int)lroundf(fnd->fx.val[m->fx_param]);
+            for (int c = 0; c < d->n_choices; ++c) {
+                wchar_t lbl[64];
+                utf8_to_wide(d->choices[c], lbl, 64);
+                add_item(out, out_cnt, lbl, RATA_ICON_CHECK, c == cur, -1, RATA_ACT_FX_CHOICE, (m->fx_param << 8) | c);
+            }
+            break;
+        }
+
         case RATA_GRP_STR_SERVICE:
             *out_w = 150;
             for (int s = 0; s < RATA_STREAM_SERVICE_COUNT; ++s) {
@@ -832,6 +848,13 @@ void rata_menu_open_node_dropdown(RataMenuState* m, int group, int node_idx, REC
     m->open_sub[0]= -1;
     m->open_sub[1]= -1;
     m->open_sub[2]= -1;
+    relayout_panels(m, st);
+}
+
+void rata_menu_open_fx_choice(RataMenuState* m, int node_idx, int param, RECT anchor, int client_w, int client_h, const RataAppState* st) {
+    if (!m) return;
+    rata_menu_open_node_dropdown(m, RATA_GRP_FX_CHOICE, node_idx, anchor, client_w, client_h, st);
+    m->fx_param = param;
     relayout_panels(m, st);
 }
 

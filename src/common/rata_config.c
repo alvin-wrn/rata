@@ -196,6 +196,54 @@ static void secret_decrypt(const char* hex, char* plain, size_t plain_cap) {
 }
 
 /* ---------------------------------------------------------------------------------------------
+   Table-driven processors: fx_on, fx_<key>=value,min,max and fxc_<curve>_* curve keys
+   --------------------------------------------------------------------------------------------- */
+
+static bool load_fx_key(RataNode* nd, const char* k, const char* v) {
+    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    if (!def || nd->kind != RATA_NODE_AUDIO_PROC) return false;
+    if (strcmp(k, "fx_on") == 0) { nd->fx.on = parse_bool(v); return true; }
+    if (strncmp(k, "fxc_", 4) == 0) {
+        for (int c = 0; c < def->n_curves; ++c) {
+            char prefix[64];
+            snprintf(prefix, sizeof(prefix), "fxc_%s_", def->curves[c].key);
+            if (parse_curve_key(&nd->fx.curve[c], prefix, k, v, false)) return true;
+        }
+        return false;
+    }
+    if (strncmp(k, "fx_", 3) != 0) return false;
+    for (int i = 0; i < def->n_params; ++i) {
+        if (strcmp(k + 3, def->params[i].key) != 0) continue;
+        const RataFxParamDesc* d = &def->params[i];
+        float val = d->def, lo = d->lo, hi = d->hi;
+        int n = sscanf(v, "%f,%f,%f", &val, &lo, &hi);
+        if (n >= 3 && d->kind == RATA_FXP_NUM) {
+            /* Bounds first (kept inside the hard limits and apart), then the value */
+            nd->fx.lo[i] = d->hard_lo; nd->fx.hi[i] = d->hard_hi;
+            rata_fx_set_bound(&nd->fx, def, i, 0, lo);
+            rata_fx_set_bound(&nd->fx, def, i, 1, hi);
+        }
+        if (n >= 1) rata_fx_set_value(&nd->fx, def, i, val);
+        return true;
+    }
+    return true;   /* unknown fx_ key from another version: ignored */
+}
+
+static void save_fx(FILE* f, const RataNode* nd) {
+    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    if (!def) return;
+    fprintf(f, "fx_on=%d\n", nd->fx.on ? 1 : 0);
+    for (int i = 0; i < def->n_params; ++i) {
+        fprintf(f, "fx_%s=%.4f,%.4f,%.4f\n", def->params[i].key, nd->fx.val[i], nd->fx.lo[i], nd->fx.hi[i]);
+    }
+    for (int c = 0; c < def->n_curves; ++c) {
+        char prefix[64];
+        snprintf(prefix, sizeof(prefix), "fxc_%s_", def->curves[c].key);
+        save_curve(f, prefix, &nd->fx.curve[c]);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------
    Load
    --------------------------------------------------------------------------------------------- */
 
@@ -258,6 +306,7 @@ static void load_node_key(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "pitch_mix") == 0)      nd->pitch_mix = parse_mix_val(v);
     /* EQ */
     else if (parse_curve_key(&nd->eq, "eq_", k, v, false)) {}
+    else if (load_fx_key(nd, k, v)) {}
     /* Compressor */
     else if (strcmp(k, "comp_on") == 0)        nd->comp_on = parse_bool(v);
     else if (strcmp(k, "comp_thresh") == 0)    nd->comp_thresh_db = (float)atof(v);
@@ -571,7 +620,9 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
             fprintf(f, "gain_on=%d\ngain_db=%.2f\ngain_min_db=%.2f\ngain_max_db=%.2f\n",
                     nd->gain_on ? 1 : 0, nd->gain_db, nd->gain_min_db, nd->gain_max_db);
             break;
-        default: break;
+        default:
+            save_fx(f, nd);
+            break;
         }
         break;
 

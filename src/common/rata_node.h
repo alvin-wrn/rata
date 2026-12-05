@@ -5,6 +5,7 @@
 
 #include "rata_types.h"
 #include "../audio/rata_eq.h"
+#include "rata_fx.h"
 
 static inline bool rata_node_is_wasapi(RataNodeKind k) {
     return k == RATA_NODE_INPUT || k == RATA_NODE_LOOPBACK || k == RATA_NODE_APP || k == RATA_NODE_OUTPUT;
@@ -45,7 +46,8 @@ static inline const char* rata_stream_service_url(int s) {
 
 static inline const char* rata_audio_proc_name(int t) {
     static const char* const names[RATA_APROC_COUNT] = {
-        "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain"
+        "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain",
+        "Overdrive", "Distortion", "Fuzz", "Delay", "Reverb", "Mic Placement", "Transient Shaper"
     };
     return (t >= 0 && t < RATA_APROC_COUNT) ? names[t] : "Processor";
 }
@@ -136,6 +138,8 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->norm_target_db  = -6.0f;
     nd->norm_min_db     = -24.0f;
     nd->norm_max_db     = 0.0f;
+    rata_fx_init_defaults(&nd->fx, proc ? pt : -1);
+    nd->fx.on           = proc && rata_fx_is_fx(pt);
 
     bool sized = (nd->kind == RATA_NODE_LAYOUT || nd->kind == RATA_NODE_VIDEO_ENC);
     nd->scr_res          = sized ? RATA_SCR_RES_1080P : RATA_SCR_RES_NATIVE;

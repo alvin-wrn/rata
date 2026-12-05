@@ -49,6 +49,14 @@ echo [RATA] Building bin\rata.exe...
     src\audio\processors\rata_proc_limiter.c ^
     src\audio\processors\rata_proc_normalize.c ^
     src\audio\processors\rata_proc_gain.c ^
+    src\common\rata_fx.c ^
+    src\audio\processors\rata_fxdsp.c ^
+    src\audio\processors\rata_proc_drive.c ^
+    src\audio\processors\rata_proc_delay.c ^
+    src\audio\processors\rata_proc_reverb.c ^
+    src\audio\processors\rata_proc_mic.c ^
+    src\audio\processors\rata_proc_transient.c ^
+    src\audio\processors\rata_proc_fx.c ^
     src\audio\rata_audio.c ^
     src\video\rata_screen.c ^
     src\video\rata_gpu.c ^
