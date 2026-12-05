@@ -3814,14 +3814,14 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
 
     /* How a view's fullscreen hotkey switches: cut, or a crossfade of up to a second */
     if (n_lay > 0) {
-        ws->ih.r_insp_lay_fade = (RECT){ px + 112, y + 5, px + pw - 66, y + 15 };
+        ws->ih.r_insp_lay_fade = (RECT){ px + 112, y + 5, px + pw - 92, y + 15 };
         draw_insp_slider(ws, th, ws->ih.r_insp_lay_fade, (float)nd->lay_fade_ms, 0.0f, 1000.0f, th->accent);
         wchar_t fl[24];
         if (nd->lay_fade_ms) swprintf(fl, 24, L"Fade %u ms", (unsigned)nd->lay_fade_ms);
         else                 swprintf(fl, 24, L"Cut");
         GdiFlush();
         rata_draw_text(s->hdc, (RECT){ px + 12, y, px + 108, y + 20 }, L"Fullscreen switch", th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-        rata_draw_text(s->hdc, (RECT){ px + pw - 64, y, px + pw - 14, y + 20 }, fl,
+        rata_draw_text(s->hdc, (RECT){ px + pw - 86, y, px + pw - 14, y + 20 }, fl,
                        nd->lay_fade_ms ? th->accent_hi : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
         y += 26;
     }
