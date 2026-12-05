@@ -4258,11 +4258,15 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     ws->last_scr_pv_seq = pv_seq;
                     redraw = true;
                 }
-                for (int k = 0; k < RATA_MAX_NODES; ++k) {
-                    if (ws->app->nodes[k].used && ws->app->nodes[k].kind == RATA_NODE_LAYOUT &&
-                        rata_screen_is_recording(k)) {
-                        redraw = true;
-                        break;
+                static DWORD last_rec_ui_ms = 0;
+                if ((uint32_t)(now_ms - last_rec_ui_ms) >= 200u) {
+                    for (int k = 0; k < RATA_MAX_NODES; ++k) {
+                        if (ws->app->nodes[k].used && ws->app->nodes[k].kind == RATA_NODE_LAYOUT &&
+                            rata_screen_is_recording(k)) {
+                            last_rec_ui_ms = now_ms;
+                            redraw = true;
+                            break;
+                        }
                     }
                 }
                 if (redraw) InvalidateRect(hwnd, NULL, FALSE);

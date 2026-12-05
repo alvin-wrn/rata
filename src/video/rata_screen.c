@@ -20,7 +20,6 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
-#include <icodecapi.h>
 #include <dwmapi.h>
 #include <emmintrin.h>
 #include <math.h>
@@ -52,6 +51,10 @@ static const GUID kMF_MtIlace  = { 0xe2724bb8, 0xe676, 0x4806, { 0xb4, 0xb2, 0xa
 static const GUID kMF_MtFSize  = { 0x1652c33d, 0xd6b2, 0x4012, { 0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d } };
 static const GUID kMF_MtFRate  = { 0xc459a2e8, 0x3d2c, 0x4e44, { 0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0 } };
 static const GUID kMF_MtPAR    = { 0xc6376a1e, 0x8d0a, 0x4027, { 0xbe, 0x45, 0x6d, 0x9a, 0x0a, 0xd3, 0x9b, 0xb6 } };
+static const GUID kMF_MtYuvMat = { 0x3e23d450, 0x2c75, 0x4d25, { 0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27 } };
+static const GUID kMF_MtNomRng = { 0xc21b8ee5, 0xb956, 0x4071, { 0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11 } };
+static const GUID kMF_MtPrim   = { 0xdbfbe4d7, 0x0740, 0x4ee0, { 0x81, 0x92, 0x85, 0x0a, 0xb0, 0xe2, 0x19, 0x35 } };
+static const GUID kMF_MtXfer   = { 0x5fb0fce9, 0xbe5c, 0x4935, { 0xa8, 0x11, 0xec, 0x83, 0x8f, 0x8e, 0xed, 0x93 } };
 static const GUID kMF_MtDefStride = { 0x644b4e48, 0x1e02, 0x4516, { 0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6 } };
 static const GUID kMF_MtAudCh  = { 0x37e48bf5, 0x645e, 0x4c5b, { 0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a } };
 static const GUID kMF_MtAudSr  = { 0x5faeeae7, 0x0290, 0x4c31, { 0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba } };
@@ -61,8 +64,6 @@ static const GUID kMF_MtAudBlk = { 0x322de230, 0x9eeb, 0x43bd, { 0xab, 0x7a, 0xf
 static const GUID kMF_MtIndep         = { 0xc9173739, 0x5e56, 0x461c, { 0xb7, 0x13, 0x46, 0xfb, 0x99, 0x5c, 0xb9, 0x5f } };
 static const GUID kMF_RwHw            = { 0xa634a91c, 0x822b, 0x41b9, { 0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0 } };
 static const GUID kMF_SwDisableThrot  = { 0x08b845d8, 0x2b74, 0x4afe, { 0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f } };
-static const GUID kMF_LowLat          = { 0x9c27891a, 0xed7a, 0x40e1, { 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee } };
-static const GUID kIID_ICodecAPI_Loc  = { 0x901db4c7, 0x31ce, 0x41a2, { 0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda } };
 static const GUID kMF_SrVidProc       = { 0xfb394f3d, 0xccf1, 0x42ee, { 0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d } };
 static const GUID kMF_DevSrcType      = { 0xc60ac5fe, 0x252a, 0x478f, { 0xa0, 0xef, 0xbc, 0x8f, 0xa5, 0xf7, 0xca, 0xd3 } };
 static const GUID kMF_VidCapGuid      = { 0x8ac3587a, 0x4ae7, 0x42d8, { 0x99, 0xe0, 0x0a, 0x60, 0x13, 0xee, 0xf9, 0x0f } };
@@ -2086,6 +2087,10 @@ static bool init_sink_writer(RataScreenRec* r, IMFSinkWriter** out_sw, DWORD* ou
     mt_set_u64_pair(vout, &kMF_MtFSize, r->out_w, r->out_h);
     mt_set_u64_pair(vout, &kMF_MtFRate, r->fps, 1u);
     mt_set_u64_pair(vout, &kMF_MtPAR,   1u, 1u);
+    IMFMediaType_SetUINT32(vout, &kMF_MtYuvMat, 2u); /* BT.709 */
+    IMFMediaType_SetUINT32(vout, &kMF_MtNomRng, 2u); /* 16..235 studio range */
+    IMFMediaType_SetUINT32(vout, &kMF_MtPrim,   2u); /* BT.709 primaries */
+    IMFMediaType_SetUINT32(vout, &kMF_MtXfer,   5u); /* BT.709 transfer */
     hr = IMFSinkWriter_AddStream(sw, vout, &vs);
     IMFMediaType_Release(vout);
     if (FAILED(hr)) { IMFSinkWriter_Release(sw); return false; }
@@ -2097,6 +2102,10 @@ static bool init_sink_writer(RataScreenRec* r, IMFSinkWriter** out_sw, DWORD* ou
     mt_set_u64_pair(vin, &kMF_MtFSize, r->out_w, r->out_h);
     mt_set_u64_pair(vin, &kMF_MtFRate, r->fps, 1u);
     mt_set_u64_pair(vin, &kMF_MtPAR,   1u, 1u);
+    IMFMediaType_SetUINT32(vin, &kMF_MtYuvMat, 2u);
+    IMFMediaType_SetUINT32(vin, &kMF_MtNomRng, 2u);
+    IMFMediaType_SetUINT32(vin, &kMF_MtPrim,   2u);
+    IMFMediaType_SetUINT32(vin, &kMF_MtXfer,   5u);
     hr = IMFSinkWriter_SetInputMediaType(sw, vs, vin, NULL);
     IMFMediaType_Release(vin);
     if (FAILED(hr)) { IMFSinkWriter_Release(sw); return false; }
@@ -2125,17 +2134,8 @@ static bool init_sink_writer(RataScreenRec* r, IMFSinkWriter** out_sw, DWORD* ou
     IMFMediaType_Release(ain);
     if (FAILED(hr)) { IMFSinkWriter_Release(sw); return false; }
 
-    {
-        ICodecAPI* capi = NULL;
-        if (SUCCEEDED(IMFSinkWriter_GetServiceForStream(sw, vs, &GUID_NULL, &kIID_ICodecAPI_Loc, (void**)&capi)) && capi) {
-            VARIANT v; memset(&v, 0, sizeof(v));
-            v.vt      = VT_BOOL;
-            v.boolVal = VARIANT_TRUE;
-            ICodecAPI_SetValue(capi, &kMF_LowLat, &v);
-            ICodecAPI_Release(capi);
-        }
-    }
-
+    /* Note: Do NOT enable CODECAPI_AVLowLatencyMode on AMD/hardware MFTs; it causes
+     * frame drops (~30fps) and broken green chroma reference frames in AMDh264Encoder. */
     hr = IMFSinkWriter_BeginWriting(sw);
     if (FAILED(hr)) { IMFSinkWriter_Release(sw); return false; }
 
@@ -2184,7 +2184,7 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         LONGLONG elapsed_hns = ((now.QuadPart - p->t0.QuadPart) * 10000000LL) / p->freq.QuadPart;
-        LONGLONG next_hns    = (LONGLONG)frame_idx * frame_dur_hns;
+        LONGLONG next_hns    = ((LONGLONG)frame_idx * 10000000LL) / (LONGLONG)r->fps;
 
         if (elapsed_hns < next_hns) {
             LONGLONG wait_hns = next_hns - elapsed_hns;
@@ -2243,9 +2243,9 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
         frame_idx++;
         QueryPerformanceCounter(&now);
         LONGLONG after_hns = ((now.QuadPart - p->t0.QuadPart) * 10000000LL) / p->freq.QuadPart;
-        LONGLONG target_next = (LONGLONG)frame_idx * frame_dur_hns;
+        LONGLONG target_next = ((LONGLONG)frame_idx * 10000000LL) / (LONGLONG)r->fps;
         if (after_hns > target_next + frame_dur_hns * 2LL) {
-            frame_idx = (uint64_t)(after_hns / frame_dur_hns) + 1ULL;
+            frame_idx = (uint64_t)((after_hns * (LONGLONG)r->fps) / 10000000LL) + 1ULL;
         }
     }
 
