@@ -43,6 +43,9 @@ typedef struct RataLayoutLayer {
     float            crop_y;
     float            crop_w;
     float            crop_h;
+    uint8_t          orient_q;             /* Source turned clockwise by orient_q quarter turns, */
+    bool             flip_h, flip_v;       /* then mirrored */
+    float            level;                /* Residual rotation (deg) done by fx[0] (Transform) */
     int              n_fx;                 /* Video Processors between the Screen and the Layout */
     RataVideoFx      fx[RATA_MAX_VFX];
 } RataLayoutLayer;

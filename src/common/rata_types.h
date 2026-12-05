@@ -372,6 +372,16 @@ typedef struct RataNode {
     float               scr_crop_h;       /* Focus Area normalized H (0.05 .. 1.0) */
     bool                scr_crop_lock_ar; /* Lock Focus Area aspect ratio */
     RataScreenAspect    scr_crop_aspect;  /* Helper ratio profile for Focus Area box */
+    /* Screen orientation (how the source is mounted): applied right after capture, so the
+       Focus Area, aspect and every layout see the turned picture. 90-degree steps swap width
+       and height; the rest of the angle levels the picture (zoomed so no corner shows). */
+    float               scr_rotate;       /* -180 .. 180 deg, clockwise */
+    bool                scr_flip_h;       /* mirror left / right */
+    bool                scr_flip_v;       /* mirror top / bottom */
+
+    /* Layout: the view shown alone over the whole canvas (its wire), -1 = normal layout.
+       Runtime only (hotkeys / Fullscreen buttons), not saved. */
+    int32_t             lay_solo_wire;
 
     /* Video Processor settings (the *_on flag is the bypass switch) */
     bool                vp_hsl_on;
@@ -429,6 +439,10 @@ typedef struct RataWire {
     RataScreenFit    vid_fit;
     bool             vid_lock_pos;
     bool             vid_lock_ar;
+    /* Hotkey that shows this view alone over the whole Layout canvas (pressed again: back to
+       the layout). Low byte: virtual key, high byte: MOD_ALT 1 / MOD_CONTROL 2 / MOD_SHIFT 4.
+       0 = none. Global: works while another program has the focus. */
+    uint16_t         vid_hotkey;
 } RataWire;
 
 typedef struct RataViewConfig {

@@ -186,6 +186,10 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->scr_crop_h       = 1.0f;
     nd->scr_crop_lock_ar = false;
     nd->scr_crop_aspect  = RATA_ASP_FREE;
+    nd->scr_rotate       = 0.0f;
+    nd->scr_flip_h       = false;
+    nd->scr_flip_v       = false;
+    nd->lay_solo_wire    = -1;
 
     nd->vp_hsl_on        = vproc && pt == RATA_VPROC_HSL;
     nd->vp_hue           = 0.0f;

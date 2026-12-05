@@ -13,6 +13,7 @@
 #include "video/rata_vfx.h"
 #include "audio/rata_eq.h"
 #include "common/rata_graph.h"
+#include "common/rata_fx.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -580,6 +581,20 @@ bool rata_screen_cam_probe_claim(const wchar_t* dev_id) {
     return ok;
 }
 
+/* Splits a Screen's rotation (clockwise degrees) into quarter turns (done exactly, by
+   moving pixels) and a residual of -45..45 degrees (done by a Transform that also zooms in
+   just enough to keep the frame covered). */
+static int orient_quarters(float rot, float* residual) {
+    float r = fmodf(rot, 360.0f);
+    if (r > 180.0f)   r -= 360.0f;
+    if (r <= -180.0f) r += 360.0f;
+    int q = (int)lroundf(r / 90.0f);
+    float res = r - (float)q * 90.0f;
+    if (fabsf(res) < 0.005f) res = 0.0f;
+    if (residual) *residual = res;
+    return ((q % 4) + 4) % 4;
+}
+
 static void get_source_native_size(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h) {
     uint32_t sw = 1920u, sh = 1080u;
     if (dev_id && wcsncmp(dev_id, L"CAM:", 4) == 0) {
@@ -613,6 +628,7 @@ void rata_screen_resolve_dims(const RataNode* nd, uint32_t* out_w, uint32_t* out
     uint32_t sw = 1920u, sh = 1080u;
     if (nd && nd->kind == RATA_NODE_SCREEN) {
         get_source_native_size(nd->dev_id, &sw, &sh);
+        if (orient_quarters(nd->scr_rotate, NULL) & 1) { uint32_t t = sw; sw = sh; sh = t; }
     }
 
     uint32_t an = sw, ad = sh;
@@ -715,7 +731,9 @@ float rata_screen_get_aspect_float(const RataNode* screen_nd, RataScreenAspect a
     float ch = (screen_nd && screen_nd->scr_crop_h >= 0.05f && screen_nd->scr_crop_h <= 1.0f) ? screen_nd->scr_crop_h : 1.0f;
     float num = (float)(sw ? sw : 1920u) * cw;
     float den = (float)(sh ? sh : 1080u) * ch;
-    return (den > 1.0f) ? (num / den) : (16.0f / 9.0f);
+    float ar = (den > 1.0f) ? (num / den) : (16.0f / 9.0f);
+    if (screen_nd && (orient_quarters(screen_nd->scr_rotate, NULL) & 1) && ar > 0.01f) ar = 1.0f / ar;
+    return ar;
 }
 
 static void fill_layer_source_props(RataLayoutLayer* l, const RataNode* src) {
@@ -728,6 +746,26 @@ static void fill_layer_source_props(RataLayoutLayer* l, const RataNode* src) {
     l->crop_y = (src->scr_crop_y >= 0.0f && src->scr_crop_y <= 1.0f - l->crop_h) ? src->scr_crop_y : (1.0f - l->crop_h);
     if (l->crop_x < 0.0f) l->crop_x = 0.0f;
     if (l->crop_y < 0.0f) l->crop_y = 0.0f;
+    l->orient_q = (uint8_t)orient_quarters(src->scr_rotate, &l->level);
+    l->flip_h   = src->scr_flip_h;
+    l->flip_v   = src->scr_flip_v;
+}
+
+/* Puts the levelling Transform (the residual rotation) first in the layer's chain. Its zoom
+   depends on the drawn box and is set when drawing. */
+static void layer_add_level(RataLayoutLayer* l) {
+    if (fabsf(l->level) < 0.005f) return;
+    const RataFxDef* def = rata_fx_def_video(RATA_VPROC_TRANSFORM);
+    if (!def) { l->level = 0.0f; return; }
+    int n = (l->n_fx < RATA_MAX_VFX) ? l->n_fx : RATA_MAX_VFX - 1;
+    memmove(&l->fx[1], &l->fx[0], (size_t)n * sizeof(RataVideoFx));
+    RataVideoFx* fx = &l->fx[0];
+    memset(fx, 0, sizeof(*fx));
+    fx->type = RATA_VPROC_TRANSFORM;
+    for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; i++) fx->v[i] = def->params[i].def;
+    fx->v[RATA_VTR_ROTATE] = l->level;
+    fx->v[RATA_VTR_EDGE]   = (float)RATA_VTR_EDGE_CLAMP;
+    l->n_fx = n + 1;
 }
 
 /* Active Video Processors of a chain, in processing order. Bypassed or muted ones are skipped. */
@@ -803,6 +841,7 @@ int rata_screen_collect_layout_layers(const RataAppState* st, int layout_node_id
             int procs[RATA_GRAPH_MAX_CHAIN], np = 0;
             rata_graph_video_upstream(st, wr->src_node, procs, RATA_GRAPH_MAX_CHAIN, &np);
             l->n_fx   = resolve_fx_chain(st, procs, np, l->fx, RATA_MAX_VFX);
+            layer_add_level(l);
             l->aspect = wr->vid_aspect;
             l->fit    = wr->vid_fit;
             l->x      = wr->vid_x;
@@ -857,12 +896,27 @@ bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w,
         l->fit    = RATA_SCR_FIT; /* Canvas already has the source aspect; Fit absorbs any estimate error */
         l->x = 0.0f; l->y = 0.0f; l->w = 1.0f; l->h = 1.0f;
         l->black  = rn->muted;
+        layer_add_level(l);
         job->num_layers = 1;
     } else {
         uint32_t lw = 1920u, lh = 1080u;
         rata_screen_resolve_dims(rn, &lw, &lh);
         root_ar = (float)lw / (float)lh;
-        job->num_layers = rata_screen_collect_layout_layers(st, root, NULL, job->layers, RATA_MAX_LAYOUT_LAYERS);
+        int wids[RATA_MAX_LAYOUT_LAYERS];
+        job->num_layers = rata_screen_collect_layout_layers(st, root, wids, job->layers, RATA_MAX_LAYOUT_LAYERS);
+        /* A view brought to the front by its hotkey covers the whole canvas alone: the whole
+           picture, on black where it does not reach */
+        int solo = rn->lay_solo_wire;
+        for (int k = 0; solo >= 0 && k < job->num_layers; k++) {
+            if (wids[k] != solo) continue;
+            if (k) job->layers[0] = job->layers[k];
+            RataLayoutLayer* l = &job->layers[0];
+            l->x = 0.0f; l->y = 0.0f; l->w = 1.0f; l->h = 1.0f;
+            l->fit    = RATA_SCR_FIT;
+            l->hidden = false;
+            job->num_layers = 1;
+            break;
+        }
         if (rn->muted) {
             for (int k = 0; k < job->num_layers; k++) job->layers[k].black = true;
         }
@@ -2284,10 +2338,50 @@ static uint8_t* fx_temp(size_t n) {
     return t_fxbuf;
 }
 
+/* Quarter turns and mirrors of a source area, into a private buffer */
+static __thread uint8_t* t_orbuf;
+static __thread size_t   t_orcap;
+
+static bool orient_area(const DibSurf* src, int sx, int sy, int sw, int sh, int q, bool fh, bool fv, DibSurf* out) {
+    int nw = (q & 1) ? sh : sw, nh = (q & 1) ? sw : sh;
+    size_t need = (size_t)nw * (size_t)nh * 4u;
+    if (t_orcap < need) {
+        free(t_orbuf);
+        t_orbuf = (uint8_t*)malloc(need);
+        t_orcap = t_orbuf ? need : 0;
+        if (!t_orbuf) return false;
+    }
+    const uint32_t* sp = (const uint32_t*)src->px;
+    size_t ss = (size_t)src->w;
+    uint32_t* op = (uint32_t*)t_orbuf;
+    for (int v = 0; v < nh; v++) {
+        int vv = fv ? nh - 1 - v : v;
+        uint32_t* row = op + (size_t)v * (size_t)nw;
+        for (int u = 0; u < nw; u++) {
+            int uu = fh ? nw - 1 - u : u, x, y;
+            switch (q) {   /* output (uu, vv) of the source turned clockwise q quarters */
+            case 1:  x = vv;          y = sh - 1 - uu; break;
+            case 2:  x = sw - 1 - uu; y = sh - 1 - vv; break;
+            case 3:  x = sw - 1 - vv; y = uu;          break;
+            default: x = uu;          y = vv;          break;
+            }
+            row[u] = sp[(size_t)(sy + y) * ss + (size_t)(sx + x)];
+        }
+    }
+    memset(out, 0, sizeof(*out));
+    out->px = t_orbuf;
+    out->w  = nw;
+    out->h  = nh;
+    return true;
+}
+
 static void fx_thread_cleanup(void) {
     free(t_fxbuf);
     t_fxbuf = NULL;
     t_fxcap = 0;
+    free(t_orbuf);
+    t_orbuf = NULL;
+    t_orcap = 0;
     rata_vfx_thread_cleanup();
 }
 
@@ -2377,6 +2471,19 @@ static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const Rata
         }
     }
 
+    /* Screen orientation: quarter turns and mirrors move pixels (exact); the residual angle is
+     * the levelling Transform at fx[0] */
+    bool oriented = l->orient_q != 0 || l->flip_h || l->flip_v;
+    DibSurf osurf;
+    if (oriented && sw >= 2 && sh >= 2 &&
+        orient_area(src_surf, sx, sy, sw, sh, l->orient_q & 3, l->flip_h, l->flip_v, &osurf)) {
+        src_surf = &osurf;
+        sx = 0;
+        sy = 0;
+        sw = osurf.w;
+        sh = osurf.h;
+    }
+
     /* Container box (dx, dy, dw, dh) already reflects layer Ratio in the Layout;
      * Scale (Fit / Crop / Stretch) controls how the delivered image fits inside that container. */
     int fx = dx, fy = dy, fw = dw, fh = dh;
@@ -2403,10 +2510,21 @@ static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const Rata
     }
 
     if (fw < 2 || fh < 2) return;
+    /* The levelling Transform zooms in until the turned picture covers its box again */
+    const RataVideoFx* lfx = l->fx;
+    RataVideoFx lvl[RATA_MAX_VFX];
+    if (fabsf(l->level) >= 0.005f && l->n_fx > 0 && l->fx[0].type == RATA_VPROC_TRANSFORM) {
+        memcpy(lvl, l->fx, (size_t)l->n_fx * sizeof(RataVideoFx));
+        double a  = fabs((double)l->level) * 3.14159265358979 / 180.0;
+        double ar = (double)fw / (double)fh;
+        if (ar < 1.0) ar = 1.0 / ar;
+        lvl[0].v[RATA_VTR_ZOOM] = (float)(100.0 * (cos(a) + sin(a) * ar));
+        lfx = lvl;
+    }
     if (gpu) {
         rata_gpu_draw(gpu, slot, src_surf->px, src_surf->w, src_surf->h, sx, sy, sw, sh,
-                      fx, fy, fw, fh, l->fx, l->n_fx);
-    } else if (rata_vfx_chain_has_table(l->fx, l->n_fx)) {
+                      fx, fy, fw, fh, lfx, l->n_fx);
+    } else if (rata_vfx_chain_has_table(lfx, l->n_fx)) {
         int x0 = fx < 0 ? 0 : fx, y0 = fy < 0 ? 0 : fy;
         int x1 = fx + fw > ow ? ow : fx + fw, y1 = fy + fh > oh ? oh : fy + fh;
         if (x1 - x0 >= 2 && y1 - y0 >= 2) {
@@ -2420,17 +2538,18 @@ static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const Rata
                 t.h  = ch;
                 blit_bgra_fast(&t, fx - x0, fy - y0, fw, fh, src_surf, sx, sy, sw, sh);
                 fx_opaque(buf, (size_t)cw * (size_t)ch);
-                run_chain_cpu(buf, cw, ch, l->fx, l->n_fx);
+                run_chain_cpu(buf, cw, ch, lfx, l->n_fx);
                 composite_over(dst, x0, y0, buf, cw, ch, false);
             }
         }
     } else {
         blit_bgra_fast(dst, fx, fy, fw, fh, src_surf, sx, sy, sw, sh);
         for (int k = 0; k < l->n_fx && k < RATA_MAX_VFX; k++) {
-            apply_fx_bgra(dst, fx, fy, fw, fh, &l->fx[k]);
+            apply_fx_bgra(dst, fx, fy, fw, fh, &lfx[k]);
         }
     }
-    if (l->cursor && wcsncmp(l->dev_id, L"CAM:", 4) != 0) {
+    /* The pointer is mapped onto the unturned picture only */
+    if (l->cursor && !oriented && fabsf(l->level) < 0.005f && wcsncmp(l->dev_id, L"CAM:", 4) != 0) {
         if (overlay_cursor_mapped(dst, gpu, fx, fy, fw, fh, ox, oy, sx, sy, sw, sh) && io_did_cursor) {
             *io_did_cursor = true;
         }

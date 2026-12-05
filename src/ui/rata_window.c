@@ -150,6 +150,9 @@ typedef struct RataLayUiSlot {
     RECT btn_right;
     RECT btn_top;
     RECT btn_bottom;
+    RECT btn_solo;      /* bring to front, whole canvas */
+    RECT btn_key;       /* its global hotkey */
+    RECT btn_key_clr;
 } RataLayUiSlot;
 
 /* Hit boxes of the inspector controls: cleared before every repaint, so a control that is
@@ -168,6 +171,11 @@ typedef struct RataInspHits {
     RECT               r_insp_scr_fps_lock;
     RECT               r_insp_scr_bitrate;
     RECT               r_insp_scr_cursor;
+    RECT               r_insp_scr_rot_dial;     /* Screen orientation: rotation dial */
+    RECT               r_insp_scr_rot_pre[4];   /* -90 / 0 / 90 / 180 presets */
+    RECT               r_insp_scr_flip_h;
+    RECT               r_insp_scr_flip_v;
+    RECT               r_insp_scr_orient_reset;
     RECT               r_insp_scr_crop_mm;
     RECT               r_insp_scr_crop_frame;
     RECT               r_insp_scr_crop_box;
@@ -412,6 +420,9 @@ typedef struct RataWinState {
     RataLayUiSlot      lay_ui[RATA_MAX_LAYOUT_LAYERS];
     int                lay_ui_cnt;
     int                lay_drag_wire;
+    int                hk_cap_wire;        /* Layout view whose hotkey is being typed (-1 none) */
+    uint32_t           hk_sig;             /* what the registered hotkeys were made from */
+    bool               hk_reg[RATA_MAX_WIRES];
     int                lay_drag_mode; /* 0=move, 1=TL, 2=TR, 3=BL, 4=BR */
     float              lay_drag_vx;
     float              lay_drag_vy;
@@ -3320,15 +3331,42 @@ static int draw_scr_slider_row(RataWinState* ws, const RataTheme* th, int px, in
     return y + 24;
 }
 
+static void fx_dial_pt(float cx, float cy, float r, float a_deg, float* x, float* y);
+static void fx_arc(RataSurface* s, float cx, float cy, float r, float a0, float a1, float thick, COLORREF col, float alpha);
+
+/* Screen rotation dial: the absolute angle under the mouse, drawn to the 45 degree marks
+   within 2 degrees; Shift steps by 15 degrees */
+static void scr_rot_drag(RataWinState* ws, int sni, POINT pt) {
+    RataNode* nd = &ws->app->nodes[sni];
+    RECT dr = ws->ih.r_insp_scr_rot_dial;
+    float cx = (float)(dr.left + dr.right) * 0.5f, cy = (float)(dr.top + dr.bottom) * 0.5f;
+    if (fabsf((float)pt.x - cx) < 2.0f && fabsf((float)pt.y - cy) < 2.0f) return;
+    float a = atan2f((float)pt.x - cx, -((float)pt.y - cy)) * 180.0f / 3.14159265f;
+    if (GetKeyState(VK_SHIFT) & 0x8000) {
+        a = roundf(a / 15.0f) * 15.0f;
+    } else {
+        float m = roundf(a / 45.0f) * 45.0f;
+        a = (fabsf(a - m) <= 2.0f) ? m : roundf(a * 10.0f) / 10.0f;
+    }
+    if (a <= -180.0f) a += 360.0f;
+    if (a > 180.0f) a -= 360.0f;
+    if (fabsf(a - nd->scr_rotate) < 0.01f) return;
+    nd->scr_rotate = a;
+    sync_screen_node_preview_and_layouts(ws->app, sni);
+}
+
 static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                         int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
     RataNode dim_nd = *nd;
     dim_nd.scr_aspect = RATA_ASP_SOURCE;
+    uint32_t pvw = 1920u, pvh = 1080u;
+    rata_screen_resolve_dims(&dim_nd, &pvw, &pvh);       /* as delivered (turned) */
+    dim_nd.scr_rotate = 0.0f;
     uint32_t rw = 1920u, rh = 1080u;
-    rata_screen_resolve_dims(&dim_nd, &rw, &rh);
+    rata_screen_resolve_dims(&dim_nd, &rw, &rh);         /* the Focus Area is picked on the unturned source */
 
-    draw_preview_widget(ws, th, px, pw, y, false, rw, rh);
+    draw_preview_widget(ws, th, px, pw, y, false, pvw, pvh);
     y += 184;
 
     bool is_cam = (wcsncmp(nd->dev_id, L"CAM:", 4) == 0);
@@ -3349,6 +3387,84 @@ static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, c
                        th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
     }
     y += 28;
+
+    /* Orientation: free rotation on a dial (quarter turns are exact, other angles zoom in just
+       enough to stay covered), quick angles and mirrors */
+    {
+        rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
+        y += 10;
+        bool turned = fabsf(nd->scr_rotate) > 0.005f || nd->scr_flip_h || nd->scr_flip_v;
+        ws->ih.r_insp_scr_orient_reset = (RECT){ px + pw - 62, y, px + pw - 14, y + 20 };
+        bool rh_ = PtInRect(&ws->ih.r_insp_scr_orient_reset, mpt);
+        rata_fill_round_rect(s, ws->ih.r_insp_scr_orient_reset, 4.0f, rh_ ? th->bg_hover : th->bg_chrome,
+                             rh_ ? th->accent : th->border, 0.7f);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 68, y + 20 }, L"Orientation", th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->ih.r_insp_scr_orient_reset, L"Reset", turned ? th->text_soft : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        y += 26;
+
+        const float R = 28.0f;
+        float cx = (float)(px + pw - 14) - R - 8.0f, cy = (float)y + R + 6.0f;
+        RECT dr = { (int)(cx - R - 5.0f), (int)(cy - R - 5.0f), (int)(cx + R + 6.0f), (int)(cy + R + 6.0f) };
+        ws->ih.r_insp_scr_rot_dial = dr;
+        bool hov = PtInRect(&dr, mpt) || ws->insp_drag_slider == 28;
+        COLORREF col = th->accent;
+        rata_draw_circle_aa(s, cx, cy, R, hov ? th->border_strong : th->border, 1.0f);
+        rata_draw_circle_aa(s, cx, cy, R - 1.3f, th->bg_canvas, 1.0f);
+        fx_arc(s, cx, cy, R - 5.0f, -180.0f, 180.0f, 2.0f, th->border, 0.9f);
+        if (fabsf(nd->scr_rotate) > 0.05f) fx_arc(s, cx, cy, R - 5.0f, 0.0f, nd->scr_rotate, 3.0f, col, 0.95f);
+        for (int t = 0; t < 360; t += 45) {
+            float x0, y0, x1, y1;
+            fx_dial_pt(cx, cy, R - 1.5f, (float)t, &x0, &y0);
+            fx_dial_pt(cx, cy, R + 3.0f, (float)t, &x1, &y1);
+            rata_draw_line_aa(s, x0, y0, x1, y1, 1.0f, th->text_muted, (t % 90) ? 0.5f : 0.9f);
+        }
+        float ex, ey;
+        fx_dial_pt(cx, cy, R - 10.0f, nd->scr_rotate, &ex, &ey);
+        rata_draw_line_aa(s, cx, cy, ex, ey, 2.5f, hov ? th->text : col, 1.0f);
+        rata_draw_circle_aa(s, cx, cy, 3.5f, hov ? th->text : col, 1.0f);
+        rata_draw_circle_aa(s, ex, ey, 3.5f, hov ? th->text : col, 1.0f);
+
+        int lx = px + 12, rx = dr.left - 10;
+        if (rx - lx < 150) rx = lx + 150;
+        /* quick angles */
+        static const float kPre[4] = { -90.0f, 0.0f, 90.0f, 180.0f };
+        static const wchar_t* const kPreLbl[4] = { L"-90\u00B0", L"0\u00B0", L"90\u00B0", L"180\u00B0" };
+        int bw = (rx - lx - 12) / 4;
+        for (int b = 0; b < 4; ++b) {
+            RECT br = { lx + b * (bw + 4), y + 24, (b == 3) ? rx : lx + b * (bw + 4) + bw, y + 44 };
+            ws->ih.r_insp_scr_rot_pre[b] = br;
+            bool on = fabsf(nd->scr_rotate - kPre[b]) < 0.05f || (b == 3 && fabsf(nd->scr_rotate + 180.0f) < 0.05f);
+            rata_fill_round_rect(s, br, 4.0f, on ? th->accent_soft : (PtInRect(&br, mpt) ? th->bg_hover : th->bg_chrome),
+                                 on ? th->accent : th->border, 0.75f);
+        }
+        /* mirrors */
+        int hw = (rx - lx - 4) / 2;
+        ws->ih.r_insp_scr_flip_h = (RECT){ lx, y + 48, lx + hw, y + 68 };
+        ws->ih.r_insp_scr_flip_v = (RECT){ lx + hw + 4, y + 48, rx, y + 68 };
+        rata_fill_round_rect(s, ws->ih.r_insp_scr_flip_h, 4.0f,
+                             nd->scr_flip_h ? th->accent_soft : (PtInRect(&ws->ih.r_insp_scr_flip_h, mpt) ? th->bg_hover : th->bg_chrome),
+                             nd->scr_flip_h ? th->accent : th->border, 0.75f);
+        rata_fill_round_rect(s, ws->ih.r_insp_scr_flip_v, 4.0f,
+                             nd->scr_flip_v ? th->accent_soft : (PtInRect(&ws->ih.r_insp_scr_flip_v, mpt) ? th->bg_hover : th->bg_chrome),
+                             nd->scr_flip_v ? th->accent : th->border, 0.75f);
+        GdiFlush();
+        wchar_t rv[48];
+        swprintf(rv, 48, L"Rotation  %.1f\u00B0", nd->scr_rotate);
+        rata_draw_text(s->hdc, (RECT){ lx, y, rx, y + 20 }, rv, th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
+        for (int b = 0; b < 4; ++b) {
+            bool on = fabsf(nd->scr_rotate - kPre[b]) < 0.05f || (b == 3 && fabsf(nd->scr_rotate + 180.0f) < 0.05f);
+            rata_draw_text(s->hdc, ws->ih.r_insp_scr_rot_pre[b], kPreLbl[b], on ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        }
+        rata_draw_text(s->hdc, ws->ih.r_insp_scr_flip_h, L"\u21C4 Mirror", nd->scr_flip_h ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->ih.r_insp_scr_flip_v, L"\u21C5 Flip", nd->scr_flip_v ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+        y = ((dr.bottom > y + 68) ? dr.bottom : y + 68) + 4;
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 16 },
+                       L"Drag the dial (Shift: 15\u00B0 steps), wheel: 1\u00B0 (Shift: 0.1\u00B0)",
+                       th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 24;
+    }
 
     /* 1) Focus Area Placement Editor (dot-matrix minimap within Screen bounds; never alters Layout size) */
     rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
@@ -3663,6 +3779,8 @@ static int render_frame_size_rows(RataWinState* ws, const RataTheme* th, const R
     return y + 28;
 }
 
+static void hotkey_name(uint16_t hk, wchar_t* out, int cap);
+
 static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
                                    int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -3806,6 +3924,38 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
                            wr->vid_lock_pos ? th->text_muted : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
         }
         y += 24;
+
+        /* To the front: whole canvas now, and the global hotkey that toggles it */
+        {
+            bool solo = nd->lay_solo_wire == wi;
+            bool cap  = ws->hk_cap_wire == wi;
+            sl->btn_solo = (RECT){ px + 12, y, px + 118, y + 20 };
+            sl->btn_key  = (RECT){ px + 122, y, px + pw - (wr->vid_hotkey ? 40 : 14), y + 20 };
+            if (wr->vid_hotkey) sl->btn_key_clr = (RECT){ px + pw - 36, y, px + pw - 14, y + 20 };
+            rata_fill_round_rect(s, sl->btn_solo, 4.0f, solo ? th->accent_soft : (PtInRect(&sl->btn_solo, mpt) ? th->bg_hover : th->bg_chrome),
+                                 solo ? th->accent : th->border, 0.75f);
+            rata_fill_round_rect(s, sl->btn_key, 4.0f, cap ? th->accent_soft : (PtInRect(&sl->btn_key, mpt) ? th->bg_hover : th->bg_chrome),
+                                 cap ? th->accent : th->border, 0.75f);
+            if (wr->vid_hotkey) {
+                rata_fill_round_rect(s, sl->btn_key_clr, 4.0f, PtInRect(&sl->btn_key_clr, mpt) ? th->bg_hover : th->bg_chrome, th->border, 0.7f);
+            }
+            wchar_t kl[64], kn[48];
+            if (cap) {
+                swprintf(kl, 64, L"Press keys\u2026  Esc cancels");
+            } else if (wr->vid_hotkey) {
+                hotkey_name(wr->vid_hotkey, kn, 48);
+                swprintf(kl, 64, L"Key: %ls", kn);
+            } else {
+                swprintf(kl, 64, L"Key: none \u00B7 click to set");
+            }
+            GdiFlush();
+            rata_draw_text(s->hdc, sl->btn_solo, solo ? L"\u25A0 Fullscreen" : L"\u25A1 Fullscreen",
+                           solo ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+            rata_draw_text(s->hdc, sl->btn_key, kl, cap ? th->accent_hi : (wr->vid_hotkey ? th->text_soft : th->text_muted),
+                           ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+            if (wr->vid_hotkey) rata_draw_text(s->hdc, sl->btn_key_clr, L"\u00D7", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+            y += 24;
+        }
 
         /* Dot-matrix Minimap (no video preview inside; shows Layout boundary + draggable Screen box) */
         RECT mm = { px + 12, y, px + 12 + mm_w, y + mm_h };
@@ -6223,6 +6373,136 @@ static bool handle_kbd_midi_key(HWND hwnd, RataWinState* ws, WPARAM wp, LPARAM l
     return handled;
 }
 
+/* ---- Layout view hotkeys ---------------------------------------------------------------
+   Each view (wire into a Layout) can own a global hotkey (vid_hotkey: low byte virtual key,
+   high byte MOD_ALT / MOD_CONTROL / MOD_SHIFT). Pressing it brings that view to the front
+   over the whole canvas; pressing it again returns to the layout. */
+#define RATA_HOTKEY_BASE 0x5200
+
+static void hotkey_name(uint16_t hk, wchar_t* out, int cap) {
+    unsigned vk = hk & 0xFFu, mods = hk >> 8;
+    wchar_t key[48] = L"";
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        swprintf(key, 48, L"F%u", vk - VK_F1 + 1u);
+    } else if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        swprintf(key, 48, L"Num %u", vk - VK_NUMPAD0);
+    } else {
+        UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        bool ext = vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END || vk == VK_PRIOR ||
+                   vk == VK_NEXT || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN ||
+                   vk == VK_DIVIDE || vk == VK_NUMLOCK;
+        if (!sc || GetKeyNameTextW((LONG)((sc << 16) | (ext ? (1u << 24) : 0u)), key, 48) <= 0) {
+            swprintf(key, 48, L"Key %02X", vk);
+        }
+    }
+    swprintf(out, (size_t)cap, L"%ls%ls%ls%ls", (mods & MOD_CONTROL) ? L"Ctrl+" : L"", (mods & MOD_ALT) ? L"Alt+" : L"",
+             (mods & MOD_SHIFT) ? L"Shift+" : L"", key);
+}
+
+static bool wire_is_layout_view(const RataAppState* st, int w) {
+    if (w < 0 || w >= RATA_MAX_WIRES || !st->wires[w].used) return false;
+    const RataWire* wr = &st->wires[w];
+    return wr->dst_pin == 0 && wr->dst_node >= 0 && wr->dst_node < RATA_MAX_NODES &&
+           st->nodes[wr->dst_node].used && st->nodes[wr->dst_node].kind == RATA_NODE_LAYOUT;
+}
+
+/* Registers the hotkeys of every Layout view when they changed (none while one is being typed,
+   so the keys reach the window) */
+static void hotkeys_sync(HWND hwnd, RataWinState* ws) {
+    bool capturing = ws->hk_cap_wire >= 0;
+    uint32_t sig = 2166136261u;
+    for (int w = 0; w < RATA_MAX_WIRES && !capturing; ++w) {
+        if (!ws->app->wires[w].vid_hotkey || !wire_is_layout_view(ws->app, w)) continue;
+        sig = (sig ^ ((uint32_t)w * 65536u + ws->app->wires[w].vid_hotkey)) * 16777619u;
+    }
+    if (capturing) sig = 0;
+    if (sig == ws->hk_sig) return;
+    ws->hk_sig = sig;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        if (ws->hk_reg[w]) { UnregisterHotKey(hwnd, RATA_HOTKEY_BASE + w); ws->hk_reg[w] = false; }
+    }
+    if (capturing) return;
+    wchar_t taken[48] = L"";
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        uint16_t hk = ws->app->wires[w].vid_hotkey;
+        if (!hk || !wire_is_layout_view(ws->app, w)) continue;
+        if (RegisterHotKey(hwnd, RATA_HOTKEY_BASE + w, (UINT)(hk >> 8) | MOD_NOREPEAT, hk & 0xFFu)) {
+            ws->hk_reg[w] = true;
+        } else if (!taken[0]) {
+            hotkey_name(hk, taken, 48);
+        }
+    }
+    if (taken[0]) {
+        wchar_t msg[96];
+        swprintf(msg, 96, L"%ls is already used by another program", taken);
+        set_toast(ws, msg, 3000);
+    }
+}
+
+static void hotkeys_unregister_all(HWND hwnd, RataWinState* ws) {
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        if (ws->hk_reg[w]) { UnregisterHotKey(hwnd, RATA_HOTKEY_BASE + w); ws->hk_reg[w] = false; }
+    }
+    ws->hk_sig = 0;
+}
+
+/* Brings a view to the front of its Layout (whole canvas), or back into the layout */
+static void layout_solo_toggle(HWND hwnd, RataWinState* ws, int wi) {
+    if (!wire_is_layout_view(ws->app, wi)) return;
+    RataNode* lay = &ws->app->nodes[ws->app->wires[wi].dst_node];
+    lay->lay_solo_wire = (lay->lay_solo_wire == wi) ? -1 : wi;
+    int a = get_active_insp_node(ws);
+    if (a >= 0) rata_screen_preview_sync(a, ws->app);
+    rata_export_update_live(ws->app);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* A key typed while a view's hotkey is being set */
+static void hotkey_capture_key(HWND hwnd, RataWinState* ws, WPARAM vk) {
+    int wi = ws->hk_cap_wire;
+    if (!wire_is_layout_view(ws->app, wi)) { ws->hk_cap_wire = -1; return; }
+    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN ||
+        vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+        vk == VK_LMENU || vk == VK_RMENU || vk == VK_CAPITAL || vk == VK_APPS) return;   /* wait for the key */
+    UINT mods = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+    if (GetKeyState(VK_MENU) & 0x8000)    mods |= MOD_ALT;
+    if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= MOD_SHIFT;
+    RataWire* wr = &ws->app->wires[wi];
+    if (vk == VK_ESCAPE && !mods) {
+        /* cancelled */
+    } else if ((vk == VK_BACK || vk == VK_DELETE) && !mods) {
+        wr->vid_hotkey = 0;
+        rata_config_save(ws->app);
+    } else {
+        bool bare_ok = (vk >= VK_F1 && vk <= VK_F24 && vk != VK_F12) || (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) ||
+                       vk == VK_PAUSE || vk == VK_SCROLL || vk == VK_INSERT || vk == VK_HOME || vk == VK_END ||
+                       vk == VK_PRIOR || vk == VK_NEXT;
+        if (!mods && !bare_ok) {
+            set_toast(ws, vk == VK_F12 ? L"F12 is reserved by Windows: add Ctrl, Alt or Shift"
+                                       : L"Add Ctrl, Alt or Shift: a bare key would stop typing in every app", 2600);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return;   /* still waiting */
+        }
+        uint16_t hk = (uint16_t)((vk & 0xFFu) | (mods << 8));
+        wchar_t name[48], msg[128];
+        hotkey_name(hk, name, 48);
+        swprintf(msg, 128, L"%ls brings this view to the front (again: back to the layout)", name);
+        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+            if (w != wi && ws->app->wires[w].used && ws->app->wires[w].vid_hotkey == hk) {
+                ws->app->wires[w].vid_hotkey = 0;
+                swprintf(msg, 128, L"%ls moved to this view", name);
+            }
+        }
+        wr->vid_hotkey = hk;
+        rata_config_save(ws->app);
+        set_toast(ws, msg, 2600);
+    }
+    ws->hk_cap_wire = -1;
+    hotkeys_sync(hwnd, ws);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     RataWinState* ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
@@ -6242,6 +6522,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->hov_pin_node  = -1;
             ws->eq_drag_pt         = -1;
             ws->lay_drag_wire      = -1;
+            ws->hk_cap_wire        = -1;
             ws->scr_crop_drag_mode = -1;
             ws->f_title = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_bold  = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -6365,6 +6646,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
             if (ws && wp == RATA_TIMER_ANIM) {
+                hotkeys_sync(hwnd, ws);
                 bool redraw = rata_canvas_tick_anim(&ws->app->cfg, &ws->anim);
                 if (ws->toast[0] && GetTickCount() >= ws->toast_until) {
                     ws->toast[0] = L'\0';
@@ -6432,6 +6714,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->insp_drag_slider != 0) {
                 int sni = get_active_insp_node(ws);
+                if (sni >= 0 && ws->insp_drag_slider == 28) {
+                    scr_rot_drag(ws, sni, (POINT){ x, y });
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 if (sni >= 0 && ws->insp_drag_slider >= 100) {
                     fx_insp_drag_slider(ws, &ws->app->nodes[sni], (POINT){ x, y });
                     fx_notify(ws, sni);
@@ -7001,6 +7288,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!ws) break;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             POINT pt = { x, y };
+            int hk_was_cap = ws->hk_cap_wire;
+            if (hk_was_cap >= 0) { ws->hk_cap_wire = -1; InvalidateRect(hwnd, NULL, FALSE); }
 
             if (ws->modal_mode != MODAL_NONE) {
                 if (PtInRect(&ws->r_modal_ok, pt)) {
@@ -7196,6 +7485,29 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         sync_screen_node_preview_and_layouts(ws->app, sni);
                         rata_config_save(ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->ih.r_insp_scr_rot_dial, pt)) {
+                        ws->insp_drag_slider = 28;
+                        SetCapture(hwnd);
+                        scr_rot_drag(ws, sni, pt);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    {
+                        static const float kPre[4] = { -90.0f, 0.0f, 90.0f, 180.0f };
+                        bool hit = false;
+                        for (int b = 0; b < 4; ++b) {
+                            if (PtInRect(&ws->ih.r_insp_scr_rot_pre[b], pt)) { nd->scr_rotate = kPre[b]; hit = true; }
+                        }
+                        if (PtInRect(&ws->ih.r_insp_scr_flip_h, pt)) { nd->scr_flip_h = !nd->scr_flip_h; hit = true; }
+                        if (PtInRect(&ws->ih.r_insp_scr_flip_v, pt)) { nd->scr_flip_v = !nd->scr_flip_v; hit = true; }
+                        if (PtInRect(&ws->ih.r_insp_scr_orient_reset, pt)) {
+                            nd->scr_rotate = 0.0f; nd->scr_flip_h = false; nd->scr_flip_v = false; hit = true;
+                        }
+                        if (hit) {
+                            sync_screen_node_preview_and_layouts(ws->app, sni);
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE); return 0;
+                        }
                     }
                     if (PtInRect(&ws->ih.r_insp_scr_crop_aspect, pt)) {
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_CROP_ASPECT, sni, ws->ih.r_insp_scr_crop_aspect, ws->w, ws->h, ws->app);
@@ -7475,6 +7787,23 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         int wi = sl->wire_idx;
                         if (wi < 0 || wi >= RATA_MAX_WIRES || !ws->app->wires[wi].used) continue;
                         RataWire* wr = &ws->app->wires[wi];
+                        if (PtInRect(&sl->btn_solo, pt)) {
+                            layout_solo_toggle(hwnd, ws, wi);
+                            return 0;
+                        }
+                        if (wr->vid_hotkey && PtInRect(&sl->btn_key_clr, pt)) {
+                            wr->vid_hotkey = 0;
+                            rata_config_save(ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (PtInRect(&sl->btn_key, pt)) {
+                            ws->hk_cap_wire = (hk_was_cap == wi) ? -1 : wi;
+                            hotkeys_sync(hwnd, ws);
+                            SetFocus(hwnd);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
                         if (PtInRect(&sl->btn_black, pt)) {
                             wr->vid_black = !wr->vid_black;
                             rata_export_update_live(ws->app);
@@ -8631,6 +8960,22 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
+            {
+                int sni = get_active_insp_node(ws);
+                if (sni >= 0 && ws->app->nodes[sni].kind == RATA_NODE_SCREEN && PtInRect(&ws->ih.r_insp_scr_rot_dial, pt)) {
+                    RataNode* nd = &ws->app->nodes[sni];
+                    float st = (GetKeyState(VK_SHIFT) & 0x8000) ? 0.1f : 1.0f;
+                    float r = nd->scr_rotate + ((delta > 0) ? st : -st);
+                    r = roundf(r / st) * st;
+                    if (r > 180.0f) r -= 360.0f;
+                    if (r < -180.0f) r += 360.0f;
+                    nd->scr_rotate = r;
+                    sync_screen_node_preview_and_layouts(ws->app, sni);
+                    rata_config_save(ws->app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+            }
             if (get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
                 int step = (delta > 0) ? -42 : 42;
                 ws->insp_scroll += step;
@@ -8653,8 +8998,18 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
+        case WM_HOTKEY:
+            if (ws && wp >= RATA_HOTKEY_BASE && wp < (WPARAM)(RATA_HOTKEY_BASE + RATA_MAX_WIRES)) {
+                layout_solo_toggle(hwnd, ws, (int)wp - RATA_HOTKEY_BASE);
+                return 0;
+            }
+            break;
+        case WM_SYSKEYDOWN:
+            if (ws && ws->hk_cap_wire >= 0) { hotkey_capture_key(hwnd, ws, wp); return 0; }
+            break;
         case WM_KEYDOWN: {
             if (!ws) break;
+            if (ws->hk_cap_wire >= 0) { hotkey_capture_key(hwnd, ws, wp); return 0; }
             if (ws->modal_mode != MODAL_NONE) {
                 if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'A') {
                     ws->modal_select_all = true;
@@ -8803,6 +9158,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ws) {
                 KillTimer(hwnd, RATA_TIMER_ANIM);
                 KillTimer(hwnd, RATA_TIMER_DEV_REFRESH);
+                hotkeys_unregister_all(hwnd, ws);
                 MSG dm;
                 while (PeekMessageW(&dm, hwnd, RATA_MSG_DEV_READY, RATA_MSG_DEV_READY, PM_REMOVE)) {
                     free((void*)dm.lParam);

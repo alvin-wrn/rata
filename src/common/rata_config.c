@@ -346,6 +346,9 @@ static void load_node_key(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "scr_crop_h") == 0)     { float c = (float)atof(v); if (c >= 0.05f && c <= 1.0f) nd->scr_crop_h = c; }
     else if (strcmp(k, "scr_crop_lock_ar") == 0) nd->scr_crop_lock_ar = parse_bool(v);
     else if (strcmp(k, "scr_crop_aspect") == 0)  { int a = atoi(v); if (a >= 0 && a < RATA_ASP_COUNT) nd->scr_crop_aspect = (RataScreenAspect)a; }
+    else if (strcmp(k, "scr_rotate") == 0)     { float r = (float)atof(v); if (r >= -180.0f && r <= 180.0f) nd->scr_rotate = r; }
+    else if (strcmp(k, "scr_flip_h") == 0)     nd->scr_flip_h = parse_bool(v);
+    else if (strcmp(k, "scr_flip_v") == 0)     nd->scr_flip_v = parse_bool(v);
     /* Video processors */
     else if (strcmp(k, "vp_hsl_on") == 0)      nd->vp_hsl_on = parse_bool(v);
     else if (strcmp(k, "vp_hue") == 0)         nd->vp_hue = parse_clamped(v, -180.0f, 180.0f, 0.0f);
@@ -405,6 +408,7 @@ static void load_wire_key(RataWire* wr, const char* k, const char* v) {
     else if (strcmp(k, "vid_fit") == 0)      { int ft = atoi(v); if (ft >= 0 && ft < RATA_SCR_FIT_CNT) wr->vid_fit = (RataScreenFit)ft; }
     else if (strcmp(k, "vid_lock_pos") == 0) wr->vid_lock_pos = parse_bool(v);
     else if (strcmp(k, "vid_lock_ar") == 0)  wr->vid_lock_ar  = parse_bool(v);
+    else if (strcmp(k, "vid_hotkey") == 0)   { int h = atoi(v); if (h > 0 && h <= 0x7FFF) wr->vid_hotkey = (uint16_t)h; }
 }
 
 static void load_view_key(RataAppState* st, const char* k, const char* v, int* version) {
@@ -635,6 +639,7 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
         fprintf(f, "scr_cursor=%d\nscr_crop_x=%.4f\nscr_crop_y=%.4f\nscr_crop_w=%.4f\nscr_crop_h=%.4f\nscr_crop_lock_ar=%d\nscr_crop_aspect=%d\n",
                 nd->scr_cursor ? 1 : 0, nd->scr_crop_x, nd->scr_crop_y, nd->scr_crop_w, nd->scr_crop_h,
                 nd->scr_crop_lock_ar ? 1 : 0, (int)nd->scr_crop_aspect);
+        fprintf(f, "scr_rotate=%.2f\nscr_flip_h=%d\nscr_flip_v=%d\n", nd->scr_rotate, nd->scr_flip_h ? 1 : 0, nd->scr_flip_v ? 1 : 0);
         break;
 
     case RATA_NODE_LAYOUT:
@@ -746,6 +751,7 @@ void rata_config_save(const RataAppState* st) {
             fprintf(f, "vid_x=%.4f\nvid_y=%.4f\nvid_w=%.4f\nvid_h=%.4f\nvid_black=%d\nvid_hidden=%d\nvid_z=%d\nvid_aspect=%d\nvid_fit=%d\nvid_lock_pos=%d\nvid_lock_ar=%d\n",
                     wr->vid_x, wr->vid_y, wr->vid_w, wr->vid_h, wr->vid_black ? 1 : 0, wr->vid_hidden ? 1 : 0,
                     (int)wr->vid_z, (int)wr->vid_aspect, (int)wr->vid_fit, wr->vid_lock_pos ? 1 : 0, wr->vid_lock_ar ? 1 : 0);
+            if (wr->vid_hotkey) fprintf(f, "vid_hotkey=%u\n", (unsigned)wr->vid_hotkey);
         }
     }
     fclose(f);
