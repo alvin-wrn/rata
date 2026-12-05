@@ -94,7 +94,8 @@ typedef enum RataDspParamId {
     DSP_PARAM_SCR_BITRATE,
     DSP_PARAM_SCR_HUE,
     DSP_PARAM_SCR_SAT,
-    DSP_PARAM_SCR_LIGHT
+    DSP_PARAM_SCR_LIGHT,
+    DSP_PARAM_SCR_OUTLINE_PX
 } RataDspParamId;
 
 typedef struct RataEqUiBoxes {
@@ -110,13 +111,15 @@ typedef struct RataEqUiBoxes {
 } RataEqUiBoxes;
 
 typedef enum RataLeftTab {
-    TAB_INPUTS    = 0,
-    TAB_APPS      = 1,
-    TAB_LOOPBACKS = 2,
-    TAB_BUSES     = 3,
-    TAB_OUTPUTS   = 4,
-    TAB_SCREENS   = 5,
-    TAB_LAYOUTS   = 6
+    TAB_INPUTS       = 0,
+    TAB_APPS         = 1,
+    TAB_LOOPBACKS    = 2,
+    TAB_BUSES        = 3,
+    TAB_OUTPUTS      = 4,
+    TAB_VID_MONITORS = 5,
+    TAB_VID_CAMERAS  = 6,
+    TAB_VID_APPS     = 7,
+    TAB_LAYOUTS      = 8
 } RataLeftTab;
 
 typedef struct RataLayUiSlot {
@@ -207,14 +210,19 @@ typedef struct RataWinState {
     RECT               r_modal_cancel;
     RECT               r_modal_ok;
 
-    /* Docked left tabbed panel (Inputs, Apps, Loopbacks, Buses, Outputs, Screens, Layouts) */
+    /* Docked left tabbed panel (Audio: Inputs/Apps/Loopbacks/Buses/Outputs | Video: Monitors/Cameras/Apps/Layouts) */
     bool               left_open;
+    int                left_main_tab; /* 0 = Audio, 1 = Video */
+    RataLeftTab        left_aud_tab;
+    RataLeftTab        left_vid_tab;
     RataLeftTab        left_tab;
-    int                tab_scroll[7];
+    int                tab_scroll[9];
     DWORD              last_apps_poll;
     RECT               r_bus_panel;
     RECT               r_left_close;
-    RECT               r_panel_tabs[7];
+    RECT               r_panel_main_tabs[2];
+    RECT               r_panel_tabs[5];
+    int                panel_sub_cnt;
     RECT               r_panel_rows[RATA_MAX_DEVICES + 4];
     int                panel_row_item[RATA_MAX_DEVICES + 4];
     int                panel_row_cnt;
@@ -253,6 +261,9 @@ typedef struct RataWinState {
     RECT               r_insp_scr_fps;
     RECT               r_insp_scr_bitrate;
     RECT               r_insp_scr_cursor;
+    RECT               r_insp_scr_outline_btn;
+    RECT               r_insp_scr_outline_px;
+    RECT               r_insp_scr_outline_col;
     RECT               r_insp_scr_dir;
     RECT               r_insp_scr_open;
     RECT               r_insp_scr_crop_mm;
@@ -1232,6 +1243,14 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     nd->scr_light  = val;
                     nd->scr_hsl_on = true;
                     break;
+                case DSP_PARAM_SCR_OUTLINE_PX: {
+                    int px_v = (int)roundf(val);
+                    if (px_v < 1) px_v = 1;
+                    if (px_v > 24) px_v = 24;
+                    nd->scr_outline_px = (uint32_t)px_v;
+                    nd->scr_outline_on = true;
+                    break;
+                }
                 default: break;
             }
             if (nd->kind == RATA_NODE_SCREEN) {
@@ -1862,27 +1881,39 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
         if (st->layouts[i].used) lay_list[n_lay++] = i;
     }
 
+    int mon_list[RATA_MAX_DEVICES];
+    int cam_list[RATA_MAX_DEVICES];
+    int vwin_list[RATA_MAX_DEVICES];
+    int n_mon = 0, n_cam = 0, n_vwin = 0;
+    for (uint32_t i = 0; i < st->devs.num_screens && i < RATA_MAX_DEVICES; ++i) {
+        if (st->devs.screens[i].kind == RATA_SCR_MONITOR)     mon_list[n_mon++]   = (int)i;
+        else if (st->devs.screens[i].kind == RATA_SCR_CAMERA) cam_list[n_cam++]   = (int)i;
+        else                                                  vwin_list[n_vwin++] = (int)i;
+    }
+
     int n_in  = (int)st->devs.num_inputs;
     int n_app = (int)st->devs.num_apps;
     int n_lb  = 1 + (int)st->devs.num_outputs;
     int n_out = (int)st->devs.num_outputs;
-    int n_scr = (int)st->devs.num_screens;
     int total_items = 0;
-    if (ws->left_tab == TAB_INPUTS)         total_items = n_in;
-    else if (ws->left_tab == TAB_APPS)      total_items = n_app;
-    else if (ws->left_tab == TAB_LOOPBACKS) total_items = n_lb;
-    else if (ws->left_tab == TAB_BUSES)     total_items = n_bus + (n_bus < RATA_MAX_BUSES ? 1 : 0);
-    else if (ws->left_tab == TAB_OUTPUTS)   total_items = n_out;
-    else if (ws->left_tab == TAB_SCREENS)   total_items = n_scr;
-    else                                    total_items = n_lay + (n_lay < RATA_MAX_LAYOUTS ? 1 : 0);
+    if (ws->left_tab == TAB_INPUTS)            total_items = n_in;
+    else if (ws->left_tab == TAB_APPS)         total_items = n_app;
+    else if (ws->left_tab == TAB_LOOPBACKS)    total_items = n_lb;
+    else if (ws->left_tab == TAB_BUSES)        total_items = n_bus + (n_bus < RATA_MAX_BUSES ? 1 : 0);
+    else if (ws->left_tab == TAB_OUTPUTS)      total_items = n_out;
+    else if (ws->left_tab == TAB_VID_MONITORS) total_items = n_mon;
+    else if (ws->left_tab == TAB_VID_CAMERAS)  total_items = n_cam;
+    else if (ws->left_tab == TAB_VID_APPS)     total_items = n_vwin;
+    else                                       total_items = n_lay + (n_lay < RATA_MAX_LAYOUTS ? 1 : 0);
 
     const int px = 0;
     const int py = RATA_TB_H;
     const int pw = RATA_LEFT_W;
     const int bottom = ws->h - RATA_SB_H;
-    const int hdr_h = 30;
-    const int tab_h = 34;
-    const int list_y0 = py + hdr_h + tab_h + 6;
+    const int hdr_h = 28;
+    const int main_h = 28;
+    const int tab_h = 30;
+    const int list_y0 = py + hdr_h + main_h + tab_h + 6;
     const int row_h = 28;
     int max_vis = (bottom - 8 - list_y0) / row_h;
     if (max_vis < 1) max_vis = 1;
@@ -1910,15 +1941,46 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, (RECT){ px + 12, py + 2, px + pw - 36, py + hdr_h },
                    L"Library", th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
 
-    /* 7 Category tabs: Inputs, Apps, Loopbacks, Buses, Outputs, Screens, Layouts */
-    int tab_counts[7] = { n_in, n_app, n_lb, n_bus, n_out, n_scr, n_lay };
-    const wchar_t* tab_names[7] = { L"Inputs", L"Apps", L"Loopbacks", L"Buses", L"Outputs", L"Screens", L"Layouts" };
+    /* Main category row: Audio | Video */
+    int mw = (pw - 20) / 2;
+    for (int m = 0; m < 2; ++m) {
+        int mx0 = px + 8 + m * (mw + 4);
+        int mx1 = (m == 1) ? (px + pw - 8) : (mx0 + mw);
+        RECT mr = { mx0, py + hdr_h + 2, mx1, py + hdr_h + main_h - 3 };
+        ws->r_panel_main_tabs[m] = mr;
+        bool act = (ws->left_main_tab == m);
+        bool hov = PtInRect(&mr, mpt);
+        COLORREF m_bg  = act ? th->accent_soft : (hov ? th->bg_hover : th->bg_chrome);
+        COLORREF m_bdr = act ? th->accent : th->border;
+        rata_fill_round_rect(s, mr, 5.0f, m_bg, m_bdr, act ? 0.85f : 0.55f);
+        GdiFlush();
+        rata_draw_text(s->hdc, mr, (m == 0) ? L"Audio" : L"Video",
+                       act ? th->accent_hi : (hov ? th->text : th->text_soft),
+                       act ? ws->f_bold : ws->f_sm, DT_CENTER | DT_VCENTER);
+    }
+
+    /* Sub-category tabs for active group */
+    int sub_cnt = (ws->left_main_tab == 0) ? 5 : 4;
+    ws->panel_sub_cnt = sub_cnt;
+    static const RataLeftTab kAudTabs[5]  = { TAB_INPUTS, TAB_APPS, TAB_LOOPBACKS, TAB_BUSES, TAB_OUTPUTS };
+    static const wchar_t* const kAudNm[5] = { L"Inputs", L"Apps", L"Loopbacks", L"Buses", L"Outputs" };
+    int kAudCnt[5]                        = { n_in, n_app, n_lb, n_bus, n_out };
+    static const RataLeftTab kVidTabs[4]  = { TAB_VID_MONITORS, TAB_VID_CAMERAS, TAB_VID_APPS, TAB_LAYOUTS };
+    static const wchar_t* const kVidNm[4] = { L"Monitors", L"Cameras", L"Apps", L"Layouts" };
+    int kVidCnt[4]                        = { n_mon, n_cam, n_vwin, n_lay };
+
+    int sub_y0 = py + hdr_h + main_h;
+    int st_w = (pw - 16 - (sub_cnt - 1) * 4) / sub_cnt;
     int tx = px + 8;
-    const int tw = 76;
-    for (int t = 0; t < 7; ++t) {
-        RECT tr = { tx, py + hdr_h + 2, tx + tw, py + hdr_h + tab_h - 6 };
+    for (int t = 0; t < 5; ++t) SetRectEmpty(&ws->r_panel_tabs[t]);
+    for (int t = 0; t < sub_cnt; ++t) {
+        int tx1 = (t == sub_cnt - 1) ? (px + pw - 8) : (tx + st_w);
+        RECT tr = { tx, sub_y0 + 2, tx1, sub_y0 + tab_h - 4 };
         ws->r_panel_tabs[t] = tr;
-        bool act = ((int)ws->left_tab == t);
+        RataLeftTab tid = (ws->left_main_tab == 0) ? kAudTabs[t] : kVidTabs[t];
+        const wchar_t* nm = (ws->left_main_tab == 0) ? kAudNm[t] : kVidNm[t];
+        int cnt_v = (ws->left_main_tab == 0) ? kAudCnt[t] : kVidCnt[t];
+        bool act = (ws->left_tab == tid);
         bool hov = PtInRect(&tr, mpt);
         if (act) {
             rata_fill_round_rect(s, tr, 5.0f, th->accent_soft, th->accent, 0.65f);
@@ -1926,14 +1988,14 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
             rata_fill_round_rect(s, tr, 5.0f, th->bg_hover, th->border, 0.35f);
         }
         wchar_t tlbl[32];
-        swprintf(tlbl, 32, L"%ls (%d)", tab_names[t], tab_counts[t]);
+        swprintf(tlbl, 32, L"%ls (%d)", nm, cnt_v);
         GdiFlush();
         rata_draw_text(s->hdc, tr, tlbl, act ? th->accent_hi : (hov ? th->text : th->text_muted),
                        act ? ws->f_bold : ws->f_sm, DT_CENTER | DT_VCENTER);
-        tx += tw + 3;
+        tx = tx1 + 4;
     }
 
-    rata_fill_rect(s, (RECT){ px + 8, py + hdr_h + tab_h, px + pw - 8, py + hdr_h + tab_h + 1 }, th->border, 0.70f);
+    rata_fill_rect(s, (RECT){ px + 8, sub_y0 + tab_h, px + pw - 8, sub_y0 + tab_h + 1 }, th->border, 0.70f);
 
     ws->panel_row_cnt = 0;
     if (total_items == 0) {
@@ -2046,8 +2108,11 @@ static void render_bus_panel(RataWinState* ws, const RataTheme* th) {
             if (inst_cnt > 0) snprintf(label_u8, sizeof(label_u8), "%s (%d)", d->name, inst_cnt);
             else              snprintf(label_u8, sizeof(label_u8), "%s", d->name);
             swprintf(btxt, 24, L"%uch", d->channels ? d->channels : 2u);
-        } else if (ws->left_tab == TAB_SCREENS) {
-            const RataScreenTarget* sc = &st->devs.screens[idx];
+        } else if (ws->left_tab == TAB_VID_MONITORS || ws->left_tab == TAB_VID_CAMERAS || ws->left_tab == TAB_VID_APPS) {
+            int si = (ws->left_tab == TAB_VID_MONITORS) ? mon_list[idx]
+                   : ((ws->left_tab == TAB_VID_CAMERAS) ? cam_list[idx] : vwin_list[idx]);
+            ws->panel_row_item[slot] = si;
+            const RataScreenTarget* sc = &st->devs.screens[si];
             active_col = RGB(244, 63, 94);
             for (int n = 0; n < RATA_MAX_NODES; ++n) {
                 if (st->nodes[n].used && st->nodes[n].kind == RATA_NODE_SCREEN && _wcsicmp(st->nodes[n].dev_id, sc->id) == 0) inst_cnt++;
@@ -2439,6 +2504,36 @@ static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, c
         GdiFlush();
         rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 22 }, L"Camera Source \u00B7 Focus Area & Color",
                        th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    }
+    y += 28;
+
+    /* Frame Outline (applies identically to Monitor, Camera, and App Screen sources) */
+    ws->r_insp_scr_outline_btn = (RECT){ px + 12,  y, px + 114, y + 22 };
+    ws->r_insp_scr_outline_px  = (RECT){ px + 120, y, px + 198, y + 22 };
+    ws->r_insp_scr_outline_col = (RECT){ px + 204, y, px + pw - 14, y + 22 };
+    rata_fill_round_rect(s, ws->r_insp_scr_outline_btn, 4.0f,
+                         nd->scr_outline_on ? th->accent_soft : (PtInRect(&ws->r_insp_scr_outline_btn, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->scr_outline_on ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_outline_px, 4.0f,
+                         PtInRect(&ws->r_insp_scr_outline_px, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_outline_px, mpt) ? th->accent : th->border, 0.75f);
+    rata_fill_round_rect(s, ws->r_insp_scr_outline_col, 4.0f,
+                         PtInRect(&ws->r_insp_scr_outline_col, mpt) ? th->bg_hover : th->bg_chrome,
+                         PtInRect(&ws->r_insp_scr_outline_col, mpt) ? th->accent : th->border, 0.75f);
+    {
+        uint32_t oc = nd->scr_outline_rgb & 0x00FFFFFFu;
+        COLORREF sw_col = RGB((oc >> 16) & 0xFFu, (oc >> 8) & 0xFFu, oc & 0xFFu);
+        RECT sw_rc = { ws->r_insp_scr_outline_col.left + 6, y + 5, ws->r_insp_scr_outline_col.left + 18, y + 17 };
+        rata_fill_round_rect(s, sw_rc, 2.0f, sw_col, th->border_strong, 0.9f);
+        wchar_t px_lbl[20];
+        swprintf(px_lbl, 20, L"%u px", (unsigned)(nd->scr_outline_px ? nd->scr_outline_px : 3u));
+        GdiFlush();
+        rata_draw_text(s->hdc, ws->r_insp_scr_outline_btn, nd->scr_outline_on ? L"Outline: On" : L"Outline: Off",
+                       nd->scr_outline_on ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, ws->r_insp_scr_outline_px, px_lbl,
+                       nd->scr_outline_on ? th->text : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+        rata_draw_text(s->hdc, (RECT){ sw_rc.right + 4, y, ws->r_insp_scr_outline_col.right - 4, y + 22 },
+                       L"Color", nd->scr_outline_on ? th->text_soft : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     }
     y += 30;
 
@@ -3068,6 +3163,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     SetRectEmpty(&ws->r_insp_scr_fps);
     SetRectEmpty(&ws->r_insp_scr_bitrate);
     SetRectEmpty(&ws->r_insp_scr_cursor);
+    SetRectEmpty(&ws->r_insp_scr_outline_btn);
+    SetRectEmpty(&ws->r_insp_scr_outline_px);
+    SetRectEmpty(&ws->r_insp_scr_outline_col);
     SetRectEmpty(&ws->r_insp_scr_dir);
     SetRectEmpty(&ws->r_insp_scr_open);
     SetRectEmpty(&ws->r_insp_scr_crop_mm);
@@ -3999,8 +4097,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             CREATESTRUCTW* cs = (CREATESTRUCTW*)lp;
             ws = (RataWinState*)cs->lpCreateParams;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)ws);
-            ws->left_open     = true;
-            ws->insp_node_idx = -1;
+            ws->left_open          = true;
+            ws->left_main_tab      = 0;
+            ws->left_aud_tab       = TAB_INPUTS;
+            ws->left_vid_tab       = TAB_VID_MONITORS;
+            ws->left_tab           = TAB_INPUTS;
+            ws->insp_node_idx      = -1;
             ws->hov_wire      = -1;
             ws->hov_pin_node  = -1;
             ws->eq_drag_pt         = -1;
@@ -4141,7 +4243,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     redraw = true;
                 }
                 DWORD now_ms = GetTickCount();
-                if (ws->left_open && (ws->left_tab == TAB_APPS || ws->left_tab == TAB_SCREENS) &&
+                bool is_vid_src_tab = (ws->left_tab == TAB_VID_MONITORS ||
+                                       ws->left_tab == TAB_VID_CAMERAS  ||
+                                       ws->left_tab == TAB_VID_APPS);
+                if (ws->left_open && (ws->left_tab == TAB_APPS || is_vid_src_tab) &&
                     (uint32_t)(now_ms - ws->last_apps_poll) >= 1500u) {
                     ws->last_apps_poll = now_ms;
                     if (ws->left_tab == TAB_APPS) rata_devices_enum_apps(&ws->app->devs);
@@ -4779,13 +4884,32 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
-                for (int t = 0; t < 7; ++t) {
+                for (int m = 0; m < 2; ++m) {
+                    if (PtInRect(&ws->r_panel_main_tabs[m], pt)) {
+                        ws->left_main_tab = m;
+                        ws->left_tab = (m == 0) ? ws->left_aud_tab : ws->left_vid_tab;
+                        ws->last_apps_poll = GetTickCount();
+                        if (ws->left_tab == TAB_APPS) {
+                            rata_devices_enum_apps(&ws->app->devs);
+                        } else if (ws->left_tab == TAB_VID_MONITORS || ws->left_tab == TAB_VID_CAMERAS || ws->left_tab == TAB_VID_APPS) {
+                            rata_devices_enum_screens(&ws->app->devs);
+                        }
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                }
+                for (int t = 0; t < ws->panel_sub_cnt && t < 5; ++t) {
                     if (PtInRect(&ws->r_panel_tabs[t], pt)) {
-                        ws->left_tab = (RataLeftTab)t;
+                        static const RataLeftTab kAudTabs[5] = { TAB_INPUTS, TAB_APPS, TAB_LOOPBACKS, TAB_BUSES, TAB_OUTPUTS };
+                        static const RataLeftTab kVidTabs[4] = { TAB_VID_MONITORS, TAB_VID_CAMERAS, TAB_VID_APPS, TAB_LAYOUTS };
+                        RataLeftTab chosen = (ws->left_main_tab == 0) ? kAudTabs[t] : kVidTabs[t];
+                        ws->left_tab = chosen;
+                        if (ws->left_main_tab == 0) ws->left_aud_tab = chosen;
+                        else                        ws->left_vid_tab = chosen;
                         if (ws->left_tab == TAB_APPS) {
                             ws->last_apps_poll = GetTickCount();
                             rata_devices_enum_apps(&ws->app->devs);
-                        } else if (ws->left_tab == TAB_SCREENS) {
+                        } else if (ws->left_tab == TAB_VID_MONITORS || ws->left_tab == TAB_VID_CAMERAS || ws->left_tab == TAB_VID_APPS) {
                             ws->last_apps_poll = GetTickCount();
                             rata_devices_enum_screens(&ws->app->devs);
                         }
@@ -4849,7 +4973,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         snprintf(ws->panel_drag_name, sizeof(ws->panel_drag_name), "%s", ws->app->devs.outputs[idx].name);
                         wcsncpy(ws->panel_drag_dev_id, ws->app->devs.outputs[idx].id, 255);
                         have = true;
-                    } else if (ws->left_tab == TAB_SCREENS && idx >= 0 && idx < (int)ws->app->devs.num_screens) {
+                    } else if ((ws->left_tab == TAB_VID_MONITORS || ws->left_tab == TAB_VID_CAMERAS || ws->left_tab == TAB_VID_APPS) &&
+                               idx >= 0 && idx < (int)ws->app->devs.num_screens) {
                         ws->panel_drag_kind = RATA_NODE_SCREEN;
                         snprintf(ws->panel_drag_name, sizeof(ws->panel_drag_name), "%s", ws->app->devs.screens[idx].name);
                         wcsncpy(ws->panel_drag_dev_id, ws->app->devs.screens[idx].id, 255);
@@ -4893,6 +5018,31 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (nd->kind == RATA_NODE_SCREEN) {
                     if (PtInRect(&ws->r_insp_scr_cursor, pt)) {
                         nd->scr_cursor = !nd->scr_cursor;
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_outline_btn, pt)) {
+                        nd->scr_outline_on = !nd->scr_outline_on;
+                        sync_screen_node_preview_and_layouts(ws->app, sni);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_outline_px, pt)) {
+                        open_dsp_modal(ws, sni, DSP_PARAM_SCR_OUTLINE_PX, "Outline Width (1 - 24 px)",
+                                       (float)(nd->scr_outline_px ? nd->scr_outline_px : 3u), 0);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_outline_col, pt)) {
+                        static const uint32_t kOutCols[6] = {
+                            0x00FFFFFFu, 0x00F43F5Eu, 0x0038BDF8u, 0x00FBBF24u, 0x0034D399u, 0x00101014u
+                        };
+                        int next_i = 0;
+                        for (int c = 0; c < 6; ++c) {
+                            if ((nd->scr_outline_rgb & 0x00FFFFFFu) == kOutCols[c]) { next_i = (c + 1) % 6; break; }
+                        }
+                        nd->scr_outline_rgb = kOutCols[next_i];
+                        nd->scr_outline_on  = true;
                         sync_screen_node_preview_and_layouts(ws->app, sni);
                         rata_config_save(ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;

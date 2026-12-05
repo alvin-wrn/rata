@@ -302,6 +302,9 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "scr_crop_h") == 0)    { float v0 = (float)atof(v); if (v0 >= 0.05f && v0 <= 1.0f) nd->scr_crop_h = v0; }
             else if (strcmp(k, "scr_crop_lock_ar") == 0) nd->scr_crop_lock_ar = (atoi(v) != 0);
             else if (strcmp(k, "scr_crop_aspect") == 0)  { int a = atoi(v); if (a >= 0 && a < RATA_ASP_COUNT) nd->scr_crop_aspect = (RataScreenAspect)a; }
+            else if (strcmp(k, "scr_outline_on") == 0)   nd->scr_outline_on = (atoi(v) != 0);
+            else if (strcmp(k, "scr_outline_px") == 0)   { uint32_t p = (uint32_t)atoi(v); if (p >= 1u && p <= 24u) nd->scr_outline_px = p; }
+            else if (strcmp(k, "scr_outline_rgb") == 0)  nd->scr_outline_rgb = (uint32_t)strtoul(v, NULL, 16) & 0x00FFFFFFu;
             else if (strcmp(k, "scr_hsl_on") == 0)    nd->scr_hsl_on = (atoi(v) != 0);
             else if (strcmp(k, "scr_hue") == 0)       { float h = (float)atof(v); if (h < -180.0f) h = -180.0f; if (h > 180.0f) h = 180.0f; nd->scr_hue = h; }
             else if (strcmp(k, "scr_sat") == 0)       { float s = (float)atof(v); if (s < -100.0f) s = -100.0f; if (s > 100.0f) s = 100.0f; nd->scr_sat = s; }
@@ -492,9 +495,10 @@ void rata_config_save(const RataAppState* st) {
                     (int)nd->scr_res, (unsigned)nd->scr_w, (unsigned)nd->scr_h, (int)nd->scr_aspect,
                     (int)nd->scr_fit, (unsigned)nd->scr_fps, (unsigned)nd->scr_bitrate_kbps,
                     nd->scr_cursor ? 1 : 0, sdir_u8);
-            fprintf(f, "scr_crop_x=%.4f\nscr_crop_y=%.4f\nscr_crop_w=%.4f\nscr_crop_h=%.4f\nscr_crop_lock_ar=%d\nscr_crop_aspect=%d\nscr_hsl_on=%d\nscr_hue=%.2f\nscr_sat=%.2f\nscr_light=%.2f\n",
+            fprintf(f, "scr_crop_x=%.4f\nscr_crop_y=%.4f\nscr_crop_w=%.4f\nscr_crop_h=%.4f\nscr_crop_lock_ar=%d\nscr_crop_aspect=%d\nscr_outline_on=%d\nscr_outline_px=%u\nscr_outline_rgb=%06X\nscr_hsl_on=%d\nscr_hue=%.2f\nscr_sat=%.2f\nscr_light=%.2f\n",
                     nd->scr_crop_x, nd->scr_crop_y, nd->scr_crop_w, nd->scr_crop_h, nd->scr_crop_lock_ar ? 1 : 0,
-                    (int)nd->scr_crop_aspect, nd->scr_hsl_on ? 1 : 0, nd->scr_hue, nd->scr_sat, nd->scr_light);
+                    (int)nd->scr_crop_aspect, nd->scr_outline_on ? 1 : 0, (unsigned)nd->scr_outline_px, (unsigned)(nd->scr_outline_rgb & 0x00FFFFFFu),
+                    nd->scr_hsl_on ? 1 : 0, nd->scr_hue, nd->scr_sat, nd->scr_light);
             fprintf(f, "scv_en=%d\nscv_n=%d\n", nd->scr_curve.enabled ? 1 : 0, nd->scr_curve.num_pts);
             for (int p = 0; p < nd->scr_curve.num_pts && p < RATA_EQ_MAX_PTS; ++p) {
                 fprintf(f, "scv_pt%d=%.5f,%.2f\n", p, nd->scr_curve.pts[p].x_norm, nd->scr_curve.pts[p].y_db);

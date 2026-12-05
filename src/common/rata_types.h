@@ -272,6 +272,9 @@ typedef struct RataNode {
     float               scr_crop_h;       /* Focus Area normalized H (0.05 .. 1.0) */
     bool                scr_crop_lock_ar; /* Lock Focus Area aspect ratio */
     RataScreenAspect    scr_crop_aspect;  /* Helper ratio profile for Focus Area box */
+    bool                scr_outline_on;   /* Draw outline around captured Screen frame */
+    uint32_t            scr_outline_px;   /* Outline width in px (1..24) */
+    uint32_t            scr_outline_rgb;  /* Outline 0x00RRGGBB color */
     bool                scr_hsl_on;
     float               scr_hue;          /* -180.0f .. +180.0f deg */
     float               scr_sat;          /* -100.0f .. +100.0f % */

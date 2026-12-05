@@ -39,6 +39,7 @@
 
 static const GUID kMF_VidH264  = { 0x34363248, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_VidNV12  = { 0x3231564E, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+static const GUID kMF_VidYUY2  = { 0x32595559, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_VidRGB32 = { 0x00000016, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_AudAAC   = { 0x00001610, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_AudPCM   = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
@@ -363,12 +364,12 @@ static CamDimEntry g_cam_dims[16];
 static int         g_cam_dim_cnt = 0;
 
 static void cam_cache_set_dims(const wchar_t* dev_id, uint32_t w, uint32_t h) {
-    if (!dev_id || !dev_id[0] || w < 16u || h < 16u || !g_scr_inited) return;
-    EnterCriticalSection(&g_pv.lock);
+    if (!dev_id || !dev_id[0] || w < 16u || h < 16u) return;
+    if (g_scr_inited) EnterCriticalSection(&g_pv.lock);
     for (int i = 0; i < g_cam_dim_cnt; i++) {
         if (_wcsicmp(g_cam_dims[i].dev_id, dev_id) == 0) {
             g_cam_dims[i].w = w; g_cam_dims[i].h = h;
-            LeaveCriticalSection(&g_pv.lock);
+            if (g_scr_inited) LeaveCriticalSection(&g_pv.lock);
             return;
         }
     }
@@ -379,13 +380,13 @@ static void cam_cache_set_dims(const wchar_t* dev_id, uint32_t w, uint32_t h) {
         g_cam_dims[g_cam_dim_cnt].h = h;
         g_cam_dim_cnt++;
     }
-    LeaveCriticalSection(&g_pv.lock);
+    if (g_scr_inited) LeaveCriticalSection(&g_pv.lock);
 }
 
 static bool cam_cache_get_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h) {
-    if (!dev_id || !dev_id[0] || !g_scr_inited) return false;
+    if (!dev_id || !dev_id[0]) return false;
     bool ok = false;
-    EnterCriticalSection(&g_pv.lock);
+    if (g_scr_inited) EnterCriticalSection(&g_pv.lock);
     for (int i = 0; i < g_cam_dim_cnt; i++) {
         if (_wcsicmp(g_cam_dims[i].dev_id, dev_id) == 0 && g_cam_dims[i].w >= 16u && g_cam_dims[i].h >= 16u) {
             *out_w = g_cam_dims[i].w;
@@ -394,8 +395,16 @@ static bool cam_cache_get_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t*
             break;
         }
     }
-    LeaveCriticalSection(&g_pv.lock);
+    if (g_scr_inited) LeaveCriticalSection(&g_pv.lock);
     return ok;
+}
+
+bool rata_screen_get_cached_cam_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h) {
+    return cam_cache_get_dims(dev_id, out_w, out_h);
+}
+
+void rata_screen_set_cached_cam_dims(const wchar_t* dev_id, uint32_t w, uint32_t h) {
+    cam_cache_set_dims(dev_id, w, h);
 }
 
 static void get_source_native_size(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h) {
@@ -552,7 +561,10 @@ static void fill_layer_source_props(RataLayoutLayer* l, const RataNode* src) {
     l->crop_y = (src->scr_crop_y >= 0.0f && src->scr_crop_y <= 1.0f - l->crop_h) ? src->scr_crop_y : (1.0f - l->crop_h);
     if (l->crop_x < 0.0f) l->crop_x = 0.0f;
     if (l->crop_y < 0.0f) l->crop_y = 0.0f;
-    l->hsl_on = src->scr_hsl_on;
+    l->outline_on  = src->scr_outline_on;
+    l->outline_px  = (src->scr_outline_px >= 1u && src->scr_outline_px <= 24u) ? src->scr_outline_px : 3u;
+    l->outline_rgb = src->scr_outline_rgb & 0x00FFFFFFu;
+    l->hsl_on      = src->scr_hsl_on;
     l->hue    = src->scr_hue;
     l->sat    = src->scr_sat;
     l->light  = src->scr_light;
@@ -957,9 +969,13 @@ static void ensure_win_async(RataScreenCap* c, HWND hw) {
     }
 }
 
-static void cam_read_media_info(IMFSourceReader* reader, UINT32* out_w, UINT32* out_h, INT32* out_stride) {
+static void cam_read_media_info(IMFSourceReader* reader, UINT32* out_w, UINT32* out_h, INT32* out_stride, GUID* out_sub) {
     IMFMediaType* cur = NULL;
     if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
+        if (out_sub) {
+            memset(out_sub, 0, sizeof(*out_sub));
+            IMFMediaType_GetGUID(cur, &kMF_MtSub, out_sub);
+        }
         UINT64 fs = 0;
         if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &kMF_MtFSize, &fs))) {
             UINT32 w = (UINT32)(fs >> 32);
@@ -977,7 +993,7 @@ static void cam_read_media_info(IMFSourceReader* reader, UINT32* out_w, UINT32* 
 }
 
 static bool cam_open_source(const wchar_t* dev_id, IMFMediaSource** out_src, IMFSourceReader** out_reader,
-                            UINT32* out_w, UINT32* out_h, INT32* out_stride) {
+                            UINT32* out_w, UINT32* out_h, INT32* out_stride, GUID* out_sub) {
     *out_src = NULL; *out_reader = NULL;
     const wchar_t* key = (dev_id && wcsncmp(dev_id, L"CAM:", 4) == 0) ? (dev_id + 4) : L"";
     size_t key_len = wcslen(key);
@@ -1022,17 +1038,15 @@ static bool cam_open_source(const wchar_t* dev_id, IMFMediaSource** out_src, IMF
 
     IMFMediaSource* src = NULL;
     if (match_idx >= 0) {
-        if (match_sym[0]) {
+        hr = IMFActivate_ActivateObject(acts[match_idx], &IID_IMFMediaSource, (void**)&src);
+        if ((FAILED(hr) || !src) && match_sym[0]) {
             IMFAttributes* d_attr = NULL;
             if (SUCCEEDED(MFCreateAttributes(&d_attr, 2)) && d_attr) {
                 IMFAttributes_SetGUID(d_attr, &kMF_DevSrcType, &kMF_VidCapGuid);
                 IMFAttributes_SetString(d_attr, &kMF_VidCapSymLink, match_sym);
-                hr = MFCreateDeviceSource(d_attr, &src);
+                MFCreateDeviceSource(d_attr, &src);
                 IMFAttributes_Release(d_attr);
             }
-        }
-        if (!src) {
-            hr = IMFActivate_ActivateObject(acts[match_idx], &IID_IMFMediaSource, (void**)&src);
         }
     }
     for (UINT32 i = 0; i < cnt; i++) IMFActivate_Release(acts[i]);
@@ -1060,10 +1074,57 @@ static bool cam_open_source(const wchar_t* dev_id, IMFMediaSource** out_src, IMF
     }
 
     *out_w = 1280u; *out_h = 720u; *out_stride = 1280 * 4;
-    cam_read_media_info(reader, out_w, out_h, out_stride);
+    cam_read_media_info(reader, out_w, out_h, out_stride, out_sub);
     *out_src    = src;
     *out_reader = reader;
     return true;
+}
+
+static inline uint8_t cam_clamp_u8(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return (uint8_t)v;
+}
+
+static void cam_yuy2_to_bgra(const uint8_t* src, int src_stride, uint8_t* dst, int w, int h) {
+    for (int y = 0; y < h; y++) {
+        const uint8_t* sp = src + (size_t)y * (size_t)src_stride;
+        uint8_t*       dp = dst + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x + 1 < w; x += 2, sp += 4, dp += 8) {
+            int y0 = sp[0] - 16, u = sp[1] - 128, y1 = sp[2] - 16, v = sp[3] - 128;
+            int c0 = 298 * y0 + 128, c1 = 298 * y1 + 128;
+            int d_u = 100 * u + 208 * v;
+            dp[0] = cam_clamp_u8((c0 + 516 * u) >> 8);
+            dp[1] = cam_clamp_u8((c0 - d_u) >> 8);
+            dp[2] = cam_clamp_u8((c0 + 409 * v) >> 8);
+            dp[3] = 255;
+            dp[4] = cam_clamp_u8((c1 + 516 * u) >> 8);
+            dp[5] = cam_clamp_u8((c1 - d_u) >> 8);
+            dp[6] = cam_clamp_u8((c1 + 409 * v) >> 8);
+            dp[7] = 255;
+        }
+    }
+}
+
+static void cam_nv12_to_bgra(const uint8_t* src, int src_stride, uint8_t* dst, int w, int h) {
+    const uint8_t* yp = src;
+    const uint8_t* uvp = src + (size_t)src_stride * (size_t)h;
+    for (int y = 0; y < h; y++) {
+        const uint8_t* yr  = yp  + (size_t)y * (size_t)src_stride;
+        const uint8_t* uvr = uvp + (size_t)(y >> 1) * (size_t)src_stride;
+        uint8_t*       dp  = dst + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++, dp += 4) {
+            int yv = yr[x] - 16;
+            int ux = (x & ~1);
+            int u = uvr[ux] - 128;
+            int v = uvr[ux + 1] - 128;
+            int c = 298 * yv + 128;
+            dp[0] = cam_clamp_u8((c + 516 * u) >> 8);
+            dp[1] = cam_clamp_u8((c - 100 * u - 208 * v) >> 8);
+            dp[2] = cam_clamp_u8((c + 409 * v) >> 8);
+            dp[3] = 255;
+        }
+    }
 }
 
 static DWORD WINAPI cam_worker_proc(LPVOID param) {
@@ -1073,16 +1134,23 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
     DibSurf local = {0};
 
     if (SUCCEEDED(hr_mf)) {
-        IMFMediaSource*  src    = NULL;
-        IMFSourceReader* reader = NULL;
-        UINT32 cam_w = 1280u, cam_h = 720u;
-        INT32  stride = 1280 * 4;
         wchar_t target_id[256];
         wcsncpy(target_id, c->cam_dev_id, 255);
         target_id[255] = L'\0';
 
-        if (cam_open_source(target_id, &src, &reader, &cam_w, &cam_h, &stride)) {
+        while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
+            IMFMediaSource*  src    = NULL;
+            IMFSourceReader* reader = NULL;
+            UINT32 cam_w = 1280u, cam_h = 720u;
+            INT32  stride = 1280 * 4;
+            GUID   sub = kMF_VidRGB32;
+
+            if (!cam_open_source(target_id, &src, &reader, &cam_w, &cam_h, &stride, &sub)) {
+                Sleep(150);
+                continue;
+            }
             cam_cache_set_dims(target_id, cam_w, cam_h);
+
             while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
                 IMFSample* smp = NULL;
                 DWORD fl = 0; LONGLONG ts = 0;
@@ -1093,18 +1161,22 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                     break;
                 }
                 if (fl & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-                    cam_read_media_info(reader, &cam_w, &cam_h, &stride);
+                    cam_read_media_info(reader, &cam_w, &cam_h, &stride, &sub);
                     cam_cache_set_dims(target_id, cam_w, cam_h);
                 }
                 if (smp) {
                     IMFMediaBuffer* buf = NULL;
                     if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(smp, &buf)) && buf) {
                         int iw = (int)cam_w, ih = (int)cam_h;
+                        bool decoded = false;
                         if (iw >= 16 && ih >= 16 && dib_ensure(&local, iw, ih)) {
                             IMF2DBuffer* b2d = NULL;
                             BYTE* sptr = NULL;
                             LONG  spitch = 0;
-                            if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &kIID_IMF2DBuffer, (void**)&b2d)) && b2d) {
+                            bool is_rgb32 = (memcmp(&sub, &kMF_VidRGB32, sizeof(GUID)) == 0);
+                            bool is_yuy2  = (memcmp(&sub, &kMF_VidYUY2,  sizeof(GUID)) == 0);
+                            bool is_nv12  = (memcmp(&sub, &kMF_VidNV12,  sizeof(GUID)) == 0);
+                            if (is_rgb32 && SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &kIID_IMF2DBuffer, (void**)&b2d)) && b2d) {
                                 if (SUCCEEDED(IMF2DBuffer_Lock2D(b2d, &sptr, &spitch)) && sptr) {
                                     size_t row_b = (size_t)iw * 4u;
                                     for (int y = 0; y < ih; y++) {
@@ -1113,6 +1185,7 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                                             : (sptr + (size_t)(ih - 1 - y) * (size_t)(-spitch));
                                         memcpy(local.px + (size_t)y * row_b, sr, row_b);
                                     }
+                                    decoded = true;
                                     IMF2DBuffer_Unlock2D(b2d);
                                 }
                                 IMF2DBuffer_Release(b2d);
@@ -1120,25 +1193,42 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                                 DWORD cur_len = 0;
                                 if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &sptr, NULL, &cur_len)) && sptr) {
                                     int abs_st = (stride < 0) ? -stride : stride;
-                                    if (abs_st < iw * 4) abs_st = iw * 4;
-                                    if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
-                                        size_t row_b = (size_t)iw * 4u;
-                                        for (int y = 0; y < ih; y++) {
-                                            const BYTE* sr = (stride < 0)
-                                                ? (sptr + (size_t)(ih - 1 - y) * (size_t)abs_st)
-                                                : (sptr + (size_t)y * (size_t)abs_st);
-                                            memcpy(local.px + (size_t)y * row_b, sr, row_b);
+                                    if (is_yuy2) {
+                                        if (abs_st < iw * 2) abs_st = iw * 2;
+                                        if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
+                                            cam_yuy2_to_bgra(sptr, abs_st, local.px, iw, ih);
+                                            decoded = true;
+                                        }
+                                    } else if (is_nv12) {
+                                        if (abs_st < iw) abs_st = iw;
+                                        if ((size_t)abs_st * (size_t)(ih * 3 / 2) <= (size_t)cur_len) {
+                                            cam_nv12_to_bgra(sptr, abs_st, local.px, iw, ih);
+                                            decoded = true;
+                                        }
+                                    } else {
+                                        if (abs_st < iw * 4) abs_st = iw * 4;
+                                        if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
+                                            size_t row_b = (size_t)iw * 4u;
+                                            for (int y = 0; y < ih; y++) {
+                                                const BYTE* sr = (stride < 0)
+                                                    ? (sptr + (size_t)(ih - 1 - y) * (size_t)abs_st)
+                                                    : (sptr + (size_t)y * (size_t)abs_st);
+                                                memcpy(local.px + (size_t)y * row_b, sr, row_b);
+                                            }
+                                            decoded = true;
                                         }
                                     }
                                     IMFMediaBuffer_Unlock(buf);
                                 }
                             }
-                            EnterCriticalSection(&c->cam_lock);
-                            if (dib_ensure(&c->cam_ready_dib, iw, ih)) {
-                                memcpy(c->cam_ready_dib.px, local.px, (size_t)iw * (size_t)ih * 4u);
-                                c->cam_ready_valid = true;
+                            if (decoded) {
+                                EnterCriticalSection(&c->cam_lock);
+                                if (dib_ensure(&c->cam_ready_dib, iw, ih)) {
+                                    memcpy(c->cam_ready_dib.px, local.px, (size_t)iw * (size_t)ih * 4u);
+                                    c->cam_ready_valid = true;
+                                }
+                                LeaveCriticalSection(&c->cam_lock);
                             }
-                            LeaveCriticalSection(&c->cam_lock);
                         }
                         IMFMediaBuffer_Release(buf);
                     }
@@ -1148,6 +1238,7 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
             IMFSourceReader_Release(reader);
             IMFMediaSource_Shutdown(src);
             IMFMediaSource_Release(src);
+            if (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) Sleep(120);
         }
         MFShutdown();
     }
@@ -1161,6 +1252,10 @@ static void ensure_cam_async(RataScreenCap* c, const wchar_t* dev_id) {
     if (!c->cam_lock_init) {
         InitializeCriticalSection(&c->cam_lock);
         c->cam_lock_init = true;
+    }
+    if (c->cam_thread && WaitForSingleObject(c->cam_thread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(c->cam_thread);
+        c->cam_thread = NULL;
     }
     if (!c->cam_thread) {
         wcsncpy(c->cam_dev_id, dev_id, 255);
@@ -1671,6 +1766,31 @@ static void draw_layer_into_dst(DibSurf* dst, const RataLayoutLayer* l, RataScre
     if (fw < 2 || fh < 2) return;
     blit_bgra_fast(dst, fx, fy, fw, fh, src_surf, sx, sy, sw, sh);
     apply_color_and_curve_bgra(dst, fx, fy, fw, fh, l);
+    if (l->outline_on) {
+        int opx = (int)(l->outline_px ? l->outline_px : 3u);
+        if (opx < 1) opx = 1;
+        if (opx > fw / 2) opx = fw / 2;
+        if (opx > fh / 2) opx = fh / 2;
+        if (opx >= 1) {
+            uint32_t oc = 0xFF000000u | (l->outline_rgb & 0x00FFFFFFu);
+            int x0 = (fx < 0) ? 0 : fx;
+            int y0 = (fy < 0) ? 0 : fy;
+            int x1 = (fx + fw > dst->w) ? dst->w : (fx + fw);
+            int y1 = (fy + fh > dst->h) ? dst->h : (fy + fh);
+            int in_x0 = fx + opx, in_y0 = fy + opx, in_x1 = fx + fw - opx, in_y1 = fy + fh - opx;
+            for (int yy = y0; yy < y1; yy++) {
+                uint32_t* row = (uint32_t*)(dst->px + (size_t)yy * (size_t)dst->w * 4u);
+                if (yy < in_y0 || yy >= in_y1) {
+                    for (int xx = x0; xx < x1; xx++) row[xx] = oc;
+                } else {
+                    int lx1 = (in_x0 < x1) ? in_x0 : x1;
+                    int rx0 = (in_x1 > x0) ? in_x1 : x0;
+                    for (int xx = x0; xx < lx1; xx++) row[xx] = oc;
+                    for (int xx = rx0; xx < x1; xx++) row[xx] = oc;
+                }
+            }
+        }
+    }
     if (l->cursor && wcsncmp(l->dev_id, L"CAM:", 4) != 0) {
         if (overlay_cursor_mapped(dst, fx, fy, fw, fh, ox, oy, sx, sy, sw, sh) && io_did_cursor) {
             *io_did_cursor = true;
@@ -1722,18 +1842,24 @@ static void publish_preview_from_bgra(const uint8_t* src_px, int sw, int sh) {
     uint32_t pw = 0, ph = 0;
     compute_pv_fit_size((uint32_t)sw, (uint32_t)sh, SCR_PV_MAX_W, SCR_PV_MAX_H, &pw, &ph);
 
+    uint32_t tmp_pv[SCR_PV_MAX_W * SCR_PV_MAX_H];
+    for (uint32_t y = 0; y < ph; y++) {
+        int sy = (int)(((uint64_t)y * (uint64_t)sh) / ph);
+        if (sy >= sh) sy = sh - 1;
+        const uint32_t* srow = (const uint32_t*)(src_px + (size_t)sy * (size_t)sw * 4u);
+        uint32_t* drow = tmp_pv + (size_t)y * SCR_PV_MAX_W;
+        for (uint32_t x = 0; x < pw; x++) {
+            int sx = (int)(((uint64_t)x * (uint64_t)sw) / pw);
+            if (sx >= sw) sx = sw - 1;
+            drow[x] = srow[sx] | 0xFF000000u;
+        }
+    }
+
     EnterCriticalSection(&g_pv.lock);
     if (g_pv.px) {
+        size_t row_b = (size_t)pw * sizeof(uint32_t);
         for (uint32_t y = 0; y < ph; y++) {
-            int sy = (int)(((uint64_t)y * (uint64_t)sh) / ph);
-            if (sy >= sh) sy = sh - 1;
-            const uint32_t* srow = (const uint32_t*)(src_px + (size_t)sy * (size_t)sw * 4u);
-            uint32_t* drow = g_pv.px + (size_t)y * SCR_PV_MAX_W;
-            for (uint32_t x = 0; x < pw; x++) {
-                int sx = (int)(((uint64_t)x * (uint64_t)sw) / pw);
-                if (sx >= sw) sx = sw - 1;
-                drow[x] = srow[sx] | 0xFF000000u;
-            }
+            memcpy(g_pv.px + (size_t)y * SCR_PV_MAX_W, tmp_pv + (size_t)y * SCR_PV_MAX_W, row_b);
         }
         g_pv.pw    = pw;
         g_pv.ph    = ph;
@@ -2309,6 +2435,21 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
         oh = g_pv.out_h;
         LeaveCriticalSection(&g_pv.lock);
 
+        bool has_cam = false;
+        for (int k = 0; k < n_layers; k++) {
+            if (wcsncmp(local_layers[k].dev_id, L"CAM:", 4) == 0) { has_cam = true; break; }
+        }
+        if (n_layers == 1 && local_layers[0].x <= 0.001f && local_layers[0].w >= 0.999f &&
+            wcsncmp(local_layers[0].dev_id, L"CAM:", 4) == 0) {
+            uint32_t cw = 0, ch = 0;
+            if (cam_cache_get_dims(local_layers[0].dev_id, &cw, &ch) && (cw != ow || ch != oh)) {
+                ow = cw; oh = ch;
+                EnterCriticalSection(&g_pv.lock);
+                g_pv.out_w = cw; g_pv.out_h = ch;
+                LeaveCriticalSection(&g_pv.lock);
+            }
+        }
+
         uint32_t pw = 0, ph = 0;
         compute_pv_fit_size(ow, oh, SCR_PV_MAX_W, SCR_PV_MAX_H, &pw, &ph);
         dib_ensure(&pv_surf, (int)pw, (int)ph);
@@ -2318,7 +2459,7 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
             publish_preview_from_bgra(pv_surf.px, (int)pw, (int)ph);
         }
 
-        WaitForSingleObject(g_pv.wake_ev, 90);
+        WaitForSingleObject(g_pv.wake_ev, has_cam ? 33u : 90u);
     }
 
     dib_free(&pv_surf);
@@ -2648,7 +2789,7 @@ bool rata_screen_preview_blit(uint32_t* dst_px, int dst_w, int dst_h, RECT box,
     int bh = box.bottom - box.top;
     if (bw < 16 || bh < 16) return false;
 
-    if (!TryEnterCriticalSection(&g_pv.lock)) return false;
+    EnterCriticalSection(&g_pv.lock);
     if (!g_pv.valid || g_pv.pw < 2u || g_pv.ph < 2u) {
         LeaveCriticalSection(&g_pv.lock);
         return false;

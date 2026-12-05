@@ -23,12 +23,18 @@ typedef struct RataLayoutLayer {
     float            crop_y;
     float            crop_w;
     float            crop_h;
+    bool             outline_on;
+    uint32_t         outline_px;
+    uint32_t         outline_rgb;
     bool             hsl_on;
     float            hue;
     float            sat;
     float            light;
     RataEqCurve      curve;
 } RataLayoutLayer;
+
+bool rata_screen_get_cached_cam_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h);
+void rata_screen_set_cached_cam_dims(const wchar_t* dev_id, uint32_t w, uint32_t h);
 
 void rata_screen_eval_light_curve_lut(const RataEqCurve* curve, uint8_t out_lut[256]);
 float rata_screen_get_aspect_float(const RataNode* screen_nd, RataScreenAspect asp);

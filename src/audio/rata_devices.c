@@ -6,11 +6,13 @@
 #endif
 
 #include "audio/rata_devices.h"
+#include "video/rata_screen.h"
 
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <mfreadwrite.h>
 #include <tlhelp32.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -21,6 +23,7 @@ static const GUID kMF_DevSrcType      = {0xc60ac5fe,0x252a,0x478f,{0xa0,0xef,0xb
 static const GUID kMF_VidCapGuid      = {0x8ac3587a,0x4ae7,0x42d8,{0x99,0xe0,0x0a,0x60,0x13,0xee,0xf9,0x0f}};
 static const GUID kMF_VidCapFriendly  = {0x60d0e559,0x52f8,0x4fa2,{0xbb,0xce,0xac,0xdb,0x34,0xa8,0xec,0x01}};
 static const GUID kMF_VidCapSymLink   = {0x58f0aad8,0x22bf,0x4f8a,{0xbb,0x3d,0xd2,0xc4,0x97,0x8c,0x6e,0x2f}};
+static const GUID kMF_DevMtFSize      = {0x1652c33d,0xd6b2,0x4012,{0xb8,0x34,0x72,0x03,0x08,0x49,0xa3,0x7d}};
 
 static const GUID kCLSID_MMDeviceEnumerator = {0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E}};
 static const GUID kIID_IMMDeviceEnumerator  = {0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6}};
@@ -421,10 +424,35 @@ static void enum_screen_cameras(RataDeviceList* out) {
                             RataScreenTarget* t = &out->screens[out->num_screens++];
                             memset(t, 0, sizeof(*t));
                             t->kind = RATA_SCR_CAMERA;
-                            t->w    = 1280;
-                            t->h    = 720;
                             _snwprintf(t->id, 255, L"CAM:%ls", id_src);
                             t->id[255] = L'\0';
+                            uint32_t cw = 0, ch = 0;
+                            if (!rata_screen_get_cached_cam_dims(t->id, &cw, &ch)) {
+                                IMFMediaSource* src = NULL;
+                                if (SUCCEEDED(IMFActivate_ActivateObject(acts[i], &IID_IMFMediaSource, (void**)&src)) && src) {
+                                    IMFSourceReader* rdr = NULL;
+                                    if (SUCCEEDED(MFCreateSourceReaderFromMediaSource(src, NULL, &rdr)) && rdr) {
+                                        IMFMediaType* mt = NULL;
+                                        if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(rdr, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &mt)) && mt) {
+                                            UINT64 fs = 0;
+                                            if (SUCCEEDED(IMFMediaType_GetUINT64(mt, &kMF_DevMtFSize, &fs))) {
+                                                UINT32 w0 = (UINT32)(fs >> 32);
+                                                UINT32 h0 = (UINT32)(fs & 0xFFFFFFFFu);
+                                                if (w0 >= 16u && h0 >= 16u) { cw = w0; ch = h0; }
+                                            }
+                                            IMFMediaType_Release(mt);
+                                        }
+                                        IMFSourceReader_Release(rdr);
+                                    }
+                                    IMFMediaSource_Shutdown(src);
+                                    IMFMediaSource_Release(src);
+                                }
+                                if (cw >= 16u && ch >= 16u) {
+                                    rata_screen_set_cached_cam_dims(t->id, cw, ch);
+                                }
+                            }
+                            t->w = (cw >= 16u) ? (int32_t)cw : 1280;
+                            t->h = (ch >= 16u) ? (int32_t)ch : 720;
                             if (fname && fname[0]) {
                                 WideCharToMultiByte(CP_UTF8, 0, fname, -1, t->name, RATA_MAX_STR, NULL, NULL);
                                 t->name[RATA_MAX_STR - 1] = '\0';

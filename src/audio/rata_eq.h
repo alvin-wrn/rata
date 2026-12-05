@@ -101,6 +101,9 @@ static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     nd->scr_crop_h       = 1.0f;
     nd->scr_crop_lock_ar = false;
     nd->scr_crop_aspect  = RATA_ASP_FREE;
+    nd->scr_outline_on   = false;
+    nd->scr_outline_px   = 3u;
+    nd->scr_outline_rgb  = 0x00FFFFFFu;
     nd->scr_hsl_on       = false;
     nd->scr_hue          = 0.0f;
     nd->scr_sat          = 0.0f;
