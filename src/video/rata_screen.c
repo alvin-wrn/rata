@@ -10,6 +10,7 @@
 
 #include "video/rata_screen.h"
 #include "video/rata_gpu.h"
+#include "video/rata_vfx.h"
 #include "audio/rata_eq.h"
 #include "common/rata_graph.h"
 
@@ -738,7 +739,9 @@ static int resolve_fx_chain(const RataAppState* st, const int* procs, int nprocs
         RataVideoFx* fx = &out[n];
         memset(fx, 0, sizeof(*fx));
         fx->type = (RataVideoProcType)p->proc_type;
-        if (p->proc_type == RATA_VPROC_HSL) {
+        if (rata_vfx_is_table(p->proc_type)) {
+            if (!rata_vfx_prepare(fx, p)) continue;
+        } else if (p->proc_type == RATA_VPROC_HSL) {
             if (!p->vp_hsl_on) continue;
             if (fabsf(p->vp_hue) <= 0.2f && fabsf(p->vp_sat) <= 0.2f && fabsf(p->vp_light) <= 0.2f) continue;
             fx->hue   = p->vp_hue;
@@ -2266,6 +2269,61 @@ static void apply_fx_bgra(DibSurf* dst, int fx, int fy, int fw, int fh, const Ra
     }
 }
 
+/* ---- Table-driven processors on the CPU ------------------------------------------------
+   A chain with any of them runs on a private copy of the area (they read neighbours and may
+   write alpha), which is then blended back with its alpha. */
+static __thread uint8_t* t_fxbuf;
+static __thread size_t   t_fxcap;
+
+static uint8_t* fx_temp(size_t n) {
+    if (t_fxcap < n) {
+        free(t_fxbuf);
+        t_fxbuf = (uint8_t*)malloc(n);
+        t_fxcap = t_fxbuf ? n : 0;
+    }
+    return t_fxbuf;
+}
+
+static void fx_thread_cleanup(void) {
+    free(t_fxbuf);
+    t_fxbuf = NULL;
+    t_fxcap = 0;
+    rata_vfx_thread_cleanup();
+}
+
+static void fx_opaque(uint8_t* px, size_t n_px) {
+    for (size_t i = 0; i < n_px; i++) px[i * 4u + 3u] = 255;
+}
+
+static void run_chain_cpu(uint8_t* px, int w, int h, const RataVideoFx* fx, int n) {
+    DibSurf s;
+    memset(&s, 0, sizeof(s));
+    s.px = px;
+    s.w  = w;
+    s.h  = h;
+    uint32_t frame = rata_vfx_frame_now();
+    for (int k = 0; k < n && k < RATA_MAX_VFX; k++) {
+        if (rata_vfx_is_table((int)fx[k].type)) rata_vfx_cpu(&fx[k], px, w, h, w, frame);
+        else                                    apply_fx_bgra(&s, 0, 0, w, h, &fx[k]);
+    }
+}
+
+/* Straight-alpha "over" of a w x h buffer at (x0, y0) of dst (already inside it); with
+   over_black the area underneath counts as black */
+static void composite_over(DibSurf* dst, int x0, int y0, const uint8_t* src, int w, int h, bool over_black) {
+    for (int y = 0; y < h; y++) {
+        uint8_t* d = dst->px + ((size_t)(y0 + y) * (size_t)dst->w + (size_t)x0) * 4u;
+        const uint8_t* s = src + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++, d += 4, s += 4) {
+            int a = s[3];
+            if (a == 255) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; continue; }
+            if (over_black) { d[0] = d[1] = d[2] = 0; }
+            if (a == 0) continue;
+            for (int c = 0; c < 3; c++) d[c] = (uint8_t)(d[c] + (((int)s[c] - (int)d[c]) * a + 127) / 255);
+        }
+    }
+}
+
 static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const RataLayoutLayer* l,
                                 RataScreenCap* cap, FrameMonCache* fmc, bool* io_did_cursor) {
     if (l->hidden) return;
@@ -2348,6 +2406,24 @@ static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const Rata
     if (gpu) {
         rata_gpu_draw(gpu, slot, src_surf->px, src_surf->w, src_surf->h, sx, sy, sw, sh,
                       fx, fy, fw, fh, l->fx, l->n_fx);
+    } else if (rata_vfx_chain_has_table(l->fx, l->n_fx)) {
+        int x0 = fx < 0 ? 0 : fx, y0 = fy < 0 ? 0 : fy;
+        int x1 = fx + fw > ow ? ow : fx + fw, y1 = fy + fh > oh ? oh : fy + fh;
+        if (x1 - x0 >= 2 && y1 - y0 >= 2) {
+            int cw = x1 - x0, ch = y1 - y0;
+            uint8_t* buf = fx_temp((size_t)cw * (size_t)ch * 4u);
+            if (buf) {
+                DibSurf t;
+                memset(&t, 0, sizeof(t));
+                t.px = buf;
+                t.w  = cw;
+                t.h  = ch;
+                blit_bgra_fast(&t, fx - x0, fy - y0, fw, fh, src_surf, sx, sy, sw, sh);
+                fx_opaque(buf, (size_t)cw * (size_t)ch);
+                run_chain_cpu(buf, cw, ch, l->fx, l->n_fx);
+                composite_over(dst, x0, y0, buf, cw, ch, false);
+            }
+        }
     } else {
         blit_bgra_fast(dst, fx, fy, fw, fh, src_surf, sx, sy, sw, sh);
         for (int k = 0; k < l->n_fx && k < RATA_MAX_VFX; k++) {
@@ -2372,7 +2448,9 @@ static void render_composite_layers(DibSurf* dst, RataGpu* gpu, const RataLayout
         int by = (int)llround((double)layers[0].y * (double)dst->h);
         int bw = (int)llround((double)layers[0].w * (double)dst->w);
         int bh = (int)llround((double)layers[0].h * (double)dst->h);
-        full_opaque_base = (bx <= 0 && by <= 0 && bx + bw >= dst->w && by + bh >= dst->h);
+        /* A keyer or a transparent Transform edge lets the cleared frame show through */
+        full_opaque_base = (bx <= 0 && by <= 0 && bx + bw >= dst->w && by + bh >= dst->h) &&
+                           !rata_vfx_chain_has_table(layers[0].fx, layers[0].n_fx);
     }
     if (gpu) {
         rata_gpu_clear(gpu); /* also binds the frame; a clear is free on the GPU */
@@ -2401,6 +2479,22 @@ static void render_job(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, Rata
         int ph = (int)llround((double)job->post_h * (double)dst->h);
         if (gpu) {
             rata_gpu_apply_fx(gpu, px, py, pw, ph, job->post, job->n_post);
+        } else if (rata_vfx_chain_has_table(job->post, job->n_post)) {
+            int x0 = px < 0 ? 0 : px, y0 = py < 0 ? 0 : py;
+            int x1 = px + pw > dst->w ? dst->w : px + pw, y1 = py + ph > dst->h ? dst->h : py + ph;
+            if (x1 - x0 >= 2 && y1 - y0 >= 2) {
+                int cw = x1 - x0, ch = y1 - y0;
+                uint8_t* buf = fx_temp((size_t)cw * (size_t)ch * 4u);
+                if (buf) {
+                    for (int y = 0; y < ch; y++) {
+                        memcpy(buf + (size_t)y * (size_t)cw * 4u,
+                               dst->px + ((size_t)(y0 + y) * (size_t)dst->w + (size_t)x0) * 4u, (size_t)cw * 4u);
+                    }
+                    fx_opaque(buf, (size_t)cw * (size_t)ch);
+                    run_chain_cpu(buf, cw, ch, job->post, job->n_post);
+                    composite_over(dst, x0, y0, buf, cw, ch, true);
+                }
+            }
         } else {
             for (int k = 0; k < job->n_post && k < RATA_MAX_VFX; k++) {
                 apply_fx_bgra(dst, px, py, pw, ph, &job->post[k]);
@@ -2828,6 +2922,7 @@ static DWORD WINAPI venc_thread(LPVOID param) {
     if (timer) CloseHandle(timer);
     if (period_set) timeEndPeriod(1);
     rata_gpu_destroy(gpu);
+    fx_thread_cleanup();
     if (caps) {
         for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) cap_free(&caps[k]);
         free(caps);
@@ -3078,6 +3173,7 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
     }
 
     dib_free(&pv_surf);
+    fx_thread_cleanup();
     free(meters);
     free(job);
     if (caps) {

@@ -681,7 +681,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             *out_w = 190;
             if (!st || !m || m->target_idx < 0 || m->target_idx >= RATA_MAX_NODES) break;
             const RataNode* fnd = &st->nodes[m->target_idx];
-            const RataFxDef* def = rata_fx_def(fnd->proc_type);
+            const RataFxDef* def = rata_node_fx_def(fnd);
             if (!def || m->fx_param < 0 || m->fx_param >= def->n_params) break;
             const RataFxParamDesc* d = &def->params[m->fx_param];
             int cur = (int)lroundf(fnd->fx.val[m->fx_param]);

@@ -1306,7 +1306,7 @@ static void fx_commit_modal(RataWinState* ws) {
     int ni = ws->modal_node_idx;
     if (ni < 0 || ni >= RATA_MAX_NODES || !st->nodes[ni].used || !ws->modal_buf[0]) return;
     RataNode* nd = &st->nodes[ni];
-    const RataFxDef* def = (nd->kind == RATA_NODE_AUDIO_PROC) ? rata_fx_def(nd->proc_type) : NULL;
+    const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return;
     char* end = NULL;
     double dv = strtod(ws->modal_buf, &end);
@@ -1322,7 +1322,8 @@ static void fx_commit_modal(RataWinState* ws) {
         if (which == 0) rata_fx_set_value(&nd->fx, def, i, (float)dv);
         else            rata_fx_set_bound(&nd->fx, def, i, which - 1, (float)dv);
     }
-    rata_audio_sync(ws->audio);
+    if (nd->kind == RATA_NODE_VIDEO_PROC) refresh_video_node(st, ni);
+    else rata_audio_sync(ws->audio);
     rata_config_save(st);
 }
 
@@ -2357,14 +2358,14 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             }
             break;
         case RATA_ACT_FX_CHOICE:
-            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used &&
-                st->nodes[target_idx].kind == RATA_NODE_AUDIO_PROC) {
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
                 RataNode* nd = &st->nodes[target_idx];
-                const RataFxDef* def = rata_fx_def(nd->proc_type);
+                const RataFxDef* def = rata_node_fx_def(nd);
                 int pi = (int)(res.param >> 8), ch = (int)(res.param & 0xFF);
                 if (def && pi >= 0 && pi < def->n_params && def->params[pi].kind == RATA_FXP_CHOICE) {
                     rata_fx_set_value(&nd->fx, def, pi, (float)ch);
-                    rata_audio_sync(ws->audio);
+                    if (nd->kind == RATA_NODE_VIDEO_PROC) refresh_video_node(st, target_idx);
+                    else rata_audio_sync(ws->audio);
                     rata_config_save(st);
                 }
             }
@@ -3474,6 +3475,9 @@ static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, c
 }
 
 /* Video Processor: preview of its output and the controls of its type */
+static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
+                               int px, int pw, int y, POINT mpt);
+
 static int render_video_proc_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
                                        int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -3492,6 +3496,11 @@ static int render_video_proc_inspector(RataWinState* ws, const RataTheme* th, in
     rata_draw_text(s->hdc, ws->ih.r_insp_vp_type, ty_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     y += 30;
     (void)idx;
+
+    if (rata_node_fx_def(nd)) {
+        rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
+        return render_fx_inspector(ws, th, nd, px, pw, y + 10, mpt);
+    }
 
     if (nd->proc_type == RATA_VPROC_HSL) {
     /* Hue / Saturation / Lightness (Photoshop style) */
@@ -4277,7 +4286,7 @@ static void fx_draw_valbox(RataWinState* ws, const RataTheme* th, RECT r, const 
 static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode* nd, int c,
                            int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    const RataFxDef* def = rata_node_fx_def(nd);
     const RataFxCurveDesc* cd = &def->curves[c];
     const RataEqCurve* ec = &nd->fx.curve[c];
     RataEqUiBoxes* bx = &ws->ih.fx_cv[c];
@@ -4307,7 +4316,8 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
     bx->plot = pr;
     bx->ymax = (RECT){ gx, pr.top, gx + 44, pr.top + 18 };
     bx->ymin = (RECT){ gx, pr.bottom - 18, gx + 44, pr.bottom };
-    if (kind == RATA_FXC_WAVE) {
+    bool x_fixed = (kind != RATA_FXC_EQ && kind != RATA_FXC_TRANSFER);   /* phase, hue, 0..1 input */
+    if (x_fixed) {
         SetRectEmpty(&bx->xmin);
         SetRectEmpty(&bx->xmax);
     } else {
@@ -4331,9 +4341,25 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
             int tx = eq_x_to_px(pr, logf(kTickHz[t] / fmin) / (lspan > 1e-5f ? lspan : 1.0f));
             rata_fill_rect(s, (RECT){ tx, pr.top + 1, tx + 1, pr.bottom - 1 }, th->border, 0.45f);
         }
-    } else if (kind == RATA_FXC_WAVE) {
+    } else if (kind == RATA_FXC_WAVE || kind == RATA_FXC_TONE || kind == RATA_FXC_LUMA) {
         for (int t = 1; t < 4; ++t) {
             int tx = eq_x_to_px(pr, (float)t * 0.25f);
+            rata_fill_rect(s, (RECT){ tx, pr.top + 1, tx + 1, pr.bottom - 1 }, th->border, 0.45f);
+        }
+    } else if (kind == RATA_FXC_HUE) {
+        /* Hue reference under the plot, ticks every 60 deg */
+        for (int dx = 1; dx < pr.right - pr.left - 1; dx += 2) {
+            float h6 = 6.0f * (float)dx / (float)(pr.right - pr.left - 1);
+            float xx = 1.0f - fabsf(fmodf(h6, 2.0f) - 1.0f);
+            float r = 0, g = 0, b = 0;
+            int sx = (int)h6;
+            if (sx == 0) { r = 1; g = xx; } else if (sx == 1) { r = xx; g = 1; } else if (sx == 2) { g = 1; b = xx; }
+            else if (sx == 3) { g = xx; b = 1; } else if (sx == 4) { r = xx; b = 1; } else { r = 1; b = xx; }
+            rata_fill_rect(s, (RECT){ pr.left + dx, pr.bottom - 5, pr.left + dx + 2, pr.bottom - 1 },
+                           RGB((int)(r * 255.0f), (int)(g * 255.0f), (int)(b * 255.0f)), 0.85f);
+        }
+        for (int t = 1; t < 6; ++t) {
+            int tx = eq_x_to_px(pr, (float)t / 6.0f);
             rata_fill_rect(s, (RECT){ tx, pr.top + 1, tx + 1, pr.bottom - 1 }, th->border, 0.45f);
         }
     } else if (ec->x_min < 0.0f && ec->x_max > 0.0f) {
@@ -4387,7 +4413,7 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
         int cur_y = eq_y_to_py(pr, ec, rata_eq_eval(ec, xn));
         int y0 = cur_y < zy_clamp ? cur_y : zy_clamp;
         int y1 = cur_y > zy_clamp ? cur_y : zy_clamp;
-        if (kind == RATA_FXC_EQ && y1 > y0 && (dx & 1) == 0) {
+        if ((kind == RATA_FXC_EQ || kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) && y1 > y0 && (dx & 1) == 0) {
             rata_fill_rect(s, (RECT){ cur_x, y0, cur_x + 1, y1 }, curve_col, 0.20f);
         }
         if (dx > 0) rata_draw_line_aa(s, (float)prev_x, (float)prev_y, (float)cur_x, (float)cur_y, 2.0f, curve_col, 0.95f);
@@ -4413,12 +4439,18 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
     } else {
         swprintf(ey_hi, 24, L"%+.2f", ec->y_max);
         swprintf(ey_lo, 24, L"%+.2f", ec->y_min);
-        if (kind == RATA_FXC_WAVE) { swprintf(ex_lo, 24, L"0°"); swprintf(ex_hi, 24, L"360°"); }
+        if (kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) {
+            swprintf(ey_hi, 24, L"%+.0f%%", ec->y_max);
+            swprintf(ey_lo, 24, L"%+.0f%%", ec->y_min);
+        }
+        if (kind == RATA_FXC_WAVE || kind == RATA_FXC_HUE) { swprintf(ex_lo, 24, L"0°"); swprintf(ex_hi, 24, L"360°"); }
+        else if (kind == RATA_FXC_LUMA) { swprintf(ex_lo, 24, L"Dark"); swprintf(ex_hi, 24, L"Bright"); }
+        else if (kind == RATA_FXC_TONE) { swprintf(ex_lo, 24, L"In 0"); swprintf(ex_hi, 24, L"In 1"); }
         else { swprintf(ex_lo, 24, L"in %+.2f", ec->x_min); swprintf(ex_hi, 24, L"in %+.2f", ec->x_max); }
     }
     fx_draw_valbox(ws, th, bx->ymax, ey_hi, th->text_soft, mpt);
     fx_draw_valbox(ws, th, bx->ymin, ey_lo, th->text_soft, mpt);
-    if (kind == RATA_FXC_WAVE) {
+    if (x_fixed) {
         GdiFlush();
         rata_draw_text(s->hdc, (RECT){ pr.left, pr.bottom + 4, pr.left + 56, pr.bottom + 22 }, ex_lo, th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
         rata_draw_text(s->hdc, (RECT){ pr.right - 64, pr.bottom + 4, pr.right, pr.bottom + 22 }, ex_hi, th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
@@ -4443,7 +4475,7 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
 static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return y;
     const RataFxSettings* fx = &nd->fx;
     COLORREF col = fx->on ? th->accent_hi : th->text_muted;
@@ -4530,8 +4562,9 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
 /* Clamps one bound of a curve's plot range (which: 0 = y max, 1 = y min, 2 = x min, 3 = x max) */
 static void fx_set_curve_bound(RataEqCurve* c, int kind, int which, float v) {
     v = (float)round_half_up_val((double)v, 2);
-    float ylim = (kind == RATA_FXC_EQ) ? 60.0f : 4.0f;
-    float ygap = (kind == RATA_FXC_EQ) ? 2.0f : 0.1f;
+    bool pct = (kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA);
+    float ylim = (kind == RATA_FXC_EQ) ? 60.0f : (pct ? 200.0f : 4.0f);
+    float ygap = (kind == RATA_FXC_EQ) ? 2.0f : (pct ? 5.0f : 0.1f);
     if (which == 0) {
         if (v > ylim) v = ylim;
         if (v < c->y_min + ygap) v = c->y_min + ygap;
@@ -4568,15 +4601,21 @@ static void fx_modal_title(const RataFxParamDesc* d, const char* what, char* out
     else                                                           snprintf(out, cap, "%s%s", d->label, what);
 }
 
+/* A table-driven processor changed: audio engine or video chain picks it up */
+static void fx_notify(RataWinState* ws, int ni) {
+    if (ni >= 0 && ni < RATA_MAX_NODES && ws->app->nodes[ni].kind == RATA_NODE_VIDEO_PROC) refresh_video_node(ws->app, ni);
+    else rata_audio_sync(ws->audio);
+}
+
 static void fx_after_edit(HWND hwnd, RataWinState* ws, bool save) {
-    rata_audio_sync(ws->audio);
+    fx_notify(ws, get_active_insp_node(ws));
     if (save) rata_config_save(ws->app);
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
 /* Left button inside the inspector of a table-driven processor; true when handled */
 static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, POINT pt) {
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
     RataFxSettings* fx = &nd->fx;
     if (PtInRect(&ws->ih.fx_on, pt)) {
@@ -4642,7 +4681,8 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
         static const char* kWhat[4] = { "Max", "Min", "Min", "Max" };
         for (int w = 0; w < 4; ++w) {
             if (!PtInRect(bb[w], pt)) continue;
-            const char* ax = (w < 2) ? ((kind == RATA_FXC_EQ) ? "Gain (dB)" : "Output") : ((kind == RATA_FXC_EQ) ? "Freq (Hz)" : "Input");
+            const char* ax = (w < 2) ? ((kind == RATA_FXC_EQ) ? "Gain (dB)" : (kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) ? "Adjust (%)" : "Output")
+                                     : ((kind == RATA_FXC_EQ) ? "Freq (Hz)" : "Input");
             snprintf(title, sizeof(title), "%s %s %s", def->curves[c].label, kWhat[w], ax);
             float cur = (w == 0) ? ec->y_max : (w == 1) ? ec->y_min : (w == 2) ? ec->x_min : ec->x_max;
             open_dsp_modal(ws, sni, FX_MODAL_CURVE | (c << 8) | w, title, cur, 2);
@@ -4672,7 +4712,7 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
                 ec->pts[ins] = (RataEqPoint){ xn, ec->y_min + yn * (ec->y_max - ec->y_min) };
                 ec->num_pts++;
                 hit_k = ins;
-                rata_audio_sync(ws->audio);
+                fx_notify(ws, sni);
             }
             if (hit_k >= 0) {
                 ws->eq_drag_kind = 10 + c;
@@ -4688,7 +4728,7 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
 
 /* Slider drag (insp_drag_slider = 100 + parameter) */
 static void fx_insp_drag_slider(RataWinState* ws, RataNode* nd, int x) {
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    const RataFxDef* def = rata_node_fx_def(nd);
     int i = ws->insp_drag_slider - 100;
     if (!def || i < 0 || i >= def->n_params || i >= RATA_FX_MAX_PARAMS) return;
     RECT tr = ws->ih.fx_slider[i];
@@ -4700,7 +4740,7 @@ static void fx_insp_drag_slider(RataWinState* ws, RataNode* nd, int x) {
 
 /* Curve point drag (eq_drag_kind = 10 + curve) */
 static void fx_insp_drag_point(RataWinState* ws, RataNode* nd, int x, int y) {
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    const RataFxDef* def = rata_node_fx_def(nd);
     int c = ws->eq_drag_kind - 10;
     if (!def || c < 0 || c >= def->n_curves || c >= RATA_FX_MAX_CURVES) return;
     RataEqCurve* ec = &nd->fx.curve[c];
@@ -4721,7 +4761,7 @@ static void fx_insp_drag_point(RataWinState* ws, RataNode* nd, int x, int y) {
         if (yn > 1.0f) yn = 1.0f;
         ec->pts[k].y_db = ec->y_min + yn * (ec->y_max - ec->y_min);
         /* One cycle of a wave: both ends are the same instant */
-        if (def->curves[c].kind == RATA_FXC_WAVE && (k == 0 || k == ec->num_pts - 1)) {
+        if (rata_fx_curve_periodic(def->curves[c].kind) && (k == 0 || k == ec->num_pts - 1)) {
             ec->pts[0].y_db = ec->pts[ec->num_pts - 1].y_db = ec->pts[k].y_db;
         }
     }
@@ -4729,7 +4769,7 @@ static void fx_insp_drag_point(RataWinState* ws, RataNode* nd, int x, int y) {
 
 /* Double click: slider back to its default, curve point back to neutral; true when handled */
 static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) {
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
     for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
         if (!PtInRect(&ws->ih.fx_slider[i], pt)) continue;
@@ -4746,7 +4786,7 @@ static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) 
             int dx = pt.x - eq_x_to_px(pr, ec->pts[k].x_norm), dy = pt.y - eq_y_to_py(pr, ec, ec->pts[k].y_db);
             if (dx * dx + dy * dy > 81) continue;
             ec->pts[k].y_db = rata_fx_curve_default_y(ec, kind, ec->pts[k].x_norm);
-            if (kind == RATA_FXC_WAVE && (k == 0 || k == ec->num_pts - 1)) {
+            if (rata_fx_curve_periodic(kind) && (k == 0 || k == ec->num_pts - 1)) {
                 ec->pts[0].y_db = ec->pts[ec->num_pts - 1].y_db = ec->pts[k].y_db;
             }
             fx_after_edit(hwnd, ws, true);
@@ -4759,7 +4799,7 @@ static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) 
 
 /* Right click on an inner curve point deletes it; true when handled */
 static bool fx_insp_rbutton(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) {
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
     for (int c = 0; c < def->n_curves && c < RATA_FX_MAX_CURVES; ++c) {
         RECT pr = ws->ih.fx_cv[c].plot;
@@ -6008,7 +6048,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && ws->insp_drag_slider >= 100) {
                     fx_insp_drag_slider(ws, &ws->app->nodes[sni], x);
-                    rata_audio_sync(ws->audio);
+                    fx_notify(ws, sni);
                     InvalidateRect(hwnd, NULL, FALSE);
                 } else if (sni >= 0) {
                     RataNode* nd = &ws->app->nodes[sni];
@@ -6114,7 +6154,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && ws->eq_drag_kind >= 10) {
                     fx_insp_drag_point(ws, &ws->app->nodes[sni], x, y);
-                    rata_audio_sync(ws->audio);
+                    fx_notify(ws, sni);
                     InvalidateRect(hwnd, NULL, FALSE);
                 } else if (sni >= 0) {
                     RataNode* nd = &ws->app->nodes[sni];
@@ -6397,6 +6437,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt) && PtInRect(&ws->r_insp_content, pt)) {
                     RataNode* nd = &ws->app->nodes[sni];
+                    if (rata_node_fx_def(nd)) {
+                        if (ws->modal_mode == MODAL_NONE) fx_insp_dblclk(hwnd, ws, nd, pt);
+                        return 0;
+                    }
                     if (nd->kind == RATA_NODE_VIDEO_PROC) {
                         bool sc_chg = false;
                         if (PtInRect(&ws->ih.r_insp_vp_hue_slider, pt))        { nd->vp_hue   = 0.0f; sc_chg = true; }
@@ -6421,10 +6465,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             rata_config_save(ws->app);
                             InvalidateRect(hwnd, NULL, FALSE);
                         }
-                        return 0;
-                    }
-                    if (nd->kind == RATA_NODE_AUDIO_PROC && rata_fx_is_fx(nd->proc_type)) {
-                        if (ws->modal_mode == MODAL_NONE) fx_insp_dblclk(hwnd, ws, nd, pt);
                         return 0;
                     }
                     if (PtInRect(&ws->ih.r_insp_gain_slider, pt)) {
@@ -6832,6 +6872,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_VPROC_TYPE, sni, ws->ih.r_insp_vp_type, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
                     }
+                    if (rata_node_fx_def(nd)) {
+                        fx_insp_lbutton(hwnd, ws, sni, nd, pt);
+                        return 0;
+                    }
                     if (PtInRect(&ws->ih.r_insp_vp_hsl_btn, pt)) {
                         nd->vp_hsl_on = !nd->vp_hsl_on;
                         refresh_video_node(ws->app, sni);
@@ -6943,7 +6987,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_APROC_TYPE, sni, ws->ih.r_insp_proc_type, ws->w, ws->h, ws->app);
                     InvalidateRect(hwnd, NULL, FALSE); return 0;
                 }
-                if (nd->kind == RATA_NODE_AUDIO_PROC && rata_fx_is_fx(nd->proc_type)) {
+                if (rata_node_fx_def(nd)) {
                     fx_insp_lbutton(hwnd, ws, sni, nd, pt);
                     return 0;
                 }
@@ -8009,7 +8053,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         }
                         return 0;
                     }
-                    if (nd->kind == RATA_NODE_AUDIO_PROC && rata_fx_is_fx(nd->proc_type)) {
+                    if (rata_node_fx_def(nd)) {
                         fx_insp_rbutton(hwnd, ws, nd, pt);
                         return 0;
                     }

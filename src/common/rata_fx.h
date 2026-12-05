@@ -19,7 +19,10 @@ typedef enum RataFxParamKind {
 typedef enum RataFxCurveKind {
     RATA_FXC_EQ       = 0, /* Frequency (Hz, log) vs gain (dB), like the EQ processor */
     RATA_FXC_TRANSFER = 1, /* Waveshaper transfer: input level vs output level */
-    RATA_FXC_WAVE     = 2  /* One cycle of a reference sine as it comes out (phase vs level) */
+    RATA_FXC_WAVE     = 2, /* One cycle of a reference sine as it comes out (phase vs level) */
+    RATA_FXC_TONE     = 3, /* Picture tone curve: input 0..1 vs output 0..1 (identity = neutral) */
+    RATA_FXC_HUE      = 4, /* Hue 0..360 deg vs adjustment -100..100 % (flat 0 = neutral, periodic) */
+    RATA_FXC_LUMA     = 5  /* Luma 0..1 vs adjustment -100..100 % (flat 0 = neutral) */
 } RataFxCurveKind;
 
 typedef struct RataFxParamDesc {
@@ -151,14 +154,85 @@ enum {
 };
 enum { RATA_TRS_C_COUNT = 0 };
 
+/* ---- Video processors ----------------------------------------------------------------------
+   Same idea as the audio side: one engine per field, every control continuous and combinable.
+   Pixel sizes (radii, offsets) are given for a 1080-line picture and scale with the view. */
+
+/* Color: primary and secondary grading */
+enum {
+    RATA_VCC_EXPOSURE = 0, RATA_VCC_TEMP, RATA_VCC_TINT,
+    RATA_VCC_CONTRAST, RATA_VCC_PIVOT, RATA_VCC_SHADOWS, RATA_VCC_HIGHLIGHTS,
+    RATA_VCC_BLACK_IN, RATA_VCC_WHITE_IN, RATA_VCC_BLACK_OUT, RATA_VCC_WHITE_OUT,
+    RATA_VCC_LIFT, RATA_VCC_LIFT_R, RATA_VCC_LIFT_G, RATA_VCC_LIFT_B,
+    RATA_VCC_GAMMA, RATA_VCC_GAMMA_R, RATA_VCC_GAMMA_G, RATA_VCC_GAMMA_B,
+    RATA_VCC_GAIN, RATA_VCC_GAIN_R, RATA_VCC_GAIN_G, RATA_VCC_GAIN_B,
+    RATA_VCC_OFFSET, RATA_VCC_OFFSET_R, RATA_VCC_OFFSET_G, RATA_VCC_OFFSET_B,
+    RATA_VCC_SAT, RATA_VCC_VIBRANCE, RATA_VCC_HUE,
+    RATA_VCC_RANGE, RATA_VCC_MIX, RATA_VCC_COUNT
+};
+enum {
+    RATA_VCC_C_RGB = 0, RATA_VCC_C_R, RATA_VCC_C_G, RATA_VCC_C_B,
+    RATA_VCC_C_HUE_SAT, RATA_VCC_C_HUE_HUE, RATA_VCC_C_LUMA_SAT, RATA_VCC_C_COUNT
+};
+
+/* Detail: denoise, blur, local contrast, sharpening */
+enum {
+    RATA_VDT_DENOISE = 0, RATA_VDT_DN_RADIUS, RATA_VDT_DN_THRESH,
+    RATA_VDT_BLUR, RATA_VDT_BLUR_ASPECT,
+    RATA_VDT_CLARITY, RATA_VDT_CL_RADIUS,
+    RATA_VDT_SHARPEN, RATA_VDT_SH_RADIUS, RATA_VDT_SH_THRESH,
+    RATA_VDT_MIX, RATA_VDT_COUNT
+};
+enum { RATA_VDT_C_COUNT = 0 };
+
+/* Keyer: chroma / luma key with a real alpha matte */
+enum {
+    RATA_VKY_MODE = 0, RATA_VKY_KEY_HUE, RATA_VKY_KEY_SAT, RATA_VKY_TOLERANCE, RATA_VKY_SOFTNESS,
+    RATA_VKY_LUMA_LOW, RATA_VKY_LUMA_HIGH, RATA_VKY_LUMA_SOFT,
+    RATA_VKY_CHOKE, RATA_VKY_FEATHER, RATA_VKY_MATTE_GAMMA, RATA_VKY_INVERT,
+    RATA_VKY_SPILL, RATA_VKY_SPILL_RANGE,
+    RATA_VKY_VIEW, RATA_VKY_BG, RATA_VKY_BG_R, RATA_VKY_BG_G, RATA_VKY_BG_B,
+    RATA_VKY_MIX, RATA_VKY_COUNT
+};
+enum { RATA_VKY_C_COUNT = 0 };
+enum { RATA_VKY_MODE_CHROMA = 0, RATA_VKY_MODE_LUMA };
+enum { RATA_VKY_VIEW_COMPOSITE = 0, RATA_VKY_VIEW_MATTE, RATA_VKY_VIEW_SOURCE };
+
+/* Stylize: lens and film character */
+enum {
+    RATA_VST_VIGNETTE = 0, RATA_VST_VIG_SIZE, RATA_VST_VIG_ROUND, RATA_VST_VIG_FEATHER,
+    RATA_VST_GLOW, RATA_VST_GLOW_THRESH, RATA_VST_GLOW_RADIUS,
+    RATA_VST_CA,
+    RATA_VST_GRAIN, RATA_VST_GRAIN_SIZE, RATA_VST_GRAIN_COLOR, RATA_VST_GRAIN_ANIM,
+    RATA_VST_POSTERIZE, RATA_VST_PIXELATE, RATA_VST_SCANLINES, RATA_VST_SCAN_SPACING,
+    RATA_VST_MIX, RATA_VST_COUNT
+};
+enum { RATA_VST_C_COUNT = 0 };
+
+/* Transform: geometry of the picture inside its box */
+enum {
+    RATA_VTR_FLIP_H = 0, RATA_VTR_FLIP_V, RATA_VTR_ROTATE, RATA_VTR_ZOOM, RATA_VTR_ZOOM_X, RATA_VTR_ZOOM_Y,
+    RATA_VTR_PAN_X, RATA_VTR_PAN_Y, RATA_VTR_SKEW_X, RATA_VTR_SKEW_Y, RATA_VTR_EDGE, RATA_VTR_COUNT
+};
+enum { RATA_VTR_C_COUNT = 0 };
+enum { RATA_VTR_EDGE_BLACK = 0, RATA_VTR_EDGE_TRANSPARENT, RATA_VTR_EDGE_CLAMP, RATA_VTR_EDGE_MIRROR, RATA_VTR_EDGE_WRAP };
+
 /* ---- API ---------------------------------------------------------------------------------- */
 
-/* True for the processor types described here */
+/* True for the audio processor types described here */
 bool             rata_fx_is_fx(int proc_type);
-const RataFxDef* rata_fx_def(int proc_type);           /* NULL for other types */
+const RataFxDef* rata_fx_def(int proc_type);           /* Audio; NULL for other types */
+const RataFxDef* rata_fx_def_video(int vproc_type);    /* Video; NULL for other types */
+/* Table of a node: video = processor of a Video Processor node, else of an Audio Processor */
+const RataFxDef* rata_fx_def_for(bool video, int proc_type);
 
-/* Defaults of every parameter and curve of a type (fx->on is left false) */
+/* Defaults of every parameter and curve of a table (def may be NULL; fx->on is left false) */
+void  rata_fx_init_defaults_def(RataFxSettings* fx, const RataFxDef* def);
 void  rata_fx_init_defaults(RataFxSettings* fx, int proc_type);
+/* Neutral curves stay neutral: true when the curve is the default of its kind */
+bool  rata_fx_curve_is_default(const RataEqCurve* c, int kind);
+/* Curves whose ends are the same point (wave cycle, hue circle) */
+static inline bool rata_fx_curve_periodic(int kind) { return kind == RATA_FXC_WAVE || kind == RATA_FXC_HUE; }
 void  rata_fx_curve_default(RataEqCurve* c, int kind);
 /* Value a point of a curve returns to on double-click */
 float rata_fx_curve_default_y(const RataEqCurve* c, int kind, float x_norm);

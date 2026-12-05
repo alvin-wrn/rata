@@ -117,7 +117,12 @@ typedef enum RataAudioProcType {
 typedef enum RataVideoProcType {
     RATA_VPROC_HSL        = 0, /* Hue / Saturation / Lightness */
     RATA_VPROC_CURVE      = 1, /* Light curve */
-    RATA_VPROC_COUNT      = 2
+    RATA_VPROC_COLOR      = 2, /* Primary + secondary grading */
+    RATA_VPROC_DETAIL     = 3, /* Denoise, blur, clarity, sharpen */
+    RATA_VPROC_KEYER      = 4, /* Chroma / luma key with alpha */
+    RATA_VPROC_STYLIZE    = 5, /* Vignette, glow, grain, aberration ... */
+    RATA_VPROC_TRANSFORM  = 6, /* Flip, rotate, zoom, pan, skew */
+    RATA_VPROC_COUNT      = 7
 } RataVideoProcType;
 
 typedef enum RataAudioCodec {
@@ -253,7 +258,7 @@ typedef struct RataEqCurve {
 /* Settings of the table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic):
    every parameter has a value and its own editable range; see common/rata_fx.h */
 #define RATA_FX_MAX_PARAMS 64
-#define RATA_FX_MAX_CURVES 4
+#define RATA_FX_MAX_CURVES 8
 
 typedef struct RataFxSettings {
     bool        on;                         /* The processor's bypass switch (true = active) */

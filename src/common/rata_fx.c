@@ -256,6 +256,158 @@ static const RataFxDef kDefs[] = {    { RATA_APROC_OVERDRIVE,  RATA_DRV_COUNT, k
     { RATA_APROC_TRANSIENT,  RATA_TRS_COUNT, kTrsParams,  RATA_TRS_C_COUNT, NULL },
 };
 
+/* ---- Video: Color -------------------------------------------------------------------------
+   Per channel (exact 8-bit tables): exposure and white balance in linear light, input levels,
+   contrast around a pivot, shadows / highlights, lift / gamma / gain / offset (master and per
+   channel), output levels and the tone curves. Then across channels: hue rotation, saturation,
+   vibrance and the hue / luma curves, then the output range. */
+static const char* const kRange[] = { "Full (0-255)", "Limited (16-235)" };
+#define WHEEL(k, l, sec) \
+    NUM(k, l, "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, sec), \
+    NUM(k "_r", l " R", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL), \
+    NUM(k "_g", l " G", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL), \
+    NUM(k "_b", l " B", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL)
+static const RataFxParamDesc kVccParams[] = {
+    NUM("exposure", "Exposure", "EV", 2, 0, 0.0f, -4.0f, 4.0f, -10.0f, 10.0f, -1, 0, "Exposure & Balance"),
+    NUM("temperature", "Temperature", "", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
+    NUM("tint", "Tint", "", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
+    NUM("contrast", "Contrast", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 400.0f, -1, 0, "Tone"),
+    NUM("pivot", "Contrast Pivot", "", 3, 0, 0.5f, 0.1f, 0.9f, 0.0f, 1.0f, -1, 0, NULL),
+    NUM("shadows", "Shadows", "%", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
+    NUM("highlights", "Highlights", "%", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
+    NUM("black_in", "Input Black", "", 3, 0, 0.0f, 0.0f, 0.5f, 0.0f, 0.95f, -1, 0, NULL),
+    NUM("white_in", "Input White", "", 3, 0, 1.0f, 0.5f, 1.0f, 0.05f, 1.0f, -1, 0, NULL),
+    NUM("black_out", "Output Black", "", 3, 0, 0.0f, 0.0f, 0.5f, 0.0f, 1.0f, -1, 0, NULL),
+    NUM("white_out", "Output White", "", 3, 0, 1.0f, 0.5f, 1.0f, 0.0f, 1.0f, -1, 0, NULL),
+    WHEEL("lift", "Lift", "Lift / Gamma / Gain"),
+    WHEEL("gamma", "Gamma", NULL),
+    WHEEL("gain", "Gain", NULL),
+    WHEEL("offset", "Offset", NULL),
+    NUM("saturation", "Saturation", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 300.0f, -1, 0, "Color"),
+    NUM("vibrance", "Vibrance", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 200.0f, -1, 0, NULL),
+    NUM("hue", "Hue Rotation", "\xC2\xB0", 2, 0, 0.0f, -180.0f, 180.0f, -180.0f, 180.0f, -1, 0, NULL),
+    CHO("range", "Output Range", kRange, 0, -1, 0, "Output"),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+};
+static const RataFxCurveDesc kVccCurves[] = {
+    { "tone_rgb", "Tone Curve (RGB)", RATA_FXC_TONE, -1, 0 },
+    { "tone_r", "Red Curve", RATA_FXC_TONE, -1, 0 },
+    { "tone_g", "Green Curve", RATA_FXC_TONE, -1, 0 },
+    { "tone_b", "Blue Curve", RATA_FXC_TONE, -1, 0 },
+    { "hue_sat", "Hue vs Saturation", RATA_FXC_HUE, -1, 0 },
+    { "hue_hue", "Hue vs Hue (100% = 180\xC2\xB0)", RATA_FXC_HUE, -1, 0 },
+    { "luma_sat", "Luma vs Saturation", RATA_FXC_LUMA, -1, 0 },
+};
+
+/* ---- Video: Detail ------------------------------------------------------------------------
+   Edge-preserving denoise, blur (any aspect: horizontal streak to vertical), clarity (local
+   contrast at a large radius, negative softens) and an unsharp mask with a noise threshold. */
+static const RataFxParamDesc kVdtParams[] = {
+    NUM("denoise", "Denoise", "%", 2, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Denoise"),
+    NUM("denoise_radius", "Denoise Radius", "px", 2, 0, 2.0f, 1.0f, 4.0f, 1.0f, 8.0f, RATA_VDT_DENOISE, 0, NULL),
+    NUM("denoise_threshold", "Edge Threshold", "%", 2, 0, 12.0f, 1.0f, 50.0f, 0.5f, 100.0f, RATA_VDT_DENOISE, 0, NULL),
+    NUM("blur", "Blur Radius", "px", 2, 1, 0.0f, 0.0f, 50.0f, 0.0f, 200.0f, -1, 0, "Blur"),
+    NUM("blur_aspect", "Blur Aspect (H-V)", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 100.0f, RATA_VDT_BLUR, 0, NULL),
+    NUM("clarity", "Clarity", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 300.0f, -1, 0, "Clarity"),
+    NUM("clarity_radius", "Clarity Radius", "px", 2, 1, 30.0f, 5.0f, 100.0f, 2.0f, 200.0f, -1, 0, NULL),
+    NUM("sharpen", "Sharpen", "%", 2, 0, 0.0f, 0.0f, 200.0f, 0.0f, 500.0f, -1, 0, "Sharpen"),
+    NUM("sharpen_radius", "Sharpen Radius", "px", 2, 1, 1.0f, 0.3f, 5.0f, 0.2f, 20.0f, -1, 0, NULL),
+    NUM("sharpen_threshold", "Sharpen Threshold", "", 2, 0, 2.0f, 0.0f, 30.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Output"),
+};
+
+/* ---- Video: Keyer -------------------------------------------------------------------------
+   Chroma key on the hue circle (key hue, width, soft edge, minimum saturation, kept luma range)
+   or luma key; the matte can be choked / grown, feathered and shaped; spill of the key color
+   is pulled back to neutral on what remains. Transparent output lets lower Layout views show
+   through. */
+static const char* const kKeyMode[] = { "Chroma Key", "Luma Key" };
+static const char* const kKeyView[] = { "Composite", "Matte", "Source" };
+static const char* const kKeyBg[]   = { "Transparent", "Color" };
+static const RataFxParamDesc kVkyParams[] = {
+    CHO("mode", "Key Mode", kKeyMode, 0, -1, 0, "Key"),
+    NUM("key_hue", "Key Hue", "\xC2\xB0", 2, 0, 120.0f, 0.0f, 360.0f, 0.0f, 360.0f, RATA_VKY_MODE, 1u << 0, NULL),
+    NUM("key_saturation", "Min Saturation", "%", 2, 0, 20.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VKY_MODE, 1u << 0, NULL),
+    NUM("tolerance", "Hue Width", "\xC2\xB0", 2, 0, 35.0f, 1.0f, 120.0f, 0.5f, 180.0f, RATA_VKY_MODE, 1u << 0, NULL),
+    NUM("softness", "Hue Softness", "\xC2\xB0", 2, 0, 20.0f, 0.0f, 90.0f, 0.0f, 180.0f, RATA_VKY_MODE, 1u << 0, NULL),
+    NUM("luma_low", "Luma Low", "%", 2, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("luma_high", "Luma High", "%", 2, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("luma_softness", "Luma Softness", "%", 2, 0, 5.0f, 0.0f, 50.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("choke", "Choke / Grow", "px", 2, 0, 0.0f, -10.0f, 10.0f, -40.0f, 40.0f, -1, 0, "Matte"),
+    NUM("feather", "Feather", "px", 2, 0, 1.0f, 0.0f, 20.0f, 0.0f, 80.0f, -1, 0, NULL),
+    NUM("matte_gamma", "Matte Gamma", "", 2, 1, 1.0f, 0.25f, 4.0f, 0.1f, 10.0f, -1, 0, NULL),
+    TOG("invert", "Invert Matte", 0, -1, 0, NULL),
+    NUM("spill", "Spill Suppression", "%", 2, 0, 60.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VKY_MODE, 1u << 0, "Spill"),
+    NUM("spill_range", "Spill Hue Width", "\xC2\xB0", 2, 0, 70.0f, 10.0f, 180.0f, 1.0f, 180.0f, RATA_VKY_MODE, 1u << 0, NULL),
+    CHO("view", "View", kKeyView, 0, -1, 0, "Output"),
+    CHO("background", "Background", kKeyBg, 0, -1, 0, NULL),
+    NUM("bg_r", "Background R", "", 0, 0, 0.0f, 0.0f, 255.0f, 0.0f, 255.0f, RATA_VKY_BG, 1u << 1, NULL),
+    NUM("bg_g", "Background G", "", 0, 0, 0.0f, 0.0f, 255.0f, 0.0f, 255.0f, RATA_VKY_BG, 1u << 1, NULL),
+    NUM("bg_b", "Background B", "", 0, 0, 0.0f, 0.0f, 255.0f, 0.0f, 255.0f, RATA_VKY_BG, 1u << 1, NULL),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+};
+
+/* ---- Video: Stylize ------------------------------------------------------------------------ */
+static const RataFxParamDesc kVstParams[] = {
+    NUM("vignette", "Vignette", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 100.0f, -1, 0, "Vignette"),
+    NUM("vignette_size", "Size", "%", 2, 0, 50.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VST_VIGNETTE, 0, NULL),
+    NUM("vignette_round", "Roundness", "%", 2, 0, 0.0f, -100.0f, 100.0f, -100.0f, 100.0f, RATA_VST_VIGNETTE, 0, NULL),
+    NUM("vignette_feather", "Feather", "%", 2, 0, 50.0f, 1.0f, 100.0f, 1.0f, 100.0f, RATA_VST_VIGNETTE, 0, NULL),
+    NUM("glow", "Glow", "%", 2, 0, 0.0f, 0.0f, 200.0f, 0.0f, 500.0f, -1, 0, "Glow"),
+    NUM("glow_threshold", "Glow Threshold", "%", 2, 0, 70.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VST_GLOW, 0, NULL),
+    NUM("glow_radius", "Glow Radius", "px", 2, 1, 20.0f, 1.0f, 100.0f, 0.5f, 200.0f, RATA_VST_GLOW, 0, NULL),
+    NUM("aberration", "Chromatic Aberration", "px", 2, 0, 0.0f, -10.0f, 10.0f, -40.0f, 40.0f, -1, 0, "Lens"),
+    NUM("grain", "Grain", "%", 2, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Grain"),
+    NUM("grain_size", "Grain Size", "px", 2, 0, 1.5f, 1.0f, 4.0f, 1.0f, 16.0f, RATA_VST_GRAIN, 0, NULL),
+    NUM("grain_color", "Grain Color", "%", 2, 0, 20.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VST_GRAIN, 0, NULL),
+    TOG("grain_animated", "Animated Grain", 1, RATA_VST_GRAIN, 0, NULL),
+    NUM("posterize", "Posterize Levels", "", 0, 1, 256.0f, 2.0f, 256.0f, 2.0f, 256.0f, -1, 0, "Graphic"),
+    NUM("pixelate", "Pixel Size", "px", 0, 1, 1.0f, 1.0f, 64.0f, 1.0f, 256.0f, -1, 0, NULL),
+    NUM("scanlines", "Scanlines", "%", 2, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("scan_spacing", "Scanline Spacing", "px", 2, 0, 4.0f, 2.0f, 20.0f, 2.0f, 64.0f, RATA_VST_SCANLINES, 0, NULL),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Output"),
+};
+
+/* ---- Video: Transform ---------------------------------------------------------------------- */
+static const char* const kEdge[] = { "Black", "Transparent", "Stretch Edge", "Mirror", "Repeat" };
+static const RataFxParamDesc kVtrParams[] = {
+    TOG("flip_h", "Flip Horizontal", 0, -1, 0, "Orientation"),
+    TOG("flip_v", "Flip Vertical", 0, -1, 0, NULL),
+    NUM("rotate", "Rotation", "\xC2\xB0", 2, 0, 0.0f, -180.0f, 180.0f, -360.0f, 360.0f, -1, 0, NULL),
+    NUM("zoom", "Zoom", "%", 2, 1, 100.0f, 25.0f, 400.0f, 1.0f, 2000.0f, -1, 0, "Scale"),
+    NUM("zoom_x", "Stretch X", "%", 2, 1, 100.0f, 25.0f, 400.0f, 1.0f, 2000.0f, -1, 0, NULL),
+    NUM("zoom_y", "Stretch Y", "%", 2, 1, 100.0f, 25.0f, 400.0f, 1.0f, 2000.0f, -1, 0, NULL),
+    NUM("pan_x", "Position X", "%", 2, 0, 0.0f, -100.0f, 100.0f, -400.0f, 400.0f, -1, 0, "Position"),
+    NUM("pan_y", "Position Y", "%", 2, 0, 0.0f, -100.0f, 100.0f, -400.0f, 400.0f, -1, 0, NULL),
+    NUM("skew_x", "Skew X", "\xC2\xB0", 2, 0, 0.0f, -45.0f, 45.0f, -80.0f, 80.0f, -1, 0, NULL),
+    NUM("skew_y", "Skew Y", "\xC2\xB0", 2, 0, 0.0f, -45.0f, 45.0f, -80.0f, 80.0f, -1, 0, NULL),
+    CHO("edge", "Outside Picture", kEdge, 0, -1, 0, "Edges"),
+};
+typedef char kChkV1[(NCH(kVccParams) == RATA_VCC_COUNT && NCH(kVccCurves) == RATA_VCC_C_COUNT && NCH(kVdtParams) == RATA_VDT_COUNT) ? 1 : -1];
+typedef char kChkV2[(NCH(kVkyParams) == RATA_VKY_COUNT && NCH(kVstParams) == RATA_VST_COUNT && NCH(kVtrParams) == RATA_VTR_COUNT) ? 1 : -1];
+typedef char kChkV3[(RATA_VCC_COUNT <= RATA_FX_MAX_PARAMS && RATA_VCC_C_COUNT <= RATA_FX_MAX_CURVES) ? 1 : -1];
+
+static const RataFxDef kVDefs[] = {
+    { RATA_VPROC_COLOR,     RATA_VCC_COUNT, kVccParams, RATA_VCC_C_COUNT, kVccCurves },
+    { RATA_VPROC_DETAIL,    RATA_VDT_COUNT, kVdtParams, 0, NULL },
+    { RATA_VPROC_KEYER,     RATA_VKY_COUNT, kVkyParams, 0, NULL },
+    { RATA_VPROC_STYLIZE,   RATA_VST_COUNT, kVstParams, 0, NULL },
+    { RATA_VPROC_TRANSFORM, RATA_VTR_COUNT, kVtrParams, 0, NULL },
+};
+
+const RataFxDef* rata_fx_def_video(int vproc_type)
+{
+    for (int i = 0; i < NCH(kVDefs); ++i) {
+        if (kVDefs[i].proc_type == vproc_type) return &kVDefs[i];
+    }
+    return NULL;
+}
+
+const RataFxDef* rata_fx_def_for(bool video, int proc_type)
+{
+    return video ? rata_fx_def_video(proc_type) : rata_fx_def(proc_type);
+}
+
 bool rata_fx_is_fx(int proc_type)
 {
     return rata_fx_def(proc_type) != NULL;
@@ -391,6 +543,20 @@ void rata_fx_curve_default(RataEqCurve* c, int kind)
             if (fabsf(y) < 1e-6f) y = 0.0f;
             c->pts[i] = (RataEqPoint){ xn, y };
         }
+    } else if (kind == RATA_FXC_TONE) {
+        c->enabled = true;
+        c->x_min = 0.0f; c->x_max = 1.0f;
+        c->y_min = 0.0f; c->y_max = 1.0f;
+        c->num_pts = 2;
+        c->pts[0] = (RataEqPoint){ 0.0f, 0.0f };
+        c->pts[1] = (RataEqPoint){ 1.0f, 1.0f };
+    } else if (kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) {
+        c->enabled = true;
+        c->x_min = 0.0f; c->x_max = (kind == RATA_FXC_HUE) ? 360.0f : 1.0f;
+        c->y_min = -100.0f; c->y_max = 100.0f;
+        c->num_pts = 2;
+        c->pts[0] = (RataEqPoint){ 0.0f, 0.0f };
+        c->pts[1] = (RataEqPoint){ 1.0f, 0.0f };
     } else {
         c->enabled = false;
         c->x_min = 20.0f;  c->x_max = 20000.0f;
@@ -404,17 +570,30 @@ void rata_fx_curve_default(RataEqCurve* c, int kind)
 float rata_fx_curve_default_y(const RataEqCurve* c, int kind, float x_norm)
 {
     float y = 0.0f;
-    if (kind == RATA_FXC_TRANSFER) y = c->x_min + x_norm * (c->x_max - c->x_min);
+    if (kind == RATA_FXC_TRANSFER || kind == RATA_FXC_TONE) y = c->x_min + x_norm * (c->x_max - c->x_min);
     else if (kind == RATA_FXC_WAVE) y = (float)sin(2.0 * M_PI * x_norm);
     if (y < c->y_min) y = c->y_min;
     if (y > c->y_max) y = c->y_max;
     return y;
 }
 
+bool rata_fx_curve_is_default(const RataEqCurve* c, int kind)
+{
+    if (!c || c->num_pts < 2) return true;
+    for (int k = 0; k < c->num_pts && k < RATA_EQ_MAX_PTS; ++k) {
+        if (fabsf(c->pts[k].y_db - rata_fx_curve_default_y(c, kind, c->pts[k].x_norm)) > 1e-4f) return false;
+    }
+    return true;
+}
+
 void rata_fx_init_defaults(RataFxSettings* fx, int proc_type)
 {
+    rata_fx_init_defaults_def(fx, rata_fx_def(proc_type));
+}
+
+void rata_fx_init_defaults_def(RataFxSettings* fx, const RataFxDef* def)
+{
     memset(fx, 0, sizeof(*fx));
-    const RataFxDef* def = rata_fx_def(proc_type);
     if (!def) {
         for (int c = 0; c < RATA_FX_MAX_CURVES; ++c) rata_fx_curve_default(&fx->curve[c], RATA_FXC_EQ);
         return;
@@ -469,10 +648,12 @@ float rata_fx_from_norm(const RataFxParamDesc* d, float t, float lo, float hi)
     return lo + t * (hi - lo);
 }
 
-static float round2(float v)
+/* Values keep two decimals, or more when the parameter displays more */
+static float round_dec(float v, int dec)
 {
-    double r = (v >= 0.0f) ? floor((double)v * 100.0 + 0.5) : ceil((double)v * 100.0 - 0.5);
-    return (r == 0.0) ? 0.0f : (float)(r / 100.0);
+    double m = (dec > 2) ? pow(10.0, (double)(dec > 6 ? 6 : dec)) : 100.0;
+    double r = (v >= 0.0f) ? floor((double)v * m + 0.5) : ceil((double)v * m - 0.5);
+    return (r == 0.0) ? 0.0f : (float)(r / m);
 }
 
 void rata_fx_set_value(RataFxSettings* fx, const RataFxDef* def, int i, float v)
@@ -487,7 +668,7 @@ void rata_fx_set_value(RataFxSettings* fx, const RataFxDef* def, int i, float v)
         fx->val[i] = (float)iv;
         return;
     }
-    v = round2(v);
+    v = round_dec(v, d->dec);
     if (v < d->hard_lo) v = d->hard_lo;
     if (v > d->hard_hi) v = d->hard_hi;
     if (v < fx->lo[i]) fx->lo[i] = v;
@@ -500,7 +681,7 @@ void rata_fx_set_bound(RataFxSettings* fx, const RataFxDef* def, int i, int whic
     if (!fx || !def || i < 0 || i >= def->n_params || !isfinite(v)) return;
     const RataFxParamDesc* d = &def->params[i];
     if (d->kind != RATA_FXP_NUM) return;
-    v = round2(v);
+    v = round_dec(v, d->dec);
     if (v < d->hard_lo) v = d->hard_lo;
     if (v > d->hard_hi) v = d->hard_hi;
     float gap = (d->hard_hi - d->hard_lo) * 0.001f;

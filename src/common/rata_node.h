@@ -53,7 +53,7 @@ static inline const char* rata_audio_proc_name(int t) {
 }
 
 static inline const char* rata_video_proc_name(int t) {
-    static const char* const names[RATA_VPROC_COUNT] = { "Hue / Saturation", "Light Curve" };
+    static const char* const names[RATA_VPROC_COUNT] = { "Hue / Saturation", "Light Curve", "Color", "Detail", "Keyer", "Stylize", "Transform" };
     return (t >= 0 && t < RATA_VPROC_COUNT) ? names[t] : "Processor";
 }
 
@@ -75,6 +75,14 @@ static inline const char* rata_video_codec_name(int c) {
 static inline const char* rata_export_mode_name(int m) {
     static const char* const names[RATA_EXPORT_MODE_COUNT] = { "Split", "Single", "Both" };
     return (m >= 0 && m < RATA_EXPORT_MODE_COUNT) ? names[m] : "Split";
+}
+
+/* Parameter table of a node's processor (Audio or Video Processor), NULL when it has none */
+static inline const RataFxDef* rata_node_fx_def(const RataNode* nd) {
+    if (!nd) return NULL;
+    if (nd->kind == RATA_NODE_AUDIO_PROC) return rata_fx_def(nd->proc_type);
+    if (nd->kind == RATA_NODE_VIDEO_PROC) return rata_fx_def_video(nd->proc_type);
+    return NULL;
 }
 
 /* Resets every setting of a node to its default. Kind (and proc_type for processors)
@@ -138,8 +146,11 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->norm_target_db  = -6.0f;
     nd->norm_min_db     = -24.0f;
     nd->norm_max_db     = 0.0f;
-    rata_fx_init_defaults(&nd->fx, proc ? pt : -1);
-    nd->fx.on           = proc && rata_fx_is_fx(pt);
+    {
+        const RataFxDef* fdef = (proc || vproc) ? rata_fx_def_for(vproc, pt) : NULL;
+        rata_fx_init_defaults_def(&nd->fx, fdef);
+        nd->fx.on = (fdef != NULL);
+    }
 
     bool sized = (nd->kind == RATA_NODE_LAYOUT || nd->kind == RATA_NODE_VIDEO_ENC);
     nd->scr_res          = sized ? RATA_SCR_RES_1080P : RATA_SCR_RES_NATIVE;

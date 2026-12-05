@@ -200,8 +200,8 @@ static void secret_decrypt(const char* hex, char* plain, size_t plain_cap) {
    --------------------------------------------------------------------------------------------- */
 
 static bool load_fx_key(RataNode* nd, const char* k, const char* v) {
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
-    if (!def || nd->kind != RATA_NODE_AUDIO_PROC) return false;
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (!def) return false;
     if (strcmp(k, "fx_on") == 0) { nd->fx.on = parse_bool(v); return true; }
     if (strncmp(k, "fxc_", 4) == 0) {
         for (int c = 0; c < def->n_curves; ++c) {
@@ -230,7 +230,7 @@ static bool load_fx_key(RataNode* nd, const char* k, const char* v) {
 }
 
 static void save_fx(FILE* f, const RataNode* nd) {
-    const RataFxDef* def = rata_fx_def(nd->proc_type);
+    const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return;
     fprintf(f, "fx_on=%d\n", nd->fx.on ? 1 : 0);
     for (int i = 0; i < def->n_params; ++i) {
@@ -641,8 +641,10 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
         if (nd->proc_type == RATA_VPROC_HSL) {
             fprintf(f, "vp_hsl_on=%d\nvp_hue=%.2f\nvp_sat=%.2f\nvp_light=%.2f\n",
                     nd->vp_hsl_on ? 1 : 0, nd->vp_hue, nd->vp_sat, nd->vp_light);
-        } else {
+        } else if (nd->proc_type == RATA_VPROC_CURVE) {
             save_curve(f, "vp_curve_", &nd->vp_curve);
+        } else {
+            save_fx(f, nd);
         }
         break;
 

@@ -13,6 +13,8 @@
 #define RATA_MAX_LAYOUT_LAYERS 16
 #define RATA_MAX_VFX           8
 
+#define RATA_VFX_TABS          6
+
 /* One Video Processor resolved for rendering */
 typedef struct RataVideoFx {
     RataVideoProcType type;
@@ -20,6 +22,9 @@ typedef struct RataVideoFx {
     float             sat;       /* HSL: -100..100 % */
     float             light;     /* HSL: -100..100 % */
     uint8_t           lut[256];  /* Light Curve */
+    /* Table-driven processors (video/rata_vfx.h): parameter values and precomputed tables */
+    float             v[RATA_FX_MAX_PARAMS];
+    uint8_t           tab[RATA_VFX_TABS][256];
 } RataVideoFx;
 
 /* One view drawn into a frame. x/y/w/h are normalized to the output frame. */
