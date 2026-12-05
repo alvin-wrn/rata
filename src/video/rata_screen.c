@@ -130,6 +130,20 @@ typedef struct RataScreenCap {
     wchar_t                 cam_dev_id[256];
     DibSurf                 cam_ready_dib;
     bool                    cam_ready_valid;
+
+    /* Source frame accounting: how many genuinely new frames this source delivered.
+     * Feeds the per-view FPS counters and the unlocked (variable) recording rate. */
+    volatile LONG           frames_async;   /* bumped by the camera / window worker */
+    LONG                    frames_sync;    /* bumped on the compositor thread (DXGI / GDI) */
+    volatile LONG64         last_frame_qpc; /* QPC time of the newest frame */
+    uint32_t                sync_hash;      /* sparse hash of the last GDI / PrintWindow grab */
+    uint32_t                view_hash;      /* sparse hash of the view's area in the last monitor grab */
+    LONG                    img_new;        /* new desktop frames in the last monitor grab */
+    LONG64                  last_acq_qpc;   /* when the last monitor grab was attempted */
+    bool                    dirty_all;      /* ...and the whole monitor counts as changed */
+    int                     dirty_n;        /* ...or only these monitor-relative rects */
+    RECT                    dirty[32];
+    bool                    drawn;          /* source was captured in the last composite */
 } RataScreenCap;
 
 typedef struct RataScreenRec {
@@ -142,6 +156,7 @@ typedef struct RataScreenRec {
     uint32_t         out_w;
     uint32_t         out_h;
     uint32_t         fps;
+    volatile LONG    fps_lock;      /* 1 = constant fps; 0 = follow the fastest view, capped at fps */
     uint32_t         bitrate_kbps;
     uint32_t         aac_sr;
 
@@ -193,6 +208,114 @@ typedef struct RataScreenPreview {
 static RataScreenRec     g_recs[RATA_MAX_NODES];
 static RataScreenPreview g_pv;
 static bool              g_scr_inited = false;
+
+/* ---- Per-view source FPS ------------------------------------------------------------ */
+
+/* Live source rate of every view of a node, published by whichever thread is compositing
+ * that node (the preview thread, or the recorder while recording). */
+typedef struct ViewFpsPub {
+    volatile LONG cur[RATA_MAX_LAYOUT_LAYERS];
+    volatile LONG peak[RATA_MAX_LAYOUT_LAYERS];
+    volatile LONG count;
+    volatile LONG stamp_ms;
+} ViewFpsPub;
+static ViewFpsPub g_view_fps[RATA_MAX_NODES];
+
+/* Per-compositor measuring state (one per layer slot). */
+typedef struct ViewFpsMeter {
+    wchar_t  dev_id[256];
+    LONG     last_total;
+    uint64_t win_start_ms;
+    uint32_t cur;
+    uint32_t peak;
+    bool     primed;
+} ViewFpsMeter;
+
+static uint32_t dib_sparse_hash(const DibSurf* d) {
+    if (!d || !d->px || d->w <= 0 || d->h <= 0) return 0u;
+    size_t total = (size_t)d->w * (size_t)d->h;
+    size_t step  = (total > 2048u) ? (total / 2048u) : 1u;
+    const uint32_t* p = (const uint32_t*)d->px;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < total; i += step) {
+        h ^= (p[i] & 0x00FFFFFFu);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static inline LONG64 qpc_now(void) {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (LONG64)t.QuadPart;
+}
+
+/* A worker thread (camera / window) delivered a new frame. */
+static void cap_note_frame_async(RataScreenCap* c) {
+    InterlockedExchange64(&c->last_frame_qpc, qpc_now());
+    InterlockedIncrement(&c->frames_async);
+}
+
+/* The compositor thread grabbed `n` new frames itself (DXGI / GDI). */
+static void cap_note_frames_sync(RataScreenCap* c, LONG n) {
+    if (n <= 0) return;
+    InterlockedExchange64(&c->last_frame_qpc, qpc_now());
+    c->frames_sync += n;
+}
+
+/* Count a synchronous grab only when its content actually changed. */
+static void cap_note_sync_if_changed(RataScreenCap* c, const DibSurf* d) {
+    uint32_t h = dib_sparse_hash(d);
+    if (h != c->sync_hash) {
+        c->sync_hash = h;
+        cap_note_frames_sync(c, 1);
+    }
+}
+
+static LONG cap_frame_total(RataScreenCap* c) {
+    return InterlockedCompareExchange(&c->frames_async, 0, 0) + c->frames_sync;
+}
+
+/* Update the per-layer meters after a composite and publish them for `node_idx`. */
+static void view_fps_update(ViewFpsMeter* m, const RataLayoutLayer* layers, int n,
+                            RataScreenCap* caps, int node_idx) {
+    uint64_t now_ms = GetTickCount64();
+    bool publish = false;
+    for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) {
+        ViewFpsMeter* v = &m[k];
+        LONG total = cap_frame_total(&caps[k]);
+        if (!v->primed || wcscmp(v->dev_id, layers[k].dev_id) != 0) {
+            wcsncpy(v->dev_id, layers[k].dev_id, 255);
+            v->dev_id[255]  = L'\0';
+            v->last_total   = total;
+            v->win_start_ms = now_ms;
+            v->cur = v->peak = 0u;
+            v->primed = true;
+            publish = true;
+            continue;
+        }
+        uint64_t dt = now_ms - v->win_start_ms;
+        if (dt >= 1000u) {
+            uint32_t frames = (uint32_t)(total - v->last_total);
+            bool live = caps[k].drawn && !layers[k].hidden && !layers[k].black;
+            v->cur = live ? (uint32_t)((frames * 1000ull + dt / 2u) / dt) : 0u;
+            if (v->cur > v->peak) v->peak = v->cur;
+            v->last_total   = total;
+            v->win_start_ms = now_ms;
+            publish = true;
+        }
+    }
+    if (node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
+    ViewFpsPub* pub = &g_view_fps[node_idx];
+    if (publish || InterlockedCompareExchange(&pub->count, 0, 0) != n) {
+        for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) {
+            InterlockedExchange(&pub->cur[k],  (LONG)m[k].cur);
+            InterlockedExchange(&pub->peak[k], (LONG)m[k].peak);
+        }
+        InterlockedExchange(&pub->count, n);
+    }
+    InterlockedExchange(&pub->stamp_ms, (LONG)(DWORD)now_ms);
+}
 
 static HRESULT mt_set_u64_pair(IMFMediaType* mt, REFGUID k, UINT32 hi, UINT32 lo) {
     return IMFMediaType_SetUINT64(mt, k, ((UINT64)hi << 32) | (UINT64)lo);
@@ -854,9 +977,81 @@ static bool ensure_cap_dxgi(RataScreenCap* c, const wchar_t* dev_name) {
     return ok;
 }
 
+/* Record which parts of the monitor changed in the frame just acquired, so a window view
+ * only counts frames in which its own area changed. */
+static void collect_dxgi_dirty(RataScreenCap* c, const DXGI_OUTDUPL_FRAME_INFO* fi) {
+    c->dirty_all = false;
+    c->dirty_n   = 0;
+    if (fi->TotalMetadataBufferSize == 0u) { c->dirty_all = true; return; }
+    const int cap_n = (int)(sizeof(c->dirty) / sizeof(c->dirty[0]));
+
+    DXGI_OUTDUPL_MOVE_RECT mv[16];
+    UINT need = 0;
+    HRESULT hr = IDXGIOutputDuplication_GetFrameMoveRects(c->dxgi_dup, (UINT)sizeof(mv), mv, &need);
+    if (FAILED(hr)) { c->dirty_all = true; return; }
+    for (UINT i = 0; i < need / (UINT)sizeof(mv[0]) && c->dirty_n < cap_n; i++) {
+        c->dirty[c->dirty_n++] = mv[i].DestinationRect;
+    }
+
+    RECT dr[32];
+    need = 0;
+    hr = IDXGIOutputDuplication_GetFrameDirtyRects(c->dxgi_dup, (UINT)sizeof(dr), dr, &need);
+    if (FAILED(hr)) { c->dirty_all = true; return; }
+    for (UINT i = 0; i < need / (UINT)sizeof(dr[0]); i++) {
+        if (c->dirty_n >= cap_n) { c->dirty_all = true; return; }
+        c->dirty[c->dirty_n++] = dr[i];
+    }
+}
+
+/* Did the last monitor grab of `c` change anything inside `clip` (monitor-relative)? */
+static bool cap_dirty_hits(const RataScreenCap* c, const RECT* clip) {
+    if (c->img_new <= 0) return false;
+    if (c->dirty_all) return true;
+    RECT tmp;
+    for (int i = 0; i < c->dirty_n; i++) {
+        if (IntersectRect(&tmp, &c->dirty[i], clip)) return true;
+    }
+    return false;
+}
+
+/* Sparse (48 x 48 grid) hash of a region of a DIB. */
+static uint32_t dib_region_hash(const DibSurf* d, RECT r) {
+    if (!d || !d->px) return 0u;
+    if (r.left < 0) r.left = 0;
+    if (r.top < 0) r.top = 0;
+    if (r.right > d->w) r.right = d->w;
+    if (r.bottom > d->h) r.bottom = d->h;
+    int rw = (int)(r.right - r.left), rh = (int)(r.bottom - r.top);
+    if (rw <= 0 || rh <= 0) return 0u;
+    uint32_t h = 2166136261u;
+    for (int gy = 0; gy < 48; gy++) {
+        int y = (int)r.top + (int)(((int64_t)(2 * gy + 1) * rh) / 96);
+        const uint32_t* row = (const uint32_t*)(d->px + (size_t)y * (size_t)d->w * 4u);
+        for (int gx = 0; gx < 48; gx++) {
+            int x = (int)r.left + (int)(((int64_t)(2 * gx + 1) * rw) / 96);
+            h ^= (row[x] & 0x00FFFFFFu);
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+/* Count a new frame for view `c` if monitor grab `src` (may be c itself) changed the
+ * pixels the view shows. Dirty rects narrow it down where the driver reports them; many
+ * drivers flag the whole screen, so the visible pixels are compared as well. */
+static void cap_count_view_region(RataScreenCap* c, const RataScreenCap* src, RECT rel) {
+    if (!cap_dirty_hits(src, &rel)) return;
+    uint32_t h = dib_region_hash(&src->dib, rel);
+    if (h != c->view_hash) {
+        c->view_hash = h;
+        cap_note_frames_sync(c, src->img_new);
+    }
+}
+
 static bool acquire_monitor_dxgi_into_dib(RataScreenCap* c, const wchar_t* dev_name, RECT rc) {
     int mw = (int)(rc.right - rc.left);
     int mh = (int)(rc.bottom - rc.top);
+    c->img_new = 0;
     if (mw < 64 || mh < 48) return false;
 
     bool got_px = false;
@@ -865,6 +1060,8 @@ static bool acquire_monitor_dxgi_into_dib(RataScreenCap* c, const wchar_t* dev_n
         DXGI_OUTDUPL_FRAME_INFO fi;
         memset(&fi, 0, sizeof(fi));
         HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(c->dxgi_dup, 0, &fi, &res);
+        LONG64 prev_acq_qpc = c->last_acq_qpc;
+        c->last_acq_qpc = qpc_now();
         if (hr == DXGI_ERROR_WAIT_TIMEOUT && c->have_last_frame && c->dib.px) {
             got_px = true;
         } else if (SUCCEEDED(hr) && res) {
@@ -906,6 +1103,22 @@ static bool acquire_monitor_dxgi_into_dib(RataScreenCap* c, const wchar_t* dev_n
                             }
                             ID3D11DeviceContext_Unmap(c->d3d_ctx, (ID3D11Resource*)c->staging_tex, 0);
                             got_px = true;
+                            /* LastPresentTime is zero when only the pointer moved. */
+                            if (fi.LastPresentTime.QuadPart != 0 || !c->have_last_frame) {
+                                /* AccumulatedFrames counts updates anywhere on the desktop, so
+                                 * it is only trusted up to what the time since our previous
+                                 * grab allows (~60 Hz): a view polled every frame counts 1. */
+                                LONG n = 1;
+                                if (prev_acq_qpc > 0 && fi.AccumulatedFrames > 1u) {
+                                    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+                                    double dt_ms = (double)(c->last_acq_qpc - prev_acq_qpc) * 1000.0 / (double)fq.QuadPart;
+                                    LONG lim = (LONG)ceil(dt_ms / 16.7 - 0.25);
+                                    if (lim < 1) lim = 1;
+                                    n = ((LONG)fi.AccumulatedFrames < lim) ? (LONG)fi.AccumulatedFrames : lim;
+                                }
+                                c->img_new = n;
+                                collect_dxgi_dirty(c, &fi);
+                            }
                             c->have_last_frame = true;
                         }
                     }
@@ -925,6 +1138,12 @@ static bool acquire_monitor_dxgi_into_dib(RataScreenCap* c, const wchar_t* dev_n
         BitBlt(c->dib.dc, 0, 0, mw, mh, sdc, rc.left, rc.top, SRCCOPY);
         ReleaseDC(NULL, sdc);
         GdiFlush();
+        uint32_t h = dib_sparse_hash(&c->dib);
+        if (h != c->sync_hash || !c->have_last_frame) {
+            c->sync_hash = h;
+            c->img_new   = 1;
+            c->dirty_all = true;
+        }
         c->have_last_frame = true;
     }
     return true;
@@ -984,9 +1203,18 @@ static DWORD WINAPI win_cap_worker_proc(LPVOID param) {
     RataScreenCap* c = (RataScreenCap*)param;
     enable_thread_per_monitor_dpi();
     DibSurf local = {0};
-    DWORD last_cap_ms = 0;
+    DWORD last_cap_ms  = 0;
+    DWORD last_wake_ms = 0;
+    bool  woken_once   = false;
+    uint32_t last_hash = 0u;
     while (!InterlockedCompareExchange(&c->win_stop, 0, 0)) {
-        WaitForSingleObject(c->win_wake, INFINITE);
+        /* Keep sampling on our own (~33 fps) while a compositor is using us, so the
+         * window's real frame rate is measured even when the preview polls slowly. */
+        DWORD wait_ms = (woken_once && (uint32_t)(GetTickCount() - last_wake_ms) < 1000u) ? 30u : INFINITE;
+        if (WaitForSingleObject(c->win_wake, wait_ms) == WAIT_OBJECT_0) {
+            last_wake_ms = GetTickCount();
+            woken_once   = true;
+        }
         if (InterlockedCompareExchange(&c->win_stop, 0, 0)) break;
 
         DWORD now_ms = GetTickCount();
@@ -1002,6 +1230,11 @@ static DWORD WINAPI win_cap_worker_proc(LPVOID param) {
         int cx = 0, cy = 0, cw = 0, ch = 0, ox = 0, oy = 0;
         capture_window_printwindow(hw, &local, &cx, &cy, &cw, &ch, &ox, &oy);
         if (cw >= 16 && ch >= 16 && local.px) {
+            uint32_t h = dib_sparse_hash(&local) ^ ((uint32_t)cw * 73856093u) ^ ((uint32_t)ch * 19349663u) ^
+                         ((uint32_t)(cx + ox) * 83492791u) ^ ((uint32_t)(cy + oy) * 2654435761u);
+            bool changed = (h != last_hash) || !c->win_ready_valid;
+            last_hash = h;
+            if (!changed) continue;
             EnterCriticalSection(&c->win_lock);
             if (dib_ensure(&c->win_ready_dib, local.w, local.h)) {
                 memcpy(c->win_ready_dib.px, local.px, (size_t)local.w * (size_t)local.h * 4u);
@@ -1014,6 +1247,7 @@ static DWORD WINAPI win_cap_worker_proc(LPVOID param) {
                 c->win_ready_valid = true;
             }
             LeaveCriticalSection(&c->win_lock);
+            cap_note_frame_async(c);
         }
     }
     dib_free(&local);
@@ -1389,6 +1623,7 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                                 c->cam_ready_valid = true;
                             }
                             LeaveCriticalSection(&c->cam_lock);
+                            cap_note_frame_async(c);
                             if (!saw_nonzero) {
                                 size_t total_px = (size_t)iw * (size_t)ih;
                                 size_t step_px  = (total_px > 1024u) ? (total_px / 1024u) : 1u;
@@ -1454,6 +1689,7 @@ typedef struct FrameMonEntry {
     wchar_t        dev_name[64];
     RECT           rc;
     const DibSurf* dib;
+    RataScreenCap* owner;
 } FrameMonEntry;
 
 typedef struct FrameMonCache {
@@ -1461,25 +1697,40 @@ typedef struct FrameMonCache {
     int           count;
 } FrameMonCache;
 
-static const DibSurf* fmc_find(const FrameMonCache* fmc, const wchar_t* dev_name, RECT* out_rc) {
+static const DibSurf* fmc_find(const FrameMonCache* fmc, const wchar_t* dev_name, RECT* out_rc,
+                               RataScreenCap** out_owner) {
     if (!fmc || !dev_name || !dev_name[0]) return NULL;
     for (int i = 0; i < fmc->count; i++) {
         if (_wcsicmp(fmc->entries[i].dev_name, dev_name) == 0 && fmc->entries[i].dib && fmc->entries[i].dib->px) {
             if (out_rc) *out_rc = fmc->entries[i].rc;
+            if (out_owner) *out_owner = fmc->entries[i].owner;
             return fmc->entries[i].dib;
         }
     }
     return NULL;
 }
 
-static void fmc_add(FrameMonCache* fmc, const wchar_t* dev_name, RECT rc, const DibSurf* dib) {
-    if (!fmc || !dev_name || !dev_name[0] || !dib || !dib->px) return;
+static void fmc_add(FrameMonCache* fmc, const wchar_t* dev_name, RECT rc, RataScreenCap* owner) {
+    if (!fmc || !dev_name || !dev_name[0] || !owner || !owner->dib.px) return;
     if (fmc->count >= RATA_MAX_LAYOUT_LAYERS) return;
     wcsncpy(fmc->entries[fmc->count].dev_name, dev_name, 63);
     fmc->entries[fmc->count].dev_name[63] = L'\0';
-    fmc->entries[fmc->count].rc  = rc;
-    fmc->entries[fmc->count].dib = dib;
+    fmc->entries[fmc->count].rc    = rc;
+    fmc->entries[fmc->count].dib   = &owner->dib;
+    fmc->entries[fmc->count].owner = owner;
     fmc->count++;
+}
+
+/* The part of a w x h monitor image a layer actually shows (its Screen Focus Area). */
+static RECT layer_focus_rect(const RataLayoutLayer* l, int w, int h) {
+    RECT r = { 0, 0, w, h };
+    if (l->crop_w > 0.04f && l->crop_h > 0.04f) {
+        r.left   = (LONG)floor((double)l->crop_x * w);
+        r.top    = (LONG)floor((double)l->crop_y * h);
+        r.right  = (LONG)ceil((double)(l->crop_x + l->crop_w) * w);
+        r.bottom = (LONG)ceil((double)(l->crop_y + l->crop_h) * h);
+    }
+    return r;
 }
 
 static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, FrameMonCache* fmc,
@@ -1547,7 +1798,8 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
                     (clip.right - clip.left) >= 16 && (clip.bottom - clip.top) >= 16) {
                     /* First check if another layer already captured this monitor this frame (0 ms!) */
                     RECT cached_rc = {0};
-                    const DibSurf* cached_dib = fmc_find(fmc, mi.szDevice, &cached_rc);
+                    RataScreenCap* owner = NULL;
+                    const DibSurf* cached_dib = fmc_find(fmc, mi.szDevice, &cached_rc, &owner);
                     if (cached_dib) {
                         int csx = (int)(clip.left - mi.rcMonitor.left);
                         int csy = (int)(clip.top  - mi.rcMonitor.top);
@@ -1558,12 +1810,17 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
                             *out_sx = csx; *out_sy = csy; *out_sw = csw; *out_sh = csh;
                             *out_ox = (int)mi.rcMonitor.left;
                             *out_oy = (int)mi.rcMonitor.top;
+                            RECT rel = { csx, csy, csx + csw, csy + csh };
+                            if (owner) cap_count_view_region(c, owner, rel);
                             return true;
                         }
                     }
                     if (!c->dxgi_disabled && acquire_monitor_dxgi_into_dib(c, mi.szDevice, mi.rcMonitor) &&
                         !c->dxgi_disabled && c->dxgi_dup) {
-                        fmc_add(fmc, mi.szDevice, mi.rcMonitor, &c->dib);
+                        RECT rel = { clip.left - mi.rcMonitor.left, clip.top - mi.rcMonitor.top,
+                                     clip.right - mi.rcMonitor.left, clip.bottom - mi.rcMonitor.top };
+                        cap_count_view_region(c, c, rel);
+                        fmc_add(fmc, mi.szDevice, mi.rcMonitor, c);
                         *out_surf = &c->dib;
                         *out_sx = (int)(clip.left - mi.rcMonitor.left);
                         *out_sy = (int)(clip.top  - mi.rcMonitor.top);
@@ -1603,6 +1860,7 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
         int cx = 0, cy = 0, cw = 0, ch = 0, ox = 0, oy = 0;
         capture_window_printwindow(hw, &c->dib, &cx, &cy, &cw, &ch, &ox, &oy);
         if (cw < 16 || ch < 16 || !c->dib.px) return false;
+        cap_note_sync_if_changed(c, &c->dib);
         c->have_last_frame = true;
         *out_surf = &c->dib;
         *out_sx = cx; *out_sy = cy; *out_sw = cw; *out_sh = ch;
@@ -1614,7 +1872,8 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
     wchar_t dev_name[64] = L"";
     find_target_monitor(l->dev_id, &rc, dev_name, 64);
     RECT cached_rc = {0};
-    const DibSurf* cached_dib = fmc_find(fmc, dev_name, &cached_rc);
+    RataScreenCap* owner = NULL;
+    const DibSurf* cached_dib = fmc_find(fmc, dev_name, &cached_rc, &owner);
     if (cached_dib) {
         *out_surf = cached_dib;
         *out_sx = 0; *out_sy = 0;
@@ -1622,10 +1881,12 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
         *out_sh = cached_dib->h;
         *out_ox = (int)cached_rc.left;
         *out_oy = (int)cached_rc.top;
+        if (owner) cap_count_view_region(c, owner, layer_focus_rect(l, cached_dib->w, cached_dib->h));
         return true;
     }
     if (!acquire_monitor_dxgi_into_dib(c, dev_name, rc) || c->dib.w < 2 || c->dib.h < 2) return false;
-    fmc_add(fmc, dev_name, rc, &c->dib);
+    cap_count_view_region(c, c, layer_focus_rect(l, c->dib.w, c->dib.h));
+    fmc_add(fmc, dev_name, rc, c);
     *out_surf = &c->dib;
     *out_sx = 0; *out_sy = 0;
     *out_sw = c->dib.w;
@@ -1894,6 +2155,7 @@ static void draw_layer_into_dst(DibSurf* dst, const RataLayoutLayer* l, RataScre
         fill_rect_black_bgra(dst, dx, dy, dx + dw, dy + dh);
         return;
     }
+    cap->drawn = true;
 
     /* Screen Focus Area placement crop within delivered source (never alters Layout box size) */
     if ((l->crop_w > 0.04f && l->crop_h > 0.04f) &&
@@ -1994,6 +2256,7 @@ static void render_composite_layers(DibSurf* dst, const RataLayoutLayer* layers,
     FrameMonCache fmc;
     fmc.count = 0;
     bool did_cursor = false;
+    for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) caps[k].drawn = false;
     for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) {
         draw_layer_into_dst(dst, &layers[k], &caps[k], &fmc, &did_cursor);
     }
@@ -2362,6 +2625,20 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
     int      wi            = 0;
     DWORD    last_pv_ms    = 0;
     RataLayoutLayer local_layers[RATA_MAX_LAYOUT_LAYERS];
+    int      r_idx         = (int)(r - g_recs);
+
+    /* Unlocked FPS: a frame is only emitted when some visible view delivered a new one
+     * (so the file runs at the fastest view's rate, capped at r->fps by the tick pacing).
+     * A keep-alive frame every 250 ms covers views that are completely static. */
+    static const LONGLONG kKeepAliveHns = 2500000LL;
+    LONG     prev_async[RATA_MAX_LAYOUT_LAYERS];
+    LONG     snap_async[RATA_MAX_LAYOUT_LAYERS];
+    LONG     snap_sync[RATA_MAX_LAYOUT_LAYERS];
+    LONGLONG last_emit_hns = -1;
+    LONGLONG last_emit_pts = -1;
+    POINT    last_cursor   = { -1000000, -1000000 };
+    ViewFpsMeter* meters   = (ViewFpsMeter*)calloc(RATA_MAX_LAYOUT_LAYERS, sizeof(ViewFpsMeter));
+    memset(prev_async, 0, sizeof(prev_async));
 
     while (!InterlockedCompareExchange(&p->stop_cap, 0, 0) &&
            !InterlockedCompareExchange(&r->stop_req, 0, 0)) {
@@ -2404,9 +2681,14 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
 
         DibSurf* dst = &p->slots[wi];
         if (dst->px && caps) {
-            render_composite_layers(dst, local_layers, n_layers, caps);
+            for (int k = 0; k < n_layers; k++) {
+                snap_async[k] = InterlockedCompareExchange(&caps[k].frames_async, 0, 0);
+                snap_sync[k]  = caps[k].frames_sync;
+            }
 
-            int r_idx = (int)(r - g_recs);
+            render_composite_layers(dst, local_layers, n_layers, caps);
+            if (meters) view_fps_update(meters, local_layers, n_layers, caps, r_idx);
+
             DWORD now_ms = GetTickCount();
             if (InterlockedCompareExchange(&g_pv.target_node, 0, 0) == r_idx &&
                 (uint32_t)(now_ms - last_pv_ms) >= 50u) {
@@ -2415,13 +2697,61 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
             }
 
             QueryPerformanceCounter(&now);
-            LONGLONG pts = ((now.QuadPart - p->t0.QuadPart) * 10000000LL) / p->freq.QuadPart;
-            p->pts[wi]         = pts;
-            p->elapsed_hns[wi] = pts;
-            MemoryBarrier();
-            InterlockedExchange(&p->state[wi], 1);
-            if (p->ev_ready) SetEvent(p->ev_ready);
-            wi = (wi + 1) % 3;
+            LONGLONG now_hns = ((now.QuadPart - p->t0.QuadPart) * 10000000LL) / p->freq.QuadPart;
+            LONGLONG pts     = now_hns;
+            bool     emit    = true;
+
+            if (!InterlockedCompareExchange(&r->fps_lock, 0, 0)) {
+                /* Which visible views delivered something new since the last tick?
+                 * Worker counters are compared as snapshotted before the composite, so a
+                 * frame landing mid-composite is picked up (again) on the next tick
+                 * instead of being lost. */
+                bool     changed    = false;
+                bool     want_cur   = false;
+                LONG64   newest_qpc = 0;
+                for (int k = 0; k < n_layers; k++) {
+                    if (caps[k].drawn) {
+                        if (snap_async[k] != prev_async[k] || caps[k].frames_sync != snap_sync[k]) {
+                            changed = true;
+                            LONG64 q = InterlockedCompareExchange64(&caps[k].last_frame_qpc, 0, 0);
+                            if (q > newest_qpc) newest_qpc = q;
+                        }
+                        if (local_layers[k].cursor && wcsncmp(local_layers[k].dev_id, L"CAM:", 4) != 0) want_cur = true;
+                    }
+                    prev_async[k] = snap_async[k];
+                }
+                if (want_cur) {
+                    POINT cp;
+                    if (GetCursorPos(&cp) && (cp.x != last_cursor.x || cp.y != last_cursor.y)) {
+                        last_cursor = cp;
+                        changed     = true;
+                        newest_qpc  = 0;
+                    }
+                }
+                if (!changed && last_emit_hns >= 0 && now_hns - last_emit_hns < kKeepAliveHns) {
+                    emit = false;
+                } else if (changed && newest_qpc > 0) {
+                    /* Stamp the frame when the source produced it, not when we polled it:
+                     * keeps a 30 fps camera evenly spaced even with 60 Hz polling. */
+                    LONGLONG src_hns = ((newest_qpc - p->t0.QuadPart) * 10000000LL) / p->freq.QuadPart;
+                    if (src_hns <= now_hns && src_hns > now_hns - 2 * frame_dur_hns) pts = src_hns;
+                }
+                if (emit && last_emit_pts >= 0 && pts < last_emit_pts + frame_dur_hns / 2) {
+                    pts = last_emit_pts + frame_dur_hns / 2;
+                    if (pts > now_hns) pts = now_hns;
+                }
+            }
+
+            if (emit) {
+                last_emit_hns      = now_hns;
+                last_emit_pts      = pts;
+                p->pts[wi]         = pts;
+                p->elapsed_hns[wi] = now_hns;
+                MemoryBarrier();
+                InterlockedExchange(&p->state[wi], 1);
+                if (p->ev_ready) SetEvent(p->ev_ready);
+                wi = (wi + 1) % 3;
+            }
         }
 
         frame_idx++;
@@ -2439,6 +2769,7 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
         for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) cap_free(&caps[k]);
         free(caps);
     }
+    free(meters);
     if (SUCCEEDED(hr_com)) CoUninitialize();
     return 0;
 }
@@ -2489,6 +2820,8 @@ static DWORD WINAPI layout_rec_thread(LPVOID param) {
     LONGLONG win_start_hns = 0;
     uint32_t cur_act_fps   = r->fps;
     int      ri            = 0;
+    IMFSample* pend_smp    = NULL;
+    LONGLONG   pend_pts    = 0;
 
     for (;;) {
         bool stopping = (InterlockedCompareExchange(&r->stop_req, 0, 0) != 0);
@@ -2524,15 +2857,19 @@ static DWORD WINAPI layout_rec_thread(LPVOID param) {
                 if (pts <= last_vid_pts) pts = last_vid_pts + 1000LL;
                 last_vid_pts = pts;
 
+                /* Each sample is held until the next one arrives so it can carry its real
+                 * duration: with FPS Lock off the frame spacing is variable. */
                 IMFSample* smp = NULL;
                 if (SUCCEEDED(MFCreateSample(&smp)) && smp) {
                     IMFSample_AddBuffer(smp, buf);
                     IMFSample_SetSampleTime(smp, pts);
-                    IMFSample_SetSampleDuration(smp, frame_dur_hns);
-                    if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vstream, smp))) {
-                        written_cnt++;
+                    if (pend_smp) {
+                        IMFSample_SetSampleDuration(pend_smp, pts - pend_pts);
+                        if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vstream, pend_smp))) written_cnt++;
+                        IMFSample_Release(pend_smp);
                     }
-                    IMFSample_Release(smp);
+                    pend_smp = smp;
+                    pend_pts = pts;
                 }
             }
             IMFMediaBuffer_Release(buf);
@@ -2569,6 +2906,15 @@ static DWORD WINAPI layout_rec_thread(LPVOID param) {
     }
     InterlockedExchange(&r->active, 0);
     MemoryBarrier();
+    if (pend_smp) {
+        IMFSample_SetSampleDuration(pend_smp, frame_dur_hns);
+        if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vstream, pend_smp))) written_cnt++;
+        IMFSample_Release(pend_smp);
+        pend_smp = NULL;
+        EnterCriticalSection(&r->lock);
+        r->frames_written = written_cnt;
+        LeaveCriticalSection(&r->lock);
+    }
     drain_audio_ring(r, sw, astream);
     flush_audio_packet(r, sw, astream);
     IMFSinkWriter_Finalize(sw);
@@ -2593,6 +2939,8 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
     RataLayoutLayer local_layers[RATA_MAX_LAYOUT_LAYERS];
     DWORD idle_since_ms = 0;
     bool  idle_armed    = false;
+    ViewFpsMeter* meters = (ViewFpsMeter*)calloc(RATA_MAX_LAYOUT_LAYERS, sizeof(ViewFpsMeter));
+    LONG  meters_node   = -1;
 
     while (!InterlockedCompareExchange(&g_pv.stop_req, 0, 0)) {
         LONG tidx = InterlockedCompareExchange(&g_pv.target_node, 0, 0);
@@ -2619,6 +2967,7 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
                     stop_cam_async(&caps[k]);
                 }
             }
+            meters_node = -1;
             if (InterlockedExchange(&g_pv.release_req, 0) != 0 && g_pv.released_ev) {
                 SetEvent(g_pv.released_ev);
             }
@@ -2658,12 +3007,20 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
         if (pv_surf.px && caps) {
             render_composite_layers(&pv_surf, local_layers, n_layers, caps);
             publish_preview_from_bgra(pv_surf.px, (int)pw, (int)ph);
+            if (meters) {
+                if (tidx != meters_node) {
+                    memset(meters, 0, RATA_MAX_LAYOUT_LAYERS * sizeof(ViewFpsMeter));
+                    meters_node = tidx;
+                }
+                view_fps_update(meters, local_layers, n_layers, caps, (int)tidx);
+            }
         }
 
         WaitForSingleObject(g_pv.wake_ev, has_cam ? 33u : 90u);
     }
 
     dib_free(&pv_surf);
+    free(meters);
     if (caps) {
         for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) cap_free(&caps[k]);
         free(caps);
@@ -2780,6 +3137,7 @@ bool rata_screen_start(int node_idx, const RataAppState* st, uint32_t engine_sr)
     r->out_w              = ow;
     r->out_h              = oh;
     r->fps                = fps;
+    r->fps_lock           = nd->scr_fps_lock ? 1 : 0;
     r->bitrate_kbps       = nd->scr_bitrate_kbps;
     r->aac_sr             = (engine_sr == 44100u || engine_sr == 88200u) ? 44100u : 48000u;
     r->num_layers         = n_layers;
@@ -2881,6 +3239,21 @@ void rata_screen_get_status(int node_idx, RataScreenStatus* out) {
     LeaveCriticalSection(&r->lock);
 }
 
+int rata_screen_get_view_fps(int node_idx, uint32_t* out_cur, uint32_t* out_peak, int max_views) {
+    if (!g_scr_inited || node_idx < 0 || node_idx >= RATA_MAX_NODES || max_views <= 0) return 0;
+    ViewFpsPub* pub = &g_view_fps[node_idx];
+    DWORD stamp = (DWORD)InterlockedCompareExchange(&pub->stamp_ms, 0, 0);
+    if (stamp == 0u || (uint32_t)((DWORD)GetTickCount64() - stamp) > 2500u) return 0;
+    int n = (int)InterlockedCompareExchange(&pub->count, 0, 0);
+    if (n > max_views) n = max_views;
+    if (n > RATA_MAX_LAYOUT_LAYERS) n = RATA_MAX_LAYOUT_LAYERS;
+    for (int k = 0; k < n; k++) {
+        if (out_cur)  out_cur[k]  = (uint32_t)InterlockedCompareExchange(&pub->cur[k], 0, 0);
+        if (out_peak) out_peak[k] = (uint32_t)InterlockedCompareExchange(&pub->peak[k], 0, 0);
+    }
+    return n;
+}
+
 void rata_screen_update_layout_live(int node_idx, const RataAppState* st) {
     if (!g_scr_inited || node_idx < 0 || node_idx >= RATA_MAX_NODES || !st) return;
     RataLayoutLayer layers[RATA_MAX_LAYOUT_LAYERS];
@@ -2888,6 +3261,7 @@ void rata_screen_update_layout_live(int node_idx, const RataAppState* st) {
 
     if (rata_screen_is_recording(node_idx)) {
         RataScreenRec* r = &g_recs[node_idx];
+        InterlockedExchange(&r->fps_lock, st->nodes[node_idx].scr_fps_lock ? 1 : 0);
         EnterCriticalSection(&r->lock);
         r->num_layers = n_layers;
         if (n_layers > 0) memcpy(r->layers, layers, (size_t)n_layers * sizeof(RataLayoutLayer));

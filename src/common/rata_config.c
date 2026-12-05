@@ -293,6 +293,7 @@ void rata_config_load(RataAppState* st) {
             else if (strcmp(k, "scr_aspect") == 0)    { int a = atoi(v); if (a >= 0 && a < RATA_ASP_COUNT) nd->scr_aspect = (RataScreenAspect)a; }
             else if (strcmp(k, "scr_fit") == 0)       { int ft = atoi(v); if (ft >= 0 && ft < RATA_SCR_FIT_CNT) nd->scr_fit = (RataScreenFit)ft; }
             else if (strcmp(k, "scr_fps") == 0)       { uint32_t fp = (uint32_t)atoi(v); if (fp >= 5u && fp <= 120u) nd->scr_fps = fp; }
+            else if (strcmp(k, "scr_fps_lock") == 0)  nd->scr_fps_lock = (atoi(v) != 0);
             else if (strcmp(k, "scr_bitrate") == 0)   { uint32_t br = (uint32_t)atoi(v); if (br <= 100000u) nd->scr_bitrate_kbps = br; }
             else if (strcmp(k, "scr_cursor") == 0)    nd->scr_cursor = (atoi(v) != 0);
             else if (strcmp(k, "scr_out_dir") == 0)   MultiByteToWideChar(CP_UTF8, 0, v, -1, nd->scr_out_dir, 260);
@@ -495,6 +496,7 @@ void rata_config_save(const RataAppState* st) {
                     (int)nd->scr_res, (unsigned)nd->scr_w, (unsigned)nd->scr_h, (int)nd->scr_aspect,
                     (int)nd->scr_fit, (unsigned)nd->scr_fps, (unsigned)nd->scr_bitrate_kbps,
                     nd->scr_cursor ? 1 : 0, sdir_u8);
+            fprintf(f, "scr_fps_lock=%d\n", nd->scr_fps_lock ? 1 : 0);
             fprintf(f, "scr_crop_x=%.4f\nscr_crop_y=%.4f\nscr_crop_w=%.4f\nscr_crop_h=%.4f\nscr_crop_lock_ar=%d\nscr_crop_aspect=%d\nscr_outline_on=%d\nscr_outline_px=%u\nscr_outline_rgb=%06X\nscr_hsl_on=%d\nscr_hue=%.2f\nscr_sat=%.2f\nscr_light=%.2f\n",
                     nd->scr_crop_x, nd->scr_crop_y, nd->scr_crop_w, nd->scr_crop_h, nd->scr_crop_lock_ar ? 1 : 0,
                     (int)nd->scr_crop_aspect, nd->scr_outline_on ? 1 : 0, (unsigned)nd->scr_outline_px, (unsigned)(nd->scr_outline_rgb & 0x00FFFFFFu),

@@ -259,6 +259,7 @@ typedef struct RataWinState {
     RECT               r_insp_scr_aspect;
     RECT               r_insp_scr_fit;
     RECT               r_insp_scr_fps;
+    RECT               r_insp_scr_fps_lock;
     RECT               r_insp_scr_bitrate;
     RECT               r_insp_scr_cursor;
     RECT               r_insp_scr_outline_btn;
@@ -2769,6 +2770,8 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
     rata_screen_get_status(idx, &st);
     uint32_t rw = 1920u, rh = 1080u;
     rata_screen_resolve_dims(nd, &rw, &rh);
+    uint32_t vfps_cur[RATA_MAX_LAYOUT_LAYERS], vfps_peak[RATA_MAX_LAYOUT_LAYERS];
+    int n_vfps = rata_screen_get_view_fps(idx, vfps_cur, vfps_peak, RATA_MAX_LAYOUT_LAYERS);
 
     draw_preview_widget(ws, th, px, pw, y, st.recording, rw, rh);
     y += 184;
@@ -2792,8 +2795,15 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
         const wchar_t* bn = wcsrchr(st.last_file, L'\\');
         _snwprintf(st_w, 95, L"%ls", bn ? (bn + 1) : st.last_file);
         st_w[95] = L'\0';
-    } else {
+    } else if (nd->scr_fps_lock || n_vfps <= 0) {
         swprintf(st_w, 96, L"Ready \u00B7 %ux%u @ %u", (unsigned)rw, (unsigned)rh, (unsigned)nd->scr_fps);
+    } else {
+        /* Unlocked: the file will run at the fastest view's rate, capped at scr_fps. */
+        uint32_t best = 0u;
+        for (int k = 0; k < n_vfps; ++k) if (vfps_cur[k] > best) best = vfps_cur[k];
+        if (best > nd->scr_fps) best = nd->scr_fps;
+        swprintf(st_w, 96, L"Ready \u00B7 %ux%u @ ~%u (\u2264%u)", (unsigned)rw, (unsigned)rh,
+                 (unsigned)best, (unsigned)nd->scr_fps);
     }
     GdiFlush();
     rata_draw_text(s->hdc, ws->r_insp_scr_rec, st.recording ? L"\x25A0 Stop" : L"\x25CF Record",
@@ -2832,10 +2842,14 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
     rata_draw_text(s->hdc, ws->r_insp_scr_h,   h_lbl, th->text,      ws->f_sm, DT_CENTER | DT_VCENTER);
     y += 28;
 
-    /* Aspect Ratio + FPS + Quality */
-    ws->r_insp_scr_aspect  = (RECT){ px + 12,  y, px + 114, y + 22 };
-    ws->r_insp_scr_fps     = (RECT){ px + 120, y, px + 206, y + 22 };
-    ws->r_insp_scr_bitrate = (RECT){ px + 212, y, px + pw - 14, y + 22 };
+    /* Aspect Ratio + FPS + FPS Lock + Quality */
+    ws->r_insp_scr_aspect   = (RECT){ px + 12,  y, px + 100, y + 22 };
+    ws->r_insp_scr_fps      = (RECT){ px + 104, y, px + 168, y + 22 };
+    ws->r_insp_scr_fps_lock = (RECT){ px + 172, y, px + 222, y + 22 };
+    ws->r_insp_scr_bitrate  = (RECT){ px + 226, y, px + pw - 14, y + 22 };
+    rata_fill_round_rect(s, ws->r_insp_scr_fps_lock, 4.0f,
+                         nd->scr_fps_lock ? th->accent_soft : (PtInRect(&ws->r_insp_scr_fps_lock, mpt) ? th->bg_hover : th->bg_chrome),
+                         nd->scr_fps_lock ? th->accent : th->border, 0.75f);
     rata_fill_round_rect(s, ws->r_insp_scr_aspect, 4.0f,
                          PtInRect(&ws->r_insp_scr_aspect, mpt) ? th->bg_hover : th->bg_chrome,
                          PtInRect(&ws->r_insp_scr_aspect, mpt) ? th->accent : th->border, 0.75f);
@@ -2852,12 +2866,14 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
     int ai = (nd->scr_aspect >= 0 && nd->scr_aspect < RATA_ASP_COUNT) ? (int)nd->scr_aspect : 0;
     wchar_t a_lbl[24], fps_lbl[24], br_lbl[28];
     swprintf(a_lbl, 24, L"%ls \u25BE", kAspLbl[ai]);
-    swprintf(fps_lbl, 24, L"%u fps \u25BE", (unsigned)nd->scr_fps);
+    swprintf(fps_lbl, 24, nd->scr_fps_lock ? L"%u fps \u25BE" : L"\u2264%u fps \u25BE", (unsigned)nd->scr_fps);
     if (nd->scr_bitrate_kbps == 0u) swprintf(br_lbl, 28, L"Qual: Auto \u25BE");
     else                            swprintf(br_lbl, 28, L"%.1f Mbps \u25BE", (double)nd->scr_bitrate_kbps * 0.001);
     GdiFlush();
     rata_draw_text(s->hdc, ws->r_insp_scr_aspect,  a_lbl,   th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_scr_fps,     fps_lbl, th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->r_insp_scr_fps_lock, L"Lock",
+                   nd->scr_fps_lock ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_insp_scr_bitrate, br_lbl,  th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     y += 28;
 
@@ -2942,7 +2958,21 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
         rata_fill_round_rect(s, sl->btn_reset, 4.0f, PtInRect(&sl->btn_reset, mpt) ? th->bg_hover : th->bg_chrome, th->border, 0.7f);
 
         GdiFlush();
-        rata_draw_text_utf8(s->hdc, (RECT){ px + 12, y, sl->btn_black.left - 4, y + 20 },
+        /* Live source FPS of this view (and the highest seen) */
+        int name_right = sl->btn_black.left - 4;
+        if (li < n_vfps) {
+            wchar_t vf_lbl[32];
+            bool hidden_view = wr->vid_hidden || wr->vid_black;
+            if (hidden_view)                       swprintf(vf_lbl, 32, L"– fps");
+            else if (vfps_peak[li] > vfps_cur[li]) swprintf(vf_lbl, 32, L"%u fps · max %u", (unsigned)vfps_cur[li], (unsigned)vfps_peak[li]);
+            else                                   swprintf(vf_lbl, 32, L"%u fps", (unsigned)vfps_cur[li]);
+            RECT vf_rc = (RECT){ name_right - 92, y, name_right, y + 20 };
+            if (vf_rc.left < px + 60) vf_rc.left = px + 60;
+            rata_draw_text(s->hdc, vf_rc, vf_lbl, hidden_view ? th->text_muted : th->accent_hi, ws->f_sm,
+                           DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+            name_right = vf_rc.left - 4;
+        }
+        rata_draw_text_utf8(s->hdc, (RECT){ px + 12, y, name_right, y + 20 },
                             src->name, th->text_soft, ws->f_bold, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         rata_draw_text(s->hdc, sl->btn_black, L"Black", wr->vid_black ? th->accent_hi : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
         rata_draw_text(s->hdc, sl->btn_hide,  L"Hide",  wr->vid_hidden ? RGB(255, 255, 255) : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
@@ -3161,6 +3191,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     SetRectEmpty(&ws->r_insp_scr_aspect);
     SetRectEmpty(&ws->r_insp_scr_fit);
     SetRectEmpty(&ws->r_insp_scr_fps);
+    SetRectEmpty(&ws->r_insp_scr_fps_lock);
     SetRectEmpty(&ws->r_insp_scr_bitrate);
     SetRectEmpty(&ws->r_insp_scr_cursor);
     SetRectEmpty(&ws->r_insp_scr_outline_btn);
@@ -5260,6 +5291,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     if (PtInRect(&ws->r_insp_scr_fps, pt)) {
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_FPS, sni, ws->r_insp_scr_fps, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->r_insp_scr_fps_lock, pt)) {
+                        nd->scr_fps_lock = !nd->scr_fps_lock;
+                        rata_screen_update_layout_live(sni, ws->app); /* applies live while recording */
+                        rata_config_save(ws->app);
+                        set_toast(ws, nd->scr_fps_lock ? L"FPS Lock on: always records at the set FPS"
+                                                       : L"FPS Lock off: follows the fastest view, up to the set FPS", 2200);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
                     }
                     if (PtInRect(&ws->r_insp_scr_bitrate, pt)) {

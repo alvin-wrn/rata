@@ -76,6 +76,11 @@ bool rata_screen_is_recording(int node_idx);
 void rata_screen_get_status(int node_idx, RataScreenStatus* out);
 void rata_screen_update_layout_live(int node_idx, const RataAppState* st);
 
+/* Live source frame rate of each view (layer, in z-order) of a node, measured over the
+ * last second while that node is previewed or recorded. `out_peak` is the highest rate
+ * seen since the view's source was connected. Returns the number of views, 0 if stale. */
+int rata_screen_get_view_fps(int node_idx, uint32_t* out_cur, uint32_t* out_peak, int max_views);
+
 /* Lock-free real-time push called from rata_audio.c audio thread (never blocks). */
 void rata_screen_push_audio(int node_idx, const float* interleaved_lr, uint32_t frames,
                             uint32_t sr, bool muted);

@@ -263,6 +263,7 @@ typedef struct RataNode {
     RataScreenAspect    scr_aspect;
     RataScreenFit       scr_fit;
     uint32_t            scr_fps;
+    bool                scr_fps_lock;     /* Layout: true = always scr_fps; false = fastest view's rate, capped at scr_fps */
     uint32_t            scr_bitrate_kbps; /* 0 = Auto */
     bool                scr_cursor;
     wchar_t             scr_out_dir[260]; /* Empty = default Videos\\RATA */

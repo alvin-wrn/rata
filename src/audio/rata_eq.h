@@ -92,6 +92,7 @@ static inline void rata_node_init_dsp_defaults(RataNode* nd) {
     nd->scr_aspect       = (nd->kind == RATA_NODE_LAYOUT) ? RATA_ASP_16_9 : RATA_ASP_SOURCE;
     nd->scr_fit          = RATA_SCR_FIT;
     nd->scr_fps          = 60u;
+    nd->scr_fps_lock     = true;
     nd->scr_bitrate_kbps = 0u;
     nd->scr_cursor       = true;
     nd->scr_out_dir[0]   = L'\0';
