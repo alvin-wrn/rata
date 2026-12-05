@@ -20,7 +20,9 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <icodecapi.h>
 #include <dwmapi.h>
+#include <emmintrin.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +60,8 @@ static const GUID kMF_MtAudBlk = { 0x322de230, 0x9eeb, 0x43bd, { 0xab, 0x7a, 0xf
 static const GUID kMF_MtIndep         = { 0xc9173739, 0x5e56, 0x461c, { 0xb7, 0x13, 0x46, 0xfb, 0x99, 0x5c, 0xb9, 0x5f } };
 static const GUID kMF_RwHw            = { 0xa634a91c, 0x822b, 0x41b9, { 0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0 } };
 static const GUID kMF_SwDisableThrot  = { 0x08b845d8, 0x2b74, 0x4afe, { 0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f } };
+static const GUID kMF_LowLat          = { 0x9c27891a, 0xed7a, 0x40e1, { 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee } };
+static const GUID kIID_ICodecAPI_Loc  = { 0x901db4c7, 0x31ce, 0x41a2, { 0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda } };
 static const GUID kMF_SrVidProc       = { 0xfb394f3d, 0xccf1, 0x42ee, { 0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d } };
 static const GUID kMF_DevSrcType      = { 0xc60ac5fe, 0x252a, 0x478f, { 0xa0, 0xef, 0xbc, 0x8f, 0xa5, 0xf7, 0xca, 0xd3 } };
 static const GUID kMF_VidCapGuid      = { 0x8ac3587a, 0x4ae7, 0x42d8, { 0x99, 0xe0, 0x0a, 0x60, 0x13, 0xee, 0xf9, 0x0f } };
@@ -834,7 +838,7 @@ static bool acquire_monitor_dxgi_into_dib(RataScreenCap* c, const wchar_t* dev_n
             }
             IDXGIResource_Release(res);
             IDXGIOutputDuplication_ReleaseFrame(c->dxgi_dup);
-        } else if (hr == DXGI_ERROR_ACCESS_LOST || hr == E_ACCESSDENIED) {
+        } else if (hr == DXGI_ERROR_ACCESS_LOST || hr == E_ACCESSDENIED || hr == DXGI_ERROR_INVALID_CALL) {
             release_cap_dxgi(c);
         }
     }
@@ -902,10 +906,19 @@ static void capture_window_printwindow(HWND hw, DibSurf* dst, int* out_cx, int* 
 
 static DWORD WINAPI win_cap_worker_proc(LPVOID param) {
     RataScreenCap* c = (RataScreenCap*)param;
+    enable_thread_per_monitor_dpi();
     DibSurf local = {0};
+    DWORD last_cap_ms = 0;
     while (!InterlockedCompareExchange(&c->win_stop, 0, 0)) {
         WaitForSingleObject(c->win_wake, INFINITE);
         if (InterlockedCompareExchange(&c->win_stop, 0, 0)) break;
+
+        DWORD now_ms = GetTickCount();
+        if (last_cap_ms != 0 && (uint32_t)(now_ms - last_cap_ms) < 28u) {
+            Sleep(28u - (uint32_t)(now_ms - last_cap_ms));
+            if (InterlockedCompareExchange(&c->win_stop, 0, 0)) break;
+        }
+        last_cap_ms = GetTickCount();
 
         HWND hw = (HWND)InterlockedCompareExchangePointer((PVOID*)&c->win_target, NULL, NULL);
         if (!hw || !IsWindow(hw) || IsIconic(hw)) continue;
@@ -1157,9 +1170,43 @@ static void ensure_cam_async(RataScreenCap* c, const wchar_t* dev_id) {
     }
 }
 
-static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l,
+typedef struct FrameMonEntry {
+    wchar_t        dev_name[64];
+    RECT           rc;
+    const DibSurf* dib;
+} FrameMonEntry;
+
+typedef struct FrameMonCache {
+    FrameMonEntry entries[RATA_MAX_LAYOUT_LAYERS];
+    int           count;
+} FrameMonCache;
+
+static const DibSurf* fmc_find(const FrameMonCache* fmc, const wchar_t* dev_name, RECT* out_rc) {
+    if (!fmc || !dev_name || !dev_name[0]) return NULL;
+    for (int i = 0; i < fmc->count; i++) {
+        if (_wcsicmp(fmc->entries[i].dev_name, dev_name) == 0 && fmc->entries[i].dib && fmc->entries[i].dib->px) {
+            if (out_rc) *out_rc = fmc->entries[i].rc;
+            return fmc->entries[i].dib;
+        }
+    }
+    return NULL;
+}
+
+static void fmc_add(FrameMonCache* fmc, const wchar_t* dev_name, RECT rc, const DibSurf* dib) {
+    if (!fmc || !dev_name || !dev_name[0] || !dib || !dib->px) return;
+    if (fmc->count >= RATA_MAX_LAYOUT_LAYERS) return;
+    wcsncpy(fmc->entries[fmc->count].dev_name, dev_name, 63);
+    fmc->entries[fmc->count].dev_name[63] = L'\0';
+    fmc->entries[fmc->count].rc  = rc;
+    fmc->entries[fmc->count].dib = dib;
+    fmc->count++;
+}
+
+static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, FrameMonCache* fmc,
+                                 const DibSurf** out_surf,
                                  int* out_sx, int* out_sy, int* out_sw, int* out_sh,
                                  int* out_ox, int* out_oy) {
+    *out_surf = &c->dib;
     if (_wcsicmp(c->cur_dev_id, l->dev_id) != 0) {
         stop_win_async(c);
         stop_cam_async(c);
@@ -1183,6 +1230,7 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l,
         }
         LeaveCriticalSection(&c->cam_lock);
         if ((copied || c->have_last_frame) && c->dib.px && c->dib.w >= 16 && c->dib.h >= 16) {
+            *out_surf = &c->dib;
             *out_sx = 0; *out_sy = 0;
             *out_sw = c->dib.w; *out_sh = c->dib.h;
             *out_ox = 0; *out_oy = 0;
@@ -1195,6 +1243,7 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l,
         HWND hw = find_target_window(l->dev_id);
         if (!hw || IsIconic(hw)) {
             if (c->have_last_frame && c->dib.px) {
+                *out_surf = &c->dib;
                 *out_sx = 0; *out_sy = 0; *out_sw = c->dib.w; *out_sh = c->dib.h;
                 *out_ox = 0; *out_oy = 0;
                 return true;
@@ -1208,7 +1257,7 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l,
 
         /* Fast 60fps DXGI path whenever target window is visible & unoccluded on its monitor */
         HMONITOR hm = MonitorFromWindow(hw, MONITOR_DEFAULTTONULL);
-        if (hm && !c->dxgi_disabled && window_is_unoccluded(hw, &er)) {
+        if (hm && window_is_unoccluded(hw, &er)) {
             MONITORINFOEXW mi;
             memset(&mi, 0, sizeof(mi));
             mi.cbSize = sizeof(mi);
@@ -1216,8 +1265,26 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l,
                 RECT clip;
                 if (IntersectRect(&clip, &er, &mi.rcMonitor) &&
                     (clip.right - clip.left) >= 16 && (clip.bottom - clip.top) >= 16) {
-                    if (acquire_monitor_dxgi_into_dib(c, mi.szDevice, mi.rcMonitor) &&
+                    /* First check if another layer already captured this monitor this frame (0 ms!) */
+                    RECT cached_rc = {0};
+                    const DibSurf* cached_dib = fmc_find(fmc, mi.szDevice, &cached_rc);
+                    if (cached_dib) {
+                        int csx = (int)(clip.left - mi.rcMonitor.left);
+                        int csy = (int)(clip.top  - mi.rcMonitor.top);
+                        int csw = (int)(clip.right  - clip.left);
+                        int csh = (int)(clip.bottom - clip.top);
+                        if (csx >= 0 && csy >= 0 && csx + csw <= cached_dib->w && csy + csh <= cached_dib->h) {
+                            *out_surf = cached_dib;
+                            *out_sx = csx; *out_sy = csy; *out_sw = csw; *out_sh = csh;
+                            *out_ox = (int)mi.rcMonitor.left;
+                            *out_oy = (int)mi.rcMonitor.top;
+                            return true;
+                        }
+                    }
+                    if (!c->dxgi_disabled && acquire_monitor_dxgi_into_dib(c, mi.szDevice, mi.rcMonitor) &&
                         !c->dxgi_disabled && c->dxgi_dup) {
+                        fmc_add(fmc, mi.szDevice, mi.rcMonitor, &c->dib);
+                        *out_surf = &c->dib;
                         *out_sx = (int)(clip.left - mi.rcMonitor.left);
                         *out_sy = (int)(clip.top  - mi.rcMonitor.top);
                         *out_sw = (int)(clip.right  - clip.left);
@@ -1238,6 +1305,7 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l,
                 dib_ensure(&c->dib, c->win_ready_dib.w, c->win_ready_dib.h)) {
                 memcpy(c->dib.px, c->win_ready_dib.px,
                        (size_t)c->win_ready_dib.w * (size_t)c->win_ready_dib.h * 4u);
+                *out_surf = &c->dib;
                 *out_sx = c->win_ready_cx;
                 *out_sy = c->win_ready_cy;
                 *out_sw = c->win_ready_cw;
@@ -1256,6 +1324,7 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l,
         capture_window_printwindow(hw, &c->dib, &cx, &cy, &cw, &ch, &ox, &oy);
         if (cw < 16 || ch < 16 || !c->dib.px) return false;
         c->have_last_frame = true;
+        *out_surf = &c->dib;
         *out_sx = cx; *out_sy = cy; *out_sw = cw; *out_sh = ch;
         *out_ox = ox; *out_oy = oy;
         return true;
@@ -1264,7 +1333,20 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l,
     RECT rc = {0};
     wchar_t dev_name[64] = L"";
     find_target_monitor(l->dev_id, &rc, dev_name, 64);
+    RECT cached_rc = {0};
+    const DibSurf* cached_dib = fmc_find(fmc, dev_name, &cached_rc);
+    if (cached_dib) {
+        *out_surf = cached_dib;
+        *out_sx = 0; *out_sy = 0;
+        *out_sw = cached_dib->w;
+        *out_sh = cached_dib->h;
+        *out_ox = (int)cached_rc.left;
+        *out_oy = (int)cached_rc.top;
+        return true;
+    }
     if (!acquire_monitor_dxgi_into_dib(c, dev_name, rc) || c->dib.w < 2 || c->dib.h < 2) return false;
+    fmc_add(fmc, dev_name, rc, &c->dib);
+    *out_surf = &c->dib;
     *out_sx = 0; *out_sy = 0;
     *out_sw = c->dib.w;
     *out_sh = c->dib.h;
@@ -1315,6 +1397,7 @@ static void blit_bgra_fast(DibSurf* dst, int fx, int fy, int fw, int fh,
     uint32_t step_y = (uint32_t)(((uint64_t)(sh - 1) << 16) / (uint32_t)(fh - 1));
     uint32_t max_sx = (uint32_t)(src->w - 1);
     uint32_t max_sy = (uint32_t)(src->h - 1);
+    const __m128i zero = _mm_setzero_si128();
 
     for (int dy = dy0; dy < dy1; dy++) {
         uint32_t uvy = (uint32_t)(dy - fy) * step_y;
@@ -1325,9 +1408,11 @@ static void blit_bgra_fast(DibSurf* dst, int fx, int fy, int fw, int fh,
         if (sy0 > max_sy) sy0 = max_sy;
         uint32_t sy1 = (sy0 + 1u <= max_sy && wy > 0u) ? (sy0 + 1u) : sy0;
 
-        const uint8_t* r0 = src->px + (size_t)sy0 * (size_t)src->w * 4u;
-        const uint8_t* r1 = src->px + (size_t)sy1 * (size_t)src->w * 4u;
-        uint32_t* out_row = (uint32_t*)(dst->px + (size_t)dy * (size_t)dst->w * 4u);
+        const uint32_t* r0 = (const uint32_t*)(src->px + (size_t)sy0 * (size_t)src->w * 4u);
+        const uint32_t* r1 = (const uint32_t*)(src->px + (size_t)sy1 * (size_t)src->w * 4u);
+        uint32_t* out_row  = (uint32_t*)(dst->px + (size_t)dy * (size_t)dst->w * 4u);
+        __m128i v_wy  = _mm_set1_epi16((short)wy);
+        __m128i v_iwy = _mm_set1_epi16((short)iwy);
 
         uint32_t uvx = (uint32_t)(dx0 - fx) * step_x;
         for (int dx = dx0; dx < dx1; dx++, uvx += step_x) {
@@ -1338,31 +1423,28 @@ static void blit_bgra_fast(DibSurf* dst, int fx, int fy, int fw, int fh,
             if (sx0 > max_sx) sx0 = max_sx;
             uint32_t sx1 = (sx0 + 1u <= max_sx && wx > 0u) ? (sx0 + 1u) : sx0;
 
-            const uint8_t* p00 = r0 + sx0 * 4u;
-            const uint8_t* p01 = r0 + sx1 * 4u;
-            const uint8_t* p10 = r1 + sx0 * 4u;
-            const uint8_t* p11 = r1 + sx1 * 4u;
+            __m128i c00 = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)r0[sx0]), zero);
+            __m128i c01 = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)r0[sx1]), zero);
+            __m128i c10 = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)r1[sx0]), zero);
+            __m128i c11 = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)r1[sx1]), zero);
 
-            uint32_t w00 = iwx * iwy;
-            uint32_t w01 = wx  * iwy;
-            uint32_t w10 = iwx * wy;
-            uint32_t w11 = wx  * wy;
-
-            uint32_t b = (p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11) >> 16;
-            uint32_t g = (p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11) >> 16;
-            uint32_t r = (p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11) >> 16;
-            out_row[dx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            __m128i v_wx  = _mm_set1_epi16((short)wx);
+            __m128i v_iwx = _mm_set1_epi16((short)iwx);
+            __m128i top = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(c00, v_iwx), _mm_mullo_epi16(c01, v_wx)), 8);
+            __m128i bot = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(c10, v_iwx), _mm_mullo_epi16(c11, v_wx)), 8);
+            __m128i res = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(top, v_iwy), _mm_mullo_epi16(bot, v_wy)), 8);
+            out_row[dx] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(res, zero)) | 0xFF000000u;
         }
     }
 }
 
-static void overlay_cursor_mapped(DibSurf* dst, int fx, int fy, int fw, int fh,
+static bool overlay_cursor_mapped(DibSurf* dst, int fx, int fy, int fw, int fh,
                                   int cap_ox, int cap_oy, int sx, int sy, int sw, int sh) {
-    if (!dst->dc || sw < 2 || sh < 2 || fw < 2 || fh < 2) return;
+    if (!dst->dc || sw < 2 || sh < 2 || fw < 2 || fh < 2) return false;
     CURSORINFO ci;
     memset(&ci, 0, sizeof(ci));
     ci.cbSize = sizeof(ci);
-    if (!GetCursorInfo(&ci) || ci.flags != CURSOR_SHOWING || !ci.hCursor) return;
+    if (!GetCursorInfo(&ci) || ci.flags != CURSOR_SHOWING || !ci.hCursor) return false;
 
     ICONINFO ii;
     memset(&ii, 0, sizeof(ii));
@@ -1376,7 +1458,7 @@ static void overlay_cursor_mapped(DibSurf* dst, int fx, int fy, int fw, int fh,
 
     int rx = ci.ptScreenPos.x - cap_ox - hx;
     int ry = ci.ptScreenPos.y - cap_oy - hy;
-    if (rx + 64 < sx || ry + 64 < sy || rx >= sx + sw || ry >= sy + sh) return;
+    if (rx + 64 < sx || ry + 64 < sy || rx >= sx + sw || ry >= sy + sh) return false;
 
     int dcx = fx + (int)llround((double)(rx - sx) * (double)fw / (double)sw);
     int dcy = fy + (int)llround((double)(ry - sy) * (double)fh / (double)sh);
@@ -1388,14 +1470,14 @@ static void overlay_cursor_mapped(DibSurf* dst, int fx, int fy, int fw, int fh,
     RECT clip_rc = { (fx < 0) ? 0 : fx, (fy < 0) ? 0 : fy,
                      (fx + fw > dst->w) ? dst->w : (fx + fw),
                      (fy + fh > dst->h) ? dst->h : (fy + fh) };
-    if (clip_rc.right <= clip_rc.left || clip_rc.bottom <= clip_rc.top) return;
+    if (clip_rc.right <= clip_rc.left || clip_rc.bottom <= clip_rc.top) return false;
 
     HRGN hrgn = CreateRectRgnIndirect(&clip_rc);
     if (hrgn) SelectClipRgn(dst->dc, hrgn);
     DrawIconEx(dst->dc, dcx, dcy, ci.hCursor, cw, ch, 0, NULL, DI_NORMAL);
     SelectClipRgn(dst->dc, NULL);
     if (hrgn) DeleteObject(hrgn);
-    GdiFlush();
+    return true;
 }
 
 static inline uint8_t clamp_u8_i(int v);
@@ -1509,7 +1591,8 @@ static void apply_color_and_curve_bgra(DibSurf* dst, int fx, int fy, int fw, int
     }
 }
 
-static void draw_layer_into_dst(DibSurf* dst, const RataLayoutLayer* l, RataScreenCap* cap) {
+static void draw_layer_into_dst(DibSurf* dst, const RataLayoutLayer* l, RataScreenCap* cap,
+                                FrameMonCache* fmc, bool* io_did_cursor) {
     if (l->hidden) return;
     int ow = dst->w, oh = dst->h;
     int dx = (int)llround((double)l->x * (double)ow);
@@ -1524,8 +1607,10 @@ static void draw_layer_into_dst(DibSurf* dst, const RataLayoutLayer* l, RataScre
         return;
     }
 
+    const DibSurf* src_surf = &cap->dib;
     int sx = 0, sy = 0, sw = 0, sh = 0, ox = 0, oy = 0;
-    if (!capture_layer_source(cap, l, &sx, &sy, &sw, &sh, &ox, &oy) || sw <= 0 || sh <= 0) {
+    if (!capture_layer_source(cap, l, fmc, &src_surf, &sx, &sy, &sw, &sh, &ox, &oy) ||
+        !src_surf || sw <= 0 || sh <= 0) {
         fill_rect_black_bgra(dst, dx, dy, dx + dw, dy + dh);
         return;
     }
@@ -1584,10 +1669,12 @@ static void draw_layer_into_dst(DibSurf* dst, const RataLayoutLayer* l, RataScre
     }
 
     if (fw < 2 || fh < 2) return;
-    blit_bgra_fast(dst, fx, fy, fw, fh, &cap->dib, sx, sy, sw, sh);
+    blit_bgra_fast(dst, fx, fy, fw, fh, src_surf, sx, sy, sw, sh);
     apply_color_and_curve_bgra(dst, fx, fy, fw, fh, l);
     if (l->cursor && wcsncmp(l->dev_id, L"CAM:", 4) != 0) {
-        overlay_cursor_mapped(dst, fx, fy, fw, fh, ox, oy, sx, sy, sw, sh);
+        if (overlay_cursor_mapped(dst, fx, fy, fw, fh, ox, oy, sx, sy, sw, sh) && io_did_cursor) {
+            *io_did_cursor = true;
+        }
     }
 }
 
@@ -1599,9 +1686,13 @@ static void render_composite_layers(DibSurf* dst, const RataLayoutLayer* layers,
     if (!full_opaque_base) {
         memset(dst->px, 0, (size_t)dst->w * (size_t)dst->h * 4u);
     }
+    FrameMonCache fmc;
+    fmc.count = 0;
+    bool did_cursor = false;
     for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) {
-        draw_layer_into_dst(dst, &layers[k], &caps[k]);
+        draw_layer_into_dst(dst, &layers[k], &caps[k], &fmc, &did_cursor);
     }
+    if (did_cursor) GdiFlush();
 }
 
 static void compute_pv_fit_size(uint32_t ow, uint32_t oh, uint32_t box_w, uint32_t box_h,
@@ -1658,10 +1749,31 @@ static inline uint8_t clamp_u8_i(int v) {
     return (uint8_t)v;
 }
 
+static inline void unpack_8px_bgr_sse2(__m128i p0, __m128i p1, __m128i* ob, __m128i* og, __m128i* or_) {
+    const __m128i m8 = _mm_set1_epi32(0x000000FF);
+    *ob  = _mm_packs_epi32(_mm_and_si128(p0, m8),                 _mm_and_si128(p1, m8));
+    *og  = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 8), m8),  _mm_and_si128(_mm_srli_epi32(p1, 8), m8));
+    *or_ = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 16), m8), _mm_and_si128(_mm_srli_epi32(p1, 16), m8));
+}
+
 static void bgra_to_nv12_bt709(const uint8_t* bgra, int w, int h, uint8_t* nv12) {
     uint8_t* y_plane  = nv12;
     uint8_t* uv_plane = nv12 + (size_t)w * (size_t)h;
     int stride = w * 4;
+
+    const __m128i kb   = _mm_set1_epi16(16);
+    const __m128i kg   = _mm_set1_epi16(157);
+    const __m128i kr   = _mm_set1_epi16(47);
+    const __m128i c128 = _mm_set1_epi16(128);
+    const __m128i c16  = _mm_set1_epi16(16);
+    const __m128i kub  = _mm_set1_epi16(112);
+    const __m128i kug  = _mm_set1_epi16(-86);
+    const __m128i kur  = _mm_set1_epi16(-26);
+    const __m128i kvb  = _mm_set1_epi16(-10);
+    const __m128i kvg  = _mm_set1_epi16(-102);
+    const __m128i kvr  = _mm_set1_epi16(112);
+    const __m128i m16  = _mm_set1_epi32(0x0000FFFF);
+    const __m128i c2   = _mm_set1_epi32(2);
 
     for (int y = 0; y < h; y += 2) {
         const uint8_t* r0 = bgra + (size_t)y * (size_t)stride;
@@ -1670,7 +1782,40 @@ static void bgra_to_nv12_bt709(const uint8_t* bgra, int w, int h, uint8_t* nv12)
         uint8_t* y1 = y0 + w;
         uint8_t* uv = uv_plane + (size_t)(y >> 1) * (size_t)w;
 
-        for (int x = 0; x < w; x += 2) {
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            __m128i a0 = _mm_loadu_si128((const __m128i*)(r0 + x * 4));
+            __m128i a1 = _mm_loadu_si128((const __m128i*)(r0 + x * 4 + 16));
+            __m128i b0 = _mm_loadu_si128((const __m128i*)(r1 + x * 4));
+            __m128i b1 = _mm_loadu_si128((const __m128i*)(r1 + x * 4 + 16));
+            __m128i ba, ga, ra, bb, gb, rb;
+            unpack_8px_bgr_sse2(a0, a1, &ba, &ga, &ra);
+            unpack_8px_bgr_sse2(b0, b1, &bb, &gb, &rb);
+
+            __m128i ya = _mm_add_epi16(_mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(
+                _mm_mullo_epi16(ra, kr), _mm_mullo_epi16(ga, kg)),
+                _mm_add_epi16(_mm_mullo_epi16(ba, kb), c128)), 8), c16);
+            __m128i yb = _mm_add_epi16(_mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(
+                _mm_mullo_epi16(rb, kr), _mm_mullo_epi16(gb, kg)),
+                _mm_add_epi16(_mm_mullo_epi16(bb, kb), c128)), 8), c16);
+            _mm_storel_epi64((__m128i*)(y0 + x), _mm_packus_epi16(ya, ya));
+            _mm_storel_epi64((__m128i*)(y1 + x), _mm_packus_epi16(yb, yb));
+
+            __m128i bs = _mm_add_epi16(ba, bb), gs = _mm_add_epi16(ga, gb), rs = _mm_add_epi16(ra, rb);
+            __m128i b16 = _mm_packs_epi32(_mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(_mm_and_si128(bs, m16), _mm_srli_epi32(bs, 16)), c2), 2), c2);
+            __m128i g16 = _mm_packs_epi32(_mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(_mm_and_si128(gs, m16), _mm_srli_epi32(gs, 16)), c2), 2), c2);
+            __m128i r16 = _mm_packs_epi32(_mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(_mm_and_si128(rs, m16), _mm_srli_epi32(rs, 16)), c2), 2), c2);
+
+            __m128i u16 = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(
+                _mm_mullo_epi16(r16, kur), _mm_mullo_epi16(g16, kug)),
+                _mm_add_epi16(_mm_mullo_epi16(b16, kub), c128)), 8), c128);
+            __m128i v16 = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(
+                _mm_mullo_epi16(r16, kvr), _mm_mullo_epi16(g16, kvg)),
+                _mm_add_epi16(_mm_mullo_epi16(b16, kvb), c128)), 8), c128);
+            _mm_storel_epi64((__m128i*)(uv + x), _mm_packus_epi16(_mm_unpacklo_epi16(u16, v16), c16));
+        }
+
+        for (; x < w; x += 2) {
             const uint8_t* p00 = r0 + x * 4;
             const uint8_t* p01 = p00 + 4;
             const uint8_t* p10 = r1 + x * 4;
@@ -1853,6 +1998,17 @@ static bool init_sink_writer(RataScreenRec* r, IMFSinkWriter** out_sw, DWORD* ou
     hr = IMFSinkWriter_SetInputMediaType(sw, as, ain, NULL);
     IMFMediaType_Release(ain);
     if (FAILED(hr)) { IMFSinkWriter_Release(sw); return false; }
+
+    {
+        ICodecAPI* capi = NULL;
+        if (SUCCEEDED(IMFSinkWriter_GetServiceForStream(sw, vs, &GUID_NULL, &kIID_ICodecAPI_Loc, (void**)&capi)) && capi) {
+            VARIANT v; memset(&v, 0, sizeof(v));
+            v.vt      = VT_BOOL;
+            v.boolVal = VARIANT_TRUE;
+            ICodecAPI_SetValue(capi, &kMF_LowLat, &v);
+            ICodecAPI_Release(capi);
+        }
+    }
 
     hr = IMFSinkWriter_BeginWriting(sw);
     if (FAILED(hr)) { IMFSinkWriter_Release(sw); return false; }
