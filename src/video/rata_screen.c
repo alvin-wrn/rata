@@ -2562,7 +2562,19 @@ static void bgra_to_nv12_bt709(const uint8_t* bgra, int w, int h, uint8_t* nv12)
  * hands it to the export. With FPS Lock frames sit on the exact 1/fps grid; without it a
  * frame is only produced when a visible view delivered something new (keep-alive 250 ms). */
 
+#define VENC_MAX_SUBS 8
+
+typedef struct VencCore VencCore;
+
+/* Subscription handle returned by rata_venc_start */
 struct RataVencRun {
+    VencCore*       core;
+    RataVencFrameFn fn;
+    void*           user;
+    LONGLONG        t0_qpc;     /* the subscriber's own start time */
+};
+
+struct VencCore {
     CRITICAL_SECTION lock;
     RataVideoJob     job;          /* under lock */
     int              enc_node;
@@ -2574,12 +2586,25 @@ struct RataVencRun {
     HANDLE           thread;
     LONGLONG         t0_qpc;
     LONGLONG         freq;
-    RataVencFrameFn  fn;
-    void*            user;
+    SRWLOCK          subs_lock;    /* subscribers: one capture feeds every export using it */
+    RataVencRun*     subs[VENC_MAX_SUBS];
+    int              nsubs;
 };
 
 /* Running encoders, so the preview thread leaves their cameras alone */
-static RataVencRun* volatile g_vencs[RATA_MAX_NODES];
+static VencCore* volatile g_vencs[RATA_MAX_NODES];
+static SRWLOCK            g_vencs_lock = SRWLOCK_INIT;   /* start / stop of subscriptions */
+
+/* Hands a frame to every subscriber, with times relative to each one's own start */
+static void core_dispatch(VencCore* r, IMFMediaBuffer* buf, LONGLONG pts, LONGLONG now) {
+    AcquireSRWLockShared(&r->subs_lock);
+    for (int i = 0; i < r->nsubs; i++) {
+        RataVencRun* s = r->subs[i];
+        LONGLONG d = ((r->t0_qpc - s->t0_qpc) * 10000000LL) / r->freq;
+        s->fn(s->user, buf, pts + d, now + d);
+    }
+    ReleaseSRWLockShared(&r->subs_lock);
+}
 
 static bool job_uses_camera(const RataVideoJob* job) {
     for (int k = 0; k < job->num_layers; k++) {
@@ -2589,7 +2614,7 @@ static bool job_uses_camera(const RataVideoJob* job) {
 }
 
 /* The GPU failed mid-recording: release it and render this frame on the CPU */
-static RataGpu* venc_drop_gpu(RataVencRun* r, RataGpu* gpu, DibSurf* frame, const RataVideoJob* job,
+static RataGpu* venc_drop_gpu(VencCore* r, RataGpu* gpu, DibSurf* frame, const RataVideoJob* job,
                               RataScreenCap* caps, bool* io_on_cpu) {
     rata_gpu_destroy(gpu);
     InterlockedExchange(&r->gpu, 0);
@@ -2599,7 +2624,7 @@ static RataGpu* venc_drop_gpu(RataVencRun* r, RataGpu* gpu, DibSurf* frame, cons
 }
 
 /* Hands the oldest frame queued on the GPU to the writer; false when the GPU failed */
-static bool venc_emit_queued(RataVencRun* r, RataGpu* gpu, DWORD nv12_sz, LONGLONG pts, LONGLONG now) {
+static bool venc_emit_queued(VencCore* r, RataGpu* gpu, DWORD nv12_sz, LONGLONG pts, LONGLONG now) {
     IMFMediaBuffer* buf = NULL;
     BYTE* ptr = NULL;
     if (FAILED(MFCreateMemoryBuffer(nv12_sz, &buf)) || !buf) return rata_gpu_fetch_nv12(gpu, NULL);
@@ -2611,14 +2636,14 @@ static bool venc_emit_queued(RataVencRun* r, RataGpu* gpu, DWORD nv12_sz, LONGLO
     IMFMediaBuffer_Unlock(buf);
     if (ok) {
         IMFMediaBuffer_SetCurrentLength(buf, nv12_sz);
-        r->fn(r->user, buf, pts, now);
+        core_dispatch(r, buf, pts, now);
     }
     IMFMediaBuffer_Release(buf);
     return ok;
 }
 
 static DWORD WINAPI venc_thread(LPVOID param) {
-    RataVencRun* r = (RataVencRun*)param;
+    VencCore* r = (VencCore*)param;
     enable_thread_per_monitor_dpi();
     HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HRESULT hr_mf  = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
@@ -2771,7 +2796,7 @@ static DWORD WINAPI venc_thread(LPVOID param) {
                     bgra_to_nv12_bt709(frame.px, (int)r->w, (int)r->h, ptr);
                     IMFMediaBuffer_Unlock(buf);
                     IMFMediaBuffer_SetCurrentLength(buf, nv12_sz);
-                    r->fn(r->user, buf, pts, now_hns);
+                    core_dispatch(r, buf, pts, now_hns);
                 }
                 IMFMediaBuffer_Release(buf);
             }
@@ -2815,7 +2840,7 @@ static DWORD WINAPI venc_thread(LPVOID param) {
     return 0;
 }
 
-static void venc_build_job(RataVencRun* r, const RataAppState* st, RataVideoJob* job) {
+static void venc_build_job(VencCore* r, const RataAppState* st, RataVideoJob* job) {
     const RataNode* nd = &st->nodes[r->enc_node];
     if (!rata_screen_build_job(st, r->enc_node, r->w, r->h, nd->scr_fit, job)) {
         memset(job, 0, sizeof(*job)); /* No source connected: black frames */
@@ -2824,16 +2849,12 @@ static void venc_build_job(RataVencRun* r, const RataAppState* st, RataVideoJob*
 
 static void preview_release_devices(void);
 
-RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qpc,
-                             RataVencFrameFn fn, void* user) {
-    if (!g_scr_inited) rata_screen_init_all();
-    if (!st || !fn || enc_node < 0 || enc_node >= RATA_MAX_NODES) return NULL;
+static VencCore* core_start(int enc_node, const RataAppState* st, int64_t t0_qpc) {
     const RataNode* nd = &st->nodes[enc_node];
-    if (!nd->used || nd->kind != RATA_NODE_VIDEO_ENC) return NULL;
-
-    RataVencRun* r = (RataVencRun*)calloc(1, sizeof(RataVencRun));
+    VencCore* r = (VencCore*)calloc(1, sizeof(VencCore));
     if (!r) return NULL;
     InitializeCriticalSection(&r->lock);
+    InitializeSRWLock(&r->subs_lock);
     r->enc_node = enc_node;
     rata_screen_resolve_dims(nd, &r->w, &r->h);
     r->fps = nd->scr_fps;
@@ -2845,8 +2866,6 @@ RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qp
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     r->freq = f.QuadPart;
-    r->fn   = fn;
-    r->user = user;
     venc_build_job(r, st, &r->job);
 
     /* A camera opens only once: the preview gives its devices up while encoding */
@@ -2863,11 +2882,10 @@ RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qp
     return r;
 }
 
-void rata_venc_stop(RataVencRun* r) {
-    if (!r) return;
+static void core_stop(VencCore* r) {
     InterlockedExchange(&r->stop, 1);
     if (r->thread) {
-        WaitForSingleObject(r->thread, INFINITE); /* fn/user must stay valid until it returns */
+        WaitForSingleObject(r->thread, INFINITE);
         CloseHandle(r->thread);
     }
     InterlockedCompareExchangePointer((PVOID*)&g_vencs[r->enc_node], NULL, r);
@@ -2875,8 +2893,62 @@ void rata_venc_stop(RataVencRun* r) {
     free(r);
 }
 
-void rata_venc_update_live(RataVencRun* r, const RataAppState* st) {
-    if (!r || !st) return;
+/* Subscribes to the encoder: the first subscriber starts its capture thread, later ones
+   (another export using the same encoder) share it */
+RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qpc,
+                             RataVencFrameFn fn, void* user) {
+    if (!g_scr_inited) rata_screen_init_all();
+    if (!st || !fn || enc_node < 0 || enc_node >= RATA_MAX_NODES) return NULL;
+    const RataNode* nd = &st->nodes[enc_node];
+    if (!nd->used || nd->kind != RATA_NODE_VIDEO_ENC) return NULL;
+
+    RataVencRun* s = (RataVencRun*)calloc(1, sizeof(RataVencRun));
+    if (!s) return NULL;
+    s->fn     = fn;
+    s->user   = user;
+    s->t0_qpc = t0_qpc;
+    AcquireSRWLockExclusive(&g_vencs_lock);
+    VencCore* r = (VencCore*)InterlockedCompareExchangePointer((PVOID*)&g_vencs[enc_node], NULL, NULL);
+    if (r && r->nsubs >= VENC_MAX_SUBS) r = NULL, s->core = NULL;
+    else if (!r) r = core_start(enc_node, st, t0_qpc);
+    if (r) {
+        AcquireSRWLockExclusive(&r->subs_lock);
+        r->subs[r->nsubs++] = s;
+        ReleaseSRWLockExclusive(&r->subs_lock);
+        s->core = r;
+    }
+    ReleaseSRWLockExclusive(&g_vencs_lock);
+    if (!s->core) { free(s); return NULL; }
+    return s;
+}
+
+/* Ends a subscription: no callback reaches it once this returns; the last one stops the
+   capture thread */
+void rata_venc_stop(RataVencRun* s) {
+    if (!s) return;
+    AcquireSRWLockExclusive(&g_vencs_lock);
+    VencCore* r = s->core;
+    int left = 0;
+    if (r) {
+        AcquireSRWLockExclusive(&r->subs_lock);
+        for (int i = 0; i < r->nsubs; i++) {
+            if (r->subs[i] == s) {
+                memmove(&r->subs[i], &r->subs[i + 1], (size_t)(r->nsubs - i - 1) * sizeof(r->subs[0]));
+                r->nsubs--;
+                break;
+            }
+        }
+        left = r->nsubs;
+        ReleaseSRWLockExclusive(&r->subs_lock);
+        if (left == 0) core_stop(r);
+    }
+    ReleaseSRWLockExclusive(&g_vencs_lock);
+    free(s);
+}
+
+void rata_venc_update_live(RataVencRun* s, const RataAppState* st) {
+    if (!s || !s->core || !st) return;
+    VencCore* r = s->core;
     RataVideoJob* job = (RataVideoJob*)malloc(sizeof(RataVideoJob));
     if (!job) return;
     venc_build_job(r, st, job);
@@ -2887,9 +2959,10 @@ void rata_venc_update_live(RataVencRun* r, const RataAppState* st) {
     free(job);
 }
 
-void rata_venc_get_info(RataVencRun* r, uint32_t* out_w, uint32_t* out_h, uint32_t* out_fps,
+void rata_venc_get_info(RataVencRun* s, uint32_t* out_w, uint32_t* out_h, uint32_t* out_fps,
                         bool* out_lock, uint32_t* out_actual_fps) {
-    if (!r) return;
+    if (!s || !s->core) return;
+    VencCore* r = s->core;
     if (out_w)   *out_w   = r->w;
     if (out_h)   *out_h   = r->h;
     if (out_fps) *out_fps = r->fps;
@@ -2897,10 +2970,9 @@ void rata_venc_get_info(RataVencRun* r, uint32_t* out_w, uint32_t* out_h, uint32
     if (out_actual_fps) *out_actual_fps = (uint32_t)InterlockedCompareExchange(&r->actual_fps, 0, 0);
 }
 
-bool rata_venc_uses_gpu(RataVencRun* r) {
-    return r && InterlockedCompareExchange(&r->gpu, 0, 0) != 0;
+bool rata_venc_uses_gpu(RataVencRun* s) {
+    return s && s->core && InterlockedCompareExchange(&s->core->gpu, 0, 0) != 0;
 }
-
 /* True when a running encoder captures a camera this job also needs */
 static bool camera_busy_for(const RataVideoJob* job) {
     if (!job_uses_camera(job)) return false;

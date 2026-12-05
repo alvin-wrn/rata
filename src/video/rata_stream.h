@@ -7,6 +7,7 @@
    custom). Everything runs while the node is live; settings are locked meanwhile. */
 
 #include "common/rata_types.h"
+#include <windows.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -23,7 +24,9 @@ typedef struct RataStreamStatus {
     bool                has_error;
     uint64_t            elapsed_ms;
     RataStreamLinkState vcam;
-    uint32_t            vcam_clients;    /* Apps reading the camera right now */
+    uint32_t            vcam_clients;    /* 1 while apps read the camera (the Frame Server shares one stream) */
+    uint64_t            vcam_frames;     /* Frames published to the camera */
+    uint64_t            vcam_sent;       /* Frames the camera delivered to apps */
     RataStreamLinkState rtmp;
     uint32_t            rtmp_kbps;       /* Measured send rate */
     uint32_t            rtmp_dropped;    /* Video frames dropped because the link was slow */
@@ -33,6 +36,13 @@ typedef struct RataStreamStatus {
 /* Whether this Windows build can host the virtual camera, and why not ("" when it can) */
 bool rata_stream_vcam_supported(char* why, size_t why_cap);
 
+/* Whether the RATA Camera source is installed; elsewhere tells it points to a RataCam64.dll
+   other than the one next to this rata.exe (folder moved: reinstall) */
+bool rata_stream_vcam_installed(bool* out_elsewhere);
+
+/* Installs or removes the RATA Camera source (one UAC prompt). False if declined/failed. */
+bool rata_stream_vcam_install(HWND owner, bool uninstall);
+
 /* Checks the node can go live: a Video Encoder wired in, at least one destination on, and a
    valid server and key for RTMP. On failure writes a short reason to msg. */
 bool rata_stream_check(const RataAppState* st, int node, char* msg, size_t msg_cap);
@@ -41,6 +51,8 @@ bool rata_stream_start(int node, const RataAppState* st, char* msg, size_t msg_c
 void rata_stream_stop(int node);
 bool rata_stream_is_live(int node);
 void rata_stream_get_status(int node, RataStreamStatus* out);
+/* Graph or settings changed while live: the running Video Encoder re-reads its views */
+void rata_stream_update_live(const RataAppState* st);
 void rata_stream_shutdown_all(void);
 
 #endif

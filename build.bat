@@ -54,6 +54,7 @@ echo [RATA] Building bin\rata.exe...
     src\video\rata_gpu.c ^
     src\video\rata_export.c ^
     src\video\rata_stream.c ^
+    src\vcam\rata_vcam.c ^
     src\ui\rata_draw.c ^
     src\ui\rata_svg_icons.c ^
     src\ui\rata_canvas.c ^
@@ -68,6 +69,16 @@ rmdir /s /q "%STAGE%" 2>nul
 
 if not "%BUILD_ERR%"=="0" (
     echo [ERROR] Failed to build bin\rata.exe
+    exit /b 1
+)
+
+echo [RATA] Building bin\RataCam64.dll (RATA Camera source)...
+"%GCC%" -std=c99 -O2 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src -shared -static-libgcc ^
+    src\vcam\rata_vcam_dll.c ^
+    -o bin\RataCam64.dll ^
+    -lmfplat -lmfuuid -lole32 -luuid -ladvapi32
+if errorlevel 1 (
+    echo [ERROR] Failed to build bin\RataCam64.dll
     exit /b 1
 )
 
@@ -97,5 +108,6 @@ if errorlevel 1 (
 
 echo [RATA] Build succeeded!
 echo   - bin\rata.exe
+echo   - bin\RataCam64.dll
 echo   - bin\RataAsio64.dll
 echo   - bin\RataAsio32.dll

@@ -7,6 +7,7 @@
 #endif
 
 #include "video/rata_export.h"
+#include "video/rata_stream.h"
 #include "video/rata_screen.h"
 #include "common/rata_graph.h"
 #include "common/rata_node.h"
@@ -1417,6 +1418,7 @@ void rata_export_get_status(int export_node, RataExportStatus* out) {
 }
 
 void rata_export_update_live(const RataAppState* st) {
+    rata_stream_update_live(st);   /* live Stream nodes follow the same graph changes */
     if (!g_exp_inited || !st) return;
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         ExportSession* s = &g_sess[i];

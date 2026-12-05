@@ -278,6 +278,7 @@ typedef struct RataInspHits {
     RECT               r_insp_str_service;
     RECT               r_insp_str_server;
     RECT               r_insp_str_key;
+    RECT               r_insp_str_install;
 } RataInspHits;
 
 typedef struct RataWinState {
@@ -2428,6 +2429,21 @@ static void handle_stream_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
         InvalidateRect(hwnd, NULL, FALSE);
         return;
     }
+    if (PtInRect(&ws->ih.r_insp_str_install, pt)) {
+        if (live) {
+            set_toast(ws, L"End the stream first", 1600);
+        } else {
+            bool elsewhere = false;
+            bool installed = rata_stream_vcam_installed(&elsewhere) && !elsewhere;
+            set_toast(ws, installed ? L"Removing RATA Camera..." : L"Installing RATA Camera...", 1200);
+            UpdateWindow(hwnd);
+            bool ok = rata_stream_vcam_install(hwnd, installed);
+            if (installed) set_toast(ws, ok ? L"RATA Camera removed" : L"RATA Camera was not removed", 2200);
+            else           set_toast(ws, ok ? L"RATA Camera installed" : L"RATA Camera was not installed (permission declined?)", 2600);
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
     bool hit_any = PtInRect(&ws->ih.r_insp_str_vcam, pt) || PtInRect(&ws->ih.r_insp_str_rtmp, pt) ||
                    PtInRect(&ws->ih.r_insp_str_service, pt) || PtInRect(&ws->ih.r_insp_str_server, pt) ||
                    PtInRect(&ws->ih.r_insp_str_key, pt);
@@ -4012,13 +4028,33 @@ static int render_stream_inspector(RataWinState* ws, const RataTheme* th, int id
     {
         char why[96] = "";
         wchar_t hint[120];
+        bool elsewhere = false;
         if (!rata_stream_vcam_supported(why, sizeof(why))) {
             MultiByteToWideChar(CP_UTF8, 0, why, -1, hint, 120);
             insp_hint(ws, th, px, pw, y, hint, RGB(251, 191, 36));
+            y += 22;
+        } else if (!rata_stream_vcam_installed(&elsewhere) || elsewhere) {
+            ws->ih.r_insp_str_install = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+            draw_insp_box(ws, th, ws->ih.r_insp_str_install,
+                          elsewhere ? L"\u26A0 Reinstall RATA Camera (folder moved)" : L"Install RATA Camera (administrator, once)", false, mpt);
+            y += 26;
+            insp_hint(ws, th, px, pw, y, L"Windows asks for permission to register the camera", th->text_muted);
+            y += 22;
         } else {
             insp_hint(ws, th, px, pw, y, L"Pick \u201CRATA Camera\u201D in Meet, Teams, Zoom, Discord...", th->text_muted);
+            y += 20;
+            ws->ih.r_insp_str_install = (RECT){ px + pw - 90, y, px + pw - 14, y + 18 };
+            GdiFlush();
+            rata_draw_text(s->hdc, ws->ih.r_insp_str_install, L"Uninstall",
+                           PtInRect(&ws->ih.r_insp_str_install, mpt) ? th->danger : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+            if (live && nd->str_vcam) {
+                wchar_t cs[96];
+                swprintf(cs, 96, ss.vcam_clients ? L"In use \u00B7 %llu frames sent" : L"Waiting for an app \u00B7 %llu frames ready",
+                         (unsigned long long)(ss.vcam_clients ? ss.vcam_sent : ss.vcam_frames));
+                insp_hint(ws, th, px, pw - 80, y, cs, ss.vcam_clients ? RGB(163, 230, 53) : th->text_soft);
+            }
+            y += 22;
         }
-        y += 22;
     }
 
     /* Server */
