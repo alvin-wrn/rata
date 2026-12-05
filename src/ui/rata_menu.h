@@ -108,7 +108,11 @@ typedef enum RataMenuAction {
     RATA_ACT_AENC_SR,
     RATA_ACT_AENC_BITRATE,
     RATA_ACT_AENC_BITS,
-    RATA_ACT_EXP_MODE
+    RATA_ACT_EXP_MODE,
+    RATA_ACT_INSERT_AUDIO_PROC, /* param: RataAudioProcType, inserted on the selected wires */
+    RATA_ACT_INSERT_VIDEO_PROC, /* param: RataVideoProcType */
+    RATA_ACT_SEL_ALIGN_H,       /* selected nodes on one row */
+    RATA_ACT_SEL_ALIGN_V        /* selected nodes in one column */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -165,7 +169,11 @@ typedef enum RataMenuGroup {
     RATA_GRP_AENC_SR,
     RATA_GRP_AENC_BITRATE,
     RATA_GRP_AENC_BITS,
-    RATA_GRP_EXP_MODE
+    RATA_GRP_EXP_MODE,
+    RATA_GRP_INSERT_AUDIO,    /* Insert > audio processor types */
+    RATA_GRP_INSERT_VIDEO,    /* Insert > video processor types */
+    RATA_GRP_REPLACE_SRC,     /* Replace > source categories of the target node's media */
+    RATA_GRP_SEL_ALIGN        /* Organize > Align */
 } RataMenuGroup;
 
 typedef struct RataMenuResult {
@@ -183,6 +191,9 @@ typedef struct RataMenuState {
     int  target_idx; /* target bus index or node index for contextual menus */
     bool sel_has_nodes;
     bool sel_any_unmuted;
+    int  sel_node_cnt;  /* selected nodes (wire and selection menus) */
+    int  ins_media;     /* RataMedia of the selected wires a processor can be inserted on, 0 = none/mixed */
+    int  replace_node;  /* single selected node offered for Replace, -1 = none */
 
     /* Active cascading path: up to 4 open levels */
     int  hov_row[4];

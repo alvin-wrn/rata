@@ -297,6 +297,7 @@ typedef struct RataWinState {
     /* Selection & Multi-node drag */
     bool               sel_nodes[RATA_MAX_NODES];
     bool               sel_wires[RATA_MAX_WIRES];
+    int                replace_node;   /* node the next added node replaces (context menu Replace), -1 = none */
     int                hov_wire;
     int                hov_pin_node;
     bool               hov_pin_in;
@@ -874,6 +875,93 @@ static void unique_node_name(const RataAppState* st, const char* base, char* out
     }
 }
 
+/* ---- Graph editing: Replace, Insert, Align ------------------------------------------------- */
+
+/* Adds a copy of a wire (mute flag and Layout placement included).
+   Returns 1 when added, 2 when that wire already exists, 0 when not allowed or no room. */
+static int add_wire_copy(RataAppState* st, const RataWire* w) {
+    for (int i = 0; i < RATA_MAX_WIRES; ++i) {
+        const RataWire* e = &st->wires[i];
+        if (e->used && e->src_node == w->src_node && e->src_pin == w->src_pin &&
+            e->dst_node == w->dst_node && e->dst_pin == w->dst_pin) return 2;
+    }
+    if (!rata_graph_can_connect(st, w->src_node, w->src_pin, w->dst_node, w->dst_pin)) return 0;
+    for (int i = 0; i < RATA_MAX_WIRES; ++i) {
+        if (!st->wires[i].used) {
+            st->wires[i]      = *w;
+            st->wires[i].used = true;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Media of a wire a processor can be inserted on: audio or video signal wires, not the
+   encoder -> Export ones. RATA_MEDIA_NONE otherwise. */
+static RataMedia wire_insert_media(const RataAppState* st, int w) {
+    const RataWire* wr = &st->wires[w];
+    if (!wr->used || wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES ||
+        wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) return RATA_MEDIA_NONE;
+    if (rata_node_is_encoder(st->nodes[wr->src_node].kind) || st->nodes[wr->dst_node].kind == RATA_NODE_EXPORT) {
+        return RATA_MEDIA_NONE;
+    }
+    return rata_graph_pin_media(st, wr->src_node, false, wr->src_pin);
+}
+
+/* Common insert media of the selected wires; 0 when none are selected, media are mixed or
+   one of them cannot take a processor */
+static int sel_insert_media(const RataWinState* ws) {
+    int media = 0;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        if (!ws->app->wires[w].used || !ws->sel_wires[w]) continue;
+        RataMedia m = wire_insert_media(ws->app, w);
+        if (m == RATA_MEDIA_NONE || (media != 0 && (int)m != media)) return 0;
+        media = (int)m;
+    }
+    return media;
+}
+
+/* Replace: the new node takes the old one's place and wires, then the old one goes.
+   Pins map by index (wrapping when the new node has fewer); wires the new node cannot
+   take are dropped and reported. */
+static void replace_node_wires(RataWinState* ws, int old_idx, int new_idx) {
+    RataAppState* st = ws->app;
+    RataNode* on = &st->nodes[old_idx];
+    RataNode* nn = &st->nodes[new_idx];
+    nn->x     = on->x + 0.5f * (on->w - nn->w);
+    nn->y     = on->y + 0.5f * (on->h - nn->h);
+    nn->muted = on->muted;
+
+    static RataWire saved[RATA_MAX_WIRES];
+    int ns = 0;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        const RataWire* wr = &st->wires[w];
+        if (wr->used && (wr->src_node == old_idx || wr->dst_node == old_idx)) saved[ns++] = *wr;
+    }
+    delete_node_and_wires(ws, old_idx);
+
+    int nin = 0, nout = 0;
+    rata_graph_pin_counts(st, new_idx, &nin, &nout);
+    int lost = 0;
+    for (int i = 0; i < ns; ++i) {
+        RataWire c  = saved[i];
+        bool     ok = true;
+        if (c.src_node == old_idx) {
+            if (nout <= 0) ok = false;
+            else { c.src_node = new_idx; c.src_pin %= nout; }
+        }
+        if (ok && c.dst_node == old_idx) {
+            if (nin <= 0) ok = false;
+            else { c.dst_node = new_idx; c.dst_pin %= nin; }
+        }
+        if (!ok || add_wire_copy(st, &c) == 0) lost++;
+    }
+    if (lost > 0) {
+        wchar_t msg[96];
+        swprintf(msg, 96, L"Replaced \u2014 %d wire%ls could not be kept", lost, lost == 1 ? L"" : L"s");
+        set_toast(ws, msg, 2600);
+    }
+}
 static int add_node_at_screen_ex(RataWinState* ws, RataNodeKind kind, int proc_type, const char* name,
                                  const wchar_t* dev_id, uint32_t bus_id, int sx, int sy) {
     RataAppState* st = ws->app;
@@ -901,6 +989,13 @@ static int add_node_at_screen_ex(RataWinState* ws, RataNodeKind kind, int proc_t
     snprintf(nd->name, sizeof(nd->name), "%s", (name && name[0]) ? name : "Node");
     if (dev_id && dev_id[0]) wcsncpy(nd->dev_id, dev_id, 255);
 
+    int repl = ws->replace_node;
+    ws->replace_node = -1;
+    if (repl >= 0 && repl < RATA_MAX_NODES && repl != slot && st->nodes[repl].used) {
+        replace_node_wires(ws, repl, slot);
+        rata_export_update_live(st);
+    }
+
     memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
     memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
     ws->sel_nodes[slot] = true;
@@ -912,6 +1007,158 @@ static int add_node_at_screen_ex(RataWinState* ws, RataNodeKind kind, int proc_t
 
 static void add_node_at_screen(RataWinState* ws, RataNodeKind kind, const char* name, const wchar_t* dev_id, uint32_t bus_id, int sx, int sy) {
     add_node_at_screen_ex(ws, kind, 0, name, dev_id, bus_id, sx, sy);
+}
+
+/* Insert: one processor per source node of the selected wires. The processor's inputs
+   take the source pins the selected wires leave from, and its outputs take over those
+   wires exactly as they were (same destinations and pins, mute and Layout placement).
+   When the wires leave from a single pin, that pin feeds every input and every output
+   goes to each destination, so all pins are always connected. */
+static void insert_processors(RataWinState* ws, bool audio, int ptype) {
+    RataAppState* st   = ws->app;
+    RataMedia     want = audio ? RATA_MEDIA_AUDIO : RATA_MEDIA_VIDEO;
+    RataNodeKind  pk   = audio ? RATA_NODE_AUDIO_PROC : RATA_NODE_VIDEO_PROC;
+
+    static RataWire sel[RATA_MAX_WIRES];
+    static int      sel_idx[RATA_MAX_WIRES];
+    int nsel = 0;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        if (!st->wires[w].used || !ws->sel_wires[w]) continue;
+        if (wire_insert_media(st, w) != want) {
+            set_toast(ws, L"A processor can only be inserted on wires of one media", 2200);
+            return;
+        }
+        sel_idx[nsel] = w;
+        sel[nsel++]   = st->wires[w];
+    }
+    if (nsel == 0) return;
+
+    RECT vp = get_canvas_vp(ws);
+    bool done_src[RATA_MAX_NODES];
+    int  created[RATA_MAX_NODES];
+    int  ncreated = 0, lost = 0;
+    memset(done_src, 0, sizeof(done_src));
+    ws->replace_node = -1;
+
+    for (int i = 0; i < nsel; ++i) {
+        int S = sel[i].src_node;
+        if (done_src[S]) continue;
+        done_src[S] = true;
+
+        uint32_t pins = 0;
+        float dcx = 0.0f, dcy = 0.0f;
+        int nd = 0;
+        for (int j = 0; j < nsel; ++j) {
+            if (sel[j].src_node != S) continue;
+            if (sel[j].src_pin >= 0 && sel[j].src_pin < 32) pins |= 1u << sel[j].src_pin;
+            const RataNode* dn = &st->nodes[sel[j].dst_node];
+            dcx += dn->x + 0.5f * dn->w;
+            dcy += dn->y + 0.5f * dn->h;
+            nd++;
+        }
+        const RataNode* sn = &st->nodes[S];
+        float wx = 0.5f * (sn->x + 0.5f * sn->w + dcx / (float)nd);
+        float wy = 0.5f * (sn->y + 0.5f * sn->h + dcy / (float)nd);
+        float sx = 0.0f, sy = 0.0f;
+        rata_canvas_world_to_screen(&st->cfg, vp, wx, wy, &sx, &sy);
+
+        char nm[64];
+        unique_node_name(st, audio ? rata_audio_proc_name(ptype) : rata_video_proc_name(ptype), nm, sizeof(nm));
+        int P = add_node_at_screen_ex(ws, pk, ptype, nm, NULL, 0, (int)lroundf(sx), (int)lroundf(sy));
+        if (P < 0) break;
+        st->nodes[P].x = wx - 0.5f * st->nodes[P].w;
+        st->nodes[P].y = wy - 0.5f * st->nodes[P].h;
+
+        for (int j = 0; j < nsel; ++j) {
+            if (sel[j].src_node == S) st->wires[sel_idx[j]].used = false;
+        }
+
+        int nin = 0, nout = 0;
+        rata_graph_pin_counts(st, P, &nin, &nout);
+        if (nin <= 0 || nout <= 0) continue;
+        bool one_pin = (pins & (pins - 1u)) == 0u;
+        if (one_pin) {
+            int a = 0;
+            while (a < 31 && !(pins & (1u << a))) a++;
+            for (int k = 0; k < nin; ++k) {
+                if (!rata_canvas_add_wire(st, S, a, P, k)) lost++;
+            }
+        } else {
+            for (int a = 0; a < 32; ++a) {
+                if ((pins & (1u << a)) && !rata_canvas_add_wire(st, S, a, P, a % nin)) lost++;
+            }
+        }
+        for (int j = 0; j < nsel; ++j) {
+            if (sel[j].src_node != S) continue;
+            RataWire c = sel[j];
+            c.src_node = P;
+            if (one_pin) {
+                for (int k = 0; k < nout; ++k) {
+                    c.src_pin = k;
+                    if (add_wire_copy(st, &c) == 0) lost++;
+                }
+            } else {
+                c.src_pin = sel[j].src_pin % nout;
+                if (add_wire_copy(st, &c) == 0) lost++;
+            }
+        }
+        created[ncreated++] = P;
+    }
+
+    memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+    memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+    for (int i = 0; i < ncreated; ++i) ws->sel_nodes[created[i]] = true;
+    rata_audio_sync(ws->audio);
+    rata_export_update_live(st);
+    rata_config_save(st);
+    if (lost > 0) {
+        wchar_t msg[96];
+        swprintf(msg, 96, L"Inserted \u2014 %d wire%ls could not be connected", lost, lost == 1 ? L"" : L"s");
+        set_toast(ws, msg, 2600);
+    }
+}
+
+/* Order along an alignment line: position on the line, ties broken by the other axis */
+static bool align_before(const RataAppState* st, int a, int b, bool horizontal) {
+    const RataNode* na = &st->nodes[a];
+    const RataNode* nb = &st->nodes[b];
+    float pa = horizontal ? na->x : na->y, pb = horizontal ? nb->x : nb->y;
+    if (pa != pb) return pa < pb;
+    return horizontal ? (na->y < nb->y) : (na->x < nb->x);
+}
+
+/* Align: the selected nodes share one row (or column) at their average center; nodes that
+   would overlap on it are pushed apart in their current order. */
+static void align_selected(RataWinState* ws, bool horizontal) {
+    RataAppState* st = ws->app;
+    int idx[RATA_MAX_NODES];
+    int n = 0;
+    float sum = 0.0f;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!st->nodes[i].used || !ws->sel_nodes[i]) continue;
+        idx[n++] = i;
+        sum += horizontal ? (st->nodes[i].y + 0.5f * st->nodes[i].h) : (st->nodes[i].x + 0.5f * st->nodes[i].w);
+    }
+    if (n < 2) return;
+    /* Order along the line (before moving, so ties follow the other axis) */
+    for (int a = 1; a < n; ++a) {
+        int v = idx[a], b = a - 1;
+        while (b >= 0 && align_before(st, v, idx[b], horizontal)) { idx[b + 1] = idx[b]; b--; }
+        idx[b + 1] = v;
+    }
+    float c = sum / (float)n;
+    for (int k = 0; k < n; ++k) {
+        RataNode* nd = &st->nodes[idx[k]];
+        if (horizontal) nd->y = c - 0.5f * nd->h;
+        else            nd->x = c - 0.5f * nd->w;
+    }
+    const float gap = 24.0f;
+    for (int k = 1; k < n; ++k) {
+        RataNode* pv = &st->nodes[idx[k - 1]];
+        RataNode* nd = &st->nodes[idx[k]];
+        if (horizontal) { float mn = pv->x + pv->w + gap; if (nd->x < mn) nd->x = mn; }
+        else            { float mn = pv->y + pv->h + gap; if (nd->y < mn) nd->y = mn; }
+    }
 }
 
 static void open_modal(RataWinState* ws, RataModalMode mode, int bus_idx, const char* init_txt) {
@@ -1329,7 +1576,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         }
     }
 
-    ws->modal_mode = MODAL_NONE;
+    ws->modal_mode = MODAL_NONE; ws->replace_node = -1;
 }
 
 static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, int target_idx) {
@@ -1561,6 +1808,18 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             if (rata_canvas_organize_selected(st, ws->sel_nodes, dir)) {
                 rata_config_save(st);
             }
+            break;
+        }
+        case RATA_ACT_SEL_ALIGN_H:
+        case RATA_ACT_SEL_ALIGN_V:
+            align_selected(ws, res.action == RATA_ACT_SEL_ALIGN_H);
+            rata_config_save(st);
+            break;
+        case RATA_ACT_INSERT_AUDIO_PROC:
+        case RATA_ACT_INSERT_VIDEO_PROC: {
+            bool aud = (res.action == RATA_ACT_INSERT_AUDIO_PROC);
+            int pt = (int)res.param;
+            if (pt >= 0 && pt < (aud ? RATA_APROC_COUNT : RATA_VPROC_COUNT)) insert_processors(ws, aud, pt);
             break;
         }
         case RATA_ACT_SEL_MUTE: {
@@ -4523,6 +4782,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->left_vid_tab       = TAB_VID_MONITORS;
             ws->left_tab           = TAB_INPUTS;
             ws->insp_node_idx      = -1;
+            ws->replace_node       = -1;
             ws->hov_wire      = -1;
             ws->hov_pin_node  = -1;
             ws->eq_drag_pt         = -1;
@@ -5031,6 +5291,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 rata_canvas_screen_to_world(&ws->app->cfg, vp, (float)x, (float)y, &wx, &wy);
                 float ddx = wx - ws->drag_origin_wx;
                 float ddy = wy - ws->drag_origin_wy;
+                if (GetKeyState(VK_SHIFT) < 0) {
+                    /* Shift: straight moves along 0, 15, 30 ... 345 degrees */
+                    const float step = 3.14159265f / 12.0f;
+                    float ang  = roundf(atan2f(ddy, ddx) / step) * step;
+                    float proj = ddx * cosf(ang) + ddy * sinf(ang);
+                    ddx = proj * cosf(ang);
+                    ddy = proj * sinf(ang);
+                }
                 for (int i = 0; i < RATA_MAX_NODES; ++i) {
                     if (ws->app->nodes[i].used && ws->sel_nodes[i]) {
                         ws->app->nodes[i].x = ws->drag_start_x[i] + ddx;
@@ -5268,7 +5536,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 } else if (PtInRect(&ws->r_modal_input, pt)) {
                     ws->modal_select_all = false;
                 } else if (PtInRect(&ws->r_modal_cancel, pt) || !PtInRect(&ws->r_modal_box, pt)) {
-                    ws->modal_mode = MODAL_NONE;
+                    ws->modal_mode = MODAL_NONE; ws->replace_node = -1;
                 }
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -5276,10 +5544,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->menu.open) {
                 int target_idx = ws->menu.target_idx;
+                /* An Add action picked from a selection menu is a Replace of its node */
+                int repl = (ws->menu.root_group == RATA_GRP_SEL_CTX) ? ws->menu.replace_node : -1;
                 bool consumed = false;
                 RataMenuResult res = rata_menu_on_click(&ws->menu, x, y, ws->app, &consumed);
                 if (res.action != RATA_ACT_NONE) {
+                    ws->replace_node = repl;
                     apply_menu_action(hwnd, ws, res, target_idx);
+                    if (ws->modal_mode == MODAL_NONE) ws->replace_node = -1; /* New... keeps it until the modal closes */
                     return 0;
                 }
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -6786,11 +7058,24 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         }
                     }
 
+                    int single_n = -1;
+                    if (sel_n_cnt == 1 && sel_w_cnt == 0) {
+                        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                            if (ws->app->nodes[i].used && ws->sel_nodes[i]) { single_n = i; break; }
+                        }
+                        /* Replace lists devices: refresh them like the Add menu does */
+                        RataNodeKind k = ws->app->nodes[single_n].kind;
+                        if (rata_node_is_wasapi(k) || k == RATA_NODE_SCREEN) rata_devices_enum(&ws->app->devs);
+                    }
+                    int ins_media = sel_insert_media(ws);
                     if (sel_n_cnt == 0 && sel_w_cnt == 1 && single_w >= 0) {
                         rata_menu_open_ctx(&ws->menu, RATA_GRP_WIRE_CTX, single_w, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
                     } else {
                         rata_menu_open_sel_ctx(&ws->menu, sel_n_cnt > 0, any_unmuted, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
                     }
+                    ws->menu.sel_node_cnt = sel_n_cnt;
+                    ws->menu.ins_media    = ins_media;
+                    ws->menu.replace_node = single_n;
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
@@ -6854,7 +7139,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if (wp == VK_ESCAPE) {
-                    ws->modal_mode = MODAL_NONE;
+                    ws->modal_mode = MODAL_NONE; ws->replace_node = -1;
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
@@ -6952,7 +7237,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (ch == L'\r') {
                     commit_modal(hwnd, ws);
                 } else if (ch == 27) {
-                    ws->modal_mode = MODAL_NONE;
+                    ws->modal_mode = MODAL_NONE; ws->replace_node = -1;
                 } else if (ch == L'\b') {
                     if (ws->modal_select_all) {
                         ws->modal_buf[0] = '\0';
