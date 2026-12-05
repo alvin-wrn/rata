@@ -39,6 +39,8 @@
 static const GUID kMF_VidH264  = { 0x34363248, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_VidNV12  = { 0x3231564E, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_VidYUY2  = { 0x32595559, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+static const GUID kMF_VidRGB24 = { 0x00000014, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+static const GUID kMF_VidARGB32= { 0x00000015, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_VidRGB32 = { 0x00000016, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_AudAAC   = { 0x00001610, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_AudPCM   = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
@@ -973,10 +975,9 @@ static void ensure_win_async(RataScreenCap* c, HWND hw) {
 static void cam_read_media_info(IMFSourceReader* reader, UINT32* out_w, UINT32* out_h, INT32* out_stride, GUID* out_sub) {
     IMFMediaType* cur = NULL;
     if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
-        if (out_sub) {
-            memset(out_sub, 0, sizeof(*out_sub));
-            IMFMediaType_GetGUID(cur, &kMF_MtSub, out_sub);
-        }
+        GUID loc_sub = kMF_VidRGB32;
+        IMFMediaType_GetGUID(cur, &kMF_MtSub, &loc_sub);
+        if (out_sub) *out_sub = loc_sub;
         UINT64 fs = 0;
         if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &kMF_MtFSize, &fs))) {
             UINT32 w = (UINT32)(fs >> 32);
@@ -986,6 +987,12 @@ static void cam_read_media_info(IMFSourceReader* reader, UINT32* out_w, UINT32* 
         UINT32 st_u = 0;
         if (SUCCEEDED(IMFMediaType_GetUINT32(cur, &kMF_MtDefStride, &st_u)) && st_u != 0u) {
             *out_stride = (INT32)st_u;
+        } else if (memcmp(&loc_sub, &kMF_VidYUY2, sizeof(GUID)) == 0) {
+            *out_stride = (INT32)((*out_w) * 2u);
+        } else if (memcmp(&loc_sub, &kMF_VidNV12, sizeof(GUID)) == 0) {
+            *out_stride = (INT32)(*out_w);
+        } else if (memcmp(&loc_sub, &kMF_VidRGB24, sizeof(GUID)) == 0) {
+            *out_stride = (INT32)((*out_w) * 3u);
         } else {
             *out_stride = (INT32)((*out_w) * 4u);
         }
@@ -993,7 +1000,8 @@ static void cam_read_media_info(IMFSourceReader* reader, UINT32* out_w, UINT32* 
     }
 }
 
-static bool cam_open_source(const wchar_t* dev_id, IMFMediaSource** out_src, IMFSourceReader** out_reader,
+static bool cam_open_source(const wchar_t* dev_id, bool use_vp, bool prefer_devsrc,
+                            IMFMediaSource** out_src, IMFSourceReader** out_reader,
                             UINT32* out_w, UINT32* out_h, INT32* out_stride, GUID* out_sub) {
     *out_src = NULL; *out_reader = NULL;
     const wchar_t* key = (dev_id && wcsncmp(dev_id, L"CAM:", 4) == 0) ? (dev_id + 4) : L"";
@@ -1039,14 +1047,25 @@ static bool cam_open_source(const wchar_t* dev_id, IMFMediaSource** out_src, IMF
 
     IMFMediaSource* src = NULL;
     if (match_idx >= 0) {
-        hr = IMFActivate_ActivateObject(acts[match_idx], &IID_IMFMediaSource, (void**)&src);
-        if ((FAILED(hr) || !src) && match_sym[0]) {
+        if (prefer_devsrc && match_sym[0]) {
             IMFAttributes* d_attr = NULL;
             if (SUCCEEDED(MFCreateAttributes(&d_attr, 2)) && d_attr) {
                 IMFAttributes_SetGUID(d_attr, &kMF_DevSrcType, &kMF_VidCapGuid);
                 IMFAttributes_SetString(d_attr, &kMF_VidCapSymLink, match_sym);
                 MFCreateDeviceSource(d_attr, &src);
                 IMFAttributes_Release(d_attr);
+            }
+        }
+        if (!src) {
+            hr = IMFActivate_ActivateObject(acts[match_idx], &IID_IMFMediaSource, (void**)&src);
+            if ((FAILED(hr) || !src) && match_sym[0]) {
+                IMFAttributes* d_attr = NULL;
+                if (SUCCEEDED(MFCreateAttributes(&d_attr, 2)) && d_attr) {
+                    IMFAttributes_SetGUID(d_attr, &kMF_DevSrcType, &kMF_VidCapGuid);
+                    IMFAttributes_SetString(d_attr, &kMF_VidCapSymLink, match_sym);
+                    MFCreateDeviceSource(d_attr, &src);
+                    IMFAttributes_Release(d_attr);
+                }
             }
         }
     }
@@ -1056,7 +1075,7 @@ static bool cam_open_source(const wchar_t* dev_id, IMFMediaSource** out_src, IMF
 
     IMFAttributes* sr_attr = NULL;
     MFCreateAttributes(&sr_attr, 1);
-    if (sr_attr) IMFAttributes_SetUINT32(sr_attr, &kMF_SrVidProc, 1);
+    if (sr_attr) IMFAttributes_SetUINT32(sr_attr, &kMF_SrVidProc, use_vp ? 1u : 0u);
     IMFSourceReader* reader = NULL;
     hr = MFCreateSourceReaderFromMediaSource(src, sr_attr, &reader);
     if (sr_attr) IMFAttributes_Release(sr_attr);
@@ -1066,12 +1085,18 @@ static bool cam_open_source(const wchar_t* dev_id, IMFMediaSource** out_src, IMF
         return false;
     }
 
-    IMFMediaType* mt_rgb = NULL;
-    if (SUCCEEDED(MFCreateMediaType(&mt_rgb)) && mt_rgb) {
-        IMFMediaType_SetGUID(mt_rgb, &kMF_MtMajor, &kMF_TypeVid);
-        IMFMediaType_SetGUID(mt_rgb, &kMF_MtSub,   &kMF_VidRGB32);
-        IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, mt_rgb);
-        IMFMediaType_Release(mt_rgb);
+    const GUID* fmts_vp[4]   = { &kMF_VidRGB32, &kMF_VidARGB32, &kMF_VidYUY2, &kMF_VidNV12 };
+    const GUID* fmts_novp[4] = { &kMF_VidARGB32, &kMF_VidYUY2, &kMF_VidNV12, &kMF_VidRGB32 };
+    const GUID* const* fmts  = use_vp ? fmts_vp : fmts_novp;
+    for (int k = 0; k < 4; k++) {
+        IMFMediaType* mt_try = NULL;
+        if (SUCCEEDED(MFCreateMediaType(&mt_try)) && mt_try) {
+            IMFMediaType_SetGUID(mt_try, &kMF_MtMajor, &kMF_TypeVid);
+            IMFMediaType_SetGUID(mt_try, &kMF_MtSub,   fmts[k]);
+            HRESULT hr_mt = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, mt_try);
+            IMFMediaType_Release(mt_try);
+            if (SUCCEEDED(hr_mt)) break;
+        }
     }
 
     *out_w = 1280u; *out_h = 720u; *out_stride = 1280 * 4;
@@ -1128,6 +1153,26 @@ static void cam_nv12_to_bgra(const uint8_t* src, int src_stride, uint8_t* dst, i
     }
 }
 
+static void cam_rgb24_to_bgra(const uint8_t* src, int src_stride, uint8_t* dst, int w, int h, bool bottom_up) {
+    for (int y = 0; y < h; y++) {
+        const uint8_t* sp = bottom_up ? (src + (size_t)(h - 1 - y) * (size_t)src_stride)
+                                      : (src + (size_t)y * (size_t)src_stride);
+        uint8_t* dp = dst + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++, sp += 3, dp += 4) {
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+        }
+    }
+}
+
+static void cam_copy_bgra_opaque(const uint8_t* src, int src_stride, uint8_t* dst, int w, int h, bool bottom_up) {
+    for (int y = 0; y < h; y++) {
+        const uint32_t* sp = (const uint32_t*)(bottom_up ? (src + (size_t)(h - 1 - y) * (size_t)src_stride)
+                                                         : (src + (size_t)y * (size_t)src_stride));
+        uint32_t* dp = (uint32_t*)(dst + (size_t)y * (size_t)w * 4u);
+        for (int x = 0; x < w; x++) dp[x] = sp[x] | 0xFF000000u;
+    }
+}
+
 static DWORD WINAPI cam_worker_proc(LPVOID param) {
     RataScreenCap* c = (RataScreenCap*)param;
     HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1138,6 +1183,7 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
         wchar_t target_id[256];
         wcsncpy(target_id, c->cam_dev_id, 255);
         target_id[255] = L'\0';
+        int attempt = 0;
 
         while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
             IMFMediaSource*  src    = NULL;
@@ -1145,12 +1191,18 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
             UINT32 cam_w = 1280u, cam_h = 720u;
             INT32  stride = 1280 * 4;
             GUID   sub = kMF_VidRGB32;
+            bool   use_vp = ((attempt & 1) == 0);
+            bool   prefer_devsrc = ((attempt & 2) != 0);
+            attempt++;
 
-            if (!cam_open_source(target_id, &src, &reader, &cam_w, &cam_h, &stride, &sub)) {
+            if (!cam_open_source(target_id, use_vp, prefer_devsrc, &src, &reader, &cam_w, &cam_h, &stride, &sub)) {
                 Sleep(150);
                 continue;
             }
             cam_cache_set_dims(target_id, cam_w, cam_h);
+            int  null_ticks  = 0;
+            bool saw_nonzero = false;
+            int  zero_frames = 0;
 
             while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
                 IMFSample* smp = NULL;
@@ -1165,76 +1217,108 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                     cam_read_media_info(reader, &cam_w, &cam_h, &stride, &sub);
                     cam_cache_set_dims(target_id, cam_w, cam_h);
                 }
-                if (smp) {
-                    IMFMediaBuffer* buf = NULL;
-                    if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(smp, &buf)) && buf) {
-                        int iw = (int)cam_w, ih = (int)cam_h;
-                        bool decoded = false;
-                        if (iw >= 16 && ih >= 16 && dib_ensure(&local, iw, ih)) {
-                            IMF2DBuffer* b2d = NULL;
-                            BYTE* sptr = NULL;
-                            LONG  spitch = 0;
-                            bool is_rgb32 = (memcmp(&sub, &kMF_VidRGB32, sizeof(GUID)) == 0);
-                            bool is_yuy2  = (memcmp(&sub, &kMF_VidYUY2,  sizeof(GUID)) == 0);
-                            bool is_nv12  = (memcmp(&sub, &kMF_VidNV12,  sizeof(GUID)) == 0);
-                            if (is_rgb32 && SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &kIID_IMF2DBuffer, (void**)&b2d)) && b2d) {
-                                if (SUCCEEDED(IMF2DBuffer_Lock2D(b2d, &sptr, &spitch)) && sptr) {
-                                    size_t row_b = (size_t)iw * 4u;
-                                    for (int y = 0; y < ih; y++) {
-                                        const BYTE* sr = (spitch >= 0)
-                                            ? (sptr + (size_t)y * (size_t)spitch)
-                                            : (sptr + (size_t)(ih - 1 - y) * (size_t)(-spitch));
-                                        memcpy(local.px + (size_t)y * row_b, sr, row_b);
-                                    }
+                if (!smp) {
+                    null_ticks++;
+                    if (null_ticks > 45) break;
+                    Sleep(20);
+                    continue;
+                }
+                null_ticks = 0;
+
+                IMFMediaBuffer* buf = NULL;
+                if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(smp, &buf)) && buf) {
+                    int iw = (int)cam_w, ih = (int)cam_h;
+                    bool decoded = false;
+                    if (iw >= 16 && ih >= 16 && dib_ensure(&local, iw, ih)) {
+                        IMF2DBuffer* b2d = NULL;
+                        BYTE* sptr = NULL;
+                        LONG  spitch = 0;
+                        bool is_rgb32 = (memcmp(&sub, &kMF_VidRGB32,  sizeof(GUID)) == 0 ||
+                                         memcmp(&sub, &kMF_VidARGB32, sizeof(GUID)) == 0);
+                        bool is_yuy2  = (memcmp(&sub, &kMF_VidYUY2,   sizeof(GUID)) == 0);
+                        bool is_nv12  = (memcmp(&sub, &kMF_VidNV12,   sizeof(GUID)) == 0);
+                        bool is_rgb24 = (memcmp(&sub, &kMF_VidRGB24,  sizeof(GUID)) == 0);
+                        if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &kIID_IMF2DBuffer, (void**)&b2d)) && b2d) {
+                            if (SUCCEEDED(IMF2DBuffer_Lock2D(b2d, &sptr, &spitch)) && sptr) {
+                                int abs_sp = (spitch < 0) ? (int)(-spitch) : (int)spitch;
+                                if (is_rgb32 && abs_sp >= iw * 4) {
+                                    cam_copy_bgra_opaque(sptr, abs_sp, local.px, iw, ih, spitch < 0);
                                     decoded = true;
-                                    IMF2DBuffer_Unlock2D(b2d);
+                                } else if (is_yuy2 && abs_sp >= iw * 2) {
+                                    cam_yuy2_to_bgra(sptr, abs_sp, local.px, iw, ih);
+                                    decoded = true;
+                                } else if (is_nv12 && abs_sp >= iw) {
+                                    cam_nv12_to_bgra(sptr, abs_sp, local.px, iw, ih);
+                                    decoded = true;
+                                } else if (is_rgb24 && abs_sp >= iw * 3) {
+                                    cam_rgb24_to_bgra(sptr, abs_sp, local.px, iw, ih, spitch < 0);
+                                    decoded = true;
                                 }
-                                IMF2DBuffer_Release(b2d);
-                            } else {
-                                DWORD cur_len = 0;
-                                if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &sptr, NULL, &cur_len)) && sptr) {
-                                    int abs_st = (stride < 0) ? -stride : stride;
-                                    if (is_yuy2) {
-                                        if (abs_st < iw * 2) abs_st = iw * 2;
-                                        if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
-                                            cam_yuy2_to_bgra(sptr, abs_st, local.px, iw, ih);
-                                            decoded = true;
-                                        }
-                                    } else if (is_nv12) {
-                                        if (abs_st < iw) abs_st = iw;
-                                        if ((size_t)abs_st * (size_t)(ih * 3 / 2) <= (size_t)cur_len) {
-                                            cam_nv12_to_bgra(sptr, abs_st, local.px, iw, ih);
-                                            decoded = true;
-                                        }
-                                    } else {
-                                        if (abs_st < iw * 4) abs_st = iw * 4;
-                                        if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
-                                            size_t row_b = (size_t)iw * 4u;
-                                            for (int y = 0; y < ih; y++) {
-                                                const BYTE* sr = (stride < 0)
-                                                    ? (sptr + (size_t)(ih - 1 - y) * (size_t)abs_st)
-                                                    : (sptr + (size_t)y * (size_t)abs_st);
-                                                memcpy(local.px + (size_t)y * row_b, sr, row_b);
-                                            }
-                                            decoded = true;
-                                        }
-                                    }
-                                    IMFMediaBuffer_Unlock(buf);
-                                }
+                                IMF2DBuffer_Unlock2D(b2d);
                             }
-                            if (decoded) {
-                                EnterCriticalSection(&c->cam_lock);
-                                if (dib_ensure(&c->cam_ready_dib, iw, ih)) {
-                                    memcpy(c->cam_ready_dib.px, local.px, (size_t)iw * (size_t)ih * 4u);
-                                    c->cam_ready_valid = true;
+                            IMF2DBuffer_Release(b2d);
+                        }
+                        if (!decoded) {
+                            DWORD cur_len = 0;
+                            if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &sptr, NULL, &cur_len)) && sptr) {
+                                int abs_st = (stride < 0) ? -stride : stride;
+                                if (is_yuy2) {
+                                    if (abs_st < iw * 2) abs_st = iw * 2;
+                                    if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
+                                        cam_yuy2_to_bgra(sptr, abs_st, local.px, iw, ih);
+                                        decoded = true;
+                                    }
+                                } else if (is_nv12) {
+                                    if (abs_st < iw) abs_st = iw;
+                                    if ((size_t)abs_st * (size_t)(ih * 3 / 2) <= (size_t)cur_len) {
+                                        cam_nv12_to_bgra(sptr, abs_st, local.px, iw, ih);
+                                        decoded = true;
+                                    }
+                                } else if (is_rgb24) {
+                                    if (abs_st < iw * 3) abs_st = iw * 3;
+                                    if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
+                                        cam_rgb24_to_bgra(sptr, abs_st, local.px, iw, ih, stride < 0);
+                                        decoded = true;
+                                    }
+                                } else {
+                                    if (abs_st < iw * 4) abs_st = iw * 4;
+                                    if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
+                                        cam_copy_bgra_opaque(sptr, abs_st, local.px, iw, ih, stride < 0);
+                                        decoded = true;
+                                    }
                                 }
-                                LeaveCriticalSection(&c->cam_lock);
+                                IMFMediaBuffer_Unlock(buf);
                             }
                         }
-                        IMFMediaBuffer_Release(buf);
+                        bool retry_mode = false;
+                        if (decoded) {
+                            EnterCriticalSection(&c->cam_lock);
+                            if (dib_ensure(&c->cam_ready_dib, iw, ih)) {
+                                memcpy(c->cam_ready_dib.px, local.px, (size_t)iw * (size_t)ih * 4u);
+                                c->cam_ready_valid = true;
+                            }
+                            LeaveCriticalSection(&c->cam_lock);
+                            if (!saw_nonzero) {
+                                size_t total_px = (size_t)iw * (size_t)ih;
+                                size_t step_px  = (total_px > 1024u) ? (total_px / 1024u) : 1u;
+                                const uint32_t* p32 = (const uint32_t*)local.px;
+                                for (size_t pi = 0; pi < total_px; pi += step_px) {
+                                    if ((p32[pi] & 0x00FFFFFFu) > 0x060606u) { saw_nonzero = true; break; }
+                                }
+                                if (!saw_nonzero && ++zero_frames >= 18 && attempt < 4) {
+                                    retry_mode = true;
+                                }
+                            }
+                        }
+                        if (retry_mode) {
+                            IMFMediaBuffer_Release(buf);
+                            IMFSample_Release(smp);
+                            break;
+                        }
                     }
-                    IMFSample_Release(smp);
+                    IMFMediaBuffer_Release(buf);
                 }
+                IMFSample_Release(smp);
             }
             IMFSourceReader_Release(reader);
             IMFMediaSource_Shutdown(src);
@@ -2605,7 +2689,7 @@ bool rata_screen_start(int node_idx, const RataAppState* st, uint32_t engine_sr)
     if (g_pv.released_ev) ResetEvent(g_pv.released_ev);
     InterlockedExchange(&g_pv.release_req, 1);
     if (g_pv.wake_ev) SetEvent(g_pv.wake_ev);
-    if (g_pv.released_ev) WaitForSingleObject(g_pv.released_ev, 250);
+    if (g_pv.released_ev) WaitForSingleObject(g_pv.released_ev, 1800);
 
     if (!r->ready_ev) r->ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     else ResetEvent(r->ready_ev);
