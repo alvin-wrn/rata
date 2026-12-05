@@ -1246,8 +1246,19 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
         target_id[255] = L'\0';
         int   attempt    = 0;
         DWORD backoff_ms = 250u;
+        int   open_fails = 0;
 
         while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
+            /* After a camera drops out (e.g. iVCam losing Wi-Fi) the process can keep a
+             * stale Frame Server session: the device still enumerates but activation
+             * fails with HRESULT_FROM_WIN32(ERROR_NOT_FOUND) forever, while a fresh
+             * process opens it fine. Every few failures, fully restart Media Foundation
+             * on this thread (this worker is the only long-lived MFStartup holder). */
+            if (open_fails > 0 && (open_fails % 3) == 0) {
+                MFShutdown();
+                hr_mf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+                if (FAILED(hr_mf)) break;
+            }
             IMFMediaSource*  src    = NULL;
             IMFSourceReader* reader = NULL;
             UINT32 cam_w = 1280u, cam_h = 720u;
@@ -1265,8 +1276,10 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                     Sleep(50);
                 }
                 if (backoff_ms < 4000u) backoff_ms *= 2u;
+                open_fails++;
                 continue;
             }
+            open_fails = 0;
             cam_use_mark_open(target_id, true);
             cam_cache_set_dims(target_id, cam_w, cam_h);
             DWORD last_smp_ms = GetTickCount();
@@ -1412,7 +1425,7 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                 if (!got_frame && backoff_ms < 4000u) backoff_ms *= 2u;
             }
         }
-        MFShutdown();
+        if (SUCCEEDED(hr_mf)) MFShutdown();
     }
 
     dib_free(&local);

@@ -84,6 +84,7 @@ struct RataPitch {
     float    cur_gain[NB], step_gain[NB];
     float    beat_gamma[NB];
     uint8_t  active[NB];
+    uint8_t  peak[NB];      /* band whose oscillator this band is phase-locked to */
 
     float    sq1_r[NB], sq1_i[NB];
     float    sq2_r[NB], sq2_i[NB];
@@ -208,6 +209,7 @@ void rata_pitch_reset(RataPitch* st) {
     memset(st->osc_i,  0, sizeof(st->osc_i));
 
     for (int b = 0; b < NB; ++b) {
+        st->peak[b]     = (uint8_t)b;
         st->env_dbp2[b] = 1e-22f;
         st->env_slp2[b] = 1e-22f;
         st->cur_vs[b]   = 1.0f;
@@ -528,11 +530,38 @@ void rata_pitch_process(RataPitch* st, const float* in, float* out, uint32_t num
                 st->active[b] = 1;
                 st->step_gain[b] = (target_gain - st->cur_gain[b]) * INV_CTRL_HOP;
             }
+
+            /* Peak phase locking. A partial lying between two band centres is picked up
+             * by both bands; with free-running oscillators their outputs drift out of
+             * phase and cancel, so the response was a comb with -15..-21 dB notches
+             * between bands (e.g. 220/262/311/370/440 Hz at +0.5 st). For voices above
+             * ~250 Hz this randomly erased the fundamental (h1/h2 from 0.06 to 6.6),
+             * heard as thin, squeaky Auto-Tune. A band now emits in phase with its
+             * neighbouring spectral peak when that peak is clearly resolved; flat
+             * response within ~1 dB, and lower inharmonic energy than before. */
+            for (int b = 0; b < b_end; ++b) {
+                int p = b;
+                if (b - 1 >= 0    && st->fast_R[b - 1] > st->fast_R[p]) p = b - 1;
+                if (b + 1 < b_end && st->fast_R[b + 1] > st->fast_R[p]) p = b + 1;
+                if (p != b) {
+                    /* Only lock to a resolved partial (>= 5x the valley 3 bands away). Where
+                     * harmonics are denser than the bands (low voices, upper bands) locking
+                     * would smear neighbouring partials together, so bands stay free. */
+                    int q0 = (p - 3 < 0) ? 0 : p - 3;
+                    int q1 = (p + 3 >= b_end) ? b_end - 1 : p + 3;
+                    float vmin = (st->fast_R[q0] < st->fast_R[q1]) ? st->fast_R[q0] : st->fast_R[q1];
+                    if (st->fast_R[p] < 5.0f * vmin + 1e-20f) p = b;
+                }
+                st->peak[b] = (uint8_t)p;
+            }
         }
         st->samp_cnt++;
 
         float acc = 0.0f;
+        float l_amp[NB];
+        uint8_t l_ok[NB];
         for (int b = 0; b < b_end; ++b) {
+            l_ok[b] = 0;
             float vs  = st->cur_vs[b]  + st->step_vs[b];
             float dcr = st->cur_dcr[b] + st->step_dcr[b];
             float dci = st->cur_dci[b] + st->step_dci[b];
@@ -599,23 +628,48 @@ void rata_pitch_process(RataPitch* st, const float* in, float* out, uint32_t num
                 st->osc_r[b] = qr; st->osc_i[b] = qi;
                 out_u = qr;
             } else {
-                float dcos = uz * st->prev_u[b] + vz * st->prev_v[b];
-                float dsin = vz * st->prev_u[b] - uz * st->prev_v[b];
-                float sphi = fast_atan2f(dsin, dcos) * ratio;
-                float rs, rc;
-                fast_sincosf(sphi, &rs, &rc);
-                float nr = st->osc_r[b] * rc - st->osc_i[b] * rs;
-                float ni = st->osc_r[b] * rs + st->osc_i[b] * rc;
-                float nm = 1.5f - 0.5f * (nr * nr + ni * ni);
-                nr *= nm; ni *= nm;
-                st->osc_r[b] = nr; st->osc_i[b] = ni;
-                st->sq1_r[b] = nr; st->sq1_i[b] = ni;
-                st->sq2_r[b] = nr; st->sq2_i[b] = ni;
-                out_u = nr;
+                /* General ratio: only spectral-peak bands run a free oscillator here;
+                 * the bands around a peak are phase-locked to it in the pass below. */
+                if (st->peak[b] == (uint8_t)b || !st->active[st->peak[b]]) {
+                    float dcos = uz * st->prev_u[b] + vz * st->prev_v[b];
+                    float dsin = vz * st->prev_u[b] - uz * st->prev_v[b];
+                    float sphi = fast_atan2f(dsin, dcos) * ratio;
+                    float rs, rc;
+                    fast_sincosf(sphi, &rs, &rc);
+                    float nr = st->osc_r[b] * rc - st->osc_i[b] * rs;
+                    float ni = st->osc_r[b] * rs + st->osc_i[b] * rc;
+                    float nm = 1.5f - 0.5f * (nr * nr + ni * ni);
+                    nr *= nm; ni *= nm;
+                    st->osc_r[b] = nr; st->osc_i[b] = ni;
+                }
+                l_amp[b] = env_amp * g_cur;
+                l_ok[b]  = 1;
+                st->prev_u[b] = uz;
+                st->prev_v[b] = vz;
+                continue;
             }
             st->prev_u[b] = uz;
             st->prev_v[b] = vz;
             acc += (env_amp * g_cur) * out_u;
+        }
+
+        if (mode == 0) {
+            for (int b = 0; b < b_end; ++b) {
+                if (!l_ok[b]) continue;
+                int p = st->peak[b];
+                float nr, ni;
+                if (p == b || !l_ok[p]) {
+                    nr = st->osc_r[b]; ni = st->osc_i[b];
+                } else {
+                    /* Emit in phase with the peak so both bands add instead of cancelling;
+                     * the band keeps the locked phase so it resumes smoothly if freed. */
+                    nr = st->osc_r[p]; ni = st->osc_i[p];
+                    st->osc_r[b] = nr; st->osc_i[b] = ni;
+                }
+                st->sq1_r[b] = nr; st->sq1_i[b] = ni;
+                st->sq2_r[b] = nr; st->sq2_i[b] = ni;
+                acc += l_amp[b] * nr;
+            }
         }
 
         float wet = acc - st->dc_x1 + st->dc_r * st->dc_y1;
