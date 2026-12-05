@@ -15,6 +15,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,6 +115,10 @@ typedef struct AudioOut {
     DWORD          stream;
     FILE*          wav;
     uint64_t       wav_bytes;
+    DWORD          wav_hdr_ms;    /* last header refresh (crash recovery) */
+    /* First write failure (disk full, encoder error): nothing more is written or counted */
+    bool           io_failed;
+    char           io_err[96];
 
     double         resamp_pos;
     float          prev_l, prev_r;
@@ -131,8 +136,18 @@ typedef struct AudioOut {
     bool           armed;
 } AudioOut;
 
+/* Readable reason for a failed write */
+static void io_fail(AudioOut* a, const char* what, HRESULT hr, int err) {
+    if (a->io_failed) return;
+    a->io_failed = true;
+    if (hr == (HRESULT)0x80070070L || err == ENOSPC) snprintf(a->io_err, sizeof(a->io_err), "Disk full");
+    else if (hr != S_OK)                            snprintf(a->io_err, sizeof(a->io_err), "%s (0x%08lX)", what, (unsigned long)hr);
+    else                                            snprintf(a->io_err, sizeof(a->io_err), "%s (errno %d)", what, err);
+}
+
 static void audio_flush_packet(AudioOut* a) {
     if (a->pkt_fill == 0u) return;
+    if (a->io_failed) { a->pkt_fill = 0u; return; }
     uint32_t bps = a->bits / 8u;
     DWORD bytes = a->pkt_fill * 2u * bps;
     uint8_t tmp[EXP_AUDIO_PKT * 2u * 3u];
@@ -143,26 +158,39 @@ static void audio_flush_packet(AudioOut* a) {
         if (bps == 3u) tmp[i * bps + 2u] = (uint8_t)((v >> 16) & 0xFF);
     }
     if (a->wav) {
-        fwrite(tmp, 1, bytes, a->wav);
+        errno = 0;
+        size_t put = fwrite(tmp, 1, bytes, a->wav);
+        if (put != bytes) {
+            io_fail(a, "Write error", S_OK, errno);
+            a->wav_bytes += put; /* what reached the file still counts for the header */
+            a->pkt_fill = 0u;
+            return;
+        }
         a->wav_bytes += bytes;
     } else if (a->sw) {
+        HRESULT hr = E_OUTOFMEMORY;
         IMFMediaBuffer* buf = NULL;
         if (SUCCEEDED(MFCreateMemoryBuffer(bytes, &buf)) && buf) {
             BYTE* ptr = NULL;
-            if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &ptr, NULL, NULL))) {
+            if (SUCCEEDED(hr = IMFMediaBuffer_Lock(buf, &ptr, NULL, NULL))) {
                 memcpy(ptr, tmp, bytes);
                 IMFMediaBuffer_Unlock(buf);
                 IMFMediaBuffer_SetCurrentLength(buf, bytes);
                 IMFSample* smp = NULL;
-                if (SUCCEEDED(MFCreateSample(&smp)) && smp) {
+                if (SUCCEEDED(hr = MFCreateSample(&smp)) && smp) {
                     IMFSample_AddBuffer(smp, buf);
                     IMFSample_SetSampleTime(smp, (LONGLONG)((a->frames_written * 10000000ULL) / a->sr));
                     IMFSample_SetSampleDuration(smp, (LONGLONG)(((uint64_t)a->pkt_fill * 10000000ULL) / a->sr));
-                    IMFSinkWriter_WriteSample(a->sw, a->stream, smp);
+                    hr = IMFSinkWriter_WriteSample(a->sw, a->stream, smp);
                     IMFSample_Release(smp);
                 }
             }
             IMFMediaBuffer_Release(buf);
+        }
+        if (FAILED(hr)) {
+            io_fail(a, "Audio encoder error", hr, 0);
+            a->pkt_fill = 0u;
+            return;
         }
     }
     a->frames_written += a->pkt_fill;
@@ -288,26 +316,49 @@ static void audio_drain(AudioOut* a) {
 }
 
 /* ---------------------------------------------------------------------------------------------
-   WAV writer (RIFF PCM 16/24-bit)
+   WAV writer (PCM 16/24-bit, RIFF or RF64)
    --------------------------------------------------------------------------------------------- */
 
-static void wav_write_header(FILE* f, uint32_t sr, uint32_t bits, uint32_t data_bytes) {
-    uint32_t block = 2u * (bits / 8u);
-    uint8_t h[44];
-    memcpy(h, "RIFF", 4);
-    uint32_t v = 36u + data_bytes;           memcpy(h + 4, &v, 4);
-    memcpy(h + 8, "WAVEfmt ", 8);
-    v = 16u;                                 memcpy(h + 16, &v, 4);
-    uint16_t s = 1u;                         memcpy(h + 20, &s, 2);  /* PCM */
-    s = 2u;                                  memcpy(h + 22, &s, 2);  /* stereo */
-    memcpy(h + 24, &sr, 4);
-    v = sr * block;                          memcpy(h + 28, &v, 4);
-    s = (uint16_t)block;                     memcpy(h + 32, &s, 2);
-    s = (uint16_t)bits;                      memcpy(h + 34, &s, 2);
-    memcpy(h + 36, "data", 4);
-    memcpy(h + 40, &data_bytes, 4);
-    fseek(f, 0, SEEK_SET);
-    fwrite(h, 1, sizeof(h), f);
+/* 80-byte header: RIFF/WAVE, a 28-byte JUNK chunk reserved for ds64, fmt and data. Up to
+   4 GiB the file is plain RIFF (readers skip JUNK); past that the JUNK chunk becomes ds64
+   and the file RF64 (EBU Tech 3306), so long recordings keep their real size instead of a
+   clipped 32-bit one. Leaves the file position at the end. */
+#define WAV_HDR_BYTES   80u
+#define WAV_HDR_REFRESH 2000u   /* ms: header rewritten while recording (crash recovery) */
+
+static bool wav_write_header(FILE* f, uint32_t sr, uint32_t bits, uint64_t data_bytes, bool force_rf64) {
+    uint32_t block  = 2u * (bits / 8u);
+    uint64_t riff64 = (uint64_t)(WAV_HDR_BYTES - 8u) + data_bytes;
+    bool     rf64   = force_rf64 || riff64 > 0xFFFFFFFFull;
+    uint8_t  h[WAV_HDR_BYTES];
+    uint32_t v;
+    uint16_t s;
+    uint64_t q;
+    memset(h, 0, sizeof(h));
+    memcpy(h, rf64 ? "RF64" : "RIFF", 4);
+    v = rf64 ? 0xFFFFFFFFu : (uint32_t)riff64;  memcpy(h + 4, &v, 4);
+    memcpy(h + 8, "WAVE", 4);
+    memcpy(h + 12, rf64 ? "ds64" : "JUNK", 4);
+    v = 28u;                                     memcpy(h + 16, &v, 4);
+    if (rf64) {
+        q = riff64;                              memcpy(h + 20, &q, 8);
+        q = data_bytes;                          memcpy(h + 28, &q, 8);
+        q = data_bytes / block;                  memcpy(h + 36, &q, 8);  /* sample frames; table length 0 */
+    }
+    memcpy(h + 48, "fmt ", 4);
+    v = 16u;                                     memcpy(h + 52, &v, 4);
+    s = 1u;                                      memcpy(h + 56, &s, 2);  /* PCM */
+    s = 2u;                                      memcpy(h + 58, &s, 2);  /* stereo */
+    memcpy(h + 60, &sr, 4);
+    v = sr * block;                              memcpy(h + 64, &v, 4);
+    s = (uint16_t)block;                         memcpy(h + 68, &s, 2);
+    s = (uint16_t)bits;                          memcpy(h + 70, &s, 2);
+    memcpy(h + 72, "data", 4);
+    v = rf64 ? 0xFFFFFFFFu : (uint32_t)data_bytes; memcpy(h + 76, &v, 4);
+    if (_fseeki64(f, 0, SEEK_SET) != 0) return false;
+    bool ok = fwrite(h, 1, sizeof(h), f) == sizeof(h);
+    if (_fseeki64(f, 0, SEEK_END) != 0) ok = false;
+    return fflush(f) == 0 && ok;
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -700,14 +751,36 @@ static bool vq_pop(ExportFile* f, VFrame* out) {
     return ok;
 }
 
-static void write_sample(IMFSinkWriter* sw, DWORD vs, IMFMediaBuffer* buf, LONGLONG t, LONGLONG dur, uint64_t* cnt) {
+static HRESULT write_sample(IMFSinkWriter* sw, DWORD vs, IMFMediaBuffer* buf, LONGLONG t, LONGLONG dur, uint64_t* cnt) {
     IMFSample* smp = NULL;
-    if (SUCCEEDED(MFCreateSample(&smp)) && smp) {
+    HRESULT hr = MFCreateSample(&smp);
+    if (SUCCEEDED(hr) && smp) {
         IMFSample_AddBuffer(smp, buf);
         IMFSample_SetSampleTime(smp, t);
         IMFSample_SetSampleDuration(smp, dur);
-        if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vs, smp))) (*cnt)++;
+        hr = IMFSinkWriter_WriteSample(sw, vs, smp);
+        if (SUCCEEDED(hr)) (*cnt)++;
         IMFSample_Release(smp);
+    }
+    return hr;
+}
+
+/* Marks the file failed with the first reason; producers keep running, the file stops */
+static void file_fail(ExportFile* f, const char* msg) {
+    if (InterlockedCompareExchange(&f->failed, 0, 0)) return;
+    snprintf(f->error, sizeof(f->error), "%s", msg);
+    InterlockedExchange(&f->failed, 1);
+}
+
+/* Drops queued video and audio until the session stops, so producers never back up */
+static void file_discard_until_stop(ExportFile* f) {
+    for (;;) {
+        bool stopping = InterlockedCompareExchange(&f->stop, 0, 0) != 0;
+        VFrame fr;
+        while (vq_pop(f, &fr)) IMFMediaBuffer_Release(fr.buf);
+        if (f->has_audio) InterlockedExchange(&f->ring.r, InterlockedCompareExchange(&f->ring.w, 0, 0));
+        if (stopping) break;
+        WaitForSingleObject(f->vq_ev, 50);
     }
 }
 
@@ -721,24 +794,19 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
     const char* why = "Media Foundation unavailable";
     if (f->is_wav) {
         f->aout.wav = _wfopen(f->path, L"wb");
-        if (f->aout.wav) wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, 0u);
-        else why = "Cannot create the file";
+        if (f->aout.wav && !wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, 0u, false)) {
+            fclose(f->aout.wav);
+            f->aout.wav = NULL;
+        }
+        if (!f->aout.wav) why = "Cannot create the file";
+        f->aout.wav_hdr_ms = GetTickCount();
     } else if (SUCCEEDED(hr_mf)) {
         sw = open_sink_writer(f, &vstream, &why);
         f->aout.sw = sw;
     }
     if (!sw && !f->aout.wav) {
-        snprintf(f->error, sizeof(f->error), "%s", why);
-        InterlockedExchange(&f->failed, 1);
-        /* Keep consuming so producers never back up, then leave */
-        while (!InterlockedCompareExchange(&f->stop, 0, 0)) {
-            VFrame fr;
-            while (vq_pop(f, &fr)) IMFMediaBuffer_Release(fr.buf);
-            if (f->has_audio) InterlockedExchange(&f->ring.r, InterlockedCompareExchange(&f->ring.w, 0, 0));
-            WaitForSingleObject(f->vq_ev, 50);
-        }
-        VFrame fr;
-        while (vq_pop(f, &fr)) IMFMediaBuffer_Release(fr.buf);
+        file_fail(f, why);
+        file_discard_until_stop(f);
         if (SUCCEEDED(hr_mf)) MFShutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();
         return 1;
@@ -749,6 +817,7 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
     IMFMediaBuffer* pend_buf = NULL;
     LONGLONG pend_pts = 0;
     bool locked = f->vlock;
+    HRESULT vhr = S_OK;   /* first video write failure */
 
     for (;;) {
         bool stopping = InterlockedCompareExchange(&f->stop, 0, 0) != 0;
@@ -769,10 +838,12 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
                         if (k > 0 && t0 + frame_dur / 2 > pts) break;
                         LONGLONG t1 = pend_pts + (LONGLONG)(((k + 1) * 10000000ULL) / f->fps);
                         if (t1 > pts) t1 = pts;
-                        write_sample(sw, vstream, pend_buf, t0, t1 - t0, &f->vframes);
+                        HRESULT hr = write_sample(sw, vstream, pend_buf, t0, t1 - t0, &f->vframes);
+                        if (FAILED(hr) && SUCCEEDED(vhr)) vhr = hr;
                     }
                 } else {
-                    write_sample(sw, vstream, pend_buf, pend_pts, gap, &f->vframes);
+                    HRESULT hr = write_sample(sw, vstream, pend_buf, pend_pts, gap, &f->vframes);
+                    if (FAILED(hr) && SUCCEEDED(vhr)) vhr = hr;
                 }
                 IMFMediaBuffer_Release(pend_buf);
             }
@@ -781,27 +852,55 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
             if (f->has_audio) audio_drain(&f->aout);
         }
         if (f->has_audio) audio_drain(&f->aout);
+        if (f->aout.wav && !f->aout.io_failed && (DWORD)(GetTickCount() - f->aout.wav_hdr_ms) >= WAV_HDR_REFRESH) {
+            /* Keeps the header true, so a crash or power cut leaves a playable file */
+            f->aout.wav_hdr_ms = GetTickCount();
+            if (!wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, f->aout.wav_bytes, false)) {
+                io_fail(&f->aout, "Write error", S_OK, errno);
+            }
+        }
+        if (FAILED(vhr) || f->aout.io_failed) {
+            char msg[96];
+            if (f->aout.io_failed)                snprintf(msg, sizeof(msg), "%s", f->aout.io_err);
+            else if (vhr == (HRESULT)0x80070070L) snprintf(msg, sizeof(msg), "Disk full");
+            else                                  snprintf(msg, sizeof(msg), "Video encoder error (0x%08lX)", (unsigned long)vhr);
+            file_fail(f, msg);
+            file_discard_until_stop(f);
+            break;
+        }
         if (stopping && !any) break;
         WaitForSingleObject(f->vq_ev, 8);
     }
 
+    bool failed = InterlockedCompareExchange(&f->failed, 0, 0) != 0;
     if (pend_buf) {
-        write_sample(sw, vstream, pend_buf, pend_pts, frame_dur, &f->vframes);
+        if (!failed) {
+            HRESULT hr = write_sample(sw, vstream, pend_buf, pend_pts, frame_dur, &f->vframes);
+            if (FAILED(hr)) file_fail(f, hr == (HRESULT)0x80070070L ? "Disk full" : "Video encoder error");
+        }
         IMFMediaBuffer_Release(pend_buf);
     }
-    if (f->has_audio) {
+    if (f->has_audio && !failed) {
         audio_drain(&f->aout);
         audio_flush_packet(&f->aout);
+        if (f->aout.io_failed) file_fail(f, f->aout.io_err);
     }
     if (sw) {
-        IMFSinkWriter_Finalize(sw);
+        /* Finalized even after a failure: whatever was written stays as playable as possible */
+        HRESULT hr = IMFSinkWriter_Finalize(sw);
+        if (FAILED(hr)) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), hr == (HRESULT)0x80070070L ? "Disk full" : "Cannot finalize the file (0x%08lX)",
+                     (unsigned long)hr);
+            file_fail(f, msg);
+        }
         IMFSinkWriter_Release(sw);
     }
     if (f->aout.wav) {
-        uint64_t b = f->aout.wav_bytes;
-        wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, (b > 0xFFFFFFD3ull) ? 0xFFFFFFD3u : (uint32_t)b);
-        fclose(f->aout.wav);
+        bool ok = wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, f->aout.wav_bytes, false);
+        if (fclose(f->aout.wav) != 0) ok = false;
         f->aout.wav = NULL;
+        if (!ok) file_fail(f, "Cannot finalize the file");
     }
     if (SUCCEEDED(hr_mf)) MFShutdown();
     if (SUCCEEDED(hr_com)) CoUninitialize();
