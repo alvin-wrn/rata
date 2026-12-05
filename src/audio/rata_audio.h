@@ -11,11 +11,9 @@ RataAudioEngine* rata_audio_start(RataAppState* st);
 /* Reads the live internal engine sample rate (e.g. 44100, 48000, 88200, 96000). */
 uint32_t rata_audio_get_sr(RataAudioEngine* eng);
 
-/* Prepares DSP engine instances (Auto-Tune, Pitch, Tuner) before enabling them in the audio thread. */
-void rata_audio_prepare_node(RataAudioEngine* eng, int node_idx, bool need_at, bool need_pitch, bool need_tuner);
-
-/* Prepares Vibrato pitch engines before enabling Vibrato in the audio thread. */
-void rata_audio_prepare_vibrato(RataAudioEngine* eng, int node_idx);
+/* Creates the heavy instances an Audio Processor node needs (pitch shifters, Auto-Tune,
+   tuner, MIDI file) outside the audio thread; call after adding a node or changing its MIDI file. */
+void rata_audio_prepare_node(RataAudioEngine* eng, int node_idx);
 
 /* Signals engine that routing, mutes, DSP params, devices, buffer, or mode changed. */
 void rata_audio_sync(RataAudioEngine* eng);

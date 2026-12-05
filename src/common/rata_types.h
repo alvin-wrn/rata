@@ -78,14 +78,60 @@ typedef enum RataLocateTarget {
 } RataLocateTarget;
 
 typedef enum RataNodeKind {
-    RATA_NODE_INPUT    = 0,
-    RATA_NODE_LOOPBACK = 1,
-    RATA_NODE_BUS      = 2, /* Unified App node: top = inputs, bottom = outputs */
-    RATA_NODE_OUTPUT   = 3,
-    RATA_NODE_APP      = 4, /* Per-application process-tree loopback input */
-    RATA_NODE_SCREEN   = 5, /* Monitor or app window video source (1 video output pin) */
-    RATA_NODE_LAYOUT   = 6  /* Multi-screen composite + audio recorder (1 video in + 2 audio in) */
+    RATA_NODE_INPUT       = 0,
+    RATA_NODE_LOOPBACK    = 1,
+    RATA_NODE_BUS         = 2,  /* Unified App node: top = inputs, bottom = outputs */
+    RATA_NODE_OUTPUT      = 3,
+    RATA_NODE_APP         = 4,  /* Per-application process-tree loopback input */
+    RATA_NODE_SCREEN      = 5,  /* Monitor, camera or app window video source (1 video out) */
+    RATA_NODE_LAYOUT      = 6,  /* Multi-view video composite (1 video in, 1 video out) */
+    RATA_NODE_AUDIO_PROC  = 7,  /* One audio processor (RataAudioProcType): 2 in (L/R), 2 out */
+    RATA_NODE_VIDEO_PROC  = 8,  /* One video processor (RataVideoProcType): 1 in, 1 out */
+    RATA_NODE_AUDIO_ENC   = 9,  /* Audio encoding settings: 2 in (L/R), 2 out (to Export) */
+    RATA_NODE_VIDEO_ENC   = 10, /* Video encoding settings: 1 in, 1 out (to Export) */
+    RATA_NODE_EXPORT      = 11, /* Writes the connected encoders to files: video in + 2 audio in */
+    RATA_NODE_KIND_COUNT  = 12
 } RataNodeKind;
+
+typedef enum RataAudioProcType {
+    RATA_APROC_TUNER      = 0,
+    RATA_APROC_AUTOTUNE   = 1,
+    RATA_APROC_VIBRATO    = 2,
+    RATA_APROC_PITCH      = 3,
+    RATA_APROC_EQ         = 4,
+    RATA_APROC_COMPRESSOR = 5,
+    RATA_APROC_LIMITER    = 6,
+    RATA_APROC_NORMALIZE  = 7,
+    RATA_APROC_GAIN       = 8,
+    RATA_APROC_COUNT      = 9
+} RataAudioProcType;
+
+typedef enum RataVideoProcType {
+    RATA_VPROC_HSL        = 0, /* Hue / Saturation / Lightness */
+    RATA_VPROC_CURVE      = 1, /* Light curve */
+    RATA_VPROC_COUNT      = 2
+} RataVideoProcType;
+
+typedef enum RataAudioCodec {
+    RATA_ACODEC_AAC   = 0, /* .m4a (and the audio of .mp4 files) */
+    RATA_ACODEC_MP3   = 1, /* .mp3 */
+    RATA_ACODEC_FLAC  = 2, /* .flac */
+    RATA_ACODEC_WAV   = 3, /* .wav (PCM) */
+    RATA_ACODEC_COUNT = 4
+} RataAudioCodec;
+
+typedef enum RataVideoCodec {
+    RATA_VCODEC_H264  = 0,
+    RATA_VCODEC_HEVC  = 1,
+    RATA_VCODEC_COUNT = 2
+} RataVideoCodec;
+
+typedef enum RataExportMode {
+    RATA_EXPORT_SPLIT  = 0, /* One file per connected encoder */
+    RATA_EXPORT_SINGLE = 1, /* One file: the video plus all audio encoders mixed */
+    RATA_EXPORT_BOTH   = 2, /* Split files and the single mixed file */
+    RATA_EXPORT_MODE_COUNT = 3
+} RataExportMode;
 
 typedef enum RataScreenSourceKind {
     RATA_SCR_MONITOR = 0,
@@ -168,7 +214,7 @@ typedef struct RataBus {
 
 typedef struct RataLayout {
     bool     used;
-    uint32_t id;                /* 0 = RATA Default (always present); >= 1 = user-created */
+    uint32_t id;                /* >= 1, in creation order */
     char     name[48];
 } RataLayout;
 
@@ -188,6 +234,15 @@ typedef struct RataEqCurve {
     RataEqPoint pts[RATA_EQ_MAX_PTS];
 } RataEqCurve;
 
+#define RATA_EXPORT_MAX_FILES 8
+
+/* File settings of one encoder connected to an Export node */
+typedef struct RataExportFile {
+    int32_t  enc_node;      /* Encoder node this section belongs to (-1 = free) */
+    wchar_t  dir[260];      /* Own folder when !exp_same_dir (empty = Videos\\RATA) */
+    char     name[64];      /* File name without extension */
+} RataExportFile;
+
 typedef struct RataNode {
     bool         used;
     RataNodeKind kind;
@@ -201,11 +256,16 @@ typedef struct RataNode {
     float        w;
     float        h;
 
-    /* Per-node stream mode/buffer (shared/64 default for WASAPI Input/App/Loopback/Output) */
+    /* WASAPI stream settings (Input/App/Loopback/Output) */
     RataAudioMode audio_mode;
     uint32_t      buf_samples;
+    uint32_t      sample_rate;  /* 0 = Device default; else requested stream rate */
 
-    /* Per-node sequential DSP inspector settings (all stages default OFF, mixes default 100%) */
+    /* Processor type: RataAudioProcType (AUDIO_PROC) or RataVideoProcType (VIDEO_PROC) */
+    int32_t      proc_type;
+
+    /* Audio Processor settings. Only the block of the node's proc_type is used;
+       its *_on flag is the processor's bypass switch (true = active). */
     bool         tuner_on;
     bool         at_on;
     RataAtMode   at_mode;
@@ -234,7 +294,7 @@ typedef struct RataNode {
     float        pitch_min_st;
     float        pitch_max_st;
     float        pitch_mix;     /* 0.0f..1.0f */
-    RataEqCurve  eq;            /* Corrective EQ */
+    RataEqCurve  eq;            /* eq.enabled is the EQ bypass switch */
     bool         comp_on;
     float        comp_thresh_db;
     float        comp_ratio;
@@ -242,12 +302,11 @@ typedef struct RataNode {
     float        comp_release_ms;
     float        comp_makeup_db;
     float        comp_mix;      /* 0.0f..1.0f */
-    RataEqCurve  tonal_eq;      /* Tonal EQ */
     bool         lim_on;
     float        lim_ceiling_db;
     float        lim_release_ms;
     float        lim_mix;       /* 0.0f..1.0f */
-    bool         vol_on;
+    bool         gain_on;
     float        gain_db;
     float        gain_min_db;
     float        gain_max_db;
@@ -256,31 +315,48 @@ typedef struct RataNode {
     float        norm_min_db;
     float        norm_max_db;
 
-    /* Screen recorder / source settings */
+    /* Video frame settings.
+       Screen: scr_cursor + Focus Area (scr_crop_*).
+       Layout: canvas size (scr_res/scr_w/scr_h/scr_aspect).
+       Video Encoder: output size (scr_res/scr_w/scr_h/scr_aspect/scr_fit), fps, quality. */
     RataScreenResPreset scr_res;
     uint32_t            scr_w;
     uint32_t            scr_h;
     RataScreenAspect    scr_aspect;
     RataScreenFit       scr_fit;
     uint32_t            scr_fps;
-    bool                scr_fps_lock;     /* Layout: true = always scr_fps; false = fastest view's rate, capped at scr_fps */
-    uint32_t            scr_bitrate_kbps; /* 0 = Auto */
+    bool                scr_fps_lock;     /* Video Encoder: true = constant scr_fps; false = source rate, capped at scr_fps */
+    uint32_t            scr_bitrate_kbps; /* Video Encoder quality: 0 = Auto */
     bool                scr_cursor;
-    wchar_t             scr_out_dir[260]; /* Empty = default Videos\\RATA */
     float               scr_crop_x;       /* Focus Area normalized X (0.0 .. 1.0) */
     float               scr_crop_y;       /* Focus Area normalized Y (0.0 .. 1.0) */
     float               scr_crop_w;       /* Focus Area normalized W (0.05 .. 1.0) */
     float               scr_crop_h;       /* Focus Area normalized H (0.05 .. 1.0) */
     bool                scr_crop_lock_ar; /* Lock Focus Area aspect ratio */
     RataScreenAspect    scr_crop_aspect;  /* Helper ratio profile for Focus Area box */
-    bool                scr_outline_on;   /* Draw outline around captured Screen frame */
-    uint32_t            scr_outline_px;   /* Outline width in px (1..24) */
-    uint32_t            scr_outline_rgb;  /* Outline 0x00RRGGBB color */
-    bool                scr_hsl_on;
-    float               scr_hue;          /* -180.0f .. +180.0f deg */
-    float               scr_sat;          /* -100.0f .. +100.0f % */
-    float               scr_light;        /* -100.0f .. +100.0f % */
-    RataEqCurve         scr_curve;        /* Light curve Input (x 0..1) vs Output (y_db 0..255) */
+
+    /* Video Processor settings (the *_on flag is the bypass switch) */
+    bool                vp_hsl_on;
+    float               vp_hue;           /* -180.0f .. +180.0f deg */
+    float               vp_sat;           /* -100.0f .. +100.0f % */
+    float               vp_light;         /* -100.0f .. +100.0f % */
+    RataEqCurve         vp_curve;         /* Light curve Input (x 0..1) vs Output (y_db 0..255); .enabled = bypass */
+
+    /* Video Encoder */
+    RataVideoCodec      venc_codec;
+
+    /* Audio Encoder */
+    RataAudioCodec      aenc_codec;
+    uint32_t            aenc_sample_rate;  /* Output sample rate: 44100 / 48000 / 96000 ... */
+    uint32_t            aenc_bitrate_kbps; /* AAC / MP3 bitrate */
+    uint32_t            aenc_bits;         /* FLAC / WAV bit depth: 16 or 24 */
+
+    /* Export: per-file settings live in the export's section for each encoder */
+    RataExportMode      exp_mode;
+    bool                exp_same_dir;      /* Save every file in exp_dir */
+    wchar_t             exp_dir[260];      /* Shared folder (empty = Videos\\RATA) */
+    char                exp_mix_name[64];  /* File name of the single mixed file */
+    RataExportFile      exp_files[RATA_EXPORT_MAX_FILES]; /* One section per connected encoder */
 } RataNode;
 
 typedef struct RataWire {
@@ -290,7 +366,7 @@ typedef struct RataWire {
     int32_t          dst_node;
     int32_t          dst_pin;
     bool             muted;
-    /* Video placement inside Layout (when connecting Screen -> Layout pin 0) */
+    /* Video placement inside a Layout (wire into Layout pin 0) */
     float            vid_x;
     float            vid_y;
     float            vid_w;

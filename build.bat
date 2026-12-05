@@ -33,13 +33,26 @@ echo [RATA] Building bin\rata.exe...
 "%GCC%" -std=c99 -O2 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src ^
     src\app\rata_main.c ^
     src\common\rata_config.c ^
+    src\common\rata_graph.c ^
     src\common\rata_asio_reg.c ^
     src\audio\rata_devices.c ^
     src\audio\rata_pitch.c ^
     src\audio\rata_autotune.c ^
     src\audio\rata_midi.c ^
+    src\audio\processors\rata_proc.c ^
+    src\audio\processors\rata_proc_tuner.c ^
+    src\audio\processors\rata_proc_autotune.c ^
+    src\audio\processors\rata_proc_vibrato.c ^
+    src\audio\processors\rata_proc_pitch.c ^
+    src\audio\processors\rata_proc_eq.c ^
+    src\audio\processors\rata_proc_compressor.c ^
+    src\audio\processors\rata_proc_limiter.c ^
+    src\audio\processors\rata_proc_normalize.c ^
+    src\audio\processors\rata_proc_gain.c ^
     src\audio\rata_audio.c ^
     src\video\rata_screen.c ^
+    src\video\rata_gpu.c ^
+    src\video\rata_export.c ^
     src\ui\rata_draw.c ^
     src\ui\rata_svg_icons.c ^
     src\ui\rata_canvas.c ^

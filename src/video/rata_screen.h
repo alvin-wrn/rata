@@ -1,13 +1,28 @@
 #ifndef RATA_SCREEN_H
 #define RATA_SCREEN_H
 
+/* Video sources (monitors, windows, cameras), composition of video chains
+   (Screen -> Video Processors -> Layout -> Video Processors), the inspector preview and the
+   frame producer of each running Video Encoder. Files are written by rata_export. */
+
 #include "common/rata_types.h"
 #include <windows.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #define RATA_MAX_LAYOUT_LAYERS 16
+#define RATA_MAX_VFX           8
 
+/* One Video Processor resolved for rendering */
+typedef struct RataVideoFx {
+    RataVideoProcType type;
+    float             hue;       /* HSL: -180..180 deg */
+    float             sat;       /* HSL: -100..100 % */
+    float             light;     /* HSL: -100..100 % */
+    uint8_t           lut[256];  /* Light Curve */
+} RataVideoFx;
+
+/* One view drawn into a frame. x/y/w/h are normalized to the output frame. */
 typedef struct RataLayoutLayer {
     wchar_t          dev_id[256];
     RataScreenAspect aspect;
@@ -23,15 +38,18 @@ typedef struct RataLayoutLayer {
     float            crop_y;
     float            crop_w;
     float            crop_h;
-    bool             outline_on;
-    uint32_t         outline_px;
-    uint32_t         outline_rgb;
-    bool             hsl_on;
-    float            hue;
-    float            sat;
-    float            light;
-    RataEqCurve      curve;
+    int              n_fx;                 /* Video Processors between the Screen and the Layout */
+    RataVideoFx      fx[RATA_MAX_VFX];
 } RataLayoutLayer;
+
+/* Everything needed to render the output of one video node into a frame */
+typedef struct RataVideoJob {
+    RataLayoutLayer layers[RATA_MAX_LAYOUT_LAYERS];
+    int             num_layers;
+    int             n_post;                /* Video Processors after the root (Layout or Screen) */
+    RataVideoFx     post[RATA_MAX_VFX];
+    float           post_x, post_y, post_w, post_h; /* Frame area the root occupies (normalized) */
+} RataVideoJob;
 
 bool rata_screen_get_cached_cam_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h);
 void rata_screen_set_cached_cam_dims(const wchar_t* dev_id, uint32_t w, uint32_t h);
@@ -41,43 +59,51 @@ void rata_screen_set_cached_cam_dims(const wchar_t* dev_id, uint32_t w, uint32_t
  * device-list refresh. */
 bool rata_screen_cam_probe_claim(const wchar_t* dev_id);
 
-void rata_screen_eval_light_curve_lut(const RataEqCurve* curve, uint8_t out_lut[256]);
+void  rata_screen_eval_light_curve_lut(const RataEqCurve* curve, uint8_t out_lut[256]);
 float rata_screen_get_aspect_float(const RataNode* screen_nd, RataScreenAspect asp);
-
-typedef struct RataScreenStatus {
-    bool     recording;
-    bool     has_error;
-    uint32_t out_w;
-    uint32_t out_h;
-    uint32_t fps;
-    uint32_t actual_fps;
-    uint64_t elapsed_ms;
-    uint64_t frames_written;
-    wchar_t  last_file[260];
-    char     status_text[96];
-} RataScreenStatus;
 
 void rata_screen_init_all(void);
 void rata_screen_shutdown_all(void);
 
-/* Resolve video output dimensions (always even, clamped safely for H.264). */
+/* Frame size of a node: Layout canvas, Video Encoder output or Screen native size
+   (always even, at most 3840 on the long side). */
 void rata_screen_resolve_dims(const RataNode* nd, uint32_t* out_w, uint32_t* out_h);
 
-/* Resolve active save directory into `out` (node custom dir or %USERPROFILE%\Videos\RATA). */
-void rata_screen_get_save_dir(const RataNode* nd, wchar_t* out, size_t cap);
+/* %USERPROFILE%\Videos\RATA */
+void rata_screen_default_save_dir(wchar_t* out, size_t cap);
 
-/* Collect connected Screen -> Layout video wires sorted by z-order. */
+/* Views of a Layout (its input wires sorted by z-order), each traced back through its
+   Video Processors to the Screen. Coordinates are normalized to the Layout canvas. */
 int rata_screen_collect_layout_layers(const RataAppState* st, int layout_node_idx,
                                       int* out_wire_idxs, RataLayoutLayer* out_layers, int max_layers);
 
-bool rata_screen_start(int node_idx, const RataAppState* st, uint32_t engine_sr);
-void rata_screen_stop(int node_idx);
-bool rata_screen_is_recording(int node_idx);
-void rata_screen_get_status(int node_idx, RataScreenStatus* out);
-void rata_screen_update_layout_live(int node_idx, const RataAppState* st);
+/* Builds the render job of a video node (Screen, Layout, Video Processor or Video Encoder)
+   for an out_w x out_h frame; `fit` places the root inside the frame. False when the node
+   has no video source. */
+bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w, uint32_t out_h,
+                           RataScreenFit fit, RataVideoJob* out_job);
+
+/* ---- Video Encoder frame producer -------------------------------------------------- */
+
+/* Called on the encoder's thread for every frame: `mf_buffer` is an IMFMediaBuffer* with
+   NV12 data (AddRef it to keep it), pts in 100 ns units since the shared start time. */
+typedef void (*RataVencFrameFn)(void* user, void* mf_buffer, int64_t pts_hns, int64_t now_hns);
+
+typedef struct RataVencRun RataVencRun;
+
+RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qpc,
+                             RataVencFrameFn fn, void* user);
+void rata_venc_stop(RataVencRun* run);
+void rata_venc_update_live(RataVencRun* run, const RataAppState* st);
+void rata_venc_get_info(RataVencRun* run, uint32_t* out_w, uint32_t* out_h, uint32_t* out_fps,
+                        bool* out_lock, uint32_t* out_actual_fps);
+/* True while the encoder composes its frames on the GPU (false: CPU path) */
+bool rata_venc_uses_gpu(RataVencRun* run);
+
+/* ---- Diagnostics ------------------------------------------------------------------- */
 
 /* Live source frame rate of each view (layer, in z-order) of a node, measured over the
- * last second while that node is previewed or recorded. `out_peak` is the highest rate
+ * last second while that node is previewed or encoded. `out_peak` is the highest rate
  * seen since the view's source was connected. Returns the number of views, 0 if stale. */
 int rata_screen_get_view_fps(int node_idx, uint32_t* out_cur, uint32_t* out_peak, int max_views);
 
@@ -87,11 +113,8 @@ long rata_screen_get_cam_error(void);
  * network shares): cameras then fail to open with ERROR_NOT_FOUND. */
 bool rata_screen_running_from_virtual_drive(void);
 
-/* Lock-free real-time push called from rata_audio.c audio thread (never blocks). */
-void rata_screen_push_audio(int node_idx, const float* interleaved_lr, uint32_t frames,
-                            uint32_t sr, bool muted);
+/* ---- Inspector preview (any video node) -------------------------------------------- */
 
-/* Live inspector preview for both RATA_NODE_SCREEN and RATA_NODE_LAYOUT. */
 void rata_screen_preview_sync(int node_idx, const RataAppState* st);
 bool rata_screen_preview_blit(uint32_t* dst_px, int dst_w, int dst_h, RECT box,
                               uint32_t bg_rgb, uint32_t* out_pw, uint32_t* out_ph);

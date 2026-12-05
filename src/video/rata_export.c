@@ -1,0 +1,1151 @@
+#define COBJMACROS
+#ifndef CINTERFACE
+#define CINTERFACE
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include "video/rata_export.h"
+#include "video/rata_screen.h"
+#include "common/rata_graph.h"
+#include "common/rata_node.h"
+
+#include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------------------------------------------------------------------------------------------
+   Media Foundation identifiers (file-local, MinGW headers lack some of them)
+   --------------------------------------------------------------------------------------------- */
+
+#define MF_GUID_FOURCC(fcc) { (fcc), 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } }
+static const GUID kVidH264  = MF_GUID_FOURCC(0x34363248);
+static const GUID kVidHEVC  = MF_GUID_FOURCC(0x43564548);
+static const GUID kVidNV12  = MF_GUID_FOURCC(0x3231564E);
+static const GUID kAudAAC   = MF_GUID_FOURCC(0x00001610);
+static const GUID kAudMP3   = MF_GUID_FOURCC(0x00000055);
+static const GUID kAudFLAC  = MF_GUID_FOURCC(0x0000F1AC);
+static const GUID kAudPCM   = MF_GUID_FOURCC(0x00000001);
+static const GUID kTypeVid  = MF_GUID_FOURCC(0x73646976);
+static const GUID kTypeAud  = MF_GUID_FOURCC(0x73647561);
+static const GUID kMtMajor  = { 0x48eba18e, 0xf8c9, 0x4687, { 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f } };
+static const GUID kMtSub    = { 0xf7e34c9a, 0x42e8, 0x4714, { 0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5 } };
+static const GUID kMtAvgBr  = { 0x20332624, 0xfb0d, 0x4d9e, { 0xbd, 0x0d, 0xcb, 0xf6, 0x78, 0x6c, 0x10, 0x2e } };
+static const GUID kMtIlace  = { 0xe2724bb8, 0xe676, 0x4806, { 0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4f, 0xdc } };
+static const GUID kMtFSize  = { 0x1652c33d, 0xd6b2, 0x4012, { 0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d } };
+static const GUID kMtFRate  = { 0xc459a2e8, 0x3d2c, 0x4e44, { 0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0 } };
+static const GUID kMtPAR    = { 0xc6376a1e, 0x8d0a, 0x4027, { 0xbe, 0x45, 0x6d, 0x9a, 0x0a, 0xd3, 0x9b, 0xb6 } };
+static const GUID kMtYuvMat = { 0x3e23d450, 0x2c75, 0x4d25, { 0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27 } };
+static const GUID kMtNomRng = { 0xc21b8ee5, 0xb956, 0x4071, { 0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11 } };
+static const GUID kMtPrim   = { 0xdbfbe4d7, 0x0740, 0x4ee0, { 0x81, 0x92, 0x85, 0x0a, 0xb0, 0xe2, 0x19, 0x35 } };
+static const GUID kMtXfer   = { 0x5fb0fce9, 0xbe5c, 0x4935, { 0xa8, 0x11, 0xec, 0x83, 0x8f, 0x8e, 0xed, 0x93 } };
+static const GUID kMtAudCh  = { 0x37e48bf5, 0x645e, 0x4c5b, { 0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a } };
+static const GUID kMtAudSr  = { 0x5faeeae7, 0x0290, 0x4c31, { 0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba } };
+static const GUID kMtAudBits= { 0xf2deb57f, 0x40fa, 0x4764, { 0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69 } };
+static const GUID kMtAudBps = { 0x1aab75c8, 0xcfef, 0x451c, { 0xab, 0x95, 0xac, 0x03, 0x4b, 0x8e, 0x17, 0x31 } };
+static const GUID kMtAudBlk = { 0x322de230, 0x9eeb, 0x43bd, { 0xab, 0x7a, 0xff, 0x41, 0x22, 0x51, 0x54, 0x1d } };
+static const GUID kMtIndep  = { 0xc9173739, 0x5e56, 0x461c, { 0xb7, 0x13, 0x46, 0xfb, 0x99, 0x5c, 0xb9, 0x5f } };
+static const GUID kRwHw     = { 0xa634a91c, 0x822b, 0x41b9, { 0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0 } };
+static const GUID kSwNoThrottle = { 0x08b845d8, 0x2b74, 0x4afe, { 0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f } };
+
+#define EXP_RING_FRAMES  131072u   /* ~2.7 s at 48 kHz: absorbs writer stalls */
+#define EXP_RING_MASK    (EXP_RING_FRAMES - 1u)
+#define EXP_AUDIO_PKT    1024u
+#define EXP_VQ_LEN       16
+#define EXP_MAX_FILES    (RATA_EXPORT_MAX_FILES + 1)
+#define EXP_MAX_STEP     1024u
+
+/* ---------------------------------------------------------------------------------------------
+   Audio ring: one producer (audio thread), one consumer (a file writer)
+   --------------------------------------------------------------------------------------------- */
+
+typedef struct AudioRing {
+    float*          buf;
+    volatile LONG   w;
+    volatile LONG   r;
+    volatile LONG   push_sr;
+    /* Audio the producer could not store (ring full) becomes the same length of silence at
+       the point it was lost. ring w is published before gap_frames; read the other way. */
+    volatile LONG   gap_frames;
+    volatile LONG   gap_pos;
+    volatile LONG64 dropped_total;
+} AudioRing;
+
+static void ring_push(AudioRing* rg, const float* lr, uint32_t frames, uint32_t sr, bool silent) {
+    if (!rg->buf || frames == 0u) return;
+    if (sr >= 8000u) InterlockedExchange(&rg->push_sr, (LONG)sr);
+    uint32_t wi = (uint32_t)InterlockedCompareExchange(&rg->w, 0, 0);
+    uint32_t ri = (uint32_t)InterlockedCompareExchange(&rg->r, 0, 0);
+    uint32_t used = (wi - ri) & EXP_RING_MASK;
+    uint32_t free_sp = EXP_RING_MASK - used;
+    uint32_t n = (frames < free_sp) ? frames : free_sp;
+    for (uint32_t f = 0; f < n; f++) {
+        uint32_t idx = wi & EXP_RING_MASK;
+        rg->buf[idx * 2u]      = (silent || !lr) ? 0.0f : lr[f * 2u];
+        rg->buf[idx * 2u + 1u] = (silent || !lr) ? 0.0f : lr[f * 2u + 1u];
+        wi = (wi + 1u) & EXP_RING_MASK;
+    }
+    MemoryBarrier();
+    InterlockedExchange(&rg->w, (LONG)wi);
+    if (n < frames) {
+        LONG lost = (LONG)(frames - n);
+        if (InterlockedCompareExchange(&rg->gap_frames, 0, 0) == 0) InterlockedExchange(&rg->gap_pos, (LONG)wi);
+        InterlockedExchangeAdd(&rg->gap_frames, lost);
+        InterlockedExchangeAdd64(&rg->dropped_total, lost);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------
+   Audio output: resampling from the ring to the file rate, A/V drift control, packets
+   --------------------------------------------------------------------------------------------- */
+
+typedef struct AudioOut {
+    AudioRing*     ring;
+    uint32_t       sr;            /* File sample rate */
+    uint32_t       bits;          /* 16 or 24 */
+    /* Destination: MF sink writer stream or a WAV file */
+    IMFSinkWriter* sw;
+    DWORD          stream;
+    FILE*          wav;
+    uint64_t       wav_bytes;
+
+    double         resamp_pos;
+    float          prev_l, prev_r;
+    bool           have_prev;
+    int32_t        pkt[EXP_AUDIO_PKT * 2];
+    uint32_t       pkt_fill;
+    uint64_t       frames_written;
+
+    /* Video pts come from QPC, audio pts from the sample count of the device clock: the
+       resample ratio is trimmed so audio follows QPC time (see drift_update). */
+    LONGLONG       t0_qpc;
+    LONGLONG       last_qpc;
+    uint64_t       t0_out;
+    double         ema, e0, corr, integ;
+    bool           armed;
+} AudioOut;
+
+static void audio_flush_packet(AudioOut* a) {
+    if (a->pkt_fill == 0u) return;
+    uint32_t bps = a->bits / 8u;
+    DWORD bytes = a->pkt_fill * 2u * bps;
+    uint8_t tmp[EXP_AUDIO_PKT * 2u * 3u];
+    for (uint32_t i = 0; i < a->pkt_fill * 2u; i++) {
+        int32_t v = a->pkt[i];
+        tmp[i * bps]      = (uint8_t)(v & 0xFF);
+        tmp[i * bps + 1u] = (uint8_t)((v >> 8) & 0xFF);
+        if (bps == 3u) tmp[i * bps + 2u] = (uint8_t)((v >> 16) & 0xFF);
+    }
+    if (a->wav) {
+        fwrite(tmp, 1, bytes, a->wav);
+        a->wav_bytes += bytes;
+    } else if (a->sw) {
+        IMFMediaBuffer* buf = NULL;
+        if (SUCCEEDED(MFCreateMemoryBuffer(bytes, &buf)) && buf) {
+            BYTE* ptr = NULL;
+            if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &ptr, NULL, NULL))) {
+                memcpy(ptr, tmp, bytes);
+                IMFMediaBuffer_Unlock(buf);
+                IMFMediaBuffer_SetCurrentLength(buf, bytes);
+                IMFSample* smp = NULL;
+                if (SUCCEEDED(MFCreateSample(&smp)) && smp) {
+                    IMFSample_AddBuffer(smp, buf);
+                    IMFSample_SetSampleTime(smp, (LONGLONG)((a->frames_written * 10000000ULL) / a->sr));
+                    IMFSample_SetSampleDuration(smp, (LONGLONG)(((uint64_t)a->pkt_fill * 10000000ULL) / a->sr));
+                    IMFSinkWriter_WriteSample(a->sw, a->stream, smp);
+                    IMFSample_Release(smp);
+                }
+            }
+            IMFMediaBuffer_Release(buf);
+        }
+    }
+    a->frames_written += a->pkt_fill;
+    a->pkt_fill = 0u;
+}
+
+static inline int32_t quantize(float v, uint32_t bits) {
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    return (bits == 24u) ? (int32_t)lrintf(v * 8388607.0f) : (int32_t)lrintf(v * 32767.0f);
+}
+
+static inline void audio_emit(AudioOut* a, float l, float r) {
+    a->pkt[a->pkt_fill * 2u]      = quantize(l, a->bits);
+    a->pkt[a->pkt_fill * 2u + 1u] = quantize(r, a->bits);
+    if (++a->pkt_fill >= EXP_AUDIO_PKT) audio_flush_packet(a);
+}
+
+/* Silence; the interpolator restarts from zero so the gap has no click at its end. */
+static void audio_emit_silence(AudioOut* a, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) audio_emit(a, 0.0f, 0.0f);
+    a->prev_l = a->prev_r = 0.0f;
+    a->have_prev = true;
+}
+
+/* Linear-interpolating resampler over `n` ring frames (ratio 1.0 = samples unchanged). */
+static void audio_resample(AudioOut* a, uint32_t* ri_io, uint32_t n, double ratio) {
+    uint32_t ri = *ri_io;
+    const float* rb = a->ring->buf;
+    while (n > 0) {
+        uint32_t idx = ri & EXP_RING_MASK;
+        float cl = rb[idx * 2u], cr = rb[idx * 2u + 1u];
+        ri = (ri + 1u) & EXP_RING_MASK;
+        n--;
+        if (!a->have_prev) {
+            a->prev_l = cl; a->prev_r = cr; a->have_prev = true;
+            continue;
+        }
+        while (a->resamp_pos < 1.0) {
+            float t = (float)a->resamp_pos;
+            audio_emit(a, a->prev_l + t * (cl - a->prev_l), a->prev_r + t * (cr - a->prev_r));
+            a->resamp_pos += ratio;
+        }
+        a->resamp_pos -= 1.0;
+        a->prev_l = cl; a->prev_r = cr;
+    }
+    *ri_io = ri;
+}
+
+/* Keeps the audio timeline on the QPC clock: the settled offset e0 (device latency) is
+   kept, slow drift is removed by trimming the resample ratio (at most 0.1%), a large
+   deficit (audio stopped arriving) is filled with silence so later audio stays in sync. */
+static void audio_drift_update(AudioOut* a) {
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    uint64_t out_pos = a->frames_written + a->pkt_fill;
+    if (a->last_qpc == 0) {
+        a->last_qpc = now.QuadPart;
+        a->t0_out   = out_pos;
+        if (a->t0_qpc == 0) a->t0_qpc = now.QuadPart;
+        return;
+    }
+    double real_s = (double)(now.QuadPart - a->t0_qpc) / (double)freq.QuadPart;
+    double dt_s   = (double)(now.QuadPart - a->last_qpc) / (double)freq.QuadPart;
+    a->last_qpc = now.QuadPart;
+    double e = (double)(out_pos - a->t0_out) / (double)a->sr - real_s;
+
+    if (real_s < 0.5) { a->ema = e; return; }
+    double k = dt_s / 2.0;
+    if (k > 1.0) k = 1.0;
+    a->ema += (e - a->ema) * k;
+    if (!a->armed) {
+        if (real_s < 2.0) return;
+        a->e0 = a->ema;
+        a->armed = true;
+    }
+    double err = e - a->e0;
+    if (err < -0.25) {
+        audio_emit_silence(a, (uint64_t)llround(-err * (double)a->sr));
+        a->ema = a->e0;
+        a->corr = 0.0;
+        return;
+    }
+    if (err > 0.25) {
+        a->e0 = e; a->ema = e; a->corr = 0.0;
+        return;
+    }
+    double perr = a->ema - a->e0;
+    a->integ += perr * dt_s / 3600.0;
+    if (a->integ >  0.001) a->integ =  0.001;
+    if (a->integ < -0.001) a->integ = -0.001;
+    double corr = perr / 30.0 + a->integ;
+    if (corr >  0.001) corr =  0.001;
+    if (corr < -0.001) corr = -0.001;
+    a->corr = corr;
+}
+
+static void audio_drain(AudioOut* a) {
+    AudioRing* rg = a->ring;
+    uint32_t src_sr = (uint32_t)InterlockedCompareExchange(&rg->push_sr, 0, 0);
+    if (src_sr < 8000u) src_sr = a->sr;
+    double ratio = (double)src_sr / (double)a->sr * (1.0 + a->corr);
+
+    LONG     gap = InterlockedCompareExchange(&rg->gap_frames, 0, 0);
+    uint32_t ri  = (uint32_t)InterlockedCompareExchange(&rg->r, 0, 0);
+    uint32_t wi  = (uint32_t)InterlockedCompareExchange(&rg->w, 0, 0);
+    uint32_t avail = (wi - ri) & EXP_RING_MASK;
+    if (avail == 0u && gap <= 0) { audio_drift_update(a); return; }
+    if (gap > 0) {
+        uint32_t gp = (uint32_t)InterlockedCompareExchange(&rg->gap_pos, 0, 0);
+        uint32_t before = (gp - ri) & EXP_RING_MASK;
+        if (before > avail) before = avail;
+        audio_resample(a, &ri, before, ratio);
+        avail -= before;
+        audio_emit_silence(a, (uint64_t)llround((double)gap / ratio));
+        InterlockedExchangeAdd(&rg->gap_frames, -gap);
+    }
+    audio_resample(a, &ri, avail, ratio);
+    MemoryBarrier();
+    InterlockedExchange(&rg->r, (LONG)ri);
+    audio_drift_update(a);
+}
+
+/* ---------------------------------------------------------------------------------------------
+   WAV writer (RIFF PCM 16/24-bit)
+   --------------------------------------------------------------------------------------------- */
+
+static void wav_write_header(FILE* f, uint32_t sr, uint32_t bits, uint32_t data_bytes) {
+    uint32_t block = 2u * (bits / 8u);
+    uint8_t h[44];
+    memcpy(h, "RIFF", 4);
+    uint32_t v = 36u + data_bytes;           memcpy(h + 4, &v, 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    v = 16u;                                 memcpy(h + 16, &v, 4);
+    uint16_t s = 1u;                         memcpy(h + 20, &s, 2);  /* PCM */
+    s = 2u;                                  memcpy(h + 22, &s, 2);  /* stereo */
+    memcpy(h + 24, &sr, 4);
+    v = sr * block;                          memcpy(h + 28, &v, 4);
+    s = (uint16_t)block;                     memcpy(h + 32, &s, 2);
+    s = (uint16_t)bits;                      memcpy(h + 34, &s, 2);
+    memcpy(h + 36, "data", 4);
+    memcpy(h + 40, &data_bytes, 4);
+    fseek(f, 0, SEEK_SET);
+    fwrite(h, 1, sizeof(h), f);
+}
+
+/* ---------------------------------------------------------------------------------------------
+   Files and sessions
+   --------------------------------------------------------------------------------------------- */
+
+typedef struct VFrame {
+    IMFMediaBuffer* buf;
+    LONGLONG        pts;
+    LONGLONG        now;
+} VFrame;
+
+typedef struct ExportFile {
+    struct ExportSession* sess;
+    wchar_t        path[MAX_PATH];
+    bool           is_wav;
+
+    /* Video (from one Video Encoder run) */
+    int            venc;          /* Index into sess->vencs, -1 = none */
+    RataVideoCodec vcodec;
+    uint32_t       vw, vh, fps, vkbps;
+    bool           vlock;         /* FPS Lock: missed grid slots repeat the frame */
+    CRITICAL_SECTION vq_lock;
+    VFrame         vq[EXP_VQ_LEN];
+    int            vq_head, vq_count;
+    HANDLE         vq_ev;
+    uint64_t       vframes;
+    uint64_t       vdropped;
+
+    /* Audio (one ring: an encoder's own, or the session mix) */
+    bool           has_audio;
+    RataAudioCodec acodec;
+    uint32_t       akbps;
+    AudioRing      ring;
+    int            audio_enc;     /* Encoder node feeding the ring directly, -1 = session mix */
+    AudioOut       aout;
+
+    HANDLE         thread;
+    volatile LONG  stop;
+    volatile LONG  failed;
+    char           error[96];
+} ExportFile;
+
+typedef struct VencSlot {
+    struct ExportSession* sess;
+    int            node;
+    RataVencRun*   run;
+    int            files[EXP_MAX_FILES]; /* Files fed by this encoder */
+    int            nfiles;
+} VencSlot;
+
+typedef struct ExportSession {
+    CRITICAL_SECTION lock;
+    volatile LONG  active;        /* Audio thread may push */
+    volatile LONG  audio_busy;    /* Audio thread is inside this session */
+    bool           running;       /* Between start and the end of finalizing */
+    bool           stopping;
+    LONGLONG       t0_qpc;
+    LONGLONG       stop_qpc;
+    int            export_node;
+
+    ExportFile     files[EXP_MAX_FILES];
+    int            nfiles;
+    VencSlot       vencs[RATA_EXPORT_MAX_FILES];
+    int            nvencs;
+
+    /* Single-mode mix of the audio encoders, summed in the audio thread */
+    int            mix_file;      /* File index owning the mix ring, -1 = none */
+    bool           mix_member[RATA_MAX_NODES];
+    float          mix_acc[EXP_MAX_STEP * 2u];
+
+    bool           has_error;
+    char           status[160];
+} ExportSession;
+
+static ExportSession g_sess[RATA_MAX_NODES];
+static bool          g_exp_inited = false;
+static LONGLONG      g_qpc_freq   = 1;
+
+void rata_export_init_all(void) {
+    if (g_exp_inited) return;
+    memset(g_sess, 0, sizeof(g_sess));
+    for (int i = 0; i < RATA_MAX_NODES; i++) InitializeCriticalSection(&g_sess[i].lock);
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    g_qpc_freq = f.QuadPart;
+    g_exp_inited = true;
+}
+
+/* ---- Names and paths ---- */
+
+static void sanitize_name(const char* in, wchar_t* out, size_t cap) {
+    wchar_t w[128] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, in ? in : "", -1, w, 128);
+    size_t n = 0;
+    for (size_t i = 0; w[i] && n + 1 < cap; i++) {
+        wchar_t c = w[i];
+        if (c < 32 || wcschr(L"<>:\"/\\|?*", c)) c = L'_';
+        out[n++] = c;
+    }
+    while (n > 0 && (out[n - 1] == L' ' || out[n - 1] == L'.')) n--;   /* Windows trims these */
+    out[n] = L'\0';
+}
+
+static void create_dir_tree(const wchar_t* path) {
+    wchar_t tmp[MAX_PATH];
+    wcsncpy(tmp, path, MAX_PATH - 1);
+    tmp[MAX_PATH - 1] = L'\0';
+    for (wchar_t* p = tmp + 3; *p; p++) {
+        if (*p == L'\\' || *p == L'/') {
+            wchar_t ch = *p;
+            *p = L'\0';
+            CreateDirectoryW(tmp, NULL);
+            *p = ch;
+        }
+    }
+    CreateDirectoryW(tmp, NULL);
+}
+
+static bool path_taken(const ExportSession* s, int upto, const wchar_t* path) {
+    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return true;
+    for (int i = 0; i < upto; i++) {
+        if (_wcsicmp(s->files[i].path, path) == 0) return true;
+    }
+    return false;
+}
+
+/* dir\name.ext, or dir\name (2).ext ... when taken: never overwrites */
+static void make_unique_path(const ExportSession* s, int upto, const wchar_t* dir, const wchar_t* name,
+                             const wchar_t* ext, wchar_t* out) {
+    _snwprintf(out, MAX_PATH - 1, L"%ls\\%ls%ls", dir, name, ext);
+    out[MAX_PATH - 1] = L'\0';
+    for (int k = 2; k < 1000 && path_taken(s, upto, out); k++) {
+        _snwprintf(out, MAX_PATH - 1, L"%ls\\%ls (%d)%ls", dir, name, k, ext);
+        out[MAX_PATH - 1] = L'\0';
+    }
+}
+
+static void resolve_dir(const RataNode* ex, const RataExportFile* ef, wchar_t* out) {
+    const wchar_t* d = ex->exp_same_dir ? ex->exp_dir : (ef ? ef->dir : ex->exp_dir);
+    if (d && d[0]) {
+        wcsncpy(out, d, MAX_PATH - 1);
+        out[MAX_PATH - 1] = L'\0';
+    } else {
+        rata_screen_default_save_dir(out, MAX_PATH);
+    }
+}
+
+/* ---- Sections ---- */
+
+static RataExportFile* find_section(RataNode* ex, int enc) {
+    for (int i = 0; i < RATA_EXPORT_MAX_FILES; i++) {
+        if (ex->exp_files[i].enc_node == enc) return &ex->exp_files[i];
+    }
+    return NULL;
+}
+
+bool rata_export_sync_sections(RataAppState* st, int export_node) {
+    if (!st || export_node < 0 || export_node >= RATA_MAX_NODES) return false;
+    RataNode* ex = &st->nodes[export_node];
+    if (!ex->used || ex->kind != RATA_NODE_EXPORT) return false;
+    int venc[RATA_EXPORT_MAX_FILES], aenc[RATA_EXPORT_MAX_FILES], nv = 0, na = 0;
+    rata_graph_export_encoders(st, export_node, venc, &nv, aenc, &na, RATA_EXPORT_MAX_FILES);
+
+    bool changed = false;
+    for (int i = 0; i < RATA_EXPORT_MAX_FILES; i++) {
+        int e = ex->exp_files[i].enc_node;
+        if (e < 0) continue;
+        bool connected = false;
+        for (int k = 0; k < nv; k++) if (venc[k] == e) connected = true;
+        for (int k = 0; k < na; k++) if (aenc[k] == e) connected = true;
+        if (!connected) {
+            ex->exp_files[i].enc_node = -1;
+            ex->exp_files[i].dir[0]   = L'\0';
+            ex->exp_files[i].name[0]  = '\0';
+            changed = true;
+        }
+    }
+    for (int k = 0; k < nv + na; k++) {
+        int e = (k < nv) ? venc[k] : aenc[k - nv];
+        if (find_section(ex, e)) continue;
+        RataExportFile* slot = find_section(ex, -1);
+        if (!slot) break;
+        slot->enc_node = e;
+        slot->dir[0]   = L'\0';
+        slot->name[0]  = '\0';
+        changed = true;
+    }
+    return changed;
+}
+
+bool rata_export_check(const RataAppState* st, int export_node, char* msg, size_t cap) {
+    if (msg && cap) msg[0] = '\0';
+    if (!st || export_node < 0 || export_node >= RATA_MAX_NODES) return false;
+    const RataNode* ex = &st->nodes[export_node];
+    if (!ex->used || ex->kind != RATA_NODE_EXPORT) return false;
+    int venc[RATA_EXPORT_MAX_FILES], aenc[RATA_EXPORT_MAX_FILES], nv = 0, na = 0;
+    rata_graph_export_encoders(st, export_node, venc, &nv, aenc, &na, RATA_EXPORT_MAX_FILES);
+
+    if (nv + na == 0) {
+        if (msg) snprintf(msg, cap, "Connect a Video or Audio Encoder");
+        return false;
+    }
+    bool split  = (ex->exp_mode != RATA_EXPORT_SINGLE);
+    bool single = (ex->exp_mode != RATA_EXPORT_SPLIT);
+    if (single && nv > 1) {
+        if (msg) snprintf(msg, cap, "Single file allows only one Video Encoder");
+        return false;
+    }
+    if (single) {
+        wchar_t nm[128];
+        sanitize_name(ex->exp_mix_name, nm, 128);
+        if (!nm[0]) {
+            if (msg) snprintf(msg, cap, "Enter a name for the single file");
+            return false;
+        }
+    }
+    if (split) {
+        for (int k = 0; k < nv + na; k++) {
+            int e = (k < nv) ? venc[k] : aenc[k - nv];
+            const RataExportFile* ef = NULL;
+            for (int i = 0; i < RATA_EXPORT_MAX_FILES; i++) {
+                if (ex->exp_files[i].enc_node == e) ef = &ex->exp_files[i];
+            }
+            wchar_t nm[128] = L"";
+            if (ef) sanitize_name(ef->name, nm, 128);
+            if (!nm[0]) {
+                if (msg) snprintf(msg, cap, "Enter a file name for %s", st->nodes[e].name);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* ---- Sink writer setup ---- */
+
+static HRESULT mt_set_pair(IMFMediaType* mt, REFGUID k, UINT32 hi, UINT32 lo) {
+    return IMFMediaType_SetUINT64(mt, k, ((UINT64)hi << 32) | (UINT64)lo);
+}
+
+static uint32_t aac_sr(uint32_t sr)  { return (sr == 44100u || sr == 22050u || sr == 88200u) ? 44100u : 48000u; }
+static uint32_t aac_bytes_per_sec(uint32_t kbps) {
+    if (kbps <= 104u) return 12000u;   /*  96 kbps */
+    if (kbps <= 144u) return 16000u;   /* 128 kbps */
+    if (kbps <= 176u) return 20000u;   /* 160 kbps */
+    return 24000u;                     /* 192 kbps */
+}
+static uint32_t mp3_kbps(uint32_t kbps) {
+    static const uint32_t allowed[] = { 128u, 160u, 192u, 224u, 256u, 320u };
+    uint32_t best = 192u;
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (allowed[i] <= kbps) best = allowed[i];
+    }
+    return (kbps < 128u) ? 128u : best;
+}
+
+static bool add_video_stream(IMFSinkWriter* sw, ExportFile* f, DWORD* out_stream) {
+    uint32_t kbps = f->vkbps;
+    if (kbps == 0u) {
+        double px_scale  = ((double)f->vw * (double)f->vh) / (1920.0 * 1080.0);
+        double fps_scale = (double)f->fps / 30.0;
+        double est = 8000.0 * px_scale * (0.65 + 0.35 * fps_scale);
+        if (f->vcodec == RATA_VCODEC_HEVC) est *= 0.65;
+        if (est < 1800.0) est = 1800.0;
+        if (est > 35000.0) est = 35000.0;
+        kbps = (uint32_t)est;
+    }
+    IMFMediaType* out = NULL;
+    if (FAILED(MFCreateMediaType(&out)) || !out) return false;
+    IMFMediaType_SetGUID(out, &kMtMajor, &kTypeVid);
+    IMFMediaType_SetGUID(out, &kMtSub, (f->vcodec == RATA_VCODEC_HEVC) ? &kVidHEVC : &kVidH264);
+    IMFMediaType_SetUINT32(out, &kMtAvgBr, kbps * 1000u);
+    IMFMediaType_SetUINT32(out, &kMtIlace, MFVideoInterlace_Progressive);
+    mt_set_pair(out, &kMtFSize, f->vw, f->vh);
+    mt_set_pair(out, &kMtFRate, f->fps, 1u);
+    mt_set_pair(out, &kMtPAR, 1u, 1u);
+    IMFMediaType_SetUINT32(out, &kMtYuvMat, 2u); /* BT.709 */
+    IMFMediaType_SetUINT32(out, &kMtNomRng, 2u); /* 16..235 */
+    IMFMediaType_SetUINT32(out, &kMtPrim, 2u);
+    IMFMediaType_SetUINT32(out, &kMtXfer, 5u);
+    HRESULT hr = IMFSinkWriter_AddStream(sw, out, out_stream);
+    IMFMediaType_Release(out);
+    if (FAILED(hr)) return false;
+
+    IMFMediaType* in = NULL;
+    if (FAILED(MFCreateMediaType(&in)) || !in) return false;
+    IMFMediaType_SetGUID(in, &kMtMajor, &kTypeVid);
+    IMFMediaType_SetGUID(in, &kMtSub, &kVidNV12);
+    IMFMediaType_SetUINT32(in, &kMtIlace, MFVideoInterlace_Progressive);
+    mt_set_pair(in, &kMtFSize, f->vw, f->vh);
+    mt_set_pair(in, &kMtFRate, f->fps, 1u);
+    mt_set_pair(in, &kMtPAR, 1u, 1u);
+    IMFMediaType_SetUINT32(in, &kMtYuvMat, 2u);
+    IMFMediaType_SetUINT32(in, &kMtNomRng, 2u);
+    IMFMediaType_SetUINT32(in, &kMtPrim, 2u);
+    IMFMediaType_SetUINT32(in, &kMtXfer, 5u);
+    hr = IMFSinkWriter_SetInputMediaType(sw, *out_stream, in, NULL);
+    IMFMediaType_Release(in);
+    return SUCCEEDED(hr);
+}
+
+static bool add_audio_stream(IMFSinkWriter* sw, ExportFile* f, DWORD* out_stream) {
+    AudioOut* a = &f->aout;
+    IMFMediaType* out = NULL;
+    if (FAILED(MFCreateMediaType(&out)) || !out) return false;
+    IMFMediaType_SetGUID(out, &kMtMajor, &kTypeAud);
+    IMFMediaType_SetUINT32(out, &kMtAudSr, a->sr);
+    IMFMediaType_SetUINT32(out, &kMtAudCh, 2u);
+    switch (f->acodec) {
+    case RATA_ACODEC_MP3:
+        IMFMediaType_SetGUID(out, &kMtSub, &kAudMP3);
+        IMFMediaType_SetUINT32(out, &kMtAudBps, mp3_kbps(f->akbps) * 125u);
+        break;
+    case RATA_ACODEC_FLAC:
+        IMFMediaType_SetGUID(out, &kMtSub, &kAudFLAC);
+        IMFMediaType_SetUINT32(out, &kMtAudBits, a->bits);
+        break;
+    default:
+        IMFMediaType_SetGUID(out, &kMtSub, &kAudAAC);
+        IMFMediaType_SetUINT32(out, &kMtAudBits, 16u);
+        IMFMediaType_SetUINT32(out, &kMtAudBps, aac_bytes_per_sec(f->akbps));
+        break;
+    }
+    HRESULT hr = IMFSinkWriter_AddStream(sw, out, out_stream);
+    IMFMediaType_Release(out);
+    if (FAILED(hr)) return false;
+
+    IMFMediaType* in = NULL;
+    if (FAILED(MFCreateMediaType(&in)) || !in) return false;
+    uint32_t block = 2u * (a->bits / 8u);
+    IMFMediaType_SetGUID(in, &kMtMajor, &kTypeAud);
+    IMFMediaType_SetGUID(in, &kMtSub, &kAudPCM);
+    IMFMediaType_SetUINT32(in, &kMtAudBits, a->bits);
+    IMFMediaType_SetUINT32(in, &kMtAudSr, a->sr);
+    IMFMediaType_SetUINT32(in, &kMtAudCh, 2u);
+    IMFMediaType_SetUINT32(in, &kMtAudBlk, block);
+    IMFMediaType_SetUINT32(in, &kMtAudBps, a->sr * block);
+    IMFMediaType_SetUINT32(in, &kMtIndep, 1u);
+    hr = IMFSinkWriter_SetInputMediaType(sw, *out_stream, in, NULL);
+    IMFMediaType_Release(in);
+    return SUCCEEDED(hr);
+}
+
+static IMFSinkWriter* open_sink_writer(ExportFile* f, DWORD* vstream, const char** why) {
+    IMFAttributes* attr = NULL;
+    MFCreateAttributes(&attr, 2);
+    if (attr) {
+        IMFAttributes_SetUINT32(attr, &kRwHw, 1);
+        IMFAttributes_SetUINT32(attr, &kSwNoThrottle, 1);
+    }
+    IMFSinkWriter* sw = NULL;
+    HRESULT hr = MFCreateSinkWriterFromURL(f->path, NULL, attr, &sw);
+    if (attr) IMFAttributes_Release(attr);
+    if (FAILED(hr) || !sw) { *why = "Cannot create the file"; return NULL; }
+
+    if (f->venc >= 0 && !add_video_stream(sw, f, vstream)) {
+        *why = (f->vcodec == RATA_VCODEC_HEVC) ? "HEVC encoder not available" : "H.264 encoder not available";
+        IMFSinkWriter_Release(sw);
+        return NULL;
+    }
+    if (f->has_audio && !add_audio_stream(sw, f, &f->aout.stream)) {
+        *why = (f->acodec == RATA_ACODEC_MP3) ? "MP3 encoder not available"
+             : (f->acodec == RATA_ACODEC_FLAC) ? "FLAC encoder not available" : "AAC encoder not available";
+        IMFSinkWriter_Release(sw);
+        return NULL;
+    }
+    /* Do NOT enable CODECAPI_AVLowLatencyMode: on AMD hardware MFTs it drops frames and
+       breaks chroma of reference frames. */
+    if (FAILED(IMFSinkWriter_BeginWriting(sw))) {
+        *why = "Encoder refused the settings";
+        IMFSinkWriter_Release(sw);
+        return NULL;
+    }
+    return sw;
+}
+
+/* ---- Writer thread ---- */
+
+static bool vq_pop(ExportFile* f, VFrame* out) {
+    bool ok = false;
+    EnterCriticalSection(&f->vq_lock);
+    if (f->vq_count > 0) {
+        *out = f->vq[f->vq_head];
+        f->vq_head = (f->vq_head + 1) % EXP_VQ_LEN;
+        f->vq_count--;
+        ok = true;
+    }
+    LeaveCriticalSection(&f->vq_lock);
+    return ok;
+}
+
+static void write_sample(IMFSinkWriter* sw, DWORD vs, IMFMediaBuffer* buf, LONGLONG t, LONGLONG dur, uint64_t* cnt) {
+    IMFSample* smp = NULL;
+    if (SUCCEEDED(MFCreateSample(&smp)) && smp) {
+        IMFSample_AddBuffer(smp, buf);
+        IMFSample_SetSampleTime(smp, t);
+        IMFSample_SetSampleDuration(smp, dur);
+        if (SUCCEEDED(IMFSinkWriter_WriteSample(sw, vs, smp))) (*cnt)++;
+        IMFSample_Release(smp);
+    }
+}
+
+static DWORD WINAPI file_writer_thread(LPVOID param) {
+    ExportFile* f = (ExportFile*)param;
+    HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT hr_mf  = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+
+    IMFSinkWriter* sw = NULL;
+    DWORD vstream = 0;
+    const char* why = "Media Foundation unavailable";
+    if (f->is_wav) {
+        f->aout.wav = _wfopen(f->path, L"wb");
+        if (f->aout.wav) wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, 0u);
+        else why = "Cannot create the file";
+    } else if (SUCCEEDED(hr_mf)) {
+        sw = open_sink_writer(f, &vstream, &why);
+        f->aout.sw = sw;
+    }
+    if (!sw && !f->aout.wav) {
+        snprintf(f->error, sizeof(f->error), "%s", why);
+        InterlockedExchange(&f->failed, 1);
+        /* Keep consuming so producers never back up, then leave */
+        while (!InterlockedCompareExchange(&f->stop, 0, 0)) {
+            VFrame fr;
+            while (vq_pop(f, &fr)) IMFMediaBuffer_Release(fr.buf);
+            if (f->has_audio) InterlockedExchange(&f->ring.r, InterlockedCompareExchange(&f->ring.w, 0, 0));
+            WaitForSingleObject(f->vq_ev, 50);
+        }
+        VFrame fr;
+        while (vq_pop(f, &fr)) IMFMediaBuffer_Release(fr.buf);
+        if (SUCCEEDED(hr_mf)) MFShutdown();
+        if (SUCCEEDED(hr_com)) CoUninitialize();
+        return 1;
+    }
+
+    LONGLONG frame_dur = 10000000LL / (LONGLONG)(f->fps ? f->fps : 30u);
+    LONGLONG last_pts  = -1;
+    IMFMediaBuffer* pend_buf = NULL;
+    LONGLONG pend_pts = 0;
+    bool locked = f->vlock;
+
+    for (;;) {
+        bool stopping = InterlockedCompareExchange(&f->stop, 0, 0) != 0;
+        VFrame fr;
+        bool any = false;
+        while (vq_pop(f, &fr)) {
+            any = true;
+            LONGLONG pts = fr.pts;
+            if (pts <= last_pts) pts = last_pts + 1000LL;
+            last_pts = pts;
+            if (pend_buf) {
+                /* A frame is written when the next arrives, so it carries its real
+                   duration; with FPS Lock missed grid slots repeat the frame. */
+                LONGLONG gap = pts - pend_pts;
+                if (locked && gap > frame_dur + frame_dur / 2) {
+                    for (uint64_t k = 0;; k++) {
+                        LONGLONG t0 = pend_pts + (LONGLONG)((k * 10000000ULL) / f->fps);
+                        if (k > 0 && t0 + frame_dur / 2 > pts) break;
+                        LONGLONG t1 = pend_pts + (LONGLONG)(((k + 1) * 10000000ULL) / f->fps);
+                        if (t1 > pts) t1 = pts;
+                        write_sample(sw, vstream, pend_buf, t0, t1 - t0, &f->vframes);
+                    }
+                } else {
+                    write_sample(sw, vstream, pend_buf, pend_pts, gap, &f->vframes);
+                }
+                IMFMediaBuffer_Release(pend_buf);
+            }
+            pend_buf = fr.buf;
+            pend_pts = pts;
+            if (f->has_audio) audio_drain(&f->aout);
+        }
+        if (f->has_audio) audio_drain(&f->aout);
+        if (stopping && !any) break;
+        WaitForSingleObject(f->vq_ev, 8);
+    }
+
+    if (pend_buf) {
+        write_sample(sw, vstream, pend_buf, pend_pts, frame_dur, &f->vframes);
+        IMFMediaBuffer_Release(pend_buf);
+    }
+    if (f->has_audio) {
+        audio_drain(&f->aout);
+        audio_flush_packet(&f->aout);
+    }
+    if (sw) {
+        IMFSinkWriter_Finalize(sw);
+        IMFSinkWriter_Release(sw);
+    }
+    if (f->aout.wav) {
+        uint64_t b = f->aout.wav_bytes;
+        wav_write_header(f->aout.wav, f->aout.sr, f->aout.bits, (b > 0xFFFFFFD3ull) ? 0xFFFFFFD3u : (uint32_t)b);
+        fclose(f->aout.wav);
+        f->aout.wav = NULL;
+    }
+    if (SUCCEEDED(hr_mf)) MFShutdown();
+    if (SUCCEEDED(hr_com)) CoUninitialize();
+    return 0;
+}
+
+/* Video Encoder thread: hand the frame to every file it feeds */
+static void on_venc_frame(void* user, void* mf_buffer, int64_t pts, int64_t now) {
+    VencSlot* vs = (VencSlot*)user;
+    ExportSession* s = vs->sess;
+    for (int i = 0; i < vs->nfiles; i++) {
+        ExportFile* f = &s->files[vs->files[i]];
+        EnterCriticalSection(&f->vq_lock);
+        if (f->vq_count < EXP_VQ_LEN) {
+            int slot = (f->vq_head + f->vq_count) % EXP_VQ_LEN;
+            f->vq[slot].buf = (IMFMediaBuffer*)mf_buffer;
+            f->vq[slot].pts = pts;
+            f->vq[slot].now = now;
+            IMFMediaBuffer_AddRef((IMFMediaBuffer*)mf_buffer);
+            f->vq_count++;
+        } else {
+            f->vdropped++;    /* Encoder far behind: drop rather than block the capture */
+        }
+        LeaveCriticalSection(&f->vq_lock);
+        SetEvent(f->vq_ev);
+    }
+}
+
+/* ---- Session start / stop ---- */
+
+static void file_free(ExportFile* f) {
+    if (f->vq_ev) { CloseHandle(f->vq_ev); f->vq_ev = NULL; }
+    VFrame fr;
+    while (vq_pop(f, &fr)) IMFMediaBuffer_Release(fr.buf);
+    DeleteCriticalSection(&f->vq_lock);
+    if (f->ring.buf) { free(f->ring.buf); f->ring.buf = NULL; }
+    if (f->thread) { CloseHandle(f->thread); f->thread = NULL; }
+}
+
+static void session_release(ExportSession* s) {
+    for (int i = 0; i < s->nfiles; i++) file_free(&s->files[i]);
+    s->nfiles = 0;
+    s->nvencs = 0;
+    s->running = false;
+    s->stopping = false;
+}
+
+static int add_file(ExportSession* s) {
+    if (s->nfiles >= EXP_MAX_FILES) return -1;
+    int i = s->nfiles++;
+    ExportFile* f = &s->files[i];
+    memset(f, 0, sizeof(*f));
+    f->sess = s;
+    f->venc = -1;
+    f->audio_enc = -1;
+    InitializeCriticalSection(&f->vq_lock);
+    f->vq_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    return i;
+}
+
+static int venc_slot_for(ExportSession* s, int node) {
+    for (int i = 0; i < s->nvencs; i++) if (s->vencs[i].node == node) return i;
+    if (s->nvencs >= RATA_EXPORT_MAX_FILES) return -1;
+    VencSlot* v = &s->vencs[s->nvencs];
+    memset(v, 0, sizeof(*v));
+    v->sess = s;
+    v->node = node;
+    return s->nvencs++;
+}
+
+static void file_set_video(ExportSession* s, ExportFile* f, int fi, const RataNode* enc, int enc_node) {
+    int v = venc_slot_for(s, enc_node);
+    if (v < 0) return;
+    f->venc   = v;
+    f->vcodec = enc->venc_codec;
+    rata_screen_resolve_dims(enc, &f->vw, &f->vh);
+    f->fps    = (enc->scr_fps < 5u) ? 5u : (enc->scr_fps > 120u ? 120u : enc->scr_fps);
+    f->vkbps  = enc->scr_bitrate_kbps;
+    f->vlock  = enc->scr_fps_lock;
+    s->vencs[v].files[s->vencs[v].nfiles++] = fi;
+}
+
+static bool file_set_audio(ExportFile* f, const RataNode* enc, int enc_node, bool force_aac) {
+    f->has_audio = true;
+    f->audio_enc = enc_node;
+    f->acodec    = force_aac ? RATA_ACODEC_AAC : enc->aenc_codec;
+    f->akbps     = enc->aenc_bitrate_kbps;
+    f->aout.ring = &f->ring;
+    uint32_t sr  = enc->aenc_sample_rate ? enc->aenc_sample_rate : 48000u;
+    f->aout.sr   = (f->acodec == RATA_ACODEC_AAC || f->acodec == RATA_ACODEC_MP3) ? aac_sr(sr) : sr;
+    f->aout.bits = (f->acodec == RATA_ACODEC_FLAC || f->acodec == RATA_ACODEC_WAV) ? (enc->aenc_bits == 24u ? 24u : 16u) : 16u;
+    f->is_wav    = (f->acodec == RATA_ACODEC_WAV);
+    f->ring.buf  = (float*)calloc((size_t)EXP_RING_FRAMES * 2u, sizeof(float));
+    return f->ring.buf != NULL;
+}
+
+bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_t cap) {
+    if (!g_exp_inited) rata_export_init_all();
+    if (msg && cap) msg[0] = '\0';
+    if (!rata_export_check(st, export_node, msg, cap)) return false;
+    ExportSession* s = &g_sess[export_node];
+    if (rata_export_is_recording(export_node) || s->running) {
+        if (msg) snprintf(msg, cap, "Still finishing the previous files");
+        return false;
+    }
+
+    const RataNode* ex = &st->nodes[export_node];
+    int venc[RATA_EXPORT_MAX_FILES], aenc[RATA_EXPORT_MAX_FILES], nv = 0, na = 0;
+    rata_graph_export_encoders(st, export_node, venc, &nv, aenc, &na, RATA_EXPORT_MAX_FILES);
+
+    EnterCriticalSection(&s->lock);
+    s->nfiles = 0;
+    s->nvencs = 0;
+    s->mix_file = -1;
+    memset(s->mix_member, 0, sizeof(s->mix_member));
+    memset(s->mix_acc, 0, sizeof(s->mix_acc));
+    s->export_node = export_node;
+    s->has_error = false;
+    s->stopping = false;
+    s->status[0] = '\0';
+    LeaveCriticalSection(&s->lock);
+
+    bool ok = true;
+    bool split  = (ex->exp_mode != RATA_EXPORT_SINGLE);
+    bool single = (ex->exp_mode != RATA_EXPORT_SPLIT);
+
+    if (split) {
+        for (int k = 0; k < nv + na && ok; k++) {
+            int e = (k < nv) ? venc[k] : aenc[k - nv];
+            const RataNode* en = &st->nodes[e];
+            const RataExportFile* ef = NULL;
+            for (int i = 0; i < RATA_EXPORT_MAX_FILES; i++) if (ex->exp_files[i].enc_node == e) ef = &ex->exp_files[i];
+            int fi = add_file(s);
+            if (fi < 0) { ok = false; break; }
+            ExportFile* f = &s->files[fi];
+            wchar_t dir[MAX_PATH], name[128];
+            resolve_dir(ex, ef, dir);
+            sanitize_name(ef ? ef->name : "", name, 128);
+            create_dir_tree(dir);
+            if (k < nv) {
+                file_set_video(s, f, fi, en, e);
+                make_unique_path(s, fi, dir, name, L".mp4", f->path);
+            } else {
+                ok = file_set_audio(f, en, e, false);
+                make_unique_path(s, fi, dir, name, rata_audio_codec_ext(f->acodec), f->path);
+            }
+        }
+    }
+    if (single && ok) {
+        int fi = add_file(s);
+        if (fi < 0) ok = false;
+        else {
+            ExportFile* f = &s->files[fi];
+            wchar_t dir[MAX_PATH], name[128];
+            resolve_dir(ex, NULL, dir);
+            sanitize_name(ex->exp_mix_name, name, 128);
+            create_dir_tree(dir);
+            if (nv > 0) file_set_video(s, f, fi, &st->nodes[venc[0]], venc[0]);
+            if (na > 0) {
+                /* Mixed track: settings of the first audio encoder; AAC when there is video */
+                ok = file_set_audio(f, &st->nodes[aenc[0]], -1, nv > 0);
+                f->audio_enc = -1;
+                s->mix_file = fi;
+                for (int k = 0; k < na; k++) s->mix_member[aenc[k]] = true;
+            }
+            const wchar_t* ext = (nv > 0) ? L".mp4" : rata_audio_codec_ext(f->acodec);
+            make_unique_path(s, fi, dir, name, ext, f->path);
+        }
+    }
+    if (!ok) {
+        session_release(s);
+        if (msg) snprintf(msg, cap, "Out of memory");
+        return false;
+    }
+
+    LARGE_INTEGER t0;
+    QueryPerformanceCounter(&t0);
+    s->t0_qpc = t0.QuadPart;
+    for (int i = 0; i < s->nfiles; i++) s->files[i].aout.t0_qpc = s->t0_qpc;
+
+    /* Writers first (they open the files), then the producers */
+    for (int i = 0; i < s->nfiles; i++) {
+        s->files[i].thread = CreateThread(NULL, 0, file_writer_thread, &s->files[i], 0, NULL);
+    }
+    for (int v = 0; v < s->nvencs; v++) {
+        s->vencs[v].run = rata_venc_start(s->vencs[v].node, st, s->t0_qpc, on_venc_frame, &s->vencs[v]);
+        if (!s->vencs[v].run) {
+            s->has_error = true;
+            snprintf(s->status, sizeof(s->status), "Cannot start %s", st->nodes[s->vencs[v].node].name);
+        }
+    }
+    s->running = true;
+    MemoryBarrier();
+    InterlockedExchange(&s->active, 1);
+    if (!s->has_error) {
+        snprintf(s->status, sizeof(s->status), "Recording %d file%s", s->nfiles, s->nfiles == 1 ? "" : "s");
+    }
+    return true;
+}
+
+void rata_export_stop(int export_node) {
+    if (!g_exp_inited || export_node < 0 || export_node >= RATA_MAX_NODES) return;
+    ExportSession* s = &g_sess[export_node];
+    if (!s->running || s->stopping) return;
+    s->stopping = true;
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    s->stop_qpc = q.QuadPart;
+    /* Producers stop first so the writers see every last frame and block */
+    InterlockedExchange(&s->active, 0);
+    for (int spin = 0; spin < 2000 && InterlockedCompareExchange(&s->audio_busy, 0, 0); spin++) Sleep(0);
+    for (int v = 0; v < s->nvencs; v++) {
+        rata_venc_stop(s->vencs[v].run);
+        s->vencs[v].run = NULL;
+    }
+    for (int i = 0; i < s->nfiles; i++) {
+        InterlockedExchange(&s->files[i].stop, 1);
+        SetEvent(s->files[i].vq_ev);
+    }
+    snprintf(s->status, sizeof(s->status), "Finishing files...");
+}
+
+/* Reaps a stopped session once all writers have finished. */
+static void session_reap(ExportSession* s) {
+    if (!s->running || !s->stopping) return;
+    for (int i = 0; i < s->nfiles; i++) {
+        if (s->files[i].thread && WaitForSingleObject(s->files[i].thread, 0) != WAIT_OBJECT_0) return;
+    }
+    int failed = 0;
+    uint64_t lost = 0;
+    char first_err[96] = "";
+    for (int i = 0; i < s->nfiles; i++) {
+        ExportFile* f = &s->files[i];
+        if (f->failed) {
+            if (!failed) snprintf(first_err, sizeof(first_err), "%s", f->error);
+            failed++;
+        }
+        if (f->has_audio) lost += (uint64_t)f->ring.dropped_total;
+    }
+    int n = s->nfiles;
+    if (failed) {
+        s->has_error = true;
+        snprintf(s->status, sizeof(s->status), "%d of %d file%s failed: %s", failed, n, n == 1 ? "" : "s", first_err);
+    } else if (lost > 0) {
+        snprintf(s->status, sizeof(s->status), "Saved %d file%s (%.1f s audio lost -> silence)",
+                 n, n == 1 ? "" : "s", (double)lost / 48000.0);
+    } else {
+        snprintf(s->status, sizeof(s->status), "Saved %d file%s", n, n == 1 ? "" : "s");
+    }
+    session_release(s);
+}
+
+bool rata_export_is_recording(int export_node) {
+    if (!g_exp_inited || export_node < 0 || export_node >= RATA_MAX_NODES) return false;
+    ExportSession* s = &g_sess[export_node];
+    session_reap(s);
+    return s->running && !s->stopping;
+}
+
+void rata_export_get_status(int export_node, RataExportStatus* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!g_exp_inited || export_node < 0 || export_node >= RATA_MAX_NODES) return;
+    ExportSession* s = &g_sess[export_node];
+    session_reap(s);
+    out->recording = s->running && !s->stopping;
+    out->finishing = s->running && s->stopping;
+    out->num_files = s->nfiles;
+    bool any_failed = false;
+    if (s->running) {
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        LONGLONG end = s->stopping ? s->stop_qpc : q.QuadPart;
+        out->elapsed_ms = (uint64_t)((end - s->t0_qpc) * 1000LL / g_qpc_freq);
+        for (int v = 0; v < s->nvencs; v++) {
+            if (!s->vencs[v].run) continue;
+            if (rata_venc_uses_gpu(s->vencs[v].run)) out->gpu_encoders++;
+            else                                     out->cpu_encoders++;
+        }
+        for (int i = 0; i < s->nfiles; i++) {
+            if (InterlockedCompareExchange(&s->files[i].failed, 0, 0)) {
+                any_failed = true;
+                if (!s->stopping) snprintf(s->status, sizeof(s->status), "Failed: %s", s->files[i].error);
+            }
+        }
+    }
+    out->has_error = s->has_error || any_failed;
+    snprintf(out->status_text, sizeof(out->status_text), "%s", s->status);
+}
+
+void rata_export_update_live(const RataAppState* st) {
+    if (!g_exp_inited || !st) return;
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        ExportSession* s = &g_sess[i];
+        if (!s->running || s->stopping) continue;
+        for (int v = 0; v < s->nvencs; v++) {
+            if (s->vencs[v].run && st->nodes[s->vencs[v].node].used) rata_venc_update_live(s->vencs[v].run, st);
+        }
+    }
+}
+
+void rata_export_push_audio(int enc_node, const float* lr, uint32_t frames, uint32_t sr, bool muted) {
+    if (!g_exp_inited || enc_node < 0 || enc_node >= RATA_MAX_NODES || frames == 0u || frames > EXP_MAX_STEP) return;
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        ExportSession* s = &g_sess[i];
+        if (!InterlockedCompareExchange(&s->active, 0, 0)) continue;
+        InterlockedExchange(&s->audio_busy, 1);
+        if (InterlockedCompareExchange(&s->active, 0, 0)) {
+            for (int k = 0; k < s->nfiles; k++) {
+                ExportFile* f = &s->files[k];
+                if (f->has_audio && f->audio_enc == enc_node) ring_push(&f->ring, lr, frames, sr, muted);
+            }
+            if (s->mix_file >= 0 && s->mix_member[enc_node] && !muted && lr) {
+                for (uint32_t n = 0; n < frames * 2u; n++) s->mix_acc[n] += lr[n];
+            }
+        }
+        InterlockedExchange(&s->audio_busy, 0);
+    }
+}
+
+void rata_export_audio_step_end(uint32_t frames, uint32_t sr) {
+    if (!g_exp_inited || frames == 0u || frames > EXP_MAX_STEP) return;
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        ExportSession* s = &g_sess[i];
+        if (!InterlockedCompareExchange(&s->active, 0, 0)) continue;
+        InterlockedExchange(&s->audio_busy, 1);
+        if (InterlockedCompareExchange(&s->active, 0, 0) && s->mix_file >= 0) {
+            ring_push(&s->files[s->mix_file].ring, s->mix_acc, frames, sr, false);
+            memset(s->mix_acc, 0, frames * 2u * sizeof(float));
+        }
+        InterlockedExchange(&s->audio_busy, 0);
+    }
+}
+
+void rata_export_shutdown_all(void) {
+    if (!g_exp_inited) return;
+    for (int i = 0; i < RATA_MAX_NODES; i++) {
+        ExportSession* s = &g_sess[i];
+        if (!s->running) continue;
+        rata_export_stop(i);
+        /* Give the writers time to finalize so the files stay playable */
+        for (int k = 0; k < s->nfiles; k++) {
+            if (s->files[k].thread) WaitForSingleObject(s->files[k].thread, 15000);
+        }
+        session_reap(s);
+    }
+}

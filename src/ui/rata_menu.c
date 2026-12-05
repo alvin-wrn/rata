@@ -2,6 +2,7 @@
 #include "ui/rata_svg_icons.h"
 #include "audio/rata_autotune.h"
 #include "audio/rata_midi.h"
+#include "common/rata_node.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -75,8 +76,10 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_ADD:
             *out_w = 140;
-            add_item(out, out_cnt, L"Audio", RATA_ICON_AUDIO, true, RATA_GRP_ADD_AUDIO, RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Video", RATA_ICON_VIDEO, true, RATA_GRP_ADD_VIDEO, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Audio",  RATA_ICON_AUDIO,  true, RATA_GRP_ADD_AUDIO, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Video",  RATA_ICON_VIDEO,  true, RATA_GRP_ADD_VIDEO, RATA_ACT_NONE, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Export", RATA_ICON_EXPORT, true, -1, RATA_ACT_ADD_EXPORT, 0);
             break;
 
         /* Same categories, order and names as the left panel's Audio / Video tabs. */
@@ -87,6 +90,9 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Loopbacks", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Buses",     RATA_ICON_BUS,      true, RATA_GRP_ADD_BUSES,    RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Outputs",   RATA_ICON_SPEAKER,  true, RATA_GRP_ADD_OUTPUT,   RATA_ACT_NONE, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Processor", RATA_ICON_SLIDERS,  true, RATA_GRP_ADD_AUDIO_PROC, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Encoder",   RATA_ICON_ENCODER,  true, -1, RATA_ACT_ADD_AUDIO_ENC, 0);
             break;
 
         case RATA_GRP_ADD_VIDEO:
@@ -95,6 +101,9 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Cameras",     RATA_ICON_CAMERA, true, RATA_GRP_ADD_CAMERAS,  RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"App windows", RATA_ICON_WINDOW, true, RATA_GRP_ADD_WINDOWS,  RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Layouts",     RATA_ICON_LAYOUT, true, RATA_GRP_ADD_LAYOUTS,  RATA_ACT_NONE, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Processor",   RATA_ICON_SLIDERS, true, RATA_GRP_ADD_VIDEO_PROC, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Encoder",     RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
             break;
 
         case RATA_GRP_ADD_INPUT: {
@@ -206,20 +215,12 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_ADD_LAYOUTS: {
             *out_w = 196;
-            add_item(out, out_cnt, L"Default", RATA_ICON_LAYOUT, true, -1, RATA_ACT_ADD_LAYOUT, 0);
             if (st) {
-                bool has_custom = false;
-                for (int i = 1; i < RATA_MAX_LAYOUTS; ++i) {
-                    if (st->layouts[i].used) { has_custom = true; break; }
-                }
-                if (has_custom) {
-                    add_sep(out, out_cnt);
-                    for (int i = 1; i < RATA_MAX_LAYOUTS && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
-                        if (!st->layouts[i].used) continue;
-                        wchar_t wname[96];
-                        utf8_to_wide(st->layouts[i].name, wname, 96);
-                        add_item(out, out_cnt, wname, RATA_ICON_LAYOUT, true, -1, RATA_ACT_ADD_LAYOUT, i);
-                    }
+                for (int i = 0; i < RATA_MAX_LAYOUTS && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
+                    if (!st->layouts[i].used) continue;
+                    wchar_t wname[96];
+                    utf8_to_wide(st->layouts[i].name, wname, 96);
+                    add_item(out, out_cnt, wname, RATA_ICON_LAYOUT, true, -1, RATA_ACT_ADD_LAYOUT, i);
                 }
             }
             add_sep(out, out_cnt);
@@ -229,8 +230,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_LAYOUT_CTX: {
             *out_w = 160;
-            bool is_custom = (st && m && m->target_idx > 0 && m->target_idx < RATA_MAX_LAYOUTS &&
-                              st->layouts[m->target_idx].used && st->layouts[m->target_idx].id != 0u);
+            bool is_custom = (st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_LAYOUTS &&
+                              st->layouts[m->target_idx].used);
             add_item(out, out_cnt, L"Rename...", RATA_ICON_EDIT,  true, -1, RATA_ACT_LAYOUT_RENAME, 0);
             if (!is_custom) out[*out_cnt - 1].disabled = true;
             add_item(out, out_cnt, L"Delete",    RATA_ICON_TRASH, true, -1, RATA_ACT_LAYOUT_DELETE, 0);
@@ -514,6 +515,98 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Custom...", RATA_ICON_EDIT, true, -1, RATA_ACT_SCR_BITRATE, -1);
             break;
         }
+
+        case RATA_GRP_ADD_AUDIO_PROC:
+        case RATA_GRP_APROC_TYPE: {
+            *out_w = 160;
+            RataMenuAction act = (grp == RATA_GRP_ADD_AUDIO_PROC) ? RATA_ACT_ADD_AUDIO_PROC : RATA_ACT_APROC_TYPE;
+            for (int i = 0; i < RATA_APROC_COUNT; ++i) {
+                wchar_t lbl[48];
+                utf8_to_wide(rata_audio_proc_name(i), lbl, 48);
+                add_item(out, out_cnt, lbl, 0, false, -1, act, i);
+            }
+            break;
+        }
+
+        case RATA_GRP_ADD_VIDEO_PROC:
+        case RATA_GRP_VPROC_TYPE: {
+            *out_w = 170;
+            RataMenuAction act = (grp == RATA_GRP_ADD_VIDEO_PROC) ? RATA_ACT_ADD_VIDEO_PROC : RATA_ACT_VPROC_TYPE;
+            for (int i = 0; i < RATA_VPROC_COUNT; ++i) {
+                wchar_t lbl[48];
+                utf8_to_wide(rata_video_proc_name(i), lbl, 48);
+                add_item(out, out_cnt, lbl, 0, false, -1, act, i);
+            }
+            break;
+        }
+
+        case RATA_GRP_NODE_SR: {
+            *out_w = 178;
+            add_item(out, out_cnt, L"Engine rate", 0, false, -1, RATA_ACT_NODE_SR, 0);
+            add_sep(out, out_cnt);
+            static const int kSr[4] = { 44100, 48000, 88200, 96000 };
+            for (int i = 0; i < 4; ++i) {
+                wchar_t lbl[32];
+                swprintf(lbl, 32, L"%.1f kHz (%d)", kSr[i] * 0.001, kSr[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_NODE_SR, kSr[i]);
+            }
+            break;
+        }
+
+        case RATA_GRP_VENC_CODEC:
+            *out_w = 168;
+            add_item(out, out_cnt, L"H.264 (AVC)",  0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_H264);
+            add_item(out, out_cnt, L"HEVC (H.265)", 0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_HEVC);
+            break;
+
+        case RATA_GRP_AENC_CODEC:
+            *out_w = 168;
+            add_item(out, out_cnt, L"AAC (.m4a)",  0, false, -1, RATA_ACT_AENC_CODEC, RATA_ACODEC_AAC);
+            add_item(out, out_cnt, L"MP3 (.mp3)",  0, false, -1, RATA_ACT_AENC_CODEC, RATA_ACODEC_MP3);
+            add_item(out, out_cnt, L"FLAC (.flac)", 0, false, -1, RATA_ACT_AENC_CODEC, RATA_ACODEC_FLAC);
+            add_item(out, out_cnt, L"WAV (.wav)",  0, false, -1, RATA_ACT_AENC_CODEC, RATA_ACODEC_WAV);
+            break;
+
+        case RATA_GRP_AENC_SR: {
+            *out_w = 160;
+            int codec = (st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES) ? st->nodes[m->target_idx].aenc_codec : 0;
+            bool lossy = (codec == RATA_ACODEC_AAC || codec == RATA_ACODEC_MP3);
+            static const int kSr[4] = { 44100, 48000, 88200, 96000 };
+            for (int i = 0; i < (lossy ? 2 : 4); ++i) {
+                wchar_t lbl[32];
+                swprintf(lbl, 32, L"%.1f kHz", kSr[i] * 0.001);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_AENC_SR, kSr[i]);
+            }
+            break;
+        }
+
+        case RATA_GRP_AENC_BITRATE: {
+            *out_w = 140;
+            int codec = (st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES) ? st->nodes[m->target_idx].aenc_codec : 0;
+            static const int kAac[4] = { 96, 128, 160, 192 };
+            static const int kMp3[6] = { 128, 160, 192, 224, 256, 320 };
+            const int* list = (codec == RATA_ACODEC_MP3) ? kMp3 : kAac;
+            int n = (codec == RATA_ACODEC_MP3) ? 6 : 4;
+            for (int i = 0; i < n; ++i) {
+                wchar_t lbl[24];
+                swprintf(lbl, 24, L"%d kbps", list[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_AENC_BITRATE, list[i]);
+            }
+            break;
+        }
+
+        case RATA_GRP_AENC_BITS:
+            *out_w = 120;
+            add_item(out, out_cnt, L"16-bit", 0, false, -1, RATA_ACT_AENC_BITS, 16);
+            add_item(out, out_cnt, L"24-bit", 0, false, -1, RATA_ACT_AENC_BITS, 24);
+            break;
+
+        case RATA_GRP_EXP_MODE:
+            *out_w = 230;
+            add_item(out, out_cnt, L"Split (one file per encoder)", 0, false, -1, RATA_ACT_EXP_MODE, RATA_EXPORT_SPLIT);
+            add_item(out, out_cnt, L"Single (one mixed file)",      0, false, -1, RATA_ACT_EXP_MODE, RATA_EXPORT_SINGLE);
+            add_item(out, out_cnt, L"Both",                         0, false, -1, RATA_ACT_EXP_MODE, RATA_EXPORT_BOTH);
+            break;
 
         default:
             break;

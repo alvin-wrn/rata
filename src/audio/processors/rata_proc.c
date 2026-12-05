@@ -1,0 +1,129 @@
+#include "rata_proc.h"
+
+#include <math.h>
+#include <string.h>
+
+/* Scalar state only: instance pointers handed over by the engine are kept */
+static void init_scalars(RataProcState* d)
+{
+    d->cur_gain       = 1.0f;
+    d->norm_gain      = 1.0f;
+    d->lim_gain       = 1.0f;
+    d->last_midi      = -1;
+    d->tuner_midi     = -1;
+    d->at_status_midi = -1;
+    d->inited         = true;
+}
+
+void rata_proc_state_reset(RataProcState* d)
+{
+    memset(d, 0, sizeof(*d));
+    d->cur_gain       = 1.0f;
+    d->norm_gain      = 1.0f;
+    d->lim_gain       = 1.0f;
+    d->last_midi      = -1;
+    d->tuner_midi     = -1;
+    d->at_status_midi = -1;
+    d->inited         = true;
+}
+
+void rata_proc_blend_dry_wet(float* wet_lr, const float* dry_lr, uint32_t step, float mix)
+{
+    float m = rata_proc_clampf(mix, 0.0f, 1.0f);
+    if (m >= 0.9999f) return;
+    uint32_t n = step * 2u;
+    if (m <= 0.0001f) {
+        memcpy(wet_lr, dry_lr, n * sizeof(float));
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        wet_lr[i] = dry_lr[i] + m * (wet_lr[i] - dry_lr[i]);
+    }
+}
+
+/* Dry/Wet amount of processors that offer one (1.0 = fully processed) */
+static float proc_mix(const RataNode* nd)
+{
+    switch (nd->proc_type) {
+    case RATA_APROC_AUTOTUNE:   return nd->at_mix;
+    case RATA_APROC_VIBRATO:    return nd->vib_mix;
+    case RATA_APROC_PITCH:      return nd->pitch_mix;
+    case RATA_APROC_EQ:         return nd->eq.mix;
+    case RATA_APROC_COMPRESSOR: return nd->comp_mix;
+    case RATA_APROC_LIMITER:    return nd->lim_mix;
+    default:                    return 1.0f;
+    }
+}
+
+void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx)
+{
+    if (!d || !nd || !lr || step == 0u || step > RATA_PROC_MAX_STEP) return;
+    if (!d->inited) init_scalars(d);
+
+    float mix = proc_mix(nd);
+    bool use_mix = (mix < 0.9999f) && ctx->dry_tmp;
+
+    switch (nd->proc_type) {
+    case RATA_APROC_TUNER:
+        /* Analysis only: audio passes through unchanged */
+        if (nd->tuner_on) rata_proc_tuner_process(d, lr, step, ctx->sr);
+        else              rata_proc_tuner_bypass(d);
+        return;
+
+    case RATA_APROC_AUTOTUNE:
+        if (!nd->at_on || !d->autotune) { rata_proc_autotune_bypass(d); return; }
+        if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
+        rata_proc_autotune_process(d, nd, lr, step, ctx);
+        break;
+
+    case RATA_APROC_VIBRATO:
+        if (!nd->vib_on || !d->vib_pitch_l) { rata_proc_vibrato_bypass(d); return; }
+        if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
+        rata_proc_vibrato_process(d, nd, lr, step, ctx->sr);
+        break;
+
+    case RATA_APROC_PITCH:
+        if (!nd->pitch_on || !d->pitch_l) { rata_proc_pitch_bypass(d); return; }
+        if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
+        rata_proc_pitch_process(d, nd, lr, step);
+        break;
+
+    case RATA_APROC_EQ:
+        if (!nd->eq.enabled || !d->eq_active) return;
+        if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
+        rata_proc_eq_process(d, lr, step);
+        break;
+
+    case RATA_APROC_COMPRESSOR:
+        if (!nd->comp_on) { rata_proc_compressor_bypass(d); return; }
+        if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
+        rata_proc_compressor_process(d, nd, lr, step, ctx->sr);
+        break;
+
+    case RATA_APROC_LIMITER:
+        if (!nd->lim_on) { rata_proc_limiter_bypass(d); return; }
+        if (use_mix) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
+        rata_proc_limiter_process(d, nd, lr, step, ctx->sr);
+        break;
+
+    case RATA_APROC_NORMALIZE:
+        if (!nd->norm_on) { rata_proc_normalize_bypass(d); return; }
+        rata_proc_normalize_process(d, nd, lr, step, ctx->sr);
+        break;
+
+    case RATA_APROC_GAIN:
+        /* Gain ramps back to unity on its own when bypassed (no clicks) */
+        rata_proc_gain_process(d, nd, lr, step);
+        break;
+
+    default:
+        return;
+    }
+
+    if (use_mix) rata_proc_blend_dry_wet(lr, ctx->dry_tmp, step, mix);
+    /* No clamp here: chained processors keep headroom; Output and encoders clamp. A
+       non-finite sample would poison every following node, so those are zeroed. */
+    for (uint32_t i = 0; i < step * 2u; ++i) {
+        if (!isfinite(lr[i])) lr[i] = 0.0f;
+    }
+}

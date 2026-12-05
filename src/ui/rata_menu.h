@@ -94,7 +94,21 @@ typedef enum RataMenuAction {
     RATA_ACT_SCR_BITRATE,
     RATA_ACT_LAYER_ASPECT,
     RATA_ACT_LAYER_FIT,
-    RATA_ACT_SCR_CROP_ASPECT
+    RATA_ACT_SCR_CROP_ASPECT,
+    RATA_ACT_ADD_AUDIO_PROC,   /* param: RataAudioProcType */
+    RATA_ACT_ADD_VIDEO_PROC,   /* param: RataVideoProcType */
+    RATA_ACT_ADD_AUDIO_ENC,
+    RATA_ACT_ADD_VIDEO_ENC,
+    RATA_ACT_ADD_EXPORT,
+    RATA_ACT_APROC_TYPE,
+    RATA_ACT_VPROC_TYPE,
+    RATA_ACT_NODE_SR,          /* param: Hz, 0 = engine rate */
+    RATA_ACT_VENC_CODEC,
+    RATA_ACT_AENC_CODEC,
+    RATA_ACT_AENC_SR,
+    RATA_ACT_AENC_BITRATE,
+    RATA_ACT_AENC_BITS,
+    RATA_ACT_EXP_MODE
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -140,7 +154,18 @@ typedef enum RataMenuGroup {
     RATA_GRP_ADD_VIDEO,     /* Add > Video: Monitors, Cameras, App windows, Layouts */
     RATA_GRP_ADD_MONITORS,
     RATA_GRP_ADD_CAMERAS,
-    RATA_GRP_ADD_WINDOWS
+    RATA_GRP_ADD_WINDOWS,
+    RATA_GRP_ADD_AUDIO_PROC,  /* Add > Audio > Processor */
+    RATA_GRP_ADD_VIDEO_PROC,  /* Add > Video > Processor */
+    RATA_GRP_APROC_TYPE,
+    RATA_GRP_VPROC_TYPE,
+    RATA_GRP_NODE_SR,
+    RATA_GRP_VENC_CODEC,
+    RATA_GRP_AENC_CODEC,
+    RATA_GRP_AENC_SR,
+    RATA_GRP_AENC_BITRATE,
+    RATA_GRP_AENC_BITS,
+    RATA_GRP_EXP_MODE
 } RataMenuGroup;
 
 typedef struct RataMenuResult {

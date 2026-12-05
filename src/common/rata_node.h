@@ -1,0 +1,156 @@
+#ifndef RATA_NODE_H
+#define RATA_NODE_H
+
+/* Node defaults and per-kind helpers shared by the UI, the config loader and the engines. */
+
+#include "rata_types.h"
+#include "../audio/rata_eq.h"
+
+static inline bool rata_node_is_wasapi(RataNodeKind k) {
+    return k == RATA_NODE_INPUT || k == RATA_NODE_LOOPBACK || k == RATA_NODE_APP || k == RATA_NODE_OUTPUT;
+}
+
+static inline bool rata_node_is_audio_source(RataNodeKind k) {
+    return k == RATA_NODE_INPUT || k == RATA_NODE_LOOPBACK || k == RATA_NODE_APP;
+}
+
+static inline bool rata_node_is_encoder(RataNodeKind k) {
+    return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC;
+}
+
+static inline const char* rata_audio_proc_name(int t) {
+    static const char* const names[RATA_APROC_COUNT] = {
+        "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain"
+    };
+    return (t >= 0 && t < RATA_APROC_COUNT) ? names[t] : "Processor";
+}
+
+static inline const char* rata_video_proc_name(int t) {
+    static const char* const names[RATA_VPROC_COUNT] = { "Hue / Saturation", "Light Curve" };
+    return (t >= 0 && t < RATA_VPROC_COUNT) ? names[t] : "Processor";
+}
+
+static inline const char* rata_audio_codec_name(int c) {
+    static const char* const names[RATA_ACODEC_COUNT] = { "AAC", "MP3", "FLAC", "WAV" };
+    return (c >= 0 && c < RATA_ACODEC_COUNT) ? names[c] : "AAC";
+}
+
+static inline const wchar_t* rata_audio_codec_ext(int c) {
+    static const wchar_t* const ext[RATA_ACODEC_COUNT] = { L".m4a", L".mp3", L".flac", L".wav" };
+    return (c >= 0 && c < RATA_ACODEC_COUNT) ? ext[c] : L".m4a";
+}
+
+static inline const char* rata_video_codec_name(int c) {
+    static const char* const names[RATA_VCODEC_COUNT] = { "H.264", "HEVC" };
+    return (c >= 0 && c < RATA_VCODEC_COUNT) ? names[c] : "H.264";
+}
+
+static inline const char* rata_export_mode_name(int m) {
+    static const char* const names[RATA_EXPORT_MODE_COUNT] = { "Split", "Single", "Both" };
+    return (m >= 0 && m < RATA_EXPORT_MODE_COUNT) ? names[m] : "Split";
+}
+
+/* Resets every setting of a node to its default. Kind (and proc_type for processors)
+   must be set first: processors start active, layouts start at 1080p 16:9. */
+static inline void rata_node_init_defaults(RataNode* nd) {
+    if (!nd) return;
+    bool proc = (nd->kind == RATA_NODE_AUDIO_PROC);
+    bool vproc = (nd->kind == RATA_NODE_VIDEO_PROC);
+    int  pt = nd->proc_type;
+
+    nd->audio_mode      = RATA_MODE_SHARED;
+    nd->buf_samples     = 64u;
+    nd->sample_rate     = 0u;
+
+    nd->tuner_on        = proc && pt == RATA_APROC_TUNER;
+    nd->at_on           = proc && pt == RATA_APROC_AUTOTUNE;
+    nd->at_mode         = RATA_AT_CHROMATIC;
+    nd->at_key          = 0;
+    nd->at_scale        = RATA_SCALE_IONIAN;
+    nd->at_strictness   = 0.80f;
+    nd->at_note_mask    = 0x0FFFu;
+    nd->at_mix          = 1.0f;
+    nd->at_midi_path[0] = L'\0';
+    nd->at_midi_trig_db = -40.0f;
+    nd->at_midi_wait_s  = 1.0f;
+    nd->at_midi_in_name[0] = '\0';
+    nd->at_kbd_oct      = 0;
+    nd->vib_on          = proc && pt == RATA_APROC_VIBRATO;
+    nd->vib_min_st      = -1.0f;
+    nd->vib_max_st      = 1.0f;
+    nd->vib_rate_unit   = RATA_VIB_MS;
+    nd->vib_rate_ms     = 200.0f;
+    nd->vib_rate_bpm    = 120.0f;
+    nd->vib_trig_on     = true;
+    nd->vib_trig_db     = -40.0f;
+    nd->vib_wait_s      = 1.0f;
+    nd->vib_mix         = 1.0f;
+    nd->pitch_on        = proc && pt == RATA_APROC_PITCH;
+    nd->pitch_st        = 0.0f;
+    nd->pitch_min_st    = -12.0f;
+    nd->pitch_max_st    = 12.0f;
+    nd->pitch_mix       = 1.0f;
+    rata_eq_init_default(&nd->eq);
+    nd->eq.enabled      = proc && pt == RATA_APROC_EQ;
+    nd->comp_on         = proc && pt == RATA_APROC_COMPRESSOR;
+    nd->comp_thresh_db  = -18.0f;
+    nd->comp_ratio      = 4.0f;
+    nd->comp_attack_ms  = 10.0f;
+    nd->comp_release_ms = 120.0f;
+    nd->comp_makeup_db  = 0.0f;
+    nd->comp_mix        = 1.0f;
+    nd->lim_on          = proc && pt == RATA_APROC_LIMITER;
+    nd->lim_ceiling_db  = -1.0f;
+    nd->lim_release_ms  = 60.0f;
+    nd->lim_mix         = 1.0f;
+    nd->gain_on         = proc && pt == RATA_APROC_GAIN;
+    nd->gain_db         = 0.0f;
+    nd->gain_min_db     = -48.0f;
+    nd->gain_max_db     = 24.0f;
+    nd->norm_on         = proc && pt == RATA_APROC_NORMALIZE;
+    nd->norm_target_db  = -6.0f;
+    nd->norm_min_db     = -24.0f;
+    nd->norm_max_db     = 0.0f;
+
+    bool sized = (nd->kind == RATA_NODE_LAYOUT || nd->kind == RATA_NODE_VIDEO_ENC);
+    nd->scr_res          = sized ? RATA_SCR_RES_1080P : RATA_SCR_RES_NATIVE;
+    nd->scr_w            = 1920u;
+    nd->scr_h            = 1080u;
+    nd->scr_aspect       = sized ? RATA_ASP_16_9 : RATA_ASP_SOURCE;
+    nd->scr_fit          = RATA_SCR_FIT;
+    nd->scr_fps          = 60u;
+    nd->scr_fps_lock     = true;
+    nd->scr_bitrate_kbps = 0u;
+    nd->scr_cursor       = true;
+    nd->scr_crop_x       = 0.0f;
+    nd->scr_crop_y       = 0.0f;
+    nd->scr_crop_w       = 1.0f;
+    nd->scr_crop_h       = 1.0f;
+    nd->scr_crop_lock_ar = false;
+    nd->scr_crop_aspect  = RATA_ASP_FREE;
+
+    nd->vp_hsl_on        = vproc && pt == RATA_VPROC_HSL;
+    nd->vp_hue           = 0.0f;
+    nd->vp_sat           = 0.0f;
+    nd->vp_light         = 0.0f;
+    rata_light_curve_init_default(&nd->vp_curve);
+    nd->vp_curve.enabled = vproc && pt == RATA_VPROC_CURVE;
+
+    nd->venc_codec        = RATA_VCODEC_H264;
+    nd->aenc_codec        = RATA_ACODEC_AAC;
+    nd->aenc_sample_rate  = 48000u;
+    nd->aenc_bitrate_kbps = 192u;
+    nd->aenc_bits         = 16u;
+
+    nd->exp_mode          = RATA_EXPORT_SPLIT;
+    nd->exp_same_dir      = true;
+    nd->exp_dir[0]        = L'\0';
+    nd->exp_mix_name[0]   = '\0';
+    for (int i = 0; i < RATA_EXPORT_MAX_FILES; ++i) {
+        nd->exp_files[i].enc_node = -1;
+        nd->exp_files[i].dir[0]   = L'\0';
+        nd->exp_files[i].name[0]  = '\0';
+    }
+}
+
+#endif
