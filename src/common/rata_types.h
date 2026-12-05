@@ -382,6 +382,7 @@ typedef struct RataNode {
     /* Layout: the view shown alone over the whole canvas (its wire), -1 = normal layout.
        Runtime only (hotkeys / Fullscreen buttons), not saved. */
     int32_t             lay_solo_wire;
+    uint16_t            lay_fade_ms;        /* Fullscreen switch: 0 cut, else crossfade length */
 
     /* Video Processor settings (the *_on flag is the bypass switch) */
     bool                vp_hsl_on;
@@ -443,6 +444,7 @@ typedef struct RataWire {
        the layout). Low byte: virtual key, high byte: MOD_ALT 1 / MOD_CONTROL 2 / MOD_SHIFT 4.
        0 = none. Global: works while another program has the focus. */
     uint16_t         vid_hotkey;
+    float            vid_transp;      /* Layout view transparency 0 (opaque) .. 1 */
 } RataWire;
 
 typedef struct RataViewConfig {

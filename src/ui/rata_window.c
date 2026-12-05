@@ -153,6 +153,7 @@ typedef struct RataLayUiSlot {
     RECT btn_solo;      /* bring to front, whole canvas */
     RECT btn_key;       /* its global hotkey */
     RECT btn_key_clr;
+    RECT sld_opacity;   /* view opacity track */
 } RataLayUiSlot;
 
 /* Hit boxes of the inspector controls: cleared before every repaint, so a control that is
@@ -176,6 +177,7 @@ typedef struct RataInspHits {
     RECT               r_insp_scr_flip_h;
     RECT               r_insp_scr_flip_v;
     RECT               r_insp_scr_orient_reset;
+    RECT               r_insp_lay_fade;         /* Layout: fullscreen switch crossfade */
     RECT               r_insp_scr_crop_mm;
     RECT               r_insp_scr_crop_frame;
     RECT               r_insp_scr_crop_box;
@@ -420,6 +422,7 @@ typedef struct RataWinState {
     RataLayUiSlot      lay_ui[RATA_MAX_LAYOUT_LAYERS];
     int                lay_ui_cnt;
     int                lay_drag_wire;
+    int                lay_op_wire;        /* view whose opacity is being dragged */
     int                hk_cap_wire;        /* Layout view whose hotkey is being typed (-1 none) */
     uint32_t           hk_sig;             /* what the registered hotkeys were made from */
     bool               hk_reg[RATA_MAX_WIRES];
@@ -3808,6 +3811,20 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
     rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 18 }, sec_hdr, th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
     y += 22;
 
+    /* How a view's fullscreen hotkey switches: cut, or a crossfade of up to a second */
+    if (n_lay > 0) {
+        ws->ih.r_insp_lay_fade = (RECT){ px + 112, y + 5, px + pw - 66, y + 15 };
+        draw_insp_slider(ws, th, ws->ih.r_insp_lay_fade, (float)nd->lay_fade_ms, 0.0f, 1000.0f, th->accent);
+        wchar_t fl[24];
+        if (nd->lay_fade_ms) swprintf(fl, 24, L"Fade %u ms", (unsigned)nd->lay_fade_ms);
+        else                 swprintf(fl, 24, L"Cut");
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + 108, y + 20 }, L"Fullscreen switch", th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        rata_draw_text(s->hdc, (RECT){ px + pw - 64, y, px + pw - 14, y + 20 }, fl,
+                       nd->lay_fade_ms ? th->accent_hi : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+        y += 26;
+    }
+
     if (n_lay == 0) {
         rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 26 },
                        L"Wire Screen nodes to top-left video pin", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
@@ -3954,6 +3971,18 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
             rata_draw_text(s->hdc, sl->btn_key, kl, cap ? th->accent_hi : (wr->vid_hotkey ? th->text_soft : th->text_muted),
                            ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
             if (wr->vid_hotkey) rata_draw_text(s->hdc, sl->btn_key_clr, L"\u00D7", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+            y += 24;
+
+            /* Opacity of the view over what is below it */
+            float op = 1.0f - wr->vid_transp;
+            sl->sld_opacity = (RECT){ px + 76, y + 5, px + pw - 58, y + 15 };
+            draw_insp_slider(ws, th, sl->sld_opacity, op * 100.0f, 0.0f, 100.0f, th->accent);
+            wchar_t ol[16];
+            swprintf(ol, 16, L"%.0f%%", op * 100.0f);
+            GdiFlush();
+            rata_draw_text(s->hdc, (RECT){ px + 12, y, px + 72, y + 20 }, L"Opacity", th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
+            rata_draw_text(s->hdc, (RECT){ px + pw - 54, y, px + pw - 14, y + 20 }, ol,
+                           op < 0.999f ? th->accent_hi : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
             y += 24;
         }
 
@@ -6457,6 +6486,36 @@ static void layout_solo_toggle(HWND hwnd, RataWinState* ws, int wi) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+/* Layout view opacity slider (1 % steps) */
+static void lay_opacity_drag(RataWinState* ws, int sni, POINT pt) {
+    int wi = ws->lay_op_wire;
+    if (wi < 0 || wi >= RATA_MAX_WIRES || !ws->app->wires[wi].used) return;
+    for (int k = 0; k < ws->lay_ui_cnt; ++k) {
+        if (ws->lay_ui[k].wire_idx != wi) continue;
+        RECT tr = ws->lay_ui[k].sld_opacity;
+        int tw = tr.right - tr.left;
+        float t = (tw > 1) ? (float)(pt.x - tr.left) / (float)tw : 1.0f;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        float tr_ = 1.0f - roundf(t * 100.0f) / 100.0f;
+        if (fabsf(tr_ - ws->app->wires[wi].vid_transp) < 0.0001f) return;
+        ws->app->wires[wi].vid_transp = tr_;
+        refresh_video_node(ws->app, sni);
+        return;
+    }
+}
+
+/* Layout fullscreen switch slider: 0 (cut) .. 1000 ms in 50 ms steps */
+static void lay_fade_drag(RataWinState* ws, int sni, POINT pt) {
+    RECT tr = ws->ih.r_insp_lay_fade;
+    int tw = tr.right - tr.left;
+    float t = (tw > 1) ? (float)(pt.x - tr.left) / (float)tw : 0.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    RataNode* nd = &ws->app->nodes[sni];
+    nd->lay_fade_ms = (uint16_t)(lroundf(t * 20.0f) * 50);
+    refresh_video_node(ws->app, sni);
+}
 /* A key typed while a view's hotkey is being set */
 static void hotkey_capture_key(HWND hwnd, RataWinState* ws, WPARAM vk) {
     int wi = ws->hk_cap_wire;
@@ -6523,6 +6582,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->eq_drag_pt         = -1;
             ws->lay_drag_wire      = -1;
             ws->hk_cap_wire        = -1;
+            ws->lay_op_wire        = -1;
             ws->scr_crop_drag_mode = -1;
             ws->f_title = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             ws->f_bold  = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -6714,6 +6774,16 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->insp_drag_slider != 0) {
                 int sni = get_active_insp_node(ws);
+                if (sni >= 0 && ws->insp_drag_slider == 30) {
+                    lay_fade_drag(ws, sni, (POINT){ x, y });
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (sni >= 0 && ws->insp_drag_slider == 29) {
+                    lay_opacity_drag(ws, sni, (POINT){ x, y });
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 if (sni >= 0 && ws->insp_drag_slider == 28) {
                     scr_rot_drag(ws, sni, (POINT){ x, y });
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -7782,11 +7852,35 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (PtInRect(&ws->ih.r_insp_scr_bitrate, pt)) {
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_BITRATE, sni, ws->ih.r_insp_scr_bitrate, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
-                    }                    for (int li = 0; li < ws->lay_ui_cnt; ++li) {
+                    }
+                    if (nd->kind == RATA_NODE_LAYOUT && ws->ih.r_insp_lay_fade.right > ws->ih.r_insp_lay_fade.left) {
+                        RECT ft = ws->ih.r_insp_lay_fade;
+                        InflateRect(&ft, 4, 6);
+                        if (PtInRect(&ft, pt)) {
+                            ws->insp_drag_slider = 30;
+                            SetCapture(hwnd);
+                            lay_fade_drag(ws, sni, pt);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                    }
+                    for (int li = 0; li < ws->lay_ui_cnt; ++li) {
                         RataLayUiSlot* sl = &ws->lay_ui[li];
                         int wi = sl->wire_idx;
                         if (wi < 0 || wi >= RATA_MAX_WIRES || !ws->app->wires[wi].used) continue;
                         RataWire* wr = &ws->app->wires[wi];
+                        {
+                            RECT ot = sl->sld_opacity;
+                            InflateRect(&ot, 4, 6);
+                            if (ot.right > ot.left && PtInRect(&ot, pt)) {
+                                ws->lay_op_wire = wi;
+                                ws->insp_drag_slider = 29;
+                                SetCapture(hwnd);
+                                lay_opacity_drag(ws, sni, pt);
+                                InvalidateRect(hwnd, NULL, FALSE);
+                                return 0;
+                            }
+                        }
                         if (PtInRect(&sl->btn_solo, pt)) {
                             layout_solo_toggle(hwnd, ws, wi);
                             return 0;

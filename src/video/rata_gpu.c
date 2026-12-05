@@ -290,7 +290,7 @@ static const char kHlsl[] =
 "        if (o) return float4(0.0, 0.0, 0.0, mode == 1 ? 0.0 : 1.0);\n"
 "        return SPL(g_tex, f_rect.xy + float2(u, v));\n"
 "    }\n"
-"    return c;\n"
+"    return float4(c.rgb, c.a * (1.0 - k0.x));\n"   /* op 0: final blend, k0.x = transparency */
 "}\n"
 "float3 px255(int2 p) { return floor(g_tex.Load(int3(p, 0)).rgb * 255.0 + 0.5); }\n"
 "float ps_y(VO i) : SV_Target {\n"
@@ -397,6 +397,9 @@ struct RataGpu {
     ID3D11PixelShader*       ps_fx;
     ID3D11Buffer*            cb_fx;
     ID3D11BlendState*        bs_alpha;
+    ID3D11BlendState*        bs_factor;      /* src * k + dst * (1 - k), k = blend factor */
+    ID3D11Texture2D*         snap_tex;       /* outgoing picture of a transition */
+    ID3D11ShaderResourceView* snap_srv;
     ID3D11Texture2D*         wk_tex[4];
     ID3D11RenderTargetView*  wk_rtv[4];
     ID3D11ShaderResourceView* wk_srv[4];
@@ -541,6 +544,9 @@ static bool create_pipeline(RataGpu* g) {
     if (FAILED(ID3D11Device_CreateBlendState(g->dev, &bl, &g->bs_cursor))) return false;
     bl.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
     if (FAILED(ID3D11Device_CreateBlendState(g->dev, &bl, &g->bs_alpha))) return false;
+    bl.RenderTarget[0].SrcBlend  = D3D11_BLEND_BLEND_FACTOR;
+    bl.RenderTarget[0].DestBlend = D3D11_BLEND_INV_BLEND_FACTOR;
+    if (FAILED(ID3D11Device_CreateBlendState(g->dev, &bl, &g->bs_factor))) return false;
     return true;
 }
 
@@ -656,6 +662,9 @@ void rata_gpu_destroy(RataGpu* g) {
         REL(ID3D11Texture2D, g->wk_tex[k]);
     }
     REL(ID3D11BlendState, g->bs_alpha);
+    REL(ID3D11BlendState, g->bs_factor);
+    REL(ID3D11ShaderResourceView, g->snap_srv);
+    REL(ID3D11Texture2D, g->snap_tex);
     REL(ID3D11Buffer, g->cb_fx);
     REL(ID3D11PixelShader, g->ps_fx);
     REL(ID3D11Texture2D, g->bgra_stage);
@@ -783,6 +792,30 @@ void rata_gpu_clear(RataGpu* g) {
     bind_frame(g);
     static const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     ID3D11DeviceContext_ClearRenderTargetView(g->ctx, g->rt_rtv, black);
+}
+
+bool rata_gpu_snapshot(RataGpu* g) {
+    if (!g || !g->ok) return false;
+    if (!g->snap_tex) {
+        if (!make_tex(g, g->w, g->h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &g->snap_tex)) return false;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(g->dev, (ID3D11Resource*)g->snap_tex, NULL, &g->snap_srv))) {
+            ID3D11Texture2D_Release(g->snap_tex);
+            g->snap_tex = NULL;
+            return false;
+        }
+    }
+    ID3D11DeviceContext_CopyResource(g->ctx, (ID3D11Resource*)g->snap_tex, (ID3D11Resource*)g->rt_tex);
+    return true;
+}
+
+void rata_gpu_blend_snapshot(RataGpu* g, float keep) {
+    if (!g || !g->ok || !g->snap_srv || keep <= 0.0f) return;
+    if (keep > 1.0f) keep = 1.0f;
+    bind_frame(g);
+    const float bf[4] = { keep, keep, keep, keep };
+    ID3D11DeviceContext_OMSetBlendState(g->ctx, g->bs_factor, bf, 0xFFFFFFFFu);
+    draw_quad(g, g->snap_srv, 0.0f, 0.0f, (float)g->w, (float)g->h, 0.0f, 0.0f, 1.0f, 1.0f, 2, NULL, 0);
+    ID3D11DeviceContext_OMSetBlendState(g->ctx, NULL, NULL, 0xFFFFFFFFu);
 }
 
 void rata_gpu_fill_black(RataGpu* g, int x0, int y0, int x1, int y1) {
@@ -1125,7 +1158,8 @@ static int fx_one(FxRun* r, const RataVideoFx* fx, int in) {
 
 /* Runs a chain on work texture 0 (already holding the area's picture, alpha 1) and blends
    the result into the frame with its alpha; over_black: the area is cleared first */
-static void fx_chain(RataGpu* g, int x0, int y0, int x1, int y1, const RataVideoFx* fx, int n_fx, bool over_black) {
+static void fx_chain(RataGpu* g, int x0, int y0, int x1, int y1, const RataVideoFx* fx, int n_fx, bool over_black,
+                     float transp) {
     FxRun r;
     r.g     = g;
     r.x0    = x0; r.y0 = y0; r.x1 = x1; r.y1 = y1;
@@ -1145,6 +1179,7 @@ static void fx_chain(RataGpu* g, int x0, int y0, int x1, int y1, const RataVideo
     }
     GpuFxCB f;
     fxcb(&r, &f, 0);
+    f.k[0][0] = transp;
     ID3D11DeviceContext_UpdateSubresource(g->ctx, (ID3D11Resource*)g->cb_fx, 0, NULL, &f, 0, 0);
     area_quad(&r);
     ID3D11DeviceContext_PSSetShaderResources(g->ctx, 0, 1, &g->wk_srv[cur]);
@@ -1160,7 +1195,7 @@ static void fx_chain(RataGpu* g, int x0, int y0, int x1, int y1, const RataVideo
 
 void rata_gpu_draw(RataGpu* g, int slot, const uint8_t* src_px, int src_w, int src_h,
                    int sx, int sy, int sw, int sh, int fx, int fy, int fw, int fh,
-                   const RataVideoFx* vfx, int n_fx) {
+                   const RataVideoFx* vfx, int n_fx, float transp) {
     if (!g || !g->ok || !src_px || slot < 0 || slot >= GPU_SLOTS) return;
     if (sw < 1 || sh < 1 || fw < 1 || fh < 1) return;
     if (sx < 0) sx = 0;
@@ -1173,7 +1208,8 @@ void rata_gpu_draw(RataGpu* g, int slot, const uint8_t* src_px, int src_w, int s
     if (!tex_ensure(g, t, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM)) return;
     const uint8_t* p = src_px + ((size_t)sy * (size_t)src_w + (size_t)sx) * 4u;
     ID3D11DeviceContext_UpdateSubresource(g->ctx, (ID3D11Resource*)t->tex, 0, NULL, p, (UINT)src_w * 4u, 0);
-    if (vfx && rata_vfx_chain_has_table(vfx, n_fx)) {
+    bool table = vfx && rata_vfx_chain_has_table(vfx, n_fx);
+    if (table || transp > 0.001f) {
         int x0 = fx < 0 ? 0 : fx, y0 = fy < 0 ? 0 : fy;
         int x1 = fx + fw > g->w ? g->w : fx + fw, y1 = fy + fh > g->h ? g->h : fy + fh;
         if (x1 - x0 < 2 || y1 - y0 < 2 || !fx_targets(g)) return;
@@ -1181,9 +1217,10 @@ void rata_gpu_draw(RataGpu* g, int slot, const uint8_t* src_px, int src_w, int s
         D3D11_RECT sc = { x0, y0, x1, y1 };
         ID3D11DeviceContext_RSSetScissorRects(g->ctx, 1, &sc);
         ID3D11DeviceContext_OMSetRenderTargets(g->ctx, 1, &g->wk_rtv[0], NULL);
+        /* a chain without table processors runs in this first pass; the blend applies the transparency */
         draw_quad(g, t->srv, (float)fx, (float)fy, (float)(fx + fw), (float)(fy + fh),
-                  0.0f, 0.0f, 1.0f, 1.0f, 0, NULL, 0);
-        fx_chain(g, x0, y0, x1, y1, vfx, n_fx, false);
+                  0.0f, 0.0f, 1.0f, 1.0f, 0, table ? NULL : vfx, table ? 0 : n_fx);
+        fx_chain(g, x0, y0, x1, y1, vfx, table ? n_fx : 0, false, transp);
         return;
     }
     draw_quad(g, t->srv, (float)fx, (float)fy, (float)(fx + fw), (float)(fy + fh),
@@ -1258,7 +1295,7 @@ void rata_gpu_apply_fx(RataGpu* g, int x, int y, int w, int h, const RataVideoFx
         D3D11_BOX wb = { (UINT)x0, (UINT)y0, 0, (UINT)x1, (UINT)y1, 1 };
         ID3D11DeviceContext_CopySubresourceRegion(g->ctx, (ID3D11Resource*)g->wk_tex[0], 0, (UINT)x0, (UINT)y0, 0,
                                                   (ID3D11Resource*)g->rt_tex, 0, &wb);
-        fx_chain(g, x0, y0, x1, y1, fx, n_fx, true);
+        fx_chain(g, x0, y0, x1, y1, fx, n_fx, true, 0.0f);
         return;
     }
     if (!tex_ensure(g, &g->scratch, g->w, g->h, DXGI_FORMAT_B8G8R8A8_UNORM)) return;

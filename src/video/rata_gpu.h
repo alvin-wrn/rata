@@ -31,11 +31,16 @@ void rata_gpu_fill_black(RataGpu* g, int x0, int y0, int x1, int y1);
 /* Draws the (sx, sy, sw, sh) area of a BGRA image (src_w x src_h, tightly packed) into the
    frame box (fx, fy, fw, fh), bilinear, then applies its Video Processors. `slot` picks the
    upload texture (one per view keeps uploads of different sizes from thrashing). */
+/* transp: 0 opaque .. 1 invisible (the view's Layout transparency) */
 void rata_gpu_draw(RataGpu* g, int slot, const uint8_t* src_px, int src_w, int src_h,
                    int sx, int sy, int sw, int sh, int fx, int fy, int fw, int fh,
-                   const RataVideoFx* vfx, int n_fx);
+                   const RataVideoFx* vfx, int n_fx, float transp);
 /* Blends a cursor drawn at (x, y, w, h), clipped to `clip` */
 void rata_gpu_draw_cursor(RataGpu* g, HCURSOR cur, int x, int y, int w, int h, RECT clip);
+/* Transition: keeps a copy of the frame drawn so far, then blends it over a later frame
+   (keep 1 = all the copy .. 0 = none) */
+bool rata_gpu_snapshot(RataGpu* g);
+void rata_gpu_blend_snapshot(RataGpu* g, float keep);
 /* Applies Video Processors to an area of the frame built so far */
 void rata_gpu_apply_fx(RataGpu* g, int x, int y, int w, int h, const RataVideoFx* fx, int n_fx);
 

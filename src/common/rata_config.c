@@ -349,6 +349,7 @@ static void load_node_key(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "scr_rotate") == 0)     { float r = (float)atof(v); if (r >= -180.0f && r <= 180.0f) nd->scr_rotate = r; }
     else if (strcmp(k, "scr_flip_h") == 0)     nd->scr_flip_h = parse_bool(v);
     else if (strcmp(k, "scr_flip_v") == 0)     nd->scr_flip_v = parse_bool(v);
+    else if (strcmp(k, "lay_fade_ms") == 0)    { int ms = atoi(v); nd->lay_fade_ms = (uint16_t)(ms < 0 ? 0 : (ms > 2000 ? 2000 : ms)); }
     /* Video processors */
     else if (strcmp(k, "vp_hsl_on") == 0)      nd->vp_hsl_on = parse_bool(v);
     else if (strcmp(k, "vp_hue") == 0)         nd->vp_hue = parse_clamped(v, -180.0f, 180.0f, 0.0f);
@@ -408,6 +409,7 @@ static void load_wire_key(RataWire* wr, const char* k, const char* v) {
     else if (strcmp(k, "vid_fit") == 0)      { int ft = atoi(v); if (ft >= 0 && ft < RATA_SCR_FIT_CNT) wr->vid_fit = (RataScreenFit)ft; }
     else if (strcmp(k, "vid_lock_pos") == 0) wr->vid_lock_pos = parse_bool(v);
     else if (strcmp(k, "vid_lock_ar") == 0)  wr->vid_lock_ar  = parse_bool(v);
+    else if (strcmp(k, "vid_opacity") == 0)  { float o = (float)atof(v); wr->vid_transp = (o >= 0.0f && o <= 1.0f) ? 1.0f - o : 0.0f; }
     else if (strcmp(k, "vid_hotkey") == 0)   { int h = atoi(v); if (h > 0 && h <= 0x7FFF) wr->vid_hotkey = (uint16_t)h; }
 }
 
@@ -643,6 +645,7 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
         break;
 
     case RATA_NODE_LAYOUT:
+        fprintf(f, "lay_fade_ms=%u\n", (unsigned)nd->lay_fade_ms);
         fprintf(f, "scr_res=%d\nscr_w=%u\nscr_h=%u\nscr_aspect=%d\n",
                 (int)nd->scr_res, (unsigned)nd->scr_w, (unsigned)nd->scr_h, (int)nd->scr_aspect);
         break;
@@ -752,6 +755,7 @@ void rata_config_save(const RataAppState* st) {
                     wr->vid_x, wr->vid_y, wr->vid_w, wr->vid_h, wr->vid_black ? 1 : 0, wr->vid_hidden ? 1 : 0,
                     (int)wr->vid_z, (int)wr->vid_aspect, (int)wr->vid_fit, wr->vid_lock_pos ? 1 : 0, wr->vid_lock_ar ? 1 : 0);
             if (wr->vid_hotkey) fprintf(f, "vid_hotkey=%u\n", (unsigned)wr->vid_hotkey);
+            if (wr->vid_transp > 0.0005f) fprintf(f, "vid_opacity=%.3f\n", 1.0f - wr->vid_transp);
         }
     }
     fclose(f);

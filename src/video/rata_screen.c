@@ -850,6 +850,7 @@ int rata_screen_collect_layout_layers(const RataAppState* st, int layout_node_id
             l->h      = (wr->vid_h >= 0.05f) ? wr->vid_h : 1.0f;
             l->black  = wr->vid_black || src->muted;
             l->hidden = wr->vid_hidden || wr->muted;
+            l->transp = (wr->vid_transp > 0.0f && wr->vid_transp <= 1.0f) ? wr->vid_transp : 0.0f;
         }
     }
     return out_n;
@@ -907,16 +908,20 @@ bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w,
         /* A view brought to the front by its hotkey covers the whole canvas alone: the whole
            picture, on black where it does not reach */
         int solo = rn->lay_solo_wire;
-        for (int k = 0; solo >= 0 && k < job->num_layers; k++) {
-            if (wids[k] != solo) continue;
-            if (k) job->layers[0] = job->layers[k];
-            RataLayoutLayer* l = &job->layers[0];
+        bool solo_in = false;
+        for (int k = 0; solo >= 0 && k < job->num_layers; k++) solo_in |= (wids[k] == solo);
+        /* The other views only hide: every layer keeps its capture slot, so switching opens
+           nothing (a camera or window capture stays warm) */
+        for (int k = 0; solo_in && k < job->num_layers; k++) {
+            RataLayoutLayer* l = &job->layers[k];
+            if (wids[k] != solo) { l->hidden = true; continue; }
             l->x = 0.0f; l->y = 0.0f; l->w = 1.0f; l->h = 1.0f;
             l->fit    = RATA_SCR_FIT;
             l->hidden = false;
-            job->num_layers = 1;
-            break;
+            l->transp = 0.0f;
         }
+        job->solo_sig = solo_in ? (uint32_t)solo + 1u : 0u;
+        job->fade_ms  = (float)rn->lay_fade_ms;
         if (rn->muted) {
             for (int k = 0; k < job->num_layers; k++) job->layers[k].black = true;
         }
@@ -2420,7 +2425,7 @@ static void composite_over(DibSurf* dst, int x0, int y0, const uint8_t* src, int
 
 static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const RataLayoutLayer* l,
                                 RataScreenCap* cap, FrameMonCache* fmc, bool* io_did_cursor) {
-    if (l->hidden) return;
+    if (l->hidden || l->transp >= 0.999f) return;
     int ow = dst->w, oh = dst->h;
     int dx = (int)llround((double)l->x * (double)ow);
     int dy = (int)llround((double)l->y * (double)oh);
@@ -2523,8 +2528,8 @@ static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const Rata
     }
     if (gpu) {
         rata_gpu_draw(gpu, slot, src_surf->px, src_surf->w, src_surf->h, sx, sy, sw, sh,
-                      fx, fy, fw, fh, lfx, l->n_fx);
-    } else if (rata_vfx_chain_has_table(lfx, l->n_fx)) {
+                      fx, fy, fw, fh, lfx, l->n_fx, l->transp);
+    } else if (rata_vfx_chain_has_table(lfx, l->n_fx) || l->transp > 0.001f) {
         int x0 = fx < 0 ? 0 : fx, y0 = fy < 0 ? 0 : fy;
         int x1 = fx + fw > ow ? ow : fx + fw, y1 = fy + fh > oh ? oh : fy + fh;
         if (x1 - x0 >= 2 && y1 - y0 >= 2) {
@@ -2539,6 +2544,10 @@ static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const Rata
                 blit_bgra_fast(&t, fx - x0, fy - y0, fw, fh, src_surf, sx, sy, sw, sh);
                 fx_opaque(buf, (size_t)cw * (size_t)ch);
                 run_chain_cpu(buf, cw, ch, lfx, l->n_fx);
+                if (l->transp > 0.001f) {
+                    int k = (int)lroundf((1.0f - l->transp) * 256.0f);
+                    for (size_t i = 0, n = (size_t)cw * (size_t)ch; i < n; i++) buf[i * 4u + 3u] = (uint8_t)((buf[i * 4u + 3u] * k) >> 8);
+                }
                 composite_over(dst, x0, y0, buf, cw, ch, false);
             }
         }
@@ -2569,7 +2578,7 @@ static void render_composite_layers(DibSurf* dst, RataGpu* gpu, const RataLayout
         int bh = (int)llround((double)layers[0].h * (double)dst->h);
         /* A keyer or a transparent Transform edge lets the cleared frame show through */
         full_opaque_base = (bx <= 0 && by <= 0 && bx + bw >= dst->w && by + bh >= dst->h) &&
-                           !rata_vfx_chain_has_table(layers[0].fx, layers[0].n_fx);
+                           !rata_vfx_chain_has_table(layers[0].fx, layers[0].n_fx) && layers[0].transp < 0.001f;
     }
     if (gpu) {
         rata_gpu_clear(gpu); /* also binds the frame; a clear is free on the GPU */
@@ -2620,6 +2629,74 @@ static void render_job(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, Rata
             }
         }
     }
+}
+
+/* Crossfade of a Layout's fullscreen switch: the outgoing frame is kept when the job's
+   solo_sig changes and blended over the new frames for fade_ms */
+typedef struct FadeState {
+    uint32_t  sig;
+    bool      have_sig;
+    bool      active;
+    bool      on_gpu;
+    ULONGLONG start_ms;
+    float     len_ms;
+    uint8_t*  px;          /* CPU copy */
+    int       w, h;
+} FadeState;
+
+static void fade_begin(FadeState* f, const RataVideoJob* job, const DibSurf* frame, RataGpu* gpu, bool frame_valid) {
+    if (f->have_sig && job->solo_sig != f->sig && job->fade_ms >= 1.0f && frame_valid && frame->px) {
+        bool ok = false;
+        if (gpu) {
+            ok = rata_gpu_snapshot(gpu);
+        } else {
+            size_t n = (size_t)frame->w * (size_t)frame->h * 4u;
+            if (!f->px || f->w != frame->w || f->h != frame->h) {
+                free(f->px);
+                f->px = (uint8_t*)malloc(n);
+            }
+            if (f->px) {
+                memcpy(f->px, frame->px, n);
+                f->w = frame->w;
+                f->h = frame->h;
+                ok = true;
+            }
+        }
+        if (ok) {
+            f->active   = true;
+            f->on_gpu   = gpu != NULL;
+            f->start_ms = GetTickCount64();
+            f->len_ms   = job->fade_ms;
+        }
+    }
+    f->sig = job->solo_sig;
+    f->have_sig = true;
+}
+
+/* After the new frame is drawn; true while the fade runs */
+static bool fade_apply(FadeState* f, DibSurf* frame, RataGpu* gpu) {
+    if (!f->active) return false;
+    float t = (float)(GetTickCount64() - f->start_ms) / f->len_ms;
+    if (t >= 1.0f || f->on_gpu != (gpu != NULL) || (!gpu && (f->w != frame->w || f->h != frame->h || !f->px))) {
+        f->active = false;
+        return false;
+    }
+    float keep = 1.0f - t * t * (3.0f - 2.0f * t);
+    if (gpu) {
+        rata_gpu_blend_snapshot(gpu, keep);
+    } else {
+        int k = (int)lroundf(keep * 256.0f);
+        size_t n = (size_t)frame->w * (size_t)frame->h * 4u;
+        uint8_t* d = frame->px;
+        const uint8_t* o = f->px;
+        for (size_t i = 0; i < n; i++) d[i] = (uint8_t)((d[i] * (256 - k) + o[i] * k + 128) >> 8);
+    }
+    return true;
+}
+
+static void fade_free(FadeState* f) {
+    free(f->px);
+    memset(f, 0, sizeof(*f));
 }
 
 static void compute_pv_fit_size(uint32_t ow, uint32_t oh, uint32_t box_w, uint32_t box_h,
@@ -2896,6 +2973,8 @@ static DWORD WINAPI venc_thread(LPVOID param) {
     uint64_t win_frames    = 0;
     LONGLONG win_start_hns = 0;
     memset(prev_async, 0, sizeof(prev_async));
+    FadeState fade;
+    memset(&fade, 0, sizeof(fade));
 
 #define VENC_NOW_HNS() ((qpc_now() - r->t0_qpc) * 10000000LL / r->freq)
 
@@ -2931,7 +3010,9 @@ static DWORD WINAPI venc_thread(LPVOID param) {
             snap_async[k] = cap_async_frames(&caps[k]);
             snap_sync[k]  = caps[k].frames_sync;
         }
+        fade_begin(&fade, job, &frame, gpu, frame_idx > 0);
         render_job(&frame, gpu, job, caps);
+        bool fading = fade_apply(&fade, &frame, gpu);
         frame_on_cpu = (gpu == NULL);
         if (gpu && !rata_gpu_ok(gpu)) gpu = venc_drop_gpu(r, gpu, &frame, job, caps, &frame_on_cpu);
         if (meters) view_fps_update(meters, job->layers, n_layers, caps, r->enc_node);
@@ -2958,7 +3039,7 @@ static DWORD WINAPI venc_thread(LPVOID param) {
                 pts = (LONGLONG)(((long double)(prev_slot + 1) * 10000000.0L) / (long double)fps);
             }
         } else {
-            bool   changed    = false;
+            bool   changed    = fading;   /* a crossfade changes every frame */
             bool   want_cur   = false;
             LONG64 newest_qpc = 0;
             for (int k = 0; k < n_layers; k++) {
@@ -3042,6 +3123,7 @@ static DWORD WINAPI venc_thread(LPVOID param) {
     if (period_set) timeEndPeriod(1);
     rata_gpu_destroy(gpu);
     fx_thread_cleanup();
+    fade_free(&fade);
     if (caps) {
         for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) cap_free(&caps[k]);
         free(caps);
@@ -3206,6 +3288,8 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
     bool  idle_armed    = false;
     ViewFpsMeter* meters = (ViewFpsMeter*)calloc(RATA_MAX_LAYOUT_LAYERS, sizeof(ViewFpsMeter));
     LONG  meters_node   = -1;
+    FadeState pv_fade;
+    memset(&pv_fade, 0, sizeof(pv_fade));
 
     while (!InterlockedCompareExchange(&g_pv.stop_req, 0, 0)) {
         LONG tidx = InterlockedCompareExchange(&g_pv.target_node, 0, 0);
@@ -3277,7 +3361,9 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
         dib_ensure(&pv_surf, (int)pw, (int)ph);
 
         if (pv_surf.px && caps) {
+            fade_begin(&pv_fade, job, &pv_surf, NULL, true);
             render_job(&pv_surf, NULL, job, caps); /* 320x180: cheaper on the CPU than a round trip */
+            fade_apply(&pv_fade, &pv_surf, NULL);
             publish_preview_from_bgra(pv_surf.px, (int)pw, (int)ph);
             if (meters) {
                 if (tidx != meters_node) {
@@ -3293,6 +3379,7 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
 
     dib_free(&pv_surf);
     fx_thread_cleanup();
+    fade_free(&pv_fade);
     free(meters);
     free(job);
     if (caps) {

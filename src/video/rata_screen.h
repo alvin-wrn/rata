@@ -39,6 +39,7 @@ typedef struct RataLayoutLayer {
     float            h;
     bool             black;
     bool             hidden;
+    float            transp;               /* 0 opaque .. 1 invisible */
     float            crop_x;
     float            crop_y;
     float            crop_w;
@@ -57,6 +58,8 @@ typedef struct RataVideoJob {
     int             n_post;                /* Video Processors after the root (Layout or Screen) */
     RataVideoFx     post[RATA_MAX_VFX];
     float           post_x, post_y, post_w, post_h; /* Frame area the root occupies (normalized) */
+    uint32_t        solo_sig;              /* Layout: view shown fullscreen + 1 (0 none) */
+    float           fade_ms;               /* Layout: crossfade when solo_sig changes (0 cut) */
 } RataVideoJob;
 
 bool rata_screen_get_cached_cam_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h);
