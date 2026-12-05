@@ -81,6 +81,12 @@ void rata_screen_update_layout_live(int node_idx, const RataAppState* st);
  * seen since the view's source was connected. Returns the number of views, 0 if stale. */
 int rata_screen_get_view_fps(int node_idx, uint32_t* out_cur, uint32_t* out_peak, int max_views);
 
+/* Last camera open failure (HRESULT), 0 while frames are flowing / no failure. */
+long rata_screen_get_cam_error(void);
+/* True when RATA.exe runs from a drive Windows' camera service rejects (Google Drive,
+ * network shares): cameras then fail to open with ERROR_NOT_FOUND. */
+bool rata_screen_running_from_virtual_drive(void);
+
 /* Lock-free real-time push called from rata_audio.c audio thread (never blocks). */
 void rata_screen_push_audio(int node_idx, const float* interleaved_lr, uint32_t frames,
                             uint32_t sr, bool muted);

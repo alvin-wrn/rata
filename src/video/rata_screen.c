@@ -23,9 +23,32 @@
 #include <dwmapi.h>
 #include <emmintrin.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Camera diagnostics, compiled out of normal builds. RATA_CAM_DEBUG prints to stdout
+ * (test harnesses); RATA_CAM_DEBUG_LOG appends to the file named by %RATA_CAM_LOG%. */
+#if defined(RATA_CAM_DEBUG_LOG)
+static void cam_dbg_log(const char* fmt, ...) {
+    const char* path = getenv("RATA_CAM_LOG");
+    FILE* f = path ? fopen(path, "a") : NULL;
+    if (!f) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(f, "%02u:%02u:%02u.%03u [%lu] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentThreadId());
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fclose(f);
+}
+#ifndef RATA_CAM_DEBUG
+#define RATA_CAM_DEBUG 1
+#endif
+#define CAM_DBG(...) cam_dbg_log(__VA_ARGS__)
+#elif defined(RATA_CAM_DEBUG)
+#define CAM_DBG(...) printf(__VA_ARGS__)
+#else
+#define CAM_DBG(...) ((void)0)
+#endif
 
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002u
@@ -92,6 +115,25 @@ typedef struct DibSurf {
     int      h;
 } DibSurf;
 
+/* State shared between a compositor and one of its capture worker threads (camera or
+ * window). Reference counted: the compositor and the worker each hold one reference and
+ * whoever lets go last frees it. A worker stuck inside a driver call (a stalled Wi-Fi
+ * camera in ReadSample, a hung app in PrintWindow) can therefore be abandoned safely
+ * instead of having its lock and buffers freed underneath it. */
+typedef struct AsyncSrc {
+    volatile LONG    refs;
+    volatile LONG    stop;
+    CRITICAL_SECTION lock;
+    HANDLE           wake;          /* window worker: compositor asks for a capture */
+    wchar_t          dev_id[256];   /* camera worker: device to open */
+    HWND volatile    target;        /* window worker: window to capture */
+    DibSurf          ready;         /* latest delivered frame (under lock) */
+    bool             ready_valid;
+    int              cx, cy, cw, ch, ox, oy; /* window worker: client area + origin */
+    volatile LONG    frames;        /* new frames delivered */
+    volatile LONG64  last_qpc;      /* QPC time of the newest frame */
+} AsyncSrc;
+
 typedef struct RataScreenCap {
     wchar_t                 cur_dev_id[256];
     DibSurf                 dib;
@@ -107,35 +149,19 @@ typedef struct RataScreenCap {
     bool                    have_last_frame;
     bool                    use_async_win;
 
-    CRITICAL_SECTION        win_lock;
-    bool                    win_lock_init;
+    /* Async window capture worker (PrintWindow) */
+    AsyncSrc*               win;
     HANDLE                  win_thread;
-    HANDLE                  win_wake;
-    volatile LONG           win_stop;
-    HWND                    win_target;
-    DibSurf                 win_ready_dib;
-    int                     win_ready_cx;
-    int                     win_ready_cy;
-    int                     win_ready_cw;
-    int                     win_ready_ch;
-    int                     win_ready_ox;
-    int                     win_ready_oy;
-    bool                    win_ready_valid;
 
     /* Async camera capture worker (non-blocking 60fps pipeline) */
-    CRITICAL_SECTION        cam_lock;
-    bool                    cam_lock_init;
+    AsyncSrc*               cam;
     HANDLE                  cam_thread;
-    volatile LONG           cam_stop;
-    wchar_t                 cam_dev_id[256];
-    DibSurf                 cam_ready_dib;
-    bool                    cam_ready_valid;
 
     /* Source frame accounting: how many genuinely new frames this source delivered.
      * Feeds the per-view FPS counters and the unlocked (variable) recording rate. */
-    volatile LONG           frames_async;   /* bumped by the camera / window worker */
+    LONG                    frames_async;   /* frames of workers already let go */
     LONG                    frames_sync;    /* bumped on the compositor thread (DXGI / GDI) */
-    volatile LONG64         last_frame_qpc; /* QPC time of the newest frame */
+    LONG64                  last_frame_qpc; /* QPC time of the newest compositor-thread frame */
     uint32_t                sync_hash;      /* sparse hash of the last GDI / PrintWindow grab */
     uint32_t                view_hash;      /* sparse hash of the view's area in the last monitor grab */
     LONG                    img_new;        /* new desktop frames in the last monitor grab */
@@ -176,6 +202,24 @@ typedef struct RataScreenRec {
     uint32_t         aud_pkt_fill;
     uint64_t         aud_frames_written;
 
+    /* Audio the producer could not store (ring full). It becomes silence of the same
+     * length at the point it was lost, so the audio timeline keeps its duration. The
+     * producer publishes ring_w before gap_frames; the consumer reads them the other way. */
+    volatile LONG    gap_frames;    /* source-rate frames lost, not yet turned into silence */
+    volatile LONG    gap_pos;       /* ring write index where the loss happened */
+    volatile LONG64  dropped_total; /* source-rate frames lost in this recording */
+
+    /* A/V drift: video pts come from QPC, audio pts from the sample count of the audio
+     * device clock. The resample ratio is trimmed so audio follows QPC time. */
+    LONGLONG         drift_t0_qpc;
+    LONGLONG         drift_last_qpc;
+    uint64_t         drift_t0_out;
+    double           drift_ema;     /* smoothed (audio time - real time), seconds */
+    double           drift_e0;      /* that offset once settled: the start alignment */
+    bool             drift_armed;
+    double           drift_corr;    /* fractional ratio trim, clamped to +-0.1% */
+    double           drift_integ;   /* integral part of drift_corr */
+
     bool             has_error;
     uint32_t         actual_fps;
     uint64_t         elapsed_ms;
@@ -208,6 +252,7 @@ typedef struct RataScreenPreview {
 static RataScreenRec     g_recs[RATA_MAX_NODES];
 static RataScreenPreview g_pv;
 static bool              g_scr_inited = false;
+static volatile LONG     g_cam_err_hr = 0;  /* last camera open failure, 0 once frames flow */
 
 /* ---- Per-view source FPS ------------------------------------------------------------ */
 
@@ -251,16 +296,32 @@ static inline LONG64 qpc_now(void) {
 }
 
 /* A worker thread (camera / window) delivered a new frame. */
-static void cap_note_frame_async(RataScreenCap* c) {
-    InterlockedExchange64(&c->last_frame_qpc, qpc_now());
-    InterlockedIncrement(&c->frames_async);
+static void async_note_frame(AsyncSrc* a) {
+    InterlockedExchange64(&a->last_qpc, qpc_now());
+    InterlockedIncrement(&a->frames);
 }
 
 /* The compositor thread grabbed `n` new frames itself (DXGI / GDI). */
 static void cap_note_frames_sync(RataScreenCap* c, LONG n) {
     if (n <= 0) return;
-    InterlockedExchange64(&c->last_frame_qpc, qpc_now());
+    c->last_frame_qpc = qpc_now();
     c->frames_sync += n;
+}
+
+/* Frames delivered by this cap's workers (current ones plus those already let go). */
+static LONG cap_async_frames(RataScreenCap* c) {
+    LONG n = c->frames_async;
+    if (c->cam) n += InterlockedCompareExchange(&c->cam->frames, 0, 0);
+    if (c->win) n += InterlockedCompareExchange(&c->win->frames, 0, 0);
+    return n;
+}
+
+/* QPC time of the newest frame from any of this cap's sources. */
+static LONG64 cap_last_frame_qpc(RataScreenCap* c) {
+    LONG64 q = c->last_frame_qpc;
+    if (c->cam) { LONG64 v = InterlockedCompareExchange64(&c->cam->last_qpc, 0, 0); if (v > q) q = v; }
+    if (c->win) { LONG64 v = InterlockedCompareExchange64(&c->win->last_qpc, 0, 0); if (v > q) q = v; }
+    return q;
 }
 
 /* Count a synchronous grab only when its content actually changed. */
@@ -273,7 +334,7 @@ static void cap_note_sync_if_changed(RataScreenCap* c, const DibSurf* d) {
 }
 
 static LONG cap_frame_total(RataScreenCap* c) {
-    return InterlockedCompareExchange(&c->frames_async, 0, 0) + c->frames_sync;
+    return cap_async_frames(c) + c->frames_sync;
 }
 
 /* Update the per-layer meters after a composite and publish them for `node_idx`. */
@@ -861,45 +922,58 @@ static void release_cap_dxgi(RataScreenCap* c) {
     c->stag_w = c->stag_h = 0;
 }
 
+static AsyncSrc* async_src_create(void) {
+    AsyncSrc* a = (AsyncSrc*)calloc(1, sizeof(AsyncSrc));
+    if (!a) return NULL;
+    a->refs = 1;
+    InitializeCriticalSection(&a->lock);
+    return a;
+}
+
+static void async_src_release(AsyncSrc* a) {
+    if (!a || InterlockedDecrement(&a->refs) != 0) return;
+    DeleteCriticalSection(&a->lock);
+    dib_free(&a->ready);
+    if (a->wake) CloseHandle(a->wake);
+    free(a);
+}
+
+/* Start `proc` on a new reference to `a`; returns the thread handle or NULL. */
+static HANDLE async_src_spawn(AsyncSrc* a, LPTHREAD_START_ROUTINE proc) {
+    InterlockedIncrement(&a->refs);
+    HANDLE th = CreateThread(NULL, 0, proc, a, 0, NULL);
+    if (!th) async_src_release(a);
+    return th;
+}
+
+/* Ask a worker to stop and let go of it. A worker that does not exit in time keeps its
+ * own reference and frees the shared state when it finally returns. */
+static void async_src_stop(RataScreenCap* c, AsyncSrc** slot, HANDLE* th, DWORD wait_ms) {
+    AsyncSrc* a = *slot;
+    if (!a) return;
+    InterlockedExchange(&a->stop, 1);
+    if (a->wake) SetEvent(a->wake);
+    if (*th) {
+        DWORD wr = WaitForSingleObject(*th, wait_ms);
+        CAM_DBG("[async] stop worker -> %s\n", wr == WAIT_OBJECT_0 ? "exited" : "TIMEOUT (left running, detached)");
+        (void)wr;
+        CloseHandle(*th);
+        *th = NULL;
+    }
+    c->frames_async += InterlockedCompareExchange(&a->frames, 0, 0);
+    LONG64 q = InterlockedCompareExchange64(&a->last_qpc, 0, 0);
+    if (q > c->last_frame_qpc) c->last_frame_qpc = q;
+    *slot = NULL;
+    async_src_release(a);
+}
+
 static void stop_win_async(RataScreenCap* c) {
-    if (c->win_thread) {
-        InterlockedExchange(&c->win_stop, 1);
-        if (c->win_wake) SetEvent(c->win_wake);
-        WaitForSingleObject(c->win_thread, 2000);
-        CloseHandle(c->win_thread);
-        c->win_thread = NULL;
-    }
-    if (c->win_wake) { CloseHandle(c->win_wake); c->win_wake = NULL; }
-    if (c->win_lock_init) {
-        EnterCriticalSection(&c->win_lock);
-        dib_free(&c->win_ready_dib);
-        c->win_ready_valid = false;
-        LeaveCriticalSection(&c->win_lock);
-        DeleteCriticalSection(&c->win_lock);
-        c->win_lock_init = false;
-    } else {
-        dib_free(&c->win_ready_dib);
-    }
+    async_src_stop(c, &c->win, &c->win_thread, 2000);
 }
 
 static void stop_cam_async(RataScreenCap* c) {
-    if (c->cam_thread) {
-        InterlockedExchange(&c->cam_stop, 1);
-        WaitForSingleObject(c->cam_thread, 2500);
-        CloseHandle(c->cam_thread);
-        c->cam_thread = NULL;
-    }
-    if (c->cam_lock_init) {
-        EnterCriticalSection(&c->cam_lock);
-        dib_free(&c->cam_ready_dib);
-        c->cam_ready_valid = false;
-        LeaveCriticalSection(&c->cam_lock);
-        DeleteCriticalSection(&c->cam_lock);
-        c->cam_lock_init = false;
-    } else {
-        dib_free(&c->cam_ready_dib);
-    }
-    c->cam_dev_id[0] = L'\0';
+    async_src_stop(c, &c->cam, &c->cam_thread, 2500);
+    InterlockedExchange(&g_cam_err_hr, 0);
 }
 
 static void cap_free(RataScreenCap* c) {
@@ -1200,31 +1274,32 @@ static void capture_window_printwindow(HWND hw, DibSurf* dst, int* out_cx, int* 
 }
 
 static DWORD WINAPI win_cap_worker_proc(LPVOID param) {
-    RataScreenCap* c = (RataScreenCap*)param;
+    AsyncSrc* a = (AsyncSrc*)param;
     enable_thread_per_monitor_dpi();
     DibSurf local = {0};
     DWORD last_cap_ms  = 0;
     DWORD last_wake_ms = 0;
     bool  woken_once   = false;
+    bool  delivered    = false;
     uint32_t last_hash = 0u;
-    while (!InterlockedCompareExchange(&c->win_stop, 0, 0)) {
+    while (!InterlockedCompareExchange(&a->stop, 0, 0)) {
         /* Keep sampling on our own (~33 fps) while a compositor is using us, so the
          * window's real frame rate is measured even when the preview polls slowly. */
         DWORD wait_ms = (woken_once && (uint32_t)(GetTickCount() - last_wake_ms) < 1000u) ? 30u : INFINITE;
-        if (WaitForSingleObject(c->win_wake, wait_ms) == WAIT_OBJECT_0) {
+        if (WaitForSingleObject(a->wake, wait_ms) == WAIT_OBJECT_0) {
             last_wake_ms = GetTickCount();
             woken_once   = true;
         }
-        if (InterlockedCompareExchange(&c->win_stop, 0, 0)) break;
+        if (InterlockedCompareExchange(&a->stop, 0, 0)) break;
 
         DWORD now_ms = GetTickCount();
         if (last_cap_ms != 0 && (uint32_t)(now_ms - last_cap_ms) < 28u) {
             Sleep(28u - (uint32_t)(now_ms - last_cap_ms));
-            if (InterlockedCompareExchange(&c->win_stop, 0, 0)) break;
+            if (InterlockedCompareExchange(&a->stop, 0, 0)) break;
         }
         last_cap_ms = GetTickCount();
 
-        HWND hw = (HWND)InterlockedCompareExchangePointer((PVOID*)&c->win_target, NULL, NULL);
+        HWND hw = (HWND)InterlockedCompareExchangePointer((PVOID*)&a->target, NULL, NULL);
         if (!hw || !IsWindow(hw) || IsIconic(hw)) continue;
 
         int cx = 0, cy = 0, cw = 0, ch = 0, ox = 0, oy = 0;
@@ -1232,39 +1307,38 @@ static DWORD WINAPI win_cap_worker_proc(LPVOID param) {
         if (cw >= 16 && ch >= 16 && local.px) {
             uint32_t h = dib_sparse_hash(&local) ^ ((uint32_t)cw * 73856093u) ^ ((uint32_t)ch * 19349663u) ^
                          ((uint32_t)(cx + ox) * 83492791u) ^ ((uint32_t)(cy + oy) * 2654435761u);
-            bool changed = (h != last_hash) || !c->win_ready_valid;
+            bool changed = (h != last_hash) || !delivered;
             last_hash = h;
             if (!changed) continue;
-            EnterCriticalSection(&c->win_lock);
-            if (dib_ensure(&c->win_ready_dib, local.w, local.h)) {
-                memcpy(c->win_ready_dib.px, local.px, (size_t)local.w * (size_t)local.h * 4u);
-                c->win_ready_cx    = cx;
-                c->win_ready_cy    = cy;
-                c->win_ready_cw    = cw;
-                c->win_ready_ch    = ch;
-                c->win_ready_ox    = ox;
-                c->win_ready_oy    = oy;
-                c->win_ready_valid = true;
+            EnterCriticalSection(&a->lock);
+            if (dib_ensure(&a->ready, local.w, local.h)) {
+                memcpy(a->ready.px, local.px, (size_t)local.w * (size_t)local.h * 4u);
+                a->cx = cx; a->cy = cy; a->cw = cw; a->ch = ch; a->ox = ox; a->oy = oy;
+                a->ready_valid = true;
+                delivered = true;
             }
-            LeaveCriticalSection(&c->win_lock);
-            cap_note_frame_async(c);
+            LeaveCriticalSection(&a->lock);
+            async_note_frame(a);
         }
     }
     dib_free(&local);
+    async_src_release(a);
     return 0;
 }
 
 static void ensure_win_async(RataScreenCap* c, HWND hw) {
-    InterlockedExchangePointer((PVOID*)&c->win_target, hw);
-    if (!c->win_lock_init) {
-        InitializeCriticalSection(&c->win_lock);
-        c->win_lock_init = true;
+    if (c->win && c->win_thread && WaitForSingleObject(c->win_thread, 0) == WAIT_OBJECT_0) {
+        stop_win_async(c);
     }
-    if (!c->win_wake) c->win_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!c->win_thread) {
-        InterlockedExchange(&c->win_stop, 0);
-        c->win_thread = CreateThread(NULL, 0, win_cap_worker_proc, c, 0, NULL);
+    if (!c->win) {
+        AsyncSrc* a = async_src_create();
+        if (!a) return;
+        a->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        a->target = hw;
+        c->win = a;
+        c->win_thread = async_src_spawn(a, win_cap_worker_proc);
     }
+    InterlockedExchangePointer((PVOID*)&c->win->target, hw);
 }
 
 static void cam_read_media_info(IMFSourceReader* reader, UINT32* out_w, UINT32* out_h, INT32* out_stride, GUID* out_sub) {
@@ -1297,8 +1371,10 @@ static void cam_read_media_info(IMFSourceReader* reader, UINT32* out_w, UINT32* 
 
 static bool cam_open_source(const wchar_t* dev_id, bool use_vp, bool prefer_devsrc,
                             IMFMediaSource** out_src, IMFSourceReader** out_reader,
-                            UINT32* out_w, UINT32* out_h, INT32* out_stride, GUID* out_sub) {
+                            UINT32* out_w, UINT32* out_h, INT32* out_stride, GUID* out_sub,
+                            HRESULT* out_hr) {
     *out_src = NULL; *out_reader = NULL;
+    *out_hr = E_FAIL;
     const wchar_t* key = (dev_id && wcsncmp(dev_id, L"CAM:", 4) == 0) ? (dev_id + 4) : L"";
     size_t key_len = wcslen(key);
 
@@ -1310,8 +1386,10 @@ static bool cam_open_source(const wchar_t* dev_id, bool use_vp, bool prefer_devs
     UINT32 cnt = 0;
     HRESULT hr = MFEnumDeviceSources(enum_attr, &acts, &cnt);
     IMFAttributes_Release(enum_attr);
+    CAM_DBG("[cam] enum hr=%08lx count=%u key=%ls\n", (unsigned long)hr, cnt, key);
     if (FAILED(hr) || !acts || cnt == 0u) {
         if (acts) CoTaskMemFree(acts);
+        *out_hr = FAILED(hr) ? hr : MF_E_NOT_FOUND;
         return false;
     }
 
@@ -1366,7 +1444,11 @@ static bool cam_open_source(const wchar_t* dev_id, bool use_vp, bool prefer_devs
     }
     for (UINT32 i = 0; i < cnt; i++) IMFActivate_Release(acts[i]);
     CoTaskMemFree(acts);
-    if (!src) return false;
+    CAM_DBG("[cam] match=%d activate hr=%08lx src=%p\n", match_idx, (unsigned long)hr, (void*)src);
+    if (!src) {
+        *out_hr = (match_idx < 0) ? MF_E_NOT_FOUND : (FAILED(hr) ? hr : E_FAIL);
+        return false;
+    }
 
     IMFAttributes* sr_attr = NULL;
     MFCreateAttributes(&sr_attr, 1);
@@ -1374,6 +1456,8 @@ static bool cam_open_source(const wchar_t* dev_id, bool use_vp, bool prefer_devs
     IMFSourceReader* reader = NULL;
     hr = MFCreateSourceReaderFromMediaSource(src, sr_attr, &reader);
     if (sr_attr) IMFAttributes_Release(sr_attr);
+    CAM_DBG("[cam] reader hr=%08lx\n", (unsigned long)hr);
+    *out_hr = hr;
     if (FAILED(hr) || !reader) {
         IMFMediaSource_Shutdown(src);
         IMFMediaSource_Release(src);
@@ -1469,20 +1553,20 @@ static void cam_copy_bgra_opaque(const uint8_t* src, int src_stride, uint8_t* ds
 }
 
 static DWORD WINAPI cam_worker_proc(LPVOID param) {
-    RataScreenCap* c = (RataScreenCap*)param;
+    AsyncSrc* c = (AsyncSrc*)param;
     HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HRESULT hr_mf  = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
     DibSurf local = {0};
 
     if (SUCCEEDED(hr_mf)) {
         wchar_t target_id[256];
-        wcsncpy(target_id, c->cam_dev_id, 255);
+        wcsncpy(target_id, c->dev_id, 255);
         target_id[255] = L'\0';
         int   attempt    = 0;
         DWORD backoff_ms = 250u;
         int   open_fails = 0;
 
-        while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
+        while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
             /* After a camera drops out (e.g. iVCam losing Wi-Fi) the process can keep a
              * stale Frame Server session: the device still enumerates but activation
              * fails with HRESULT_FROM_WIN32(ERROR_NOT_FOUND) forever, while a fresh
@@ -1502,11 +1586,14 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
             bool   prefer_devsrc = ((attempt & 2) != 0);
             attempt++;
 
-            if (!cam_open_source(target_id, use_vp, prefer_devsrc, &src, &reader, &cam_w, &cam_h, &stride, &sub)) {
+            HRESULT open_hr = S_OK;
+            if (!cam_open_source(target_id, use_vp, prefer_devsrc, &src, &reader, &cam_w, &cam_h, &stride, &sub, &open_hr)) {
+                CAM_DBG("[cam] open failed (attempt %d) hr=%08lx\n", attempt, (unsigned long)open_hr);
+                InterlockedExchange(&g_cam_err_hr, (LONG)open_hr);
                 /* Back off exponentially (250 ms .. 4 s): re-enumerating and activating a
                  * busy or disconnected camera every 150 ms kept Wi-Fi cameras (iVCam)
                  * renegotiating and starved the device. Wake early on stop. */
-                for (DWORD waited = 0; waited < backoff_ms && !InterlockedCompareExchange(&c->cam_stop, 0, 0); waited += 50u) {
+                for (DWORD waited = 0; waited < backoff_ms && !InterlockedCompareExchange(&c->stop, 0, 0); waited += 50u) {
                     Sleep(50);
                 }
                 if (backoff_ms < 4000u) backoff_ms *= 2u;
@@ -1514,6 +1601,8 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                 continue;
             }
             open_fails = 0;
+            CAM_DBG("[cam] opened vp=%d devsrc=%d %ux%u stride=%d sub=%08lx\n", use_vp, prefer_devsrc,
+                    cam_w, cam_h, stride, (unsigned long)sub.Data1);
             cam_use_mark_open(target_id, true);
             cam_cache_set_dims(target_id, cam_w, cam_h);
             DWORD last_smp_ms = GetTickCount();
@@ -1521,12 +1610,13 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
             bool  got_frame   = false;
             int   zero_frames = 0;
 
-            while (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
+            while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
                 IMFSample* smp = NULL;
                 DWORD fl = 0; LONGLONG ts = 0;
                 HRESULT hr = IMFSourceReader_ReadSample(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
                                                         0, NULL, &fl, &ts, &smp);
                 if (FAILED(hr) || (fl & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                    CAM_DBG("[cam] read end hr=%08lx fl=%lx\n", (unsigned long)hr, (unsigned long)fl);
                     if (smp) IMFSample_Release(smp);
                     break;
                 }
@@ -1543,7 +1633,7 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                     continue;
                 }
                 last_smp_ms = GetTickCount();
-                if (!got_frame) { got_frame = true; backoff_ms = 250u; }
+                if (!got_frame) { got_frame = true; backoff_ms = 250u; InterlockedExchange(&g_cam_err_hr, 0); }
 
                 IMFMediaBuffer* buf = NULL;
                 if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(smp, &buf)) && buf) {
@@ -1617,13 +1707,13 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
                         }
                         bool retry_mode = false;
                         if (decoded) {
-                            EnterCriticalSection(&c->cam_lock);
-                            if (dib_ensure(&c->cam_ready_dib, iw, ih)) {
-                                memcpy(c->cam_ready_dib.px, local.px, (size_t)iw * (size_t)ih * 4u);
-                                c->cam_ready_valid = true;
+                            EnterCriticalSection(&c->lock);
+                            if (dib_ensure(&c->ready, iw, ih)) {
+                                memcpy(c->ready.px, local.px, (size_t)iw * (size_t)ih * 4u);
+                                c->ready_valid = true;
                             }
-                            LeaveCriticalSection(&c->cam_lock);
-                            cap_note_frame_async(c);
+                            LeaveCriticalSection(&c->lock);
+                            async_note_frame(c);
                             if (!saw_nonzero) {
                                 size_t total_px = (size_t)iw * (size_t)ih;
                                 size_t step_px  = (total_px > 1024u) ? (total_px / 1024u) : 1u;
@@ -1652,9 +1742,9 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
             IMFMediaSource_Shutdown(src);
             IMFMediaSource_Release(src);
             cam_use_mark_open(target_id, false);
-            if (!InterlockedCompareExchange(&c->cam_stop, 0, 0)) {
+            if (!InterlockedCompareExchange(&c->stop, 0, 0)) {
                 DWORD pause_ms = got_frame ? 300u : backoff_ms;
-                for (DWORD waited = 0; waited < pause_ms && !InterlockedCompareExchange(&c->cam_stop, 0, 0); waited += 50u) {
+                for (DWORD waited = 0; waited < pause_ms && !InterlockedCompareExchange(&c->stop, 0, 0); waited += 50u) {
                     Sleep(50);
                 }
                 if (!got_frame && backoff_ms < 4000u) backoff_ms *= 2u;
@@ -1665,23 +1755,22 @@ static DWORD WINAPI cam_worker_proc(LPVOID param) {
 
     dib_free(&local);
     if (SUCCEEDED(hr_com)) CoUninitialize();
+    async_src_release(c);
     return 0;
 }
 
 static void ensure_cam_async(RataScreenCap* c, const wchar_t* dev_id) {
-    if (!c->cam_lock_init) {
-        InitializeCriticalSection(&c->cam_lock);
-        c->cam_lock_init = true;
+    if (c->cam && c->cam_thread && WaitForSingleObject(c->cam_thread, 0) == WAIT_OBJECT_0) {
+        stop_cam_async(c);
     }
-    if (c->cam_thread && WaitForSingleObject(c->cam_thread, 0) == WAIT_OBJECT_0) {
-        CloseHandle(c->cam_thread);
-        c->cam_thread = NULL;
-    }
-    if (!c->cam_thread) {
-        wcsncpy(c->cam_dev_id, dev_id, 255);
-        c->cam_dev_id[255] = L'\0';
-        InterlockedExchange(&c->cam_stop, 0);
-        c->cam_thread = CreateThread(NULL, 0, cam_worker_proc, c, 0, NULL);
+    if (!c->cam) {
+        AsyncSrc* a = async_src_create();
+        if (!a) return;
+        wcsncpy(a->dev_id, dev_id, 255);
+        a->dev_id[255] = L'\0';
+        c->cam = a;
+        c->cam_thread = async_src_spawn(a, cam_worker_proc);
+        CAM_DBG("[cam] start worker for %ls\n", dev_id);
     }
 }
 
@@ -1751,15 +1840,16 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
     if (wcsncmp(l->dev_id, L"CAM:", 4) == 0) {
         ensure_cam_async(c, l->dev_id);
         bool copied = false;
-        EnterCriticalSection(&c->cam_lock);
-        if (c->cam_ready_valid && c->cam_ready_dib.px &&
-            dib_ensure(&c->dib, c->cam_ready_dib.w, c->cam_ready_dib.h)) {
-            memcpy(c->dib.px, c->cam_ready_dib.px,
-                   (size_t)c->cam_ready_dib.w * (size_t)c->cam_ready_dib.h * 4u);
-            c->have_last_frame = true;
-            copied = true;
+        AsyncSrc* a = c->cam;
+        if (a) {
+            EnterCriticalSection(&a->lock);
+            if (a->ready_valid && a->ready.px && dib_ensure(&c->dib, a->ready.w, a->ready.h)) {
+                memcpy(c->dib.px, a->ready.px, (size_t)a->ready.w * (size_t)a->ready.h * 4u);
+                c->have_last_frame = true;
+                copied = true;
+            }
+            LeaveCriticalSection(&a->lock);
         }
-        LeaveCriticalSection(&c->cam_lock);
         if ((copied || c->have_last_frame) && c->dib.px && c->dib.w >= 16 && c->dib.h >= 16) {
             *out_surf = &c->dib;
             *out_sx = 0; *out_sy = 0;
@@ -1836,25 +1926,24 @@ static bool capture_layer_source(RataScreenCap* c, const RataLayoutLayer* l, Fra
 
         if (c->use_async_win) {
             ensure_win_async(c, hw);
-            bool copied = false;
-            EnterCriticalSection(&c->win_lock);
-            if (c->win_ready_valid && c->win_ready_dib.px &&
-                dib_ensure(&c->dib, c->win_ready_dib.w, c->win_ready_dib.h)) {
-                memcpy(c->dib.px, c->win_ready_dib.px,
-                       (size_t)c->win_ready_dib.w * (size_t)c->win_ready_dib.h * 4u);
-                *out_surf = &c->dib;
-                *out_sx = c->win_ready_cx;
-                *out_sy = c->win_ready_cy;
-                *out_sw = c->win_ready_cw;
-                *out_sh = c->win_ready_ch;
-                *out_ox = c->win_ready_ox;
-                *out_oy = c->win_ready_oy;
-                c->have_last_frame = true;
-                copied = true;
+            AsyncSrc* a = c->win;
+            if (a) {
+                bool copied = false;
+                EnterCriticalSection(&a->lock);
+                if (a->ready_valid && a->ready.px && dib_ensure(&c->dib, a->ready.w, a->ready.h)) {
+                    memcpy(c->dib.px, a->ready.px, (size_t)a->ready.w * (size_t)a->ready.h * 4u);
+                    *out_surf = &c->dib;
+                    *out_sx = a->cx; *out_sy = a->cy; *out_sw = a->cw; *out_sh = a->ch;
+                    *out_ox = a->ox; *out_oy = a->oy;
+                    c->have_last_frame = true;
+                    copied = true;
+                }
+                LeaveCriticalSection(&a->lock);
+                if (a->wake) SetEvent(a->wake);
+                /* Never fall back to a synchronous PrintWindow here: a hung target app
+                 * would block the compositor (and the recording) with it. */
+                return copied;
             }
-            LeaveCriticalSection(&c->win_lock);
-            if (c->win_wake) SetEvent(c->win_wake);
-            if (copied) return true;
         }
 
         int cx = 0, cy = 0, cw = 0, ch = 0, ox = 0, oy = 0;
@@ -2444,62 +2533,135 @@ static HRESULT flush_audio_packet(RataScreenRec* r, IMFSinkWriter* sw, DWORD ast
     return hr;
 }
 
-static void drain_audio_ring(RataScreenRec* r, IMFSinkWriter* sw, DWORD astream) {
-    uint32_t src_sr = (uint32_t)InterlockedCompareExchange(&r->push_sr, 0, 0);
-    if (src_sr < 8000u) src_sr = r->aac_sr;
-    double ratio = (double)src_sr / (double)r->aac_sr;
+static inline void emit_audio_frame(RataScreenRec* r, IMFSinkWriter* sw, DWORD astream, float l, float rd) {
+    r->aud_pkt[r->aud_pkt_fill * 2u]      = float_to_s16(l);
+    r->aud_pkt[r->aud_pkt_fill * 2u + 1u] = float_to_s16(rd);
+    r->aud_pkt_fill++;
+    if (r->aud_pkt_fill >= SCR_AUDIO_PKT) flush_audio_packet(r, sw, astream);
+}
 
-    uint32_t ri = (uint32_t)InterlockedCompareExchange(&r->ring_r, 0, 0);
-    uint32_t wi = (uint32_t)InterlockedCompareExchange(&r->ring_w, 0, 0);
-    uint32_t avail = (wi - ri) & (SCR_RING_FRAMES - 1u);
-    if (avail == 0) return;
+/* Output frames of silence. The interpolator restarts from zero so the gap has no click
+ * at its end. */
+static void emit_audio_silence(RataScreenRec* r, IMFSinkWriter* sw, DWORD astream, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) emit_audio_frame(r, sw, astream, 0.0f, 0.0f);
+    r->prev_l = 0.0f;
+    r->prev_r = 0.0f;
+    r->have_prev = true;
+}
 
-    if (src_sr == r->aac_sr) {
-        while (avail > 0) {
-            uint32_t idx = ri & (SCR_RING_FRAMES - 1u);
-            r->aud_pkt[r->aud_pkt_fill * 2u]      = float_to_s16(r->ring_lr[idx * 2u]);
-            r->aud_pkt[r->aud_pkt_fill * 2u + 1u] = float_to_s16(r->ring_lr[idx * 2u + 1u]);
-            r->aud_pkt_fill++;
-            ri = (ri + 1u) & (SCR_RING_FRAMES - 1u);
-            avail--;
-            if (r->aud_pkt_fill >= SCR_AUDIO_PKT) flush_audio_packet(r, sw, astream);
-        }
-        MemoryBarrier();
-        InterlockedExchange(&r->ring_r, (LONG)ri);
-        return;
-    }
-
-    while (avail > 0) {
-        if (!r->have_prev) {
-            uint32_t idx = ri & (SCR_RING_FRAMES - 1u);
-            r->prev_l = r->ring_lr[idx * 2u];
-            r->prev_r = r->ring_lr[idx * 2u + 1u];
-            r->have_prev = true;
-            ri = (ri + 1u) & (SCR_RING_FRAMES - 1u);
-            avail--;
-            if (avail == 0) break;
-        }
+/* Linear-interpolating resampler: consumes `n` ring frames from *ri. With ratio 1.0 it
+ * outputs the input samples unchanged. */
+static void resample_ring(RataScreenRec* r, IMFSinkWriter* sw, DWORD astream,
+                          uint32_t* ri_io, uint32_t n, double ratio) {
+    uint32_t ri = *ri_io;
+    while (n > 0) {
         uint32_t idx = ri & (SCR_RING_FRAMES - 1u);
         float cur_l = r->ring_lr[idx * 2u];
         float cur_r = r->ring_lr[idx * 2u + 1u];
+        ri = (ri + 1u) & (SCR_RING_FRAMES - 1u);
+        n--;
+        if (!r->have_prev) {
+            r->prev_l = cur_l;
+            r->prev_r = cur_r;
+            r->have_prev = true;
+            continue;
+        }
         while (r->resamp_pos < 1.0) {
             float t = (float)r->resamp_pos;
-            float l = r->prev_l + t * (cur_l - r->prev_l);
-            float rd = r->prev_r + t * (cur_r - r->prev_r);
-            r->aud_pkt[r->aud_pkt_fill * 2u]      = float_to_s16(l);
-            r->aud_pkt[r->aud_pkt_fill * 2u + 1u] = float_to_s16(rd);
-            r->aud_pkt_fill++;
-            if (r->aud_pkt_fill >= SCR_AUDIO_PKT) flush_audio_packet(r, sw, astream);
+            emit_audio_frame(r, sw, astream,
+                             r->prev_l + t * (cur_l - r->prev_l),
+                             r->prev_r + t * (cur_r - r->prev_r));
             r->resamp_pos += ratio;
         }
         r->resamp_pos -= 1.0;
         r->prev_l = cur_l;
         r->prev_r = cur_r;
-        ri = (ri + 1u) & (SCR_RING_FRAMES - 1u);
-        avail--;
     }
+    *ri_io = ri;
+}
+
+/* Keeps the audio timeline on the QPC clock the video pts use. `e` = audio written minus
+ * real time since the first drain; its settled value e0 is the start alignment (device
+ * latency) and is kept. Slow drift between the clocks is removed by trimming the
+ * resample ratio (at most 0.1%, ~1.7 cents); a large deficit (audio stopped arriving,
+ * e.g. the engine restarted) is filled with silence so later audio stays in sync. */
+static void drift_update(RataScreenRec* r, IMFSinkWriter* sw, DWORD astream) {
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    uint64_t out_pos = r->aud_frames_written + r->aud_pkt_fill;
+    if (r->drift_t0_qpc == 0) {
+        r->drift_t0_qpc   = now.QuadPart;
+        r->drift_last_qpc = now.QuadPart;
+        r->drift_t0_out   = out_pos;
+        return;
+    }
+    double real_s = (double)(now.QuadPart - r->drift_t0_qpc) / (double)freq.QuadPart;
+    double dt_s   = (double)(now.QuadPart - r->drift_last_qpc) / (double)freq.QuadPart;
+    r->drift_last_qpc = now.QuadPart;
+    double e = (double)(out_pos - r->drift_t0_out) / (double)r->aac_sr - real_s;
+
+    if (real_s < 0.5) { r->drift_ema = e; return; }
+    double k = dt_s / 2.0;
+    if (k > 1.0) k = 1.0;
+    r->drift_ema += (e - r->drift_ema) * k;
+    if (!r->drift_armed) {
+        if (real_s < 2.0) return;
+        r->drift_e0    = r->drift_ema;
+        r->drift_armed = true;
+    }
+
+    double err = e - r->drift_e0;
+    if (err < -0.25) {
+        emit_audio_silence(r, sw, astream, (uint64_t)llround(-err * (double)r->aac_sr));
+        r->drift_ema = r->drift_e0;
+        r->drift_corr = 0.0;
+        return;
+    }
+    if (err > 0.25) {
+        /* Audio ahead by a step (burst after a stall): cannot be undone, re-anchor. */
+        r->drift_e0 = e;
+        r->drift_ema = e;
+        r->drift_corr = 0.0;
+        return;
+    }
+    /* PI loop (critically damped, ~1 min): P alone would leave a steady error of
+     * drift x 30 s; the integral learns the clocks' constant rate difference. */
+    double perr = r->drift_ema - r->drift_e0;
+    r->drift_integ += perr * dt_s / 3600.0;
+    if (r->drift_integ >  0.001) r->drift_integ =  0.001;
+    if (r->drift_integ < -0.001) r->drift_integ = -0.001;
+    double corr = perr / 30.0 + r->drift_integ;
+    if (corr >  0.001) corr =  0.001;
+    if (corr < -0.001) corr = -0.001;
+    r->drift_corr = corr;
+}
+
+static void drain_audio_ring(RataScreenRec* r, IMFSinkWriter* sw, DWORD astream) {
+    uint32_t src_sr = (uint32_t)InterlockedCompareExchange(&r->push_sr, 0, 0);
+    if (src_sr < 8000u) src_sr = r->aac_sr;
+    /* Audio ahead of real time (corr > 0) consumes source faster, writing fewer frames. */
+    double ratio = (double)src_sr / (double)r->aac_sr * (1.0 + r->drift_corr);
+
+    LONG     gap = InterlockedCompareExchange(&r->gap_frames, 0, 0); /* before ring_w */
+    uint32_t ri  = (uint32_t)InterlockedCompareExchange(&r->ring_r, 0, 0);
+    uint32_t wi  = (uint32_t)InterlockedCompareExchange(&r->ring_w, 0, 0);
+    uint32_t avail = (wi - ri) & (SCR_RING_FRAMES - 1u);
+    if (avail == 0 && gap <= 0) return;
+
+    if (gap > 0) {
+        uint32_t gp = (uint32_t)InterlockedCompareExchange(&r->gap_pos, 0, 0);
+        uint32_t before = (gp - ri) & (SCR_RING_FRAMES - 1u);
+        if (before > avail) before = avail; /* stale position: place the gap here */
+        resample_ring(r, sw, astream, &ri, before, ratio);
+        avail -= before;
+        emit_audio_silence(r, sw, astream, (uint64_t)llround((double)gap / ratio));
+        InterlockedExchangeAdd(&r->gap_frames, -gap);
+    }
+    resample_ring(r, sw, astream, &ri, avail, ratio);
     MemoryBarrier();
     InterlockedExchange(&r->ring_r, (LONG)ri);
+    drift_update(r, sw, astream);
 }
 
 static bool init_sink_writer(RataScreenRec* r, IMFSinkWriter** out_sw, DWORD* out_vs, DWORD* out_as) {
@@ -2682,7 +2844,7 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
         DibSurf* dst = &p->slots[wi];
         if (dst->px && caps) {
             for (int k = 0; k < n_layers; k++) {
-                snap_async[k] = InterlockedCompareExchange(&caps[k].frames_async, 0, 0);
+                snap_async[k] = cap_async_frames(&caps[k]);
                 snap_sync[k]  = caps[k].frames_sync;
             }
 
@@ -2713,7 +2875,7 @@ static DWORD WINAPI layout_cap_thread(LPVOID param) {
                     if (caps[k].drawn) {
                         if (snap_async[k] != prev_async[k] || caps[k].frames_sync != snap_sync[k]) {
                             changed = true;
-                            LONG64 q = InterlockedCompareExchange64(&caps[k].last_frame_qpc, 0, 0);
+                            LONG64 q = cap_last_frame_qpc(&caps[k]);
                             if (q > newest_qpc) newest_qpc = q;
                         }
                         if (local_layers[k].cursor && wcsncmp(local_layers[k].dev_id, L"CAM:", 4) != 0) want_cur = true;
@@ -2900,8 +3062,11 @@ static DWORD WINAPI layout_rec_thread(LPVOID param) {
     }
 
     if (cap_th) {
+        /* The loop above only exits once the capture thread has finished, so this wait
+         * returns at once; it must never time out because `pipe` (slots, events) lives on
+         * this stack and is freed below. */
         InterlockedExchange(&pipe.stop_cap, 1);
-        WaitForSingleObject(cap_th, 3000);
+        WaitForSingleObject(cap_th, INFINITE);
         CloseHandle(cap_th);
     }
     InterlockedExchange(&r->active, 0);
@@ -3050,18 +3215,24 @@ void rata_screen_shutdown_all(void) {
     InterlockedExchange(&g_pv.target_node, -1);
     InterlockedExchange(&g_pv.stop_req, 1);
     if (g_pv.wake_ev) SetEvent(g_pv.wake_ev);
+    bool pv_done = true;
     if (g_pv.thread) {
-        WaitForSingleObject(g_pv.thread, 3000);
+        pv_done = (WaitForSingleObject(g_pv.thread, 5000) == WAIT_OBJECT_0);
         CloseHandle(g_pv.thread);
         g_pv.thread = NULL;
     }
-    if (g_pv.wake_ev)     { CloseHandle(g_pv.wake_ev); g_pv.wake_ev = NULL; }
-    if (g_pv.released_ev) { CloseHandle(g_pv.released_ev); g_pv.released_ev = NULL; }
-    if (g_pv.px)          { free(g_pv.px); g_pv.px = NULL; }
-    DeleteCriticalSection(&g_pv.lock);
+    /* A preview thread that did not exit in time may still touch these: leave them
+     * allocated (the process is shutting down) rather than free memory in use. */
+    if (pv_done) {
+        if (g_pv.wake_ev)     { CloseHandle(g_pv.wake_ev); g_pv.wake_ev = NULL; }
+        if (g_pv.released_ev) { CloseHandle(g_pv.released_ev); g_pv.released_ev = NULL; }
+        if (g_pv.px)          { free(g_pv.px); g_pv.px = NULL; }
+        DeleteCriticalSection(&g_pv.lock);
+    }
 
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         rata_screen_stop(i);
+        if (g_recs[i].thread) continue; /* still finalizing: same reasoning as above */
         if (g_recs[i].ring_lr) {
             free(g_recs[i].ring_lr);
             g_recs[i].ring_lr = NULL;
@@ -3151,6 +3322,17 @@ bool rata_screen_start(int node_idx, const RataAppState* st, uint32_t engine_sr)
     r->have_prev          = false;
     r->aud_pkt_fill       = 0;
     r->aud_frames_written = 0;
+    r->gap_frames         = 0;
+    r->gap_pos            = 0;
+    r->dropped_total      = 0;
+    r->drift_t0_qpc       = 0;
+    r->drift_last_qpc     = 0;
+    r->drift_t0_out       = 0;
+    r->drift_ema          = 0.0;
+    r->drift_e0           = 0.0;
+    r->drift_armed        = false;
+    r->drift_corr         = 0.0;
+    r->drift_integ        = 0.0;
     r->has_error          = false;
     r->elapsed_ms         = 0;
     r->frames_written     = 0;
@@ -3179,9 +3361,12 @@ bool rata_screen_start(int node_idx, const RataAppState* st, uint32_t engine_sr)
     }
     if (r->ready_ev) WaitForSingleObject(r->ready_ev, 5000);
     if (r->has_error) {
-        WaitForSingleObject(r->thread, 2000);
-        CloseHandle(r->thread);
-        r->thread = NULL;
+        /* Keep the handle if the thread is somehow still alive: rata_screen_start and
+         * rata_screen_is_recording reap it once it really ends. */
+        if (WaitForSingleObject(r->thread, 2000) == WAIT_OBJECT_0) {
+            CloseHandle(r->thread);
+            r->thread = NULL;
+        }
         return false;
     }
     return true;
@@ -3192,15 +3377,31 @@ void rata_screen_stop(int node_idx) {
     RataScreenRec* r = &g_recs[node_idx];
     if (!r->thread) return;
     InterlockedExchange(&r->stop_req, 1);
-    WaitForSingleObject(r->thread, 5000);
+    if (WaitForSingleObject(r->thread, 15000) != WAIT_OBJECT_0) {
+        /* Still writing the file. Keep the handle so the slot is not reused (start refuses
+         * while it runs) and is_recording reaps it when it finishes. */
+        EnterCriticalSection(&r->lock);
+        snprintf(r->status_text, sizeof(r->status_text), "Finishing file...");
+        LeaveCriticalSection(&r->lock);
+        return;
+    }
     CloseHandle(r->thread);
     r->thread = NULL;
     InterlockedExchange(&r->active, 0);
 
     EnterCriticalSection(&r->lock);
     if (!r->has_error) {
-        snprintf(r->status_text, sizeof(r->status_text), "Saved (%ux%u, %llu frames)",
-                 (unsigned)r->out_w, (unsigned)r->out_h, (unsigned long long)r->frames_written);
+        LONG64 lost = InterlockedCompareExchange64(&r->dropped_total, 0, 0);
+        if (lost > 0) {
+            uint32_t sr = (uint32_t)r->push_sr ? (uint32_t)r->push_sr : 48000u;
+            snprintf(r->status_text, sizeof(r->status_text),
+                     "Saved (%ux%u, %llu frames, %.1fs audio lost -> silence)",
+                     (unsigned)r->out_w, (unsigned)r->out_h, (unsigned long long)r->frames_written,
+                     (double)lost / (double)sr);
+        } else {
+            snprintf(r->status_text, sizeof(r->status_text), "Saved (%ux%u, %llu frames)",
+                     (unsigned)r->out_w, (unsigned)r->out_h, (unsigned long long)r->frames_written);
+        }
     }
     LeaveCriticalSection(&r->lock);
 }
@@ -3237,6 +3438,29 @@ void rata_screen_get_status(int node_idx, RataScreenStatus* out) {
     out->last_file[259] = L'\0';
     snprintf(out->status_text, sizeof(out->status_text), "%s", r->status_text);
     LeaveCriticalSection(&r->lock);
+}
+
+long rata_screen_get_cam_error(void) {
+    return (long)InterlockedCompareExchange(&g_cam_err_hr, 0, 0);
+}
+
+bool rata_screen_running_from_virtual_drive(void) {
+    /* Windows' camera service refuses to open cameras for executables started from
+     * virtual / network drives such as Google Drive for desktop (measured: identical exe
+     * gets HRESULT_FROM_WIN32(ERROR_NOT_FOUND) from H:\My Drive and works from C:). */
+    wchar_t exe[MAX_PATH] = L"";
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH) || exe[1] != L':') return exe[0] == L'\\';
+    wchar_t root[4] = { exe[0], L':', L'\\', 0 };
+    UINT dt = GetDriveTypeW(root);
+    if (dt == DRIVE_REMOTE || dt == DRIVE_CDROM || dt == DRIVE_RAMDISK) return true;
+    /* Google Drive for desktop mounts as a "fixed" FAT32 volume whose label is
+     * "<account> - Google Drive", so the label is the only reliable tell. */
+    wchar_t label[MAX_PATH + 1] = L"";
+    if (GetVolumeInformationW(root, label, MAX_PATH + 1, NULL, NULL, NULL, NULL, 0) &&
+        wcsstr(label, L"Google")) {
+        return true;
+    }
+    return false;
 }
 
 int rata_screen_get_view_fps(int node_idx, uint32_t* out_cur, uint32_t* out_peak, int max_views) {
@@ -3303,6 +3527,17 @@ void rata_screen_push_audio(int node_idx, const float* interleaved_lr, uint32_t 
     }
     MemoryBarrier();
     InterlockedExchange(&r->ring_w, (LONG)wi);
+
+    /* Ring full (encoder stalled for seconds): remember how much was lost and where, after
+     * publishing ring_w, so the writer inserts the same duration of silence there. */
+    if (n < frames) {
+        LONG lost = (LONG)(frames - n);
+        if (InterlockedCompareExchange(&r->gap_frames, 0, 0) == 0) {
+            InterlockedExchange(&r->gap_pos, (LONG)wi);
+        }
+        InterlockedExchangeAdd(&r->gap_frames, lost);
+        InterlockedExchangeAdd64(&r->dropped_total, lost);
+    }
 }
 
 void rata_screen_preview_sync(int node_idx, const RataAppState* st) {

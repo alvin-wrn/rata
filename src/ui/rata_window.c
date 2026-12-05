@@ -2459,6 +2459,23 @@ static void draw_preview_widget(RataWinState* ws, const RataTheme* th, int px, i
     if (recording) swprintf(pv_tag, 40, L"\x25CF REC \u00B7 %ux%u", (unsigned)out_w, (unsigned)out_h);
     else           swprintf(pv_tag, 40, L"\x25CF LIVE \u00B7 %ux%u", (unsigned)out_w, (unsigned)out_h);
     rata_draw_text(s->hdc, pv_pill, pv_tag, recording ? RGB(255, 255, 255) : th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+
+    /* A camera in this preview cannot be opened: say why instead of showing black. */
+    long cam_hr = rata_screen_get_cam_error();
+    if (cam_hr != 0) {
+        wchar_t msg[200];
+        if ((unsigned long)cam_hr == 0x80070490ul && rata_screen_running_from_virtual_drive()) {
+            swprintf(msg, 200, L"Camera blocked by Windows: RATA is running from Google Drive. "
+                               L"Run rata.exe from a local folder (e.g. C:\\) to use cameras.");
+        } else {
+            swprintf(msg, 200, L"Camera unavailable (0x%08lX) \u00B7 retrying...", (unsigned long)cam_hr);
+        }
+        RECT ban = { pv_inner.left + 6, pv_inner.bottom - 46, pv_inner.right - 6, pv_inner.bottom - 6 };
+        rata_fill_round_rect(s, ban, 4.0f, RGB(60, 16, 24), th->danger, 0.92f);
+        GdiFlush();
+        RECT tr = { ban.left + 8, ban.top + 2, ban.right - 8, ban.bottom - 2 };
+        rata_draw_text(s->hdc, tr, msg, RGB(255, 220, 225), ws->f_sm, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+    }
 }
 
 static int draw_scr_slider_row(RataWinState* ws, const RataTheme* th, int px, int pw, int y,

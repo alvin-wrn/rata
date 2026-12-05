@@ -375,7 +375,15 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     /* RATA_ICON_SCREEN */
     { "M3 5 H21 V16 H3 Z M8 20 H16 M12 16 V20 M12 10.5 A1.5 1.5 0 1 0 12 10.49", 1.75f, false },
     /* RATA_ICON_LAYOUT */
-    { "M3 4 H21 V20 H3 Z M11 4 V20 M11 12 H21", 1.75f, false }
+    { "M3 4 H21 V20 H3 Z M11 4 V20 M11 12 H21", 1.75f, false },
+    /* RATA_ICON_CAMERA: video camera body + lens cone */
+    { "M3 7 H15 V17 H3 Z M15 10.5 L21 7 V17 L15 13.5", 1.75f, false },
+    /* RATA_ICON_WINDOW: app window with title bar */
+    { "M3 4 H21 V20 H3 Z M3 8.5 H21 M6 6.25 H6.01 M8.5 6.25 H8.51", 1.75f, false },
+    /* RATA_ICON_AUDIO: waveform bars */
+    { "M3 12 H4 M7 8.5 V15.5 M11 4.5 V19.5 M15 7.5 V16.5 M19 10 V14 M20.5 12 H21", 1.85f, false },
+    /* RATA_ICON_VIDEO: frame with play triangle */
+    { "M3 5 H21 V19 H3 Z M10 9 L15 12 L10 15 Z", 1.75f, false }
 };
 
 void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, COLORREF col, float alpha) {

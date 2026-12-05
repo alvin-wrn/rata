@@ -105,7 +105,6 @@ typedef enum RataMenuGroup {
     RATA_GRP_ADD_LOOPBACK,
     RATA_GRP_ADD_BUSES,
     RATA_GRP_ADD_OUTPUT,
-    RATA_GRP_ADD_SCREENS,
     RATA_GRP_ADD_LAYOUTS,
     RATA_GRP_LAYOUT_CTX,
     RATA_GRP_ORG,
@@ -136,7 +135,12 @@ typedef enum RataMenuGroup {
     RATA_GRP_SCR_BITRATE,
     RATA_GRP_LAYER_ASPECT,
     RATA_GRP_LAYER_FIT,
-    RATA_GRP_CROP_ASPECT
+    RATA_GRP_CROP_ASPECT,
+    RATA_GRP_ADD_AUDIO,     /* Add > Audio: Inputs, Apps, Loopbacks, Buses, Outputs */
+    RATA_GRP_ADD_VIDEO,     /* Add > Video: Monitors, Cameras, App windows, Layouts */
+    RATA_GRP_ADD_MONITORS,
+    RATA_GRP_ADD_CAMERAS,
+    RATA_GRP_ADD_WINDOWS
 } RataMenuGroup;
 
 typedef struct RataMenuResult {

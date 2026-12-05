@@ -74,14 +74,27 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
 
         case RATA_GRP_ADD:
-            *out_w = 164;
-            add_item(out, out_cnt, L"Input",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Apps",     RATA_ICON_LAYERS,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Loopback", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Buses",    RATA_ICON_BUS,      true, RATA_GRP_ADD_BUSES,    RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Output",   RATA_ICON_SPEAKER,  true, RATA_GRP_ADD_OUTPUT,   RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Screens",  RATA_ICON_SCREEN,   true, RATA_GRP_ADD_SCREENS,  RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Layouts",  RATA_ICON_LAYOUT,   true, RATA_GRP_ADD_LAYOUTS,  RATA_ACT_NONE, 0);
+            *out_w = 140;
+            add_item(out, out_cnt, L"Audio", RATA_ICON_AUDIO, true, RATA_GRP_ADD_AUDIO, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Video", RATA_ICON_VIDEO, true, RATA_GRP_ADD_VIDEO, RATA_ACT_NONE, 0);
+            break;
+
+        /* Same categories, order and names as the left panel's Audio / Video tabs. */
+        case RATA_GRP_ADD_AUDIO:
+            *out_w = 160;
+            add_item(out, out_cnt, L"Inputs",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Apps",      RATA_ICON_WINDOW,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Loopbacks", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Buses",     RATA_ICON_BUS,      true, RATA_GRP_ADD_BUSES,    RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Outputs",   RATA_ICON_SPEAKER,  true, RATA_GRP_ADD_OUTPUT,   RATA_ACT_NONE, 0);
+            break;
+
+        case RATA_GRP_ADD_VIDEO:
+            *out_w = 168;
+            add_item(out, out_cnt, L"Monitors",    RATA_ICON_SCREEN, true, RATA_GRP_ADD_MONITORS, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Cameras",     RATA_ICON_CAMERA, true, RATA_GRP_ADD_CAMERAS,  RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"App windows", RATA_ICON_WINDOW, true, RATA_GRP_ADD_WINDOWS,  RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Layouts",     RATA_ICON_LAYOUT, true, RATA_GRP_ADD_LAYOUTS,  RATA_ACT_NONE, 0);
             break;
 
         case RATA_GRP_ADD_INPUT: {
@@ -167,25 +180,26 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
         }
 
-        case RATA_GRP_ADD_SCREENS: {
+        case RATA_GRP_ADD_MONITORS:
+        case RATA_GRP_ADD_CAMERAS:
+        case RATA_GRP_ADD_WINDOWS: {
+            RataScreenSourceKind want = RATA_SCR_MONITOR;
+            RataIconId     ic   = RATA_ICON_SCREEN;
+            const wchar_t* none = L"(No monitors)";
+            if (grp == RATA_GRP_ADD_CAMERAS) { want = RATA_SCR_CAMERA; ic = RATA_ICON_CAMERA; none = L"(No cameras)"; }
+            if (grp == RATA_GRP_ADD_WINDOWS) { want = RATA_SCR_WINDOW; ic = RATA_ICON_WINDOW; none = L"(No open windows)"; }
             *out_w = 264;
-            if (!st || st->devs.num_screens == 0) {
-                add_item(out, out_cnt, L"(No screens, cameras, or windows)", 0, false, -1, RATA_ACT_NONE, 0);
+            /* The param stays the index into st->devs.screens, as RATA_ACT_ADD_SCREEN expects. */
+            for (uint32_t i = 0; st && i < st->devs.num_screens && *out_cnt < MAX_DYN_ITEMS; ++i) {
+                const RataScreenTarget* sc = &st->devs.screens[i];
+                if (sc->kind != want) continue;
+                wchar_t wname[128];
+                utf8_to_wide(sc->name, wname, 128);
+                add_item(out, out_cnt, wname, ic, true, -1, RATA_ACT_ADD_SCREEN, (int32_t)i);
+            }
+            if (*out_cnt == 0) {
+                add_item(out, out_cnt, none, 0, false, -1, RATA_ACT_NONE, 0);
                 out[0].disabled = true;
-            } else {
-                int prev_kind = -1;
-                for (uint32_t i = 0; i < st->devs.num_screens && *out_cnt < MAX_DYN_ITEMS; ++i) {
-                    const RataScreenTarget* sc = &st->devs.screens[i];
-                    if (prev_kind >= 0 && (int)sc->kind != prev_kind) {
-                        add_sep(out, out_cnt);
-                    }
-                    prev_kind = (int)sc->kind;
-                    wchar_t wname[128];
-                    utf8_to_wide(sc->name, wname, 128);
-                    add_item(out, out_cnt, wname,
-                             sc->kind == RATA_SCR_WINDOW ? RATA_ICON_LAYERS : RATA_ICON_SCREEN,
-                             true, -1, RATA_ACT_ADD_SCREEN, (int32_t)i);
-                }
             }
             break;
         }
