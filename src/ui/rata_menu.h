@@ -205,7 +205,9 @@ typedef enum RataMenuGroup {
     RATA_GRP_PRESET_CTX,      /* a preset in the library: Rename..., Delete */
     RATA_GRP_NOTE_CTX,        /* a map note: Edit, Color >, Delete */
     RATA_GRP_NOTE_COLOR,
-    RATA_GRP_PARAM_CTX        /* a setting label of the inspector: Add Note */
+    RATA_GRP_PARAM_CTX,       /* a setting label of the inspector: Add Note */
+    RATA_GRP_SEL_MOVE,        /* Organize > Move: Center, Left, Right, Top, Bottom */
+    RATA_GRP_SEL_SIGNAL       /* selection > Signal: Bypass, Mute */
 } RataMenuGroup;
 
 typedef struct RataMenuResult {
@@ -227,7 +229,8 @@ typedef struct RataMenuState {
     int  sel_cam;        /* -1: no Stream node selected, 0: offer Register Camera, 1: offer Unregister Camera */
     int  sel_node_cnt;  /* selected nodes (wire and selection menus) */
     int  ins_media;     /* RataMedia of the selected wires a processor can be inserted on, 0 = none/mixed */
-    int  replace_node;  /* single selected node offered for Replace, -1 = none */
+    int  replace_node;  /* first selected node, offered for Replace (all selected nodes become one), -1 = none */
+    bool replace_mixed; /* the selected nodes are of kinds no single node replaces */
     int  fx_param;      /* RATA_GRP_FX_CHOICE: parameter whose choices are listed */
     int  sel_note_cnt;  /* selected map notes (selection menu) */
 
@@ -245,6 +248,8 @@ void rata_menu_open_fx_choice(RataMenuState* m, int node_idx, int param, RECT an
 void rata_menu_open_ctx(RataMenuState* m, int group, int target_idx, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_close(RataMenuState* m);
+/* Submenu Replace offers for a node (its category), -1 when it has nothing to swap with */
+int  rata_menu_replace_group(const RataAppState* st, int node);
 /* Lays the panels out again after the caller changed the state the items depend on */
 void rata_menu_relayout(RataMenuState* m, const RataAppState* st);
 

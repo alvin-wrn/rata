@@ -79,6 +79,8 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_menu.c ^
     src\ui\rata_notes.c ^
     src\ui\rata_library.c ^
+    src\ui\rata_textedit.c ^
+    src\ui\rata_undo.c ^
     src\ui\rata_window.c ^
     "%STAGE%\rata_res.o" ^
     -o bin\rata.exe ^

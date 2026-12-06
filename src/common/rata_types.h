@@ -454,6 +454,7 @@ typedef struct RataWire {
 #define RATA_MAX_NOTES   128
 #define RATA_NOTE_TEXT   480
 #define RATA_NOTE_KEY    48
+#define RATA_NOTE_TITLE  64
 #define RATA_NOTE_COLORS 5
 
 typedef enum RataNoteKind {
@@ -469,6 +470,7 @@ typedef struct RataNote {
     int32_t  node;                  /* Node and param notes: the node they belong to */
     char     key[RATA_NOTE_KEY];    /* Param notes: the setting (inspector label) */
     float    x, y, w, h;            /* Map notes: world rectangle */
+    char     title[RATA_NOTE_TITLE]; /* UTF-8, optional */
     char     text[RATA_NOTE_TEXT];  /* UTF-8, may hold line breaks */
 } RataNote;
 

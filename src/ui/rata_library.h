@@ -12,6 +12,7 @@
 #include "ui/rata_theme.h"
 #include "ui/rata_menu.h"
 #include "ui/rata_svg_icons.h"
+#include "ui/rata_textedit.h"
 
 typedef enum RataLibSection {
     RATA_LIB_SOURCES = 0,
@@ -59,6 +60,7 @@ typedef struct RataLibrary {
     int         section;
     int         scroll[RATA_LIB_SECTION_COUNT + 1];   /* pixels; last = search results */
     wchar_t     search[64];
+    RataTextEdit search_te;                           /* edits search */
     bool        search_focus;
     uint32_t    collapsed;                            /* bit per group */
     int         ctx_item;                             /* entry whose context menu is open, -1 */

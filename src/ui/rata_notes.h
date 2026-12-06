@@ -20,7 +20,8 @@ typedef enum RataNoteHitType {
     RATA_NH_PARAM_TAB,    /* tab beside the inspector */
     RATA_NH_CARD,         /* an unfolded note */
     RATA_NH_CARD_DEL,     /* its delete button */
-    RATA_NH_CARD_ADD      /* "Add note" closing an unfolded list */
+    RATA_NH_CARD_ADD,     /* "Add note" closing an unfolded list */
+    RATA_NH_LINK          /* a web link in a note's text: off / len in the text as UTF-16 */
 } RataNoteHitType;
 
 typedef struct RataNoteHit {
@@ -29,6 +30,7 @@ typedef struct RataNoteHit {
     uint8_t layer;        /* 0: on the map (under the side panels), 1: over the panels */
     int16_t note;
     int16_t node;
+    int16_t off, len;     /* RATA_NH_LINK */
     char    key[RATA_NOTE_KEY];
 } RataNoteHit;
 
@@ -44,6 +46,9 @@ typedef struct RataNoteAnchor {
 typedef struct RataNotesUi {
     HFONT       f_sm;
     HFONT       f_bold;
+    HFONT       f_note;             /* handwriting-like: italic text, bold italic title, underlined links */
+    HFONT       f_note_title;
+    HFONT       f_note_link;
     POINT       mouse;
     const bool* sel_notes;          /* RATA_MAX_NOTES */
     int         open_node;          /* node whose notes are unfolded, -1 = none */
@@ -82,6 +87,9 @@ void rata_notes_draw_param(RataNotesUi* ui, RataSurface* s, RECT vp, const RataA
 const RataNoteHit*    rata_notes_hit(const RataNotesUi* ui, POINT pt, int layer);
 const RataNoteAnchor* rata_notes_anchor_at(const RataNotesUi* ui, POINT pt);
 const RataNoteAnchor* rata_notes_anchor_find(const RataNotesUi* ui, const char* key);
+
+/* Web link (http://, https://, www.) starting at t[i]: its length without trailing punctuation, 0 = none */
+int  rata_note_link_len(const wchar_t* t, int i);
 
 RECT rata_note_map_rect(const RataAppState* st, RECT vp, const RataNote* n);
 bool rata_note_map_hits_rect(const RataAppState* st, RECT vp, const RataNote* n, RECT r);

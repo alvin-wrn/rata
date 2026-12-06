@@ -459,6 +459,11 @@ static void save_note(FILE* f, int i, const RataNote* n, int node, float ox, flo
     fprintf(f, "[note %d]\nkind=%d\nnode=%d\ncolor=%d\n", i, (int)n->kind, node, (int)n->color);
     if (n->kind == RATA_NOTE_PARAM) fprintf(f, "key=%s\n", n->key);
     if (n->kind == RATA_NOTE_MAP) fprintf(f, "x=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n", n->x - ox, n->y - oy, n->w, n->h);
+    if (n->title[0]) {
+        fputs("title=", f);
+        write_escaped(f, n->title);
+        fputc('\n', f);
+    }
     fputs("text=", f);
     write_escaped(f, n->text);
     fputc('\n', f);
@@ -473,6 +478,7 @@ static void load_note_key(RataNote* n, const char* k, const char* v) {
     else if (strcmp(k, "y") == 0)     n->y = (float)atof(v);
     else if (strcmp(k, "w") == 0)     { float w = (float)atof(v); if (w >= 80.0f && w <= 2000.0f) n->w = w; }
     else if (strcmp(k, "h") == 0)     { float h = (float)atof(v); if (h >= 50.0f && h <= 2000.0f) n->h = h; }
+    else if (strcmp(k, "title") == 0) unescape_into(v, n->title, sizeof(n->title));
     else if (strcmp(k, "text") == 0)  unescape_into(v, n->text, sizeof(n->text));
 }
 

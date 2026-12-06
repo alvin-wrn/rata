@@ -82,6 +82,10 @@ static int replace_group_for(const RataAppState* st, int node) {
     }
 }
 
+int rata_menu_replace_group(const RataAppState* st, int node) {
+    return replace_group_for(st, node);
+}
+
 /* Insert item: enabled only when every selected wire takes a processor of one media */
 static void add_insert_item(MenuItem* out, int* cnt, const RataMenuState* m) {
     int media = m ? m->ins_media : 0;
@@ -100,8 +104,6 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Add",          RATA_ICON_PLUS,   true, RATA_GRP_ADD,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Organization", RATA_ICON_LAYERS, true, RATA_GRP_ORG,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Customize",    RATA_ICON_EDIT,   true, RATA_GRP_CUSTOMIZE, RATA_ACT_NONE, 0);
-            add_sep(out, out_cnt);
-            add_item(out, out_cnt, L"Note",         RATA_ICON_NOTE,   true, -1, RATA_ACT_NOTE_ADD_MAP, 0);
             break;
 
         case RATA_GRP_ADD:
@@ -112,6 +114,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Export", RATA_ICON_EXPORT, true, RATA_GRP_ADD_EXPORT, RATA_ACT_NONE, 0);
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Preset", RATA_ICON_PRESET, true, RATA_GRP_ADD_PRESET, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Note",   RATA_ICON_NOTE,   true, -1, RATA_ACT_NOTE_ADD_MAP, 0);
             break;
 
         case RATA_GRP_ADD_PRESET:
@@ -408,12 +411,11 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_SEL_CTX: {
             *out_w = 152;
             bool has_nodes   = m ? m->sel_has_nodes : false;
-            bool any_unmuted = m ? m->sel_any_unmuted : true;
-            if (m && m->ins_media != 0) {
-                add_insert_item(out, out_cnt, m);
+            if (m && m->ins_media != 0 && m->sel_node_cnt == 0) {
+                add_insert_item(out, out_cnt, m);   /* only wires selected */
             }
             if (m && m->replace_node >= 0) {
-                int rg = replace_group_for(st, m->replace_node);
+                int rg = m->replace_mixed ? -1 : replace_group_for(st, m->replace_node);
                 add_item(out, out_cnt, L"Replace", RATA_ICON_LOOPBACK, true, rg, RATA_ACT_NONE, 0);
                 if (rg < 0) out[*out_cnt - 1].disabled = true;
             }
@@ -426,29 +428,42 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (m && m->sel_node_cnt == 1 && m->replace_node >= 0) {
                 add_item(out, out_cnt, L"Add Note", RATA_ICON_NOTE, true, -1, RATA_ACT_NOTE_ADD_NODE, m->replace_node);
             }
-            if (m && m->sel_bypass >= 0) {
-                add_item(out, out_cnt, m->sel_bypass ? L"Remove Bypass" : L"Bypass", RATA_ICON_LOOPBACK, true, -1, RATA_ACT_SEL_BYPASS, 0);
-            }
+            add_item(out, out_cnt, L"Signal", RATA_ICON_AUDIO, true, RATA_GRP_SEL_SIGNAL, RATA_ACT_NONE, 0);
             if (m && m->sel_cam >= 0) {
                 *out_w = 182;
                 add_item(out, out_cnt, m->sel_cam ? L"Unregister Camera" : L"Register Camera",
                          m->sel_cam ? RATA_ICON_CLOSE : RATA_ICON_STREAM, true, -1, RATA_ACT_SEL_CAM_REG, 0);
             }
-            add_item(out, out_cnt, any_unmuted ? L"Mute" : L"Unmute", RATA_ICON_CLOSE, true, -1, RATA_ACT_SEL_MUTE, 0);
+            add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
             break;
         }
 
+        case RATA_GRP_SEL_SIGNAL: {
+            /* What reaches the next node: passed through unprocessed, or silenced */
+            *out_w = 160;
+            bool any_unmuted = m ? m->sel_any_unmuted : true;
+            if (m && m->sel_bypass >= 0) {
+                add_item(out, out_cnt, m->sel_bypass ? L"Remove Bypass" : L"Bypass", RATA_ICON_LOOPBACK, true, -1, RATA_ACT_SEL_BYPASS, 0);
+            }
+            add_item(out, out_cnt, any_unmuted ? L"Mute" : L"Unmute", RATA_ICON_CLOSE, true, -1, RATA_ACT_SEL_MUTE, 0);
+            break;
+        }
+
         case RATA_GRP_SEL_ORG:
+            *out_w = 136;
+            add_item(out, out_cnt, L"Move",   RATA_ICON_LOCATE, true, RATA_GRP_SEL_MOVE,  RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Align",  RATA_ICON_GRID,   true, RATA_GRP_SEL_ALIGN, RATA_ACT_NONE, 0);
+            if (!m || m->sel_node_cnt < 2) out[*out_cnt - 1].disabled = true;
+            break;
+
+        case RATA_GRP_SEL_MOVE:
             *out_w = 136;
             add_item(out, out_cnt, L"Center", RATA_ICON_LOCATE, true, -1, RATA_ACT_SEL_ORG_CENTER, 0);
             add_item(out, out_cnt, L"Left",   0,                false, -1, RATA_ACT_SEL_ORG_LEFT,   0);
             add_item(out, out_cnt, L"Right",  0,                false, -1, RATA_ACT_SEL_ORG_RIGHT,  0);
             add_item(out, out_cnt, L"Top",    0,                false, -1, RATA_ACT_SEL_ORG_TOP,    0);
             add_item(out, out_cnt, L"Bottom", 0,                false, -1, RATA_ACT_SEL_ORG_BOTTOM, 0);
-            add_sep(out, out_cnt);
-            add_item(out, out_cnt, L"Align",  RATA_ICON_GRID,   true, RATA_GRP_SEL_ALIGN, RATA_ACT_NONE, 0);
-            if (!m || m->sel_node_cnt < 2) out[*out_cnt - 1].disabled = true;
             break;
 
         case RATA_GRP_SEL_ALIGN:

@@ -99,6 +99,7 @@ void rata_library_init(RataLibrary* lib) {
     lib->open     = true;
     lib->section  = RATA_LIB_SOURCES;
     lib->ctx_item = -1;
+    rata_te_bind(&lib->search_te, lib->search, 64, false);
 }
 
 bool rata_library_searching(const RataLibrary* lib) {
@@ -339,16 +340,20 @@ void rata_library_render(RataLibrary* lib, RataSurface* s, RECT rect, const Rata
         SetRectEmpty(&lib->r_search_clear);
     }
     GdiFlush();
-    if (lib->search[0]) {
-        rata_draw_text(s->hdc, st_r, lib->search, th->text, f->reg, DT_LEFT | DT_VCENTER);
-    } else {
-        rata_draw_text(s->hdc, st_r, L"Search devices, processors, presets…", th->text_muted, f->reg, DT_LEFT | DT_VCENTER);
+    if (!lib->search[0]) {
+        rata_draw_text(s->hdc, (RECT){ st_r.left + (lib->search_focus ? 3 : 0), st_r.top, st_r.right, st_r.bottom },
+                       L"Search devices, processors, presets…", th->text_muted, f->reg, DT_LEFT | DT_VCENTER);
     }
-    if (lib->search_focus && ((GetTickCount() / 500u) & 1u) == 0u) {
-        int cx = st_r.left + (lib->search[0] ? text_w(s->hdc, f->reg, lib->search) : 0) + 1;
-        if (cx > st_r.right) cx = st_r.right;
-        GdiFlush();
-        rata_fill_rect(s, (RECT){ cx, st_r.top + 8, cx + 1, st_r.bottom - 8 }, th->accent_hi, 1.0f);
+    {
+        /* The field itself: caret and selection; st_r's left edge is where the text starts */
+        RataTeStyle ts = { 0 };
+        ts.font      = f->reg;
+        ts.text      = th->text;
+        ts.sel_bg    = th->accent;
+        ts.sel_alpha = 0.38f;
+        ts.caret     = th->accent_hi;
+        ts.focused   = lib->search_focus;
+        rata_te_draw_line(&lib->search_te, s, (RECT){ st_r.left - 8, st_r.top, st_r.right + 8, st_r.bottom }, &ts);
     }
 
     /* Section tabs */
