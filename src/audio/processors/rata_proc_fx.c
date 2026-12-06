@@ -142,3 +142,62 @@ void rata_fx_dsp_bypass(RataFxDsp* f)
     impl_reset(f);
     f->cleared = true;
 }
+
+/* ---- Fixed filters beside an EQ curve (drawn by the inspector under the curve) ------------ */
+
+static int resp_lc(RataBq* q, double f, double fs) {
+    if (f > 10.5 && f < fs * 0.45) { rata_bq_hp(q, f, 0.7071, fs); return 1; }
+    return 0;
+}
+static int resp_hc(RataBq* q, double f, double fs) {
+    if (f < 19990.0 && f < fs * 0.45) { rata_bq_lp(q, f, 0.7071, fs); return 1; }
+    return 0;
+}
+static double resp_cl(double f, double fs) { return f > fs * 0.45 ? fs * 0.45 : f; }
+
+bool rata_fx_filter_response(const RataFxSettings* fx, int proc_type, int curve, double sr,
+                             const float* hz, float* db, int n)
+{
+    if (!fx || !hz || !db || n <= 0) return false;
+    const float* v = fx->val;
+    RataBq q[8];
+    int nq = 0;
+    switch (proc_type) {
+    case RATA_APROC_OVERDRIVE:
+    case RATA_APROC_DISTORTION:
+    case RATA_APROC_FUZZ:
+        if (curve == RATA_DRV_C_PRE) {
+            nq += resp_lc(&q[nq], v[RATA_DRV_PRE_LOWCUT], sr);
+            nq += resp_hc(&q[nq], v[RATA_DRV_PRE_HICUT], sr);
+            rata_bq_peak(&q[nq++], resp_cl(v[RATA_DRV_PRE_MID_FREQ], sr), v[RATA_DRV_PRE_MID_Q], v[RATA_DRV_PRE_MID_GAIN], sr);
+            rata_bq_highshelf(&q[nq++], resp_cl(v[RATA_DRV_EMPH_FREQ], sr), 0.7071, v[RATA_DRV_EMPH], sr);
+        } else if (curve == RATA_DRV_C_POST) {
+            rata_bq_highshelf(&q[nq++], resp_cl(v[RATA_DRV_EMPH_FREQ], sr), 0.7071, -(double)v[RATA_DRV_EMPH], sr);
+            rata_bq_lowshelf(&q[nq++], resp_cl(v[RATA_DRV_BASS_FREQ], sr), 0.7071, v[RATA_DRV_BASS], sr);
+            rata_bq_peak(&q[nq++], resp_cl(v[RATA_DRV_MID_FREQ], sr), v[RATA_DRV_MID_Q], v[RATA_DRV_MID], sr);
+            rata_bq_highshelf(&q[nq++], resp_cl(v[RATA_DRV_TREBLE_FREQ], sr), 0.7071, v[RATA_DRV_TREBLE], sr);
+            rata_bq_highshelf(&q[nq++], resp_cl(v[RATA_DRV_PRESENCE_FREQ], sr), 0.9, v[RATA_DRV_PRESENCE], sr);
+            nq += resp_lc(&q[nq], v[RATA_DRV_POST_LOWCUT], sr);
+            nq += resp_hc(&q[nq], v[RATA_DRV_POST_HICUT], sr);
+        } else return false;
+        break;
+    case RATA_APROC_DELAY:
+        if (curve != RATA_DLY_C_FB) return false;
+        nq += resp_lc(&q[nq], v[RATA_DLY_LOWCUT], sr);
+        nq += resp_hc(&q[nq], v[RATA_DLY_HICUT], sr);
+        break;
+    case RATA_APROC_REVERB:
+        if (curve != RATA_RVB_C_WET) return false;
+        nq += resp_lc(&q[nq], v[RATA_RVB_LOWCUT], sr);
+        nq += resp_hc(&q[nq], v[RATA_RVB_HICUT], sr);
+        break;
+    default:
+        return false;
+    }
+    for (int k = 0; k < n; ++k) {
+        double s = 0.0;
+        for (int i = 0; i < nq; ++i) s += rata_bq_mag_db(&q[i], (double)hz[k], sr);
+        db[k] = (float)s;
+    }
+    return true;
+}

@@ -161,6 +161,10 @@ void       rata_fx_dsp_bypass(RataFxDsp* f);   /* Clears tails once, cheap to ca
 bool       rata_fx_dsp_meters(const RataFxDsp* f, float* in_db, float* gr_db);
 /* Frequency response of a Mic Placement setting (dB at each hz[k]), for the inspector */
 void       rata_mic_response(const RataFxSettings* fx, double sr, const float* hz, float* db, int n);
+/* Response (dB at each hz[k]) of the fixed filters that work beside EQ curve curve of a
+   processor (Drive pre / post, Delay feedback, Reverb wet); false when that curve has none */
+bool       rata_fx_filter_response(const RataFxSettings* fx, int proc_type, int curve, double sr,
+                                    const float* hz, float* db, int n);
 
 void  rata_proc_compressor_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
 void  rata_proc_compressor_bypass(RataProcState* d);

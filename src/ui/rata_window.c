@@ -277,6 +277,7 @@ typedef struct RataInspHits {
     /* Table-driven processors, indexed by parameter / curve */
     RECT               fx_on;
     RECT               fx_dyn;      /* Compressor / Limiter transfer graph */
+    RECT               fx_room;     /* Reverb room designer */
     RECT               fx_val[RATA_FX_MAX_PARAMS];
     RECT               fx_min[RATA_FX_MAX_PARAMS];
     RECT               fx_max[RATA_FX_MAX_PARAMS];
@@ -6039,6 +6040,7 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
     if (plot_w > 512) plot_w = 512;
 
     /* Reference: what the processor actually does with this curve and the parameters */
+    bool filt_ref = false;
     if (fx_curve_is_drive_shape(nd, c) && plot_w > 2) {
         RataDriveCurveParams cp;
         rata_drive_curve_params(&nd->fx, &cp);
@@ -6068,6 +6070,21 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
             float cx = (float)(pr.left + dx), cy = (float)eq_y_to_py(pr, ec, db[dx] - ref);
             if (dx > 0) rata_draw_line_aa(s, prev_x, prev_y, cx, cy, 1.5f, th->text_soft, 0.55f);
             prev_x = cx; prev_y = cy;
+        }
+    } else if (kind == RATA_FXC_EQ && plot_w > 2) {
+        /* The processor's own filters (cuts, tone stack) plus this curve: what the band really gets */
+        static float hz[512], db[512];
+        int n = plot_w;
+        for (int dx = 0; dx < n; ++dx) hz[dx] = fx_curve_x_val(ec, kind, (float)dx / (float)(n - 1));
+        if (rata_fx_filter_response(&nd->fx, nd->proc_type, c, 48000.0, hz, db, n)) {
+            float prev_x = 0.0f, prev_y = 0.0f;
+            for (int dx = 0; dx < n; ++dx) {
+                float tot = db[dx] + (ec->enabled ? rata_eq_eval(ec, (float)dx / (float)(n - 1)) : 0.0f);
+                float cx = (float)(pr.left + dx), cy = (float)eq_y_to_py(pr, ec, tot);
+                if (dx > 0) rata_draw_line_aa(s, prev_x, prev_y, cx, cy, 1.5f, th->text_soft, 0.55f);
+                prev_x = cx; prev_y = cy;
+            }
+            filt_ref = true;
         }
     }
 
@@ -6131,9 +6148,11 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
         : L"Click: add/drag  ·  Dbl-click: neutral  ·  Right-click: del";
     GdiFlush();
     rata_draw_text(s->hdc, (RECT){ gx, pr.bottom + 24, gx + gw, pr.bottom + 40 }, hint, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
-    if (fx_curve_is_drive_shape(nd, c) || (nd->proc_type == RATA_APROC_MIC && c == RATA_MIC_C_RESP)) {
+    if (fx_curve_is_drive_shape(nd, c) || filt_ref || (nd->proc_type == RATA_APROC_MIC && c == RATA_MIC_C_RESP)) {
         rata_draw_text(s->hdc, (RECT){ gx, pr.bottom + 40, gx + gw, pr.bottom + 56 },
-                       fx_curve_is_drive_shape(nd, c) ? L"Grey: resulting clipper curve" : L"Grey: total mic response (rel. 1 kHz)",
+                       fx_curve_is_drive_shape(nd, c) ? L"Grey: resulting clipper curve"
+                       : filt_ref ? L"Grey: this curve plus the cut and tone controls"
+                       : L"Grey: total mic response (rel. 1 kHz)",
                        th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
         return pr.bottom + 60;
     }
@@ -6640,6 +6659,216 @@ static void dyn_graph_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start)
     }
 }
 
+/* ---- Reverb room designer -------------------------------------------------------------------
+   A room seen from above and behind: the source on the front wall, the listener as a ball.
+   The room's corner sets Size (the geometric mean of width and depth) and Line Spread (the
+   squared depth / width ratio: an elongated room spreads its path lengths); the listener's
+   depth sets the Pre-Delay (near the source = the room answers late), its distance to a side
+   wall the Early Size (near a wall = early reflections arrive sooner). The rays are the first
+   reflections (as bright as Early Level); the walls show the absorption the Decay implies
+   (Sabine). */
+#define RVB_C 343.0f
+static float g_rvb_k, g_rvb_ox, g_rvb_oy;   /* projection, held for the whole drag */
+static int   g_rvb_mode;                    /* 0 corner, 1 listener */
+static float g_rvb_side = 1.0f;             /* listener on the right (+1) or left (-1) half */
+
+static bool rvb_is_room_node(const RataNode* nd) {
+    return nd->kind == RATA_NODE_AUDIO_PROC && nd->proc_type == RATA_APROC_REVERB;
+}
+
+static void rvb_dims(const float* v, float* W, float* D, float* H) {
+    float size = v[RATA_RVB_SIZE] > 0.1f ? v[RATA_RVB_SIZE] : 0.1f;
+    float a = sqrtf(v[RATA_RVB_SPREAD] > 1.0f ? v[RATA_RVB_SPREAD] : 1.0f);   /* depth / width */
+    *W = size / sqrtf(a);
+    *D = size * sqrtf(a);
+    *H = fminf(fmaxf(0.35f * size, 2.4f), 25.0f);
+}
+
+static float rvb_predelay_ms(const float* v) {
+    return v[RATA_RVB_SYNC] >= 0.5f ? rata_fx_div_ms(v[RATA_RVB_BPM], (int)v[RATA_RVB_DIV]) : v[RATA_RVB_PREDELAY];
+}
+
+static float rvb_src_z(float D) { return 0.08f * D; }
+
+/* Listener position (metres: x across from the centre, z from the front wall) */
+static void rvb_listener(const float* v, float W, float D, float* x, float* z) {
+    float xf = (100.0f - v[RATA_RVB_ER_SIZE]) / 80.0f;
+    xf = fminf(fmaxf(xf, 0.0f), 0.95f);
+    *x = g_rvb_side * xf * 0.5f * W;
+    float zs = rvb_src_z(D), tmax = 2000.0f * D / RVB_C;
+    float zf = 1.0f - fminf(fmaxf(rvb_predelay_ms(v) / tmax, 0.0f), 1.0f);
+    *z = zs + zf * (D - zs) * 0.92f + 0.04f * (D - zs);
+}
+
+static void rvb_proj(float x, float z, float h, float* sx, float* sy) {
+    *sx = g_rvb_ox + (x + z * 0.45f) * g_rvb_k;
+    *sy = g_rvb_oy - (z * 0.55f + h * 0.62f) * g_rvb_k;
+}
+
+static void rvb_unproj(float sx, float sy, float* x, float* z) {
+    *z = (g_rvb_oy - sy) / (0.55f * g_rvb_k);
+    *x = (sx - g_rvb_ox) / g_rvb_k - *z * 0.45f;
+}
+
+static void rvb_fit(RECT area, float W, float D, float H) {
+    float aw = (float)(area.right - area.left) - 36.0f, ah = (float)(area.bottom - area.top) - 30.0f;
+    float k1 = aw / (W + D * 0.45f), k2 = ah / (D * 0.55f + H * 0.62f);
+    g_rvb_k = fminf(k1, k2);
+    g_rvb_ox = (float)(area.left + area.right) * 0.5f - (D * 0.45f * 0.5f) * g_rvb_k;
+    g_rvb_oy = (float)area.bottom - 14.0f;
+}
+
+/* Convex quad, filled by scanning its bounding box */
+static void rvb_quad(RataSurface* s, const float* qx, const float* qy, COLORREF col, float alpha) {
+    float x0 = qx[0], x1 = qx[0], y0 = qy[0], y1 = qy[0];
+    for (int i = 1; i < 4; ++i) { x0 = fminf(x0, qx[i]); x1 = fmaxf(x1, qx[i]); y0 = fminf(y0, qy[i]); y1 = fmaxf(y1, qy[i]); }
+    float area = 0.0f;
+    for (int i = 0; i < 4; ++i) { int j = (i + 1) & 3; area += qx[i] * qy[j] - qx[j] * qy[i]; }
+    float sg = area >= 0.0f ? 1.0f : -1.0f;
+    for (int yy = (int)y0; yy <= (int)y1; ++yy)
+        for (int xx = (int)x0; xx <= (int)x1; ++xx) {
+            float cx = (float)xx + 0.5f, cy = (float)yy + 0.5f;
+            bool in = true;
+            for (int i = 0; i < 4 && in; ++i) {
+                int j = (i + 1) & 3;
+                in = sg * ((qx[j] - qx[i]) * (cy - qy[i]) - (qy[j] - qy[i]) * (cx - qx[i])) >= 0.0f;
+            }
+            if (in) rata_blend_px(s, xx, yy, col, alpha);
+        }
+}
+
+static int render_rvb_room(RataWinState* ws, const RataTheme* th, const RataNode* nd, int px, int pw, int y,
+                           POINT mpt, COLORREF col) {
+    RataSurface* s = &ws->surf;
+    const float* v = nd->fx.val;
+    float W, D, H;
+    rvb_dims(v, &W, &D, &H);
+    RECT area = { px + 12, y, px + pw - 14, y + 200 };
+    ws->ih.fx_room = area;
+    rata_fill_round_rect(s, area, 6.0f, th->bg_canvas, th->border, 0.9f);
+    if (ws->insp_drag_slider != 32) rvb_fit(area, W, D, H);
+    /* clip to the box inside the inspector's own clip, and put that one back afterwards */
+    bool had_clip = s->has_clip;
+    RECT old_clip = s->clip, rc = { area.left + 1, area.top + 1, area.right - 1, area.bottom - 1 };
+    if (had_clip) IntersectRect(&rc, &rc, &old_clip);
+    rata_surface_set_clip(s, rc);
+
+    /* corners: floor f[i], ceiling c[i]; 0 front-left, 1 front-right, 2 back-right, 3 back-left */
+    float cxw[4] = { -0.5f * W, 0.5f * W, 0.5f * W, -0.5f * W }, czw[4] = { 0.0f, 0.0f, D, D };
+    float fx_[4], fy_[4], cx_[4], cy_[4];
+    for (int i = 0; i < 4; ++i) { rvb_proj(cxw[i], czw[i], 0.0f, &fx_[i], &fy_[i]); rvb_proj(cxw[i], czw[i], H, &cx_[i], &cy_[i]); }
+
+    /* absorption the decay implies (Sabine), shown as how solid the walls look */
+    float t60 = fmaxf(v[RATA_RVB_DECAY], 0.05f);
+    float vol = W * D * H, surf = 2.0f * (W * D + W * H + D * H);
+    float absb = fminf(fmaxf(0.161f * vol / (surf * t60), 0.0f), 1.0f);
+    float wall_a = 0.05f + 0.22f * absb;
+    float q1x[4] = { fx_[3], fx_[2], cx_[2], cx_[3] }, q1y[4] = { fy_[3], fy_[2], cy_[2], cy_[3] };   /* back */
+    float q2x[4] = { fx_[0], fx_[3], cx_[3], cx_[0] }, q2y[4] = { fy_[0], fy_[3], cy_[3], cy_[0] };   /* left */
+    float q3x[4] = { fx_[1], fx_[2], cx_[2], cx_[1] }, q3y[4] = { fy_[1], fy_[2], cy_[2], cy_[1] };   /* right */
+    rvb_quad(s, fx_, fy_, col, 0.07f);
+    rvb_quad(s, q1x, q1y, th->text_soft, wall_a);
+    rvb_quad(s, q2x, q2y, th->text_soft, wall_a * 0.8f);
+    rvb_quad(s, q3x, q3y, th->text_soft, wall_a * 0.8f);
+    for (int i = 0; i < 4; ++i) {
+        int j = (i + 1) & 3;
+        rata_draw_line_aa(s, fx_[i], fy_[i], fx_[j], fy_[j], 1.2f, th->border_strong, 0.9f);
+        rata_draw_line_aa(s, cx_[i], cy_[i], cx_[j], cy_[j], 1.0f, th->border_strong, i == 0 ? 0.35f : 0.7f);
+        rata_draw_line_aa(s, fx_[i], fy_[i], cx_[i], cy_[i], 1.0f, th->border_strong, i < 2 ? 0.45f : 0.7f);
+    }
+
+    /* source, listener, direct path and first reflections (left, right, back walls) */
+    float zs = rvb_src_z(D), lx, lz;
+    rvb_listener(v, W, D, &lx, &lz);
+    float ssx, ssy, lsx, lsy;
+    rvb_proj(0.0f, zs, 0.0f, &ssx, &ssy);
+    rvb_proj(lx, lz, 0.0f, &lsx, &lsy);
+    float er_a = fminf(fmaxf((v[RATA_RVB_ER_LEVEL] + 60.0f) / 66.0f, 0.0f), 1.0f) * 0.75f;
+    float imx[3] = { -W, W, 0.0f }, imz[3] = { zs, zs, 2.0f * D - zs };   /* image sources */
+    float er_ms = 1e9f;
+    for (int k = 0; k < 3; ++k) {
+        float t;   /* where the line image -> listener meets the wall */
+        float wx, wz;
+        if (k < 2) { float xw = k == 0 ? -0.5f * W : 0.5f * W; t = (xw - imx[k]) / (lx - imx[k]); wx = xw; wz = imz[k] + t * (lz - imz[k]); }
+        else       { t = (D - imz[k]) / (lz - imz[k]); wz = D; wx = imx[k] + t * (lx - imx[k]); }
+        float path = hypotf(lx - imx[k], lz - imz[k]);
+        er_ms = fminf(er_ms, 1000.0f * (path - hypotf(lx, lz - zs)) / RVB_C);
+        float wsx, wsy;
+        rvb_proj(wx, wz, 0.0f, &wsx, &wsy);
+        if (er_a > 0.01f) {
+            rata_draw_line_aa(s, ssx, ssy, wsx, wsy, 1.0f, th->accent_hi, er_a * 0.7f);
+            rata_draw_line_aa(s, wsx, wsy, lsx, lsy, 1.0f, th->accent_hi, er_a);
+            rata_draw_circle_aa(s, wsx, wsy, 2.0f, th->accent_hi, er_a);
+        }
+    }
+    rata_draw_line_aa(s, ssx, ssy, lsx, lsy, 1.0f, th->text_soft, 0.45f);
+    rata_fill_round_rect(s, (RECT){ (int)ssx - 6, (int)ssy - 5, (int)ssx + 6, (int)ssy + 5 }, 2.0f, th->bg_chrome, th->text_soft, 0.9f);
+    rata_draw_circle_aa(s, ssx, ssy, 2.0f, th->text_soft, 1.0f);
+
+    bool drag = ws->insp_drag_slider == 32;
+    float hx, hy;   /* corner handle */
+    rvb_proj(0.5f * W, D, 0.0f, &hx, &hy);
+    float dhx = (float)mpt.x - hx, dhy = (float)mpt.y - hy, dlx = (float)mpt.x - lsx, dly = (float)mpt.y - lsy;
+    bool hov_c = (drag && g_rvb_mode == 0) || (!drag && dhx * dhx + dhy * dhy <= 100.0f);
+    bool hov_l = (drag && g_rvb_mode == 1) || (!drag && !hov_c && dlx * dlx + dly * dly <= 100.0f);
+    rata_draw_circle_aa(s, hx, hy, hov_c ? 7.0f : 5.5f, col, hov_c ? 0.4f : 0.25f);
+    rata_draw_circle_aa(s, hx, hy, 3.5f, hov_c ? th->text : col, 1.0f);
+    rata_draw_circle_aa(s, lsx, lsy + 1.5f, 7.5f, RGB(0, 0, 0), 0.25f);   /* shadow */
+    rata_draw_circle_aa(s, lsx, lsy, hov_l ? 7.5f : 6.5f, hov_l ? th->text : col, 1.0f);
+    rata_draw_circle_aa(s, lsx - 2.0f, lsy - 2.0f, 2.2f, RGB(255, 255, 255), 0.45f);
+    if (had_clip) rata_surface_set_clip(s, old_clip); else rata_surface_clear_clip(s);
+
+    int yt = area.bottom + 4;
+    wchar_t t1[160], t2[160];
+    swprintf(t1, 160, L"%.1f \u00D7 %.1f \u00D7 %.1f m  \u00B7  absorption %.2f  \u00B7  first reflection +%.0f ms",
+             (double)W, (double)D, (double)H, (double)absb, (double)fmaxf(er_ms, 0.0f));
+    swprintf(t2, 160, v[RATA_RVB_SYNC] >= 0.5f
+                      ? L"Corner: size and shape  \u00B7  Ball: towards a wall = early size (pre-delay follows the tempo)"
+                      : L"Corner: size and shape  \u00B7  Ball: depth = pre-delay, towards a wall = early size");
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, yt, px + pw - 14, yt + 18 }, t1, col, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    rata_draw_text(s->hdc, (RECT){ px + 12, yt + 18, px + pw - 14, yt + 36 }, t2, th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    return yt + 44;
+}
+
+/* Room drag (insp_drag_slider = 32) */
+static void rvb_room_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start) {
+    (void)ws;
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (!def || g_rvb_k <= 0.0f) return;
+    RataFxSettings* fx = &nd->fx;
+    float W, D, H;
+    rvb_dims(fx->val, &W, &D, &H);
+    if (start) {
+        float hx, hy, lsx, lsy, lx, lz;
+        rvb_proj(0.5f * W, D, 0.0f, &hx, &hy);
+        rvb_listener(fx->val, W, D, &lx, &lz);
+        rvb_proj(lx, lz, 0.0f, &lsx, &lsy);
+        float dc = ((float)pt.x - hx) * ((float)pt.x - hx) + ((float)pt.y - hy) * ((float)pt.y - hy);
+        float dl = ((float)pt.x - lsx) * ((float)pt.x - lsx) + ((float)pt.y - lsy) * ((float)pt.y - lsy);
+        g_rvb_mode = (dc <= 144.0f && dc <= dl) ? 0 : 1;
+    }
+    float x, z;
+    rvb_unproj((float)pt.x, (float)pt.y, &x, &z);
+    if (g_rvb_mode == 0) {
+        float w = fmaxf(2.0f * fabsf(x), 0.3f), d = fmaxf(z, 0.3f);
+        if (d < w * 1.02f) d = w * 1.02f;   /* drawn deeper than wide */
+        float size = sqrtf(w * d), a = d / w;
+        rata_fx_set_value(fx, def, RATA_RVB_SIZE, roundf(size * 10.0f) / 10.0f);
+        rata_fx_set_value(fx, def, RATA_RVB_SPREAD, roundf(a * a * 100.0f) / 100.0f);
+    } else {
+        g_rvb_side = x < 0.0f ? -1.0f : 1.0f;
+        float xf = fminf(fabsf(x) / (0.5f * W), 0.95f);
+        rata_fx_set_value(fx, def, RATA_RVB_ER_SIZE, roundf(100.0f - 80.0f * xf));
+        if (fx->val[RATA_RVB_SYNC] < 0.5f) {
+            float zs = rvb_src_z(D);
+            float zf = ((z - zs) - 0.04f * (D - zs)) / (0.92f * (D - zs));
+            zf = fminf(fmaxf(zf, 0.0f), 1.0f);
+            rata_fx_set_value(fx, def, RATA_RVB_PREDELAY, roundf((1.0f - zf) * 2000.0f * D / RVB_C * 10.0f) / 10.0f);
+        }
+    }
+}
+
 static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -6668,6 +6897,7 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
         y += 30;
     }
     if (dyn_is_graph_node(nd)) y = render_dyn_graph(ws, th, nd, px, pw, y, mpt, col);
+    if (rvb_is_room_node(nd)) y = render_rvb_room(ws, th, nd, px, pw, y, mpt, col);
 
     const char* cur_sec = NULL;
     const char* drawn_sec = NULL;
@@ -6866,6 +7096,13 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
         fx_after_edit(hwnd, ws, false);
         return true;
     }
+    if (rvb_is_room_node(nd) && PtInRect(&ws->ih.fx_room, pt)) {
+        rvb_room_drag(ws, nd, pt, true);
+        ws->insp_drag_slider = 32;
+        SetCapture(hwnd);
+        fx_after_edit(hwnd, ws, false);
+        return true;
+    }
     for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
         const RataFxParamDesc* d = &def->params[i];
         char title[64];
@@ -7008,6 +7245,14 @@ static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) 
         bool cmp = nd->proc_type == RATA_APROC_COMPRESSOR;
         rata_fx_reset_value(&nd->fx, def, cmp ? RATA_CMP_THRESH : RATA_LIM_INPUT);
         rata_fx_reset_value(&nd->fx, def, cmp ? RATA_CMP_RATIO : RATA_LIM_CEILING);
+        fx_after_edit(hwnd, ws, true);
+        return true;
+    }
+    if (rvb_is_room_node(nd) && PtInRect(&ws->ih.fx_room, pt)) {
+        rata_fx_reset_value(&nd->fx, def, RATA_RVB_SIZE);
+        rata_fx_reset_value(&nd->fx, def, RATA_RVB_SPREAD);
+        rata_fx_reset_value(&nd->fx, def, RATA_RVB_ER_SIZE);
+        rata_fx_reset_value(&nd->fx, def, RATA_RVB_PREDELAY);
         fx_after_edit(hwnd, ws, true);
         return true;
     }
@@ -8952,6 +9197,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->insp_drag_slider != 0) {
                 int sni = get_active_insp_node(ws);
+                if (sni >= 0 && ws->insp_drag_slider == 32) {
+                    rvb_room_drag(ws, &ws->app->nodes[sni], (POINT){ x, y }, false);
+                    fx_notify(ws, sni);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 if (sni >= 0 && ws->insp_drag_slider == 31) {
                     dyn_graph_drag(ws, &ws->app->nodes[sni], (POINT){ x, y }, false);
                     fx_notify(ws, sni);
