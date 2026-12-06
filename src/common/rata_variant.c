@@ -421,9 +421,24 @@ int rata_variant_rebuild(RataAppState* st) {
         bool m_var = nv >= 0 && st->nodes[nv].muted;
         bool m_in  = m_var || (ni >= 0 && st->nodes[ni].muted);
         bool m_out = m_var || (no >= 0 && st->nodes[no].muted);
+        /* Bypassed Variant node: the inside is skipped, each input port passes straight to the
+           matching output port (like a processor's bypass, applied to the whole block) */
+        bool byp = nv >= 0 && st->nodes[nv].bypass;
         for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
             const RataPortWire* a = &st->pwires[i];
             if (!a->used || a->variant != v) continue;
+            if (byp) {
+                if (!a->inner && a->side == 0) {
+                    /* outer source -> input port -> outer destinations on the same pin */
+                    for (int k = 0; k < RATA_MAX_PORT_WIRES; ++k) {
+                        const RataPortWire* c = &st->pwires[k];
+                        if (!c->used || c->variant != v || c->inner || c->side != 1 || c->port_pin != a->port_pin) continue;
+                        if (!derive_one(st, old, n_old, a->node, a->node_pin, c->node, c->node_pin, k,
+                                        a->props.muted || m_in || m_out)) fails++;
+                    }
+                }
+                continue;
+            }
             if (!a->inner && a->side == 0) {
                 /* outer source -> input port -> inner destinations / throughs */
                 for (int j = 0; j < RATA_MAX_PORT_WIRES; ++j) {
@@ -477,7 +492,7 @@ uint32_t rata_variant_signature(const RataAppState* st) {
         const RataNode* nd = &st->nodes[i];
         MIX(nd->used | (nd->parked << 1) | (nd->variant << 2) | (nd->vpos << 10) | ((uint32_t)nd->kind << 18));
         MIX(nd->var_ref);
-        if (rata_variant_is_special(nd->kind)) MIX(nd->used && nd->muted);   /* mutes what it passes on */
+        if (rata_variant_is_special(nd->kind)) MIX((nd->used && nd->muted) | ((nd->used && nd->bypass) << 1));   /* mute / bypass change what it passes on */
     }
     for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
         const RataPortWire* p = &st->pwires[i];

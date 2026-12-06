@@ -137,6 +137,7 @@ typedef enum RataMenuAction {
     RATA_ACT_VAR_OPEN,          /* target_idx: variant: its panel */
     RATA_ACT_VAR_RENAME,        /* target_idx: variant */
     RATA_ACT_VAR_ADD_POS,       /* target_idx: variant */
+    RATA_ACT_VAR_BYPASS,        /* target_idx: variant; its input passes straight to its output */
     RATA_ACT_VAR_DELETE,        /* target_idx: variant; the nodes stay */
     RATA_ACT_VAR_KEY,           /* target_idx: variant * 32 + position: type its key */
     RATA_ACT_VAR_KEY_CLEAR,     /* target_idx: variant * 32 + position */

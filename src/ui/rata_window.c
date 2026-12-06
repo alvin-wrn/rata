@@ -3696,6 +3696,17 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_VAR_ADD_POS:
             if (target_idx >= 0 && target_idx < RATA_MAX_VARIANTS) variant_add_pos_ui(hwnd, ws, target_idx);
             break;
+        case RATA_ACT_VAR_BYPASS:
+            if (target_idx >= 0 && target_idx < RATA_MAX_VARIANTS && st->variants[target_idx].used) {
+                int bn = rata_variant_node(st, target_idx, RATA_NODE_VARIANT);
+                if (bn >= 0) {
+                    st->nodes[bn].bypass = !st->nodes[bn].bypass;
+                    rata_variant_rebuild(st);
+                    variant_resync(hwnd, ws, NULL);
+                    set_toast(ws, st->nodes[bn].bypass ? L"Bypassed · the signal passes through unchanged" : L"Bypass removed", 1600);
+                }
+            }
+            break;
         case RATA_ACT_VAR_DELETE:
             if (target_idx >= 0 && target_idx < RATA_MAX_VARIANTS) variant_dissolve_ui(hwnd, ws, target_idx);
             break;
@@ -3753,16 +3764,17 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 const RataNode* nd = &st->nodes[i];
                 if (nd->used && ws->sel_nodes[i] && rata_node_can_bypass(nd) && !nd->bypass) any_off = true;
             }
-            bool vid = false;
+            bool vid = false, var = false;
             for (int i = 0; i < RATA_MAX_NODES; ++i) {
                 RataNode* nd = &st->nodes[i];
                 if (!nd->used || !ws->sel_nodes[i] || !rata_node_can_bypass(nd)) continue;
                 nd->bypass = any_off;
                 vid = vid || (nd->kind == RATA_NODE_VIDEO_PROC);
+                var = var || (nd->kind == RATA_NODE_VARIANT);
             }
             if (vid) refresh_video_node(st, ws->insp_node_idx); /* preview stays on the inspected node */
-            rata_audio_sync(ws->audio);
-            rata_config_save(st);
+            if (var) { rata_variant_rebuild(st); variant_resync(hwnd, ws, NULL); } /* remakes the derived wires */
+            else { rata_audio_sync(ws->audio); rata_config_save(st); }
             set_toast(ws, any_off ? L"Bypassed \u00B7 the signal passes through unchanged" : L"Bypass removed", 1600);
             break;
         }

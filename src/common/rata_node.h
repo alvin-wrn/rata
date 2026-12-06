@@ -31,9 +31,11 @@ static inline bool rata_node_is_analyzer(const RataNode* nd) {
            (nd->kind == RATA_NODE_VIDEO_PROC && rata_vproc_is_analyzer(nd->proc_type));
 }
 
-/* Nodes that can be bypassed: one input passed straight to its output (an analyzer changes
-   nothing, there is nothing to bypass) */
+/* Nodes that can be bypassed: their input is passed straight to their output (an analyzer
+   changes nothing, there is nothing to bypass). A Variant passes each of its input ports to
+   the matching output port, skipping the active position's inside. */
 static inline bool rata_node_can_bypass(const RataNode* nd) {
+    if (nd->kind == RATA_NODE_VARIANT) return true;
     return (nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_VIDEO_PROC) && !rata_node_is_analyzer(nd);
 }
 

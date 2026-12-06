@@ -1897,9 +1897,8 @@ static int tonality_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     const float* v = nd->fx.val;
     static const int kSizes[3] = { 4096, 8192, 16384 };
     int n = kSizes[(int)clampf(v[RATA_ATON_SIZE], 0.0f, 2.0f)];
-    int scope = (int)clampf(v[RATA_ATON_SCALES], 0.0f, 2.0f);
-    bool western = scope != RATA_ATON_SC_MICROTONAL;
-    bool micro   = scope != RATA_ATON_SC_WESTERN;
+    bool western = true;                           /* the 12-tone scales are always detected */
+    bool micro   = v[RATA_ATON_MICRO] >= 0.5f;      /* maqam / quarter-tone scales: toggle */
     float ref = v[RATA_ATON_REF]; if (ref < 390.0f) ref = 440.0f;
     int  mode = (int)clampf(v[RATA_ATON_MODE], 0.0f, 1.0f);
     /* Real-time: a short smoothing, so the read follows the chord sounding now.
@@ -2040,7 +2039,7 @@ static int tonality_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
         flush_text(s, (RECT){ x0, y, x1, y + 18 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     }
     y += 18;
-    const wchar_t* scn = scope == RATA_ATON_SC_WESTERN ? L"12-tone" : scope == RATA_ATON_SC_MICROTONAL ? L"maqam" : L"auto";
+    const wchar_t* scn = micro ? L"12-tone + maqam" : L"12-tone";
     if (live) swprintf(t, 160, L"Real-time  ·  %ls scales  ·  A4 = %.0f Hz%ls", scn, (double)ref, frozen ? L"  ·  Frozen" : L"");
     else      swprintf(t, 160, L"Temporal %.0f s  ·  %ls scales  ·  A4 = %.0f Hz%ls", (double)fmaxf(0.5f, v[RATA_ATON_WINDOW]), scn, (double)ref, frozen ? L"  ·  Frozen" : L"");
     flush_text(s, (RECT){ x0, y, x1, y + 18 }, t, frozen ? th->accent_hi : th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);

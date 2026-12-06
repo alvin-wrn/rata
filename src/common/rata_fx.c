@@ -350,11 +350,10 @@ static const RataFxParamDesc kAldParams[] = {
     NUM("hold", "Peak Hold", "s", 1, 0, 2.0f, 0.0f, 10.0f, 0.0f, 60.0f, -1, 0, NULL),
 };
 static const char* const kTonMode[]   = { "Real-time", "Temporal" };
-static const char* const kTonScales[] = { "Auto", "Western (12-tone)", "Microtonal (maqam)" };
 static const char* const kTonSize[]   = { "4096 (fast)", "8192", "16384 (fine)" };
 static const RataFxParamDesc kTonParams[] = {
     CHO("mode", "Mode", kTonMode, RATA_ATON_MODE_LIVE, -1, 0, "Analysis"),
-    CHO("scales", "Scale Set", kTonScales, RATA_ATON_SC_AUTO, -1, 0, NULL),
+    TOG("micro", "Microtonal scales", 1, -1, 0, NULL),
     CHO("size", "Resolution", kTonSize, 1, -1, 0, NULL),
     NUM("smooth", "Smoothing", "s", 1, 1, 0.3f, 0.05f, 1.0f, 0.02f, 3.0f, RATA_ATON_MODE, 1u << RATA_ATON_MODE_LIVE, NULL),
     NUM("window", "Window", "s", 1, 1, 12.0f, 2.0f, 60.0f, 1.0f, 300.0f, RATA_ATON_MODE, 1u << RATA_ATON_MODE_TEMPORAL, NULL),

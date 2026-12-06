@@ -482,6 +482,14 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             bool full = m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_VARIANTS &&
                         st->variants[m->target_idx].n_pos >= RATA_VARIANT_MAX_POS;
             if (full) out[*out_cnt - 1].disabled = true;
+            bool var_byp = false;
+            if (st && m && m->target_idx >= 0) {
+                for (int bi = 0; bi < RATA_MAX_NODES; ++bi) {
+                    const RataNode* bn = &st->nodes[bi];
+                    if (bn->used && bn->kind == RATA_NODE_VARIANT && bn->var_ref == (uint8_t)(m->target_idx + 1)) { var_byp = bn->bypass; break; }
+                }
+            }
+            add_item(out, out_cnt, var_byp ? L"Remove Bypass" : L"Bypass", RATA_ICON_LOOPBACK, true, -1, RATA_ACT_VAR_BYPASS, 0);
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Delete Variant", RATA_ICON_TRASH, true, -1, RATA_ACT_VAR_DELETE, 0);
             break;
