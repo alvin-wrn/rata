@@ -97,6 +97,8 @@ static void add_insert_item(MenuItem* out, int* cnt, const RataMenuState* m) {
 static void build_group(int grp, const RataMenuState* m, const RataAppState* st, MenuItem* out, int* out_cnt, int* out_w) {
     *out_cnt = 0;
     *out_w   = 160;
+    /* The open variant's inside holds sources, processors and layouts only */
+    bool in_variant = st && st->map_scope;
 
     switch (grp) {
         case RATA_GRP_ROOT:
@@ -112,6 +114,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Video",  RATA_ICON_VIDEO,  true, RATA_GRP_ADD_VIDEO, RATA_ACT_NONE, 0);
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Export", RATA_ICON_EXPORT, true, RATA_GRP_ADD_EXPORT, RATA_ACT_NONE, 0);
+            if (in_variant) out[*out_cnt - 1].disabled = true;
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Preset", RATA_ICON_PRESET, true, RATA_GRP_ADD_PRESET, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Note",   RATA_ICON_NOTE,   true, -1, RATA_ACT_NOTE_ADD_MAP, 0);
@@ -183,10 +186,13 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Apps",      RATA_ICON_WINDOW,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Loopbacks", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Buses",     RATA_ICON_BUS,      true, RATA_GRP_ADD_BUSES,    RATA_ACT_NONE, 0);
+            if (in_variant) out[*out_cnt - 1].disabled = true;
             add_item(out, out_cnt, L"Outputs",   RATA_ICON_SPEAKER,  true, RATA_GRP_ADD_OUTPUT,   RATA_ACT_NONE, 0);
+            if (in_variant) out[*out_cnt - 1].disabled = true;
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Processor", RATA_ICON_SLIDERS,  true, RATA_GRP_ADD_AUDIO_PROC, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Encoder",   RATA_ICON_ENCODER,  true, -1, RATA_ACT_ADD_AUDIO_ENC, 0);
+            if (in_variant) out[*out_cnt - 1].disabled = true;
             break;
 
         case RATA_GRP_ADD_VIDEO:
@@ -198,6 +204,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Processor",   RATA_ICON_SLIDERS, true, RATA_GRP_ADD_VIDEO_PROC, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Encoder",     RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
+            if (in_variant) out[*out_cnt - 1].disabled = true;
             break;
 
         case RATA_GRP_ADD_INPUT: {
@@ -411,6 +418,17 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_SEL_CTX: {
             *out_w = 152;
             bool has_nodes   = m ? m->sel_has_nodes : false;
+            if (m && m->sel_variant >= 0) {
+                /* One Variant node: its own actions first, then what every node offers */
+                *out_w = 168;
+                add_item(out, out_cnt, L"Open",         RATA_ICON_VARIANT, true, -1, RATA_ACT_VAR_OPEN, 0);
+                add_item(out, out_cnt, L"Rename...",    RATA_ICON_EDIT,    true, -1, RATA_ACT_VAR_RENAME, 0);
+                add_item(out, out_cnt, L"Add Position", RATA_ICON_PLUS,    true, -1, RATA_ACT_VAR_ADD_POS, 0);
+                if (st && m->sel_variant < RATA_MAX_VARIANTS && st->variants[m->sel_variant].n_pos >= RATA_VARIANT_MAX_POS) {
+                    out[*out_cnt - 1].disabled = true;
+                }
+                add_sep(out, out_cnt);
+            }
             if (m && m->ins_media != 0 && m->sel_node_cnt == 0) {
                 add_insert_item(out, out_cnt, m);   /* only wires selected */
             }
@@ -427,6 +445,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (!has_nodes) out[*out_cnt - 1].disabled = true;
             if (has_nodes || (m && m->sel_note_cnt > 0)) {
                 add_item(out, out_cnt, L"Preset", RATA_ICON_PRESET, true, RATA_GRP_PRESET, RATA_ACT_NONE, 0);
+                if (m && m->sel_fixed_only) out[*out_cnt - 1].disabled = true;
             }
             if (has_nodes) {
                 add_item(out, out_cnt, L"Add", RATA_ICON_PLUS, true, RATA_GRP_SEL_ADD, RATA_ACT_NONE, 0);
@@ -438,7 +457,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                          m->sel_cam ? RATA_ICON_CLOSE : RATA_ICON_STREAM, true, -1, RATA_ACT_SEL_CAM_REG, 0);
             }
             add_sep(out, out_cnt);
-            add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
+            add_item(out, out_cnt, (m && m->sel_variant >= 0) ? L"Delete Variant" : L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
+            if (m && m->sel_fixed_only) out[*out_cnt - 1].disabled = true;   /* they come and go with the variant */
             break;
         }
 
@@ -447,6 +467,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Note", RATA_ICON_NOTE, true, -1, RATA_ACT_NOTE_ADD_NODE, m ? m->replace_node : -1);
             if (!m || m->sel_node_cnt != 1 || m->replace_node < 0) out[*out_cnt - 1].disabled = true;
             add_item(out, out_cnt, L"Variant", RATA_ICON_VARIANT, true, -1, RATA_ACT_VAR_CREATE, 0);
+            if (!m || m->sel_special) out[*out_cnt - 1].disabled = true;   /* variants don't nest */
             break;
 
         case RATA_GRP_VAR_CTX: {
@@ -480,6 +501,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_PWIRE_CTX: {
             *out_w = 148;
+            add_insert_item(out, out_cnt, m);
+            add_sep(out, out_cnt);
             bool muted = (m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_PORT_WIRES && st->pwires[m->target_idx].used)
                        ? st->pwires[m->target_idx].props.muted : false;
             add_item(out, out_cnt, muted ? L"Unmute Wire" : L"Mute Wire", RATA_ICON_CLOSE, true, -1, RATA_ACT_PWIRE_MUTE, 0);
@@ -1054,6 +1077,7 @@ void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, 
     m->sel_any_unmuted = any_unmuted;
     m->sel_bypass      = -1;
     m->sel_cam         = -1;
+    m->sel_variant     = -1;
     m->hov_row[0]      = -1;
     m->hov_row[1]      = -1;
     m->hov_row[2]      = -1;

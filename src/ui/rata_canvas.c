@@ -468,6 +468,20 @@ int rata_canvas_hit_pwire(const RataAppState* st, RECT vp, int sx, int sy) {
     return best;
 }
 
+bool rata_canvas_pwire_hits_rect(const RataAppState* st, RECT vp, int i, RECT r) {
+    if (!st || i < 0 || i >= RATA_MAX_PORT_WIRES || !st->pwires[i].used) return false;
+    float x0, y0, x1, y1;
+    if (!pwire_ends(st, vp, i, &x0, &y0, &x1, &y1)) return false;
+    float c1x, c1y, c2x, c2y;
+    calc_wire_bezier(x0, y0, x1, y1, st->cfg.zoom, &c1x, &c1y, &c2x, &c2y);
+    for (int s = 0; s <= 16; ++s) {
+        float px, py;
+        eval_bezier(x0, y0, c1x, c1y, c2x, c2y, x1, y1, (float)s / 16.0f, &px, &py);
+        if (px >= (float)r.left && px <= (float)r.right && py >= (float)r.top && py <= (float)r.bottom) return true;
+    }
+    return false;
+}
+
 /* World rectangle of position tab k on a Variant node: a row along its bottom */
 static void var_tab_world(const RataNode* nd, int n_pos, int k, float* x, float* y, float* w, float* h) {
     const float pad = 10.0f, gap = 3.0f, max_w = 34.0f;
@@ -657,7 +671,7 @@ static void render_wires(RataSurface* s, RECT vp, const RataAppState* st, const 
         float x0, y0, x1, y1;
         if (!pwire_ends(st, vp, i, &x0, &y0, &x1, &y1)) continue;
         const RataPortWire* p = &st->pwires[i];
-        bool sel = ov && ov->sel_pwire == i;
+        bool sel = ov && ov->sel_pwires && ov->sel_pwires[i];
         bool hov = ov && ov->hov_pwire == i;
         draw_styled_wire(s, st, th, f_sm, x0, y0, x1, y1, sel, hov, p->props.muted,
                          rata_variant_port_media(p->port_pin) == RATA_MEDIA_VIDEO);

@@ -221,7 +221,7 @@ typedef enum RataMenuGroup {
     RATA_GRP_SEL_MOVE,        /* Organize > Move: Center, Left, Right, Top, Bottom */
     RATA_GRP_SEL_SIGNAL,      /* selection > Signal: Bypass, Mute */
     RATA_GRP_SEL_ADD,         /* selection > Add: Note, Variant */
-    RATA_GRP_VAR_CTX,         /* a Variant node: Open, Rename..., Add Position, Delete Variant */
+    RATA_GRP_VAR_CTX,         /* the open variant's name: Open, Rename..., Add Position, Delete Variant */
     RATA_GRP_VTAB_CTX,        /* a position tab or chip: Rename..., Assign Key..., Clear Key, Delete Position */
     RATA_GRP_PWIRE_CTX        /* a port wire: Mute, Delete Wire */
 } RataMenuGroup;
@@ -248,6 +248,9 @@ typedef struct RataMenuState {
     int  replace_node;  /* first selected node, offered for Replace (all selected nodes become one), -1 = none */
     bool replace_mixed; /* the selected nodes are of kinds no single node replaces */
     bool sel_swap;      /* exactly two selected nodes of the same type: offer Swap */
+    int  sel_variant;   /* the selection is one Variant node: its variant (target_idx too), -1 = no */
+    bool sel_special;   /* a Variant node, Variant Input or Output is selected: no variant around it */
+    bool sel_fixed_only;/* only Variant Input / Output are selected: nothing to delete or save */
     int  fx_param;      /* RATA_GRP_FX_CHOICE: parameter whose choices are listed */
     int  sel_note_cnt;  /* selected map notes (selection menu) */
 

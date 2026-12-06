@@ -414,6 +414,13 @@ int rata_variant_rebuild(RataAppState* st) {
     for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
         if (!st->variants[v].used) continue;
         int act = st->variants[v].active;
+        /* Muted Variant node: nothing goes in or out; muted Variant Input / Output: that side */
+        int nv = rata_variant_node(st, v, RATA_NODE_VARIANT);
+        int ni = rata_variant_node(st, v, RATA_NODE_VAR_IN);
+        int no = rata_variant_node(st, v, RATA_NODE_VAR_OUT);
+        bool m_var = nv >= 0 && st->nodes[nv].muted;
+        bool m_in  = m_var || (ni >= 0 && st->nodes[ni].muted);
+        bool m_out = m_var || (no >= 0 && st->nodes[no].muted);
         for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
             const RataPortWire* a = &st->pwires[i];
             if (!a->used || a->variant != v) continue;
@@ -424,13 +431,13 @@ int rata_variant_rebuild(RataAppState* st) {
                     if (!b->used || b->variant != v || !b->inner || b->side != 0 || b->pos != act ||
                         b->port_pin != a->port_pin) continue;
                     if (b->node >= 0) {
-                        if (!derive_one(st, old, n_old, a->node, a->node_pin, b->node, b->node_pin, j, a->props.muted)) fails++;
+                        if (!derive_one(st, old, n_old, a->node, a->node_pin, b->node, b->node_pin, j, a->props.muted || m_in)) fails++;
                     } else {
                         for (int k = 0; k < RATA_MAX_PORT_WIRES; ++k) {
                             const RataPortWire* c = &st->pwires[k];
                             if (!c->used || c->variant != v || c->inner || c->side != 1 || c->port_pin != b->node_pin) continue;
                             if (!derive_one(st, old, n_old, a->node, a->node_pin, c->node, c->node_pin, k,
-                                            a->props.muted || b->props.muted)) fails++;
+                                            a->props.muted || b->props.muted || m_in || m_out)) fails++;
                         }
                     }
                 }
@@ -439,7 +446,7 @@ int rata_variant_rebuild(RataAppState* st) {
                 for (int k = 0; k < RATA_MAX_PORT_WIRES; ++k) {
                     const RataPortWire* c = &st->pwires[k];
                     if (!c->used || c->variant != v || c->inner || c->side != 1 || c->port_pin != a->port_pin) continue;
-                    if (!derive_one(st, old, n_old, a->node, a->node_pin, c->node, c->node_pin, k, a->props.muted)) fails++;
+                    if (!derive_one(st, old, n_old, a->node, a->node_pin, c->node, c->node_pin, k, a->props.muted || m_out)) fails++;
                 }
             }
         }
@@ -470,6 +477,7 @@ uint32_t rata_variant_signature(const RataAppState* st) {
         const RataNode* nd = &st->nodes[i];
         MIX(nd->used | (nd->parked << 1) | (nd->variant << 2) | (nd->vpos << 10) | ((uint32_t)nd->kind << 18));
         MIX(nd->var_ref);
+        if (rata_variant_is_special(nd->kind)) MIX(nd->used && nd->muted);   /* mutes what it passes on */
     }
     for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
         const RataPortWire* p = &st->pwires[i];

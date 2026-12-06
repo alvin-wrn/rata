@@ -31,7 +31,7 @@ typedef struct RataCanvasOverlay {
     RECT            marq_rc;
 
     /* Variants */
-    int         sel_pwire;      /* selected port wire, -1 none */
+    const bool* sel_pwires;     /* selected port wires (RATA_MAX_PORT_WIRES), may be NULL */
     int         hov_pwire;
     int         hov_tab_node;   /* Variant node whose position tab hov_tab is under the mouse, -1 none */
     int         hov_tab;
@@ -76,6 +76,8 @@ bool rata_canvas_add_wire(RataAppState* st, int src_node, int src_pin, int dst_n
 /* Variants: the port wire under a point (drawn on the pins of the Variant, Variant In and
    Variant Out nodes), the position tab under a point on a Variant node */
 int  rata_canvas_hit_pwire(const RataAppState* st, RECT vp, int sx, int sy);
+/* A shown port wire crosses the screen rectangle r (marquee) */
+bool rata_canvas_pwire_hits_rect(const RataAppState* st, RECT vp, int pwire_idx, RECT r);
 bool rata_canvas_hit_var_tab(const RataAppState* st, RECT vp, int sx, int sy, int* out_node, int* out_pos);
 
 void rata_canvas_render(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th,
