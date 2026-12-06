@@ -1078,7 +1078,8 @@ static void unique_node_name(const RataAppState* st, const char* base, char* out
     for (int k = 2; k < 1000; ++k) {
         bool taken = false;
         for (int i = 0; i < RATA_MAX_NODES && !taken; ++i) {
-            taken = st->nodes[i].used && strcmp(st->nodes[i].name, out) == 0;
+            /* `out` may be a node's own name (a type change renames in place): not a clash */
+            taken = st->nodes[i].used && st->nodes[i].name != out && strcmp(st->nodes[i].name, out) == 0;
         }
         if (!taken) return;
         snprintf(out, cap, "%s %d", base, k);
