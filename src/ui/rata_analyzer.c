@@ -18,6 +18,7 @@
 #define LD_SHOW    300                  /* loudness history on screen: 30 s of 100 ms blocks */
 #define VW_MAX_W   1024
 #define VW_MAX_H   200
+#define SCR_COLS_MAX 1920                /* widest analysis frame (RATA_SCREEN_ANALYSIS_MAX_PX) */
 
 /* ---- state of the analyzer on screen ------------------------------------------------------ */
 
@@ -57,6 +58,9 @@ static bool     g_tw_ready;
 static float    g_pow[2][FFT_MAX / 2 + 1];
 static double   g_cum[FFT_MAX / 2 + 2];
 static uint32_t g_img[RATA_SCREEN_PREVIEW_MAX_W * RATA_SCREEN_PREVIEW_MAX_H];
+static uint32_t* g_full;               /* analysis frame at output resolution (allocated on first use) */
+static uint32_t g_full_seq = 0xFFFFFFFFu;   /* the frame g_full holds */
+static uint32_t g_frame_id;            /* bumped whenever the picture being measured changes */
 static float    g_acc[3][VW_MAX_W * VW_MAX_H];
 
 static const COLORREF kColB  = RGB(92, 176, 255);
@@ -691,17 +695,21 @@ static int no_picture(RataSurface* s, const RataTheme* th, HFONT f_sm, int px, i
 }
 
 static int histogram_render(RataSurface* s, const RataTheme* th, HFONT f_sm, const RataNode* nd,
-                            const uint32_t* img, uint32_t iw, uint32_t ih, int px, int pw, int y) {
+                            const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y) {
     const float* v = nd->fx.val;
     int mode = (int)v[RATA_VHS_MODE];
     bool logs = v[RATA_VHS_SCALE] >= 0.5f;
     static uint32_t h[4][256];
-    memset(h, 0, sizeof(h));
+    static uint32_t h_frame;
     uint32_t np = iw * ih;
-    for (uint32_t i = 0; i < np; ++i) {
-        int r, g, b;
-        px_rgb(img[i], &r, &g, &b);
-        h[0][r]++; h[1][g]++; h[2][b]++; h[3][luma709(r, g, b)]++;
+    if (h_frame != g_frame_id) {       /* counted once per picture, not once per paint */
+        h_frame = g_frame_id;
+        memset(h, 0, sizeof(h));
+        for (uint32_t i = 0; i < np; ++i) {
+            int r, g, b;
+            px_rgb(img[i], &r, &g, &b);
+            h[0][r]++; h[1][g]++; h[2][b]++; h[3][luma709(r, g, b)]++;
+        }
     }
     RECT pr = { px + 12, y, px + pw - 14, y + 150 };
     frame_box(s, th, pr);
@@ -749,7 +757,8 @@ static int histogram_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
     flush_text(s, (RECT){ px + 12, yt + 16, px + pw - 14, yt + 34 }, t, warn_hi ? th->accent_hi : th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     swprintf(t, 128, L"Clipped shadows  R %.1f  ·  G %.1f  ·  B %.1f %%", (double)lo_c[0], (double)lo_c[1], (double)lo_c[2]);
     flush_text(s, (RECT){ px + 12, yt + 34, px + pw - 14, yt + 52 }, t, warn_lo ? th->accent_hi : th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-    swprintf(t, 128, L"Measured on the %ux%u preview", iw, ih);
+    if (full) swprintf(t, 128, L"Measured on the full %u×%u picture", iw, ih);
+    else swprintf(t, 128, L"Measured on the %u×%u preview  ·  full size on the way", iw, ih);
     flush_text(s, (RECT){ px + 12, yt + 52, px + pw - 14, yt + 70 }, t, th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return yt + 78;
 }
@@ -763,9 +772,11 @@ static void acc_show(RataSurface* s, const float* acc, int W, int H, int ox, int
 }
 
 static int vwaveform_render(RataSurface* s, const RataTheme* th, HFONT f_sm, const RataNode* nd,
-                            const uint32_t* img, uint32_t iw, uint32_t ih, int px, int pw, int y) {
+                            const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y) {
     const float* v = nd->fx.val;
     int mode = (int)v[RATA_VWF_MODE];
+    static uint32_t c_frame;
+    static int c_mode = -1, c_w, c_h;
     RECT pr = { px + 40, y, px + pw - 14, y + 170 };
     frame_box(s, th, pr);
     int W = pr.right - pr.left - 2, H = pr.bottom - pr.top - 4;
@@ -775,24 +786,35 @@ static int vwaveform_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
     int sections = mode == RATA_VWF_PARADE ? 3 : 1;
     int sw = W / sections;
     int nacc = mode == RATA_VWF_LUMA ? 1 : 3;
-    for (int c = 0; c < nacc; ++c) memset(g_acc[c], 0, sizeof(float) * (size_t)(W * H));
-    for (uint32_t yy = 0; yy < ih; ++yy)
-        for (uint32_t x = 0; x < iw; ++x) {
-            int r, g, b;
-            px_rgb(img[yy * iw + x], &r, &g, &b);
-            int col = (int)((x * (uint32_t)sw) / iw);
+    bool redo = c_frame != g_frame_id || c_mode != mode || c_w != W || c_h != H;
+    c_frame = g_frame_id; c_mode = mode; c_w = W; c_h = H;
+    if (redo) for (int c = 0; c < nacc; ++c) memset(g_acc[c], 0, sizeof(float) * (size_t)(W * H));
+    if (redo && iw <= SCR_COLS_MAX) {
+        /* tables: picture column -> scope column, level -> scope row offset (no per-pixel divisions) */
+        static int colx[SCR_COLS_MAX], roff[256];
+        for (uint32_t x = 0; x < iw; ++x) colx[x] = (int)((x * (uint32_t)sw) / iw);
+        for (int q = 0; q < 256; ++q) roff[q] = (255 - q) * (H - 1) / 255 * W;
+        int pofs[3] = { 0, mode == RATA_VWF_PARADE ? sw : 0, mode == RATA_VWF_PARADE ? 2 * sw : 0 };
+        for (uint32_t yy = 0; yy < ih; ++yy) {
+            const uint32_t* row = img + (size_t)yy * iw;
             if (mode == RATA_VWF_LUMA) {
-                int row = (255 - luma709(r, g, b)) * (H - 1) / 255;
-                g_acc[0][row * W + col] += 1.0f;
+                for (uint32_t x = 0; x < iw; ++x) {
+                    int r, g, b;
+                    px_rgb(row[x], &r, &g, &b);
+                    g_acc[0][roff[luma709(r, g, b)] + colx[x]] += 1.0f;
+                }
             } else {
-                int vals[3] = { r, g, b };
-                for (int c = 0; c < 3; ++c) {
-                    int cx = mode == RATA_VWF_PARADE ? col + c * sw : col;
-                    int row = (255 - vals[c]) * (H - 1) / 255;
-                    g_acc[c][row * W + cx] += 1.0f;
+                for (uint32_t x = 0; x < iw; ++x) {
+                    int r, g, b;
+                    px_rgb(row[x], &r, &g, &b);
+                    int col = colx[x];
+                    g_acc[0][roff[r] + col + pofs[0]] += 1.0f;
+                    g_acc[1][roff[g] + col + pofs[1]] += 1.0f;
+                    g_acc[2][roff[b] + col + pofs[2]] += 1.0f;
                 }
             }
         }
+    }
     float expect = fmaxf(1.0f, (float)iw * (float)ih / (float)sw / (float)H);
     float k = (0.15f + 3.0f * v[RATA_VWF_INTENSITY] * 0.01f) / expect;
     if (mode == RATA_VWF_LUMA) acc_show(s, g_acc[0], W, H, pr.left + 1, pr.top + 2, k, RGB(150, 235, 170));
@@ -811,7 +833,9 @@ static int vwaveform_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
         }
     }
     const wchar_t* lab = mode == RATA_VWF_LUMA ? L"Luma (Rec. 709)  ·  0–100 %" : mode == RATA_VWF_PARADE ? L"R  ·  G  ·  B parade  ·  0–100 %" : L"RGB overlaid  ·  0–100 %";
-    flush_text(s, (RECT){ px + 12, pr.bottom + 4, px + pw - 14, pr.bottom + 22 }, lab, th->text_soft, f_sm, DT_LEFT | DT_VCENTER);
+    wchar_t t[128];
+    swprintf(t, 128, L"%ls  ·  %u×%u%ls", lab, iw, ih, full ? L"" : L" preview");
+    flush_text(s, (RECT){ px + 12, pr.bottom + 4, px + pw - 14, pr.bottom + 22 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return pr.bottom + 30;
 }
 
@@ -822,9 +846,12 @@ static void ycc709(float r, float g, float b, float* cb, float* cr) {
 }
 
 static int vectorscope_render(RataSurface* s, const RataTheme* th, HFONT f_sm, const RataNode* nd,
-                              const uint32_t* img, uint32_t iw, uint32_t ih, int px, int pw, int y) {
+                              const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y) {
     const float* v = nd->fx.val;
     static const float kZoom[3] = { 1.0f, 2.0f, 4.0f };
+    static uint32_t c_frame;
+    static int c_side;
+    static float c_zoom;
     float zoom = kZoom[(int)clampf(v[RATA_VVS_ZOOM], 0.0f, 2.0f)];
     int side = pw - 40;
     if (side > 240) side = 240;
@@ -834,33 +861,53 @@ static int vectorscope_render(RataSurface* s, const RataTheme* th, HFONT f_sm, c
     frame_box(s, th, pr);
     float cx = 0.5f * (float)side, cy = 0.5f * (float)side;
     float rad = 0.9f * (float)side * zoom;            /* chroma 0.5 reaches 0.45 side at 1x */
-    static float n[SQ_MAX * SQ_MAX], sr_[SQ_MAX * SQ_MAX], sg_[SQ_MAX * SQ_MAX], sb_[SQ_MAX * SQ_MAX];
-    memset(n, 0, sizeof(float) * (size_t)(side * side));
-    memset(sr_, 0, sizeof(float) * (size_t)(side * side));
-    memset(sg_, 0, sizeof(float) * (size_t)(side * side));
-    memset(sb_, 0, sizeof(float) * (size_t)(side * side));
+    static uint32_t n[SQ_MAX * SQ_MAX];
+    static uint64_t sr_[SQ_MAX * SQ_MAX], sg_[SQ_MAX * SQ_MAX], sb_[SQ_MAX * SQ_MAX];
     uint32_t np = iw * ih;
-    for (uint32_t i = 0; i < np; ++i) {
-        int r, g, b;
-        px_rgb(img[i], &r, &g, &b);
-        float cb, cr;
-        ycc709((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, &cb, &cr);
-        int x = (int)(cx + cb * rad), yy = (int)(cy - cr * rad);
-        if (x < 0 || yy < 0 || x >= side || yy >= side) continue;
-        int k = yy * side + x;
-        n[k] += 1.0f; sr_[k] += (float)r; sg_[k] += (float)g; sb_[k] += (float)b;
+    bool redo = c_frame != g_frame_id || c_side != side || c_zoom != zoom;
+    if (redo) {
+        size_t cells = (size_t)(side * side);
+        memset(n, 0, sizeof(n[0]) * cells);
+        memset(sr_, 0, sizeof(sr_[0]) * cells);
+        memset(sg_, 0, sizeof(sg_[0]) * cells);
+        memset(sb_, 0, sizeof(sb_[0]) * cells);
+        /* Cb and Cr are linear in R, G, B: per-channel tables in 16.16 fixed point turn the
+           per-pixel work of a full-size frame into six lookups and two shifts */
+        static int32_t tx[3][256], ty[3][256];
+        if (c_side != side || c_zoom != zoom) {
+            for (int c = 0; c < 3; ++c)
+                for (int q = 0; q < 256; ++q) {
+                    float in[3] = { 0.0f, 0.0f, 0.0f }, cb, cr;
+                    in[c] = (float)q / 255.0f;
+                    ycc709(in[0], in[1], in[2], &cb, &cr);
+                    tx[c][q] = (int32_t)lrintf(cb * rad * 65536.0f);
+                    ty[c][q] = (int32_t)lrintf(-cr * rad * 65536.0f);
+                }
+        }
+        int32_t bx = (int32_t)lrintf(cx * 65536.0f), by = (int32_t)lrintf(cy * 65536.0f);
+        for (uint32_t i = 0; i < np; ++i) {
+            uint32_t p = img[i];
+            uint32_t r = (p >> 16) & 255u, g = (p >> 8) & 255u, b = p & 255u;
+            int32_t x = (bx + tx[0][r] + tx[1][g] + tx[2][b]) >> 16;
+            int32_t yy = (by + ty[0][r] + ty[1][g] + ty[2][b]) >> 16;
+            if ((uint32_t)x >= (uint32_t)side || (uint32_t)yy >= (uint32_t)side) continue;
+            int k = yy * side + x;
+            n[k]++; sr_[k] += r; sg_[k] += g; sb_[k] += b;
+        }
     }
+    c_frame = g_frame_id; c_side = side; c_zoom = zoom;
     float kk = (0.3f + 6.0f * v[RATA_VVS_INTENSITY] * 0.01f) * (float)(side * side) / fmaxf(1.0f, (float)np) * 0.25f;
     for (int yy = 0; yy < side; ++yy)
         for (int x = 0; x < side; ++x) {
             int k = yy * side + x;
-            if (n[k] <= 0.0f) continue;
-            float r = sr_[k] / n[k], g = sg_[k] / n[k], b = sb_[k] / n[k];
+            if (!n[k]) continue;
+            float inv = 1.0f / (float)n[k];
+            float r = (float)sr_[k] * inv, g = (float)sg_[k] * inv, b = (float)sb_[k] * inv;
             float m = fmaxf(r, fmaxf(g, b));
             float boost = m > 1.0f ? 255.0f / m : 1.0f;
             COLORREF col = RGB((int)clampf(r * boost * 0.6f + 102.0f, 0, 255), (int)clampf(g * boost * 0.6f + 102.0f, 0, 255),
                                (int)clampf(b * boost * 0.6f + 102.0f, 0, 255));
-            rata_blend_px(s, pr.left + x, pr.top + yy, col, 1.0f - expf(-n[k] * kk));
+            rata_blend_px(s, pr.left + x, pr.top + yy, col, 1.0f - expf(-(float)n[k] * kk));
         }
     float ccx = (float)pr.left + cx, ccy = (float)pr.top + cy;
     circle_outline(s, ccx, ccy, 0.5f * rad * 0.9f > 0.5f * (float)side ? 0.48f * (float)side : 0.5f * rad * 0.9f, th->border, 0.7f);
@@ -885,9 +932,10 @@ static int vectorscope_render(RataSurface* s, const RataTheme* th, HFONT f_sm, c
             flush_text(s, (RECT){ (int)lx, (int)ly, (int)lx + 18, (int)ly + 14 }, kL[t], th->text_muted, f_sm, DT_CENTER | DT_VCENTER);
         }
     }
-    wchar_t t[64];
-    swprintf(t, 64, L"Cb / Cr (Rec. 709)  ·  %gx%ls", (double)zoom, v[RATA_VVS_TARGETS] >= 0.5f ? L"  ·  75 % targets" : L"");
-    flush_text(s, (RECT){ px + 12, pr.bottom + 4, px + pw - 14, pr.bottom + 22 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER);
+    wchar_t t[128];
+    swprintf(t, 128, L"Cb / Cr (Rec. 709)  ·  %gx%ls  ·  %u×%u%ls", (double)zoom, v[RATA_VVS_TARGETS] >= 0.5f ? L"  ·  75 % targets" : L"",
+             iw, ih, full ? L"" : L" preview");
+    flush_text(s, (RECT){ px + 12, pr.bottom + 4, px + pw - 14, pr.bottom + 22 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return pr.bottom + 30;
 }
 
@@ -914,12 +962,29 @@ int rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT 
         }
     }
     an_begin(nd, node_idx, NULL);
-    uint32_t iw = 0, ih = 0;
-    bool ok = rata_screen_preview_copy(g_img, RATA_SCREEN_PREVIEW_MAX_W, RATA_SCREEN_PREVIEW_MAX_H, &iw, &ih) && iw && ih;
+    /* Measure the picture at output resolution; the 320x180 preview stands in until the first
+       full-size frame is ready. Each new frame bumps g_frame_id, and the scopes count it once. */
+    rata_screen_analysis_request();
+    if (!g_full) g_full = (uint32_t*)malloc((size_t)RATA_SCREEN_ANALYSIS_MAX_PX * sizeof(uint32_t));
+    uint32_t iw = 0, ih = 0, seq = g_full_seq;
+    const uint32_t* img = NULL;
+    bool full = false;
+    if (g_full && rata_screen_analysis_copy(g_full, RATA_SCREEN_ANALYSIS_MAX_PX, &seq, &iw, &ih) && iw && ih) {
+        if (seq != g_full_seq) { g_full_seq = seq; g_frame_id++; }
+        img = g_full;
+        full = true;
+    } else {
+        g_full_seq = 0xFFFFFFFFu;
+        if (rata_screen_preview_copy(g_img, RATA_SCREEN_PREVIEW_MAX_W, RATA_SCREEN_PREVIEW_MAX_H, &iw, &ih) && iw && ih) {
+            img = g_img;
+            g_frame_id++;
+        }
+    }
+    bool ok = img != NULL;
     switch (nd->proc_type) {
-    case RATA_VPROC_HISTOGRAM:   return ok ? histogram_render(s, th, f_sm, nd, g_img, iw, ih, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 150);
-    case RATA_VPROC_WAVEFORM:    return ok ? vwaveform_render(s, th, f_sm, nd, g_img, iw, ih, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 170);
-    case RATA_VPROC_VECTORSCOPE: return ok ? vectorscope_render(s, th, f_sm, nd, g_img, iw, ih, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 200);
+    case RATA_VPROC_HISTOGRAM:   return ok ? histogram_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 150);
+    case RATA_VPROC_WAVEFORM:    return ok ? vwaveform_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 170);
+    case RATA_VPROC_VECTORSCOPE: return ok ? vectorscope_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 200);
     default: return y;
     }
 }

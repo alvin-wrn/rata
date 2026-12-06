@@ -61,6 +61,9 @@ static void cam_dbg_log(const char* fmt, ...) {
 
 #define SCR_PV_MAX_W    320u
 #define SCR_PV_MAX_H    180u
+#define SCR_ANA_MAX_W   1920u   /* analysis frame, long side x short side */
+#define SCR_ANA_MAX_H   1080u
+#define SCR_ANA_LEASE   600u    /* ms an analysis request keeps the full-size render on */
 
 static const GUID kMF_VidNV12  = { 0x3231564E, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_VidYUY2  = { 0x32595559, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
@@ -179,6 +182,15 @@ typedef struct RataScreenPreview {
     uint32_t         pw;
     uint32_t         ph;
     bool             valid;
+
+    /* Analysis frame: the same picture at output resolution (capped at SCR_ANA_MAX), drawn
+       only while a video analyzer asks for it (rata_screen_analysis_request) */
+    volatile LONG    ana_req_ms;    /* GetTickCount of the last request, 0 = never */
+    volatile LONG    ana_seq;
+    uint32_t*        ana_px;        /* rows packed at ana_w; allocated on first use */
+    uint32_t         ana_w;
+    uint32_t         ana_h;
+    bool             ana_valid;
 } RataScreenPreview;
 
 static RataScreenPreview g_pv;
@@ -2755,6 +2767,25 @@ static void publish_preview_from_bgra(const uint8_t* src_px, int sw, int sh) {
     LeaveCriticalSection(&g_pv.lock);
 }
 
+static void publish_analysis_from_bgra(const uint8_t* src_px, int sw, int sh) {
+    if (!src_px || sw < 2 || sh < 2 || (uint32_t)sw * (uint32_t)sh > SCR_ANA_MAX_W * SCR_ANA_MAX_H) return;
+    EnterCriticalSection(&g_pv.lock);
+    if (!g_pv.ana_px) g_pv.ana_px = (uint32_t*)malloc((size_t)SCR_ANA_MAX_W * SCR_ANA_MAX_H * sizeof(uint32_t));
+    if (g_pv.ana_px) {
+        memcpy(g_pv.ana_px, src_px, (size_t)sw * (size_t)sh * 4u);
+        g_pv.ana_w     = (uint32_t)sw;
+        g_pv.ana_h     = (uint32_t)sh;
+        g_pv.ana_valid = true;
+        InterlockedIncrement(&g_pv.ana_seq);
+    }
+    LeaveCriticalSection(&g_pv.lock);
+}
+
+static bool analysis_wanted(void) {
+    DWORD rq = (DWORD)InterlockedCompareExchange(&g_pv.ana_req_ms, 0, 0);
+    return rq != 0u && (DWORD)(GetTickCount() - rq) < SCR_ANA_LEASE;
+}
+
 static inline uint8_t clamp_u8_i(int v) {
     if (v < 0) return 0;
     if (v > 255) return 255;
@@ -3358,15 +3389,32 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
             }
         }
 
+        /* A video analyzer on screen wants the picture at output resolution (up to
+           1920x1080): render that and derive the preview from it; otherwise 320x180 */
+        bool ana = analysis_wanted();
         uint32_t pw = 0, ph = 0;
-        compute_pv_fit_size(ow, oh, SCR_PV_MAX_W, SCR_PV_MAX_H, &pw, &ph);
+        if (ana) {
+            uint32_t bw = ow >= oh ? SCR_ANA_MAX_W : SCR_ANA_MAX_H;
+            uint32_t bh = ow >= oh ? SCR_ANA_MAX_H : SCR_ANA_MAX_W;
+            if (ow >= 2u && ow < bw) bw = ow;
+            if (oh >= 2u && oh < bh) bh = oh;
+            compute_pv_fit_size(ow, oh, bw, bh, &pw, &ph);
+        } else {
+            compute_pv_fit_size(ow, oh, SCR_PV_MAX_W, SCR_PV_MAX_H, &pw, &ph);
+            if (g_pv.ana_valid) {
+                EnterCriticalSection(&g_pv.lock);
+                g_pv.ana_valid = false;
+                LeaveCriticalSection(&g_pv.lock);
+            }
+        }
         dib_ensure(&pv_surf, (int)pw, (int)ph);
 
         if (pv_surf.px && caps) {
             fade_begin(&pv_fade, job, &pv_surf, NULL, true);
-            render_job(&pv_surf, NULL, job, caps); /* 320x180: cheaper on the CPU than a round trip */
+            render_job(&pv_surf, NULL, job, caps); /* on the CPU: cheaper than a GPU round trip at these sizes */
             fade_apply(&pv_fade, &pv_surf, NULL);
             publish_preview_from_bgra(pv_surf.px, (int)pw, (int)ph);
+            if (ana) publish_analysis_from_bgra(pv_surf.px, (int)pw, (int)ph);
             if (meters) {
                 if (tidx != meters_node) {
                     memset(meters, 0, RATA_MAX_LAYOUT_LAYERS * sizeof(ViewFpsMeter));
@@ -3421,6 +3469,7 @@ void rata_screen_shutdown_all(void) {
         if (g_pv.wake_ev)     { CloseHandle(g_pv.wake_ev); g_pv.wake_ev = NULL; }
         if (g_pv.released_ev) { CloseHandle(g_pv.released_ev); g_pv.released_ev = NULL; }
         if (g_pv.px)          { free(g_pv.px); g_pv.px = NULL; }
+        if (g_pv.ana_px)      { free(g_pv.ana_px); g_pv.ana_px = NULL; }
         DeleteCriticalSection(&g_pv.lock);
     }
 
@@ -3485,6 +3534,7 @@ void rata_screen_preview_sync(int node_idx, const RataAppState* st) {
             EnterCriticalSection(&g_pv.lock);
             g_pv.job.num_layers = 0;
             g_pv.valid = false;
+            g_pv.ana_valid = false;
             LeaveCriticalSection(&g_pv.lock);
         }
         return;
@@ -3511,7 +3561,7 @@ void rata_screen_preview_sync(int node_idx, const RataAppState* st) {
     EnterCriticalSection(&g_pv.lock);
     if (g_pv.target_node != node_idx || g_pv.out_w != ow || g_pv.out_h != oh ||
         memcmp(&g_pv.job, job, sizeof(*job)) != 0) {
-        if (g_pv.target_node != node_idx) g_pv.valid = false;
+        if (g_pv.target_node != node_idx) g_pv.valid = g_pv.ana_valid = false;
         memcpy(&g_pv.job, job, sizeof(*job));
         g_pv.out_w = ow;
         g_pv.out_h = oh;
@@ -3589,4 +3639,29 @@ bool rata_screen_preview_copy(uint32_t* dst, uint32_t cap_w, uint32_t cap_h, uin
 
 uint32_t rata_screen_preview_seq(void) {
     return g_scr_inited ? (uint32_t)InterlockedCompareExchange(&g_pv.seq, 0, 0) : 0u;
+}
+
+void rata_screen_analysis_request(void) {
+    if (!g_scr_inited) return;
+    DWORD now = GetTickCount();
+    if (now == 0u) now = 1u;
+    bool was = analysis_wanted();
+    InterlockedExchange(&g_pv.ana_req_ms, (LONG)now);
+    if (!was && g_pv.wake_ev) SetEvent(g_pv.wake_ev);   /* switch to full size right away */
+}
+
+bool rata_screen_analysis_copy(uint32_t* dst, size_t cap_px, uint32_t* io_seq, uint32_t* out_w, uint32_t* out_h) {
+    if (!g_scr_inited || !dst || !io_seq) return false;
+    EnterCriticalSection(&g_pv.lock);
+    bool ok = g_pv.ana_valid && g_pv.ana_px && g_pv.valid &&
+              (size_t)g_pv.ana_w * (size_t)g_pv.ana_h <= cap_px;
+    if (ok) {
+        uint32_t seq = (uint32_t)g_pv.ana_seq;
+        if (seq != *io_seq) memcpy(dst, g_pv.ana_px, (size_t)g_pv.ana_w * (size_t)g_pv.ana_h * sizeof(uint32_t));
+        *io_seq = seq;
+        if (out_w) *out_w = g_pv.ana_w;
+        if (out_h) *out_h = g_pv.ana_h;
+    }
+    LeaveCriticalSection(&g_pv.lock);
+    return ok;
 }

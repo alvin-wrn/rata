@@ -3,7 +3,8 @@
 
 /* Analyzer displays for the inspector. Analyzers are passive nodes: the signal passes unchanged
    and the node only looks at it. Audio analyzers read the engine tap (what reaches the node);
-   video analyzers read the inspector preview (the picture that reaches the node).
+   video analyzers measure the picture that reaches the node at output resolution (up to
+   1920x1080, rendered only while one is on screen), with the 320x180 preview as a stand-in.
    One analyzer is on screen at a time: its history (ballistics, persistence, loudness) is kept
    here and starts over when another node is inspected. */
 
