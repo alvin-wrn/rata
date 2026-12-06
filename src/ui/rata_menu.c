@@ -1,3 +1,4 @@
+#include "ui/rata_catalog.h"
 #include "ui/rata_menu.h"
 #include "ui/rata_svg_icons.h"
 #include "audio/rata_autotune.h"
@@ -76,8 +77,8 @@ static int replace_group_for(const RataAppState* st, int node) {
         case RATA_NODE_BUS:        return RATA_GRP_ADD_BUSES;
         case RATA_NODE_OUTPUT:     return RATA_GRP_ADD_OUTPUT;
         case RATA_NODE_LAYOUT:     return RATA_GRP_ADD_LAYOUTS;
-        case RATA_NODE_AUDIO_PROC: return RATA_GRP_ADD_AUDIO_PROC;
-        case RATA_NODE_VIDEO_PROC: return RATA_GRP_ADD_VIDEO_PROC;
+        case RATA_NODE_AUDIO_PROC: return rata_node_is_analyzer(&st->nodes[node]) ? RATA_GRP_ADD_AUDIO_ANA : RATA_GRP_ADD_AUDIO_PROC;
+        case RATA_NODE_VIDEO_PROC: return rata_node_is_analyzer(&st->nodes[node]) ? RATA_GRP_ADD_VIDEO_ANA : RATA_GRP_ADD_VIDEO_PROC;
         default:                   return -1; /* Encoders and Export have nothing to swap with */
     }
 }
@@ -191,6 +192,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (in_variant) out[*out_cnt - 1].disabled = true;
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Processor", RATA_ICON_SLIDERS,  true, RATA_GRP_ADD_AUDIO_PROC, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Analyzer",  RATA_ICON_AN_SPECTRUM, true, RATA_GRP_ADD_AUDIO_ANA, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Encoder",   RATA_ICON_ENCODER,  true, -1, RATA_ACT_ADD_AUDIO_ENC, 0);
             if (in_variant) out[*out_cnt - 1].disabled = true;
             break;
@@ -203,6 +205,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Layouts",     RATA_ICON_LAYOUT, true, RATA_GRP_ADD_LAYOUTS,  RATA_ACT_NONE, 0);
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Processor",   RATA_ICON_SLIDERS, true, RATA_GRP_ADD_VIDEO_PROC, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Analyzer",    RATA_ICON_AN_SCOPE, true, RATA_GRP_ADD_VIDEO_ANA, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Encoder",     RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
             if (in_variant) out[*out_cnt - 1].disabled = true;
             break;
@@ -732,34 +735,51 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
         }
 
+        /* Processors (they change the signal), grouped by family, and analyzers (they only look).
+           Insert lists the processors with the analyzers in their own submenu; a Type dropdown
+           offers only the side its node is on. */
         case RATA_GRP_ADD_AUDIO_PROC:
         case RATA_GRP_APROC_TYPE:
-        case RATA_GRP_INSERT_AUDIO: {
-            *out_w = 160;
-            RataMenuAction act = (grp == RATA_GRP_ADD_AUDIO_PROC) ? RATA_ACT_ADD_AUDIO_PROC :
-                                 (grp == RATA_GRP_INSERT_AUDIO)   ? RATA_ACT_INSERT_AUDIO_PROC : RATA_ACT_APROC_TYPE;
-            for (int i = 0; i < RATA_APROC_COUNT; ++i) {
-                wchar_t lbl[48];
-                utf8_to_wide(rata_audio_proc_name(i), lbl, 48);
-                add_item(out, out_cnt, lbl, 0, false, -1, act, i);
-            }
-            break;
-        }
-
+        case RATA_GRP_INSERT_AUDIO:
+        case RATA_GRP_ADD_AUDIO_ANA:
+        case RATA_GRP_INSERT_AUDIO_ANA:
         case RATA_GRP_ADD_VIDEO_PROC:
         case RATA_GRP_VPROC_TYPE:
-        case RATA_GRP_INSERT_VIDEO: {
-            *out_w = 170;
-            RataMenuAction act = (grp == RATA_GRP_ADD_VIDEO_PROC) ? RATA_ACT_ADD_VIDEO_PROC :
-                                 (grp == RATA_GRP_INSERT_VIDEO)   ? RATA_ACT_INSERT_VIDEO_PROC : RATA_ACT_VPROC_TYPE;
-            for (int i = 0; i < RATA_VPROC_COUNT; ++i) {
+        case RATA_GRP_INSERT_VIDEO:
+        case RATA_GRP_ADD_VIDEO_ANA:
+        case RATA_GRP_INSERT_VIDEO_ANA: {
+            bool video = grp == RATA_GRP_ADD_VIDEO_PROC || grp == RATA_GRP_VPROC_TYPE || grp == RATA_GRP_INSERT_VIDEO ||
+                         grp == RATA_GRP_ADD_VIDEO_ANA || grp == RATA_GRP_INSERT_VIDEO_ANA;
+            bool insert = grp == RATA_GRP_INSERT_AUDIO || grp == RATA_GRP_INSERT_VIDEO ||
+                          grp == RATA_GRP_INSERT_AUDIO_ANA || grp == RATA_GRP_INSERT_VIDEO_ANA;
+            bool type_dd = grp == RATA_GRP_APROC_TYPE || grp == RATA_GRP_VPROC_TYPE;
+            bool ana = grp == RATA_GRP_ADD_AUDIO_ANA || grp == RATA_GRP_INSERT_AUDIO_ANA ||
+                       grp == RATA_GRP_ADD_VIDEO_ANA || grp == RATA_GRP_INSERT_VIDEO_ANA;
+            if (type_dd && m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES)
+                ana = rata_node_is_analyzer(&st->nodes[m->target_idx]);
+            RataNodeKind k = video ? RATA_NODE_VIDEO_PROC : RATA_NODE_AUDIO_PROC;
+            RataMenuAction act = insert ? (video ? RATA_ACT_INSERT_VIDEO_PROC : RATA_ACT_INSERT_AUDIO_PROC)
+                               : type_dd ? (video ? RATA_ACT_VPROC_TYPE : RATA_ACT_APROC_TYPE)
+                                         : (video ? RATA_ACT_ADD_VIDEO_PROC : RATA_ACT_ADD_AUDIO_PROC);
+            *out_w = video ? 176 : 166;
+            int types[RATA_APROC_COUNT];
+            int n = rata_catalog_list(k, ana, types, RATA_APROC_COUNT);
+            int fam = -1;
+            for (int i = 0; i < n; ++i) {
+                int f = rata_catalog_family_id(k, types[i]);
+                if (fam >= 0 && f != fam) add_sep(out, out_cnt);
+                fam = f;
                 wchar_t lbl[48];
-                utf8_to_wide(rata_video_proc_name(i), lbl, 48);
-                add_item(out, out_cnt, lbl, 0, false, -1, act, i);
+                utf8_to_wide(video ? rata_video_proc_name(types[i]) : rata_audio_proc_name(types[i]), lbl, 48);
+                add_item(out, out_cnt, lbl, rata_catalog_icon(k, types[i]), ana, -1, act, types[i]);
+            }
+            if (insert && !ana) {
+                add_sep(out, out_cnt);
+                add_item(out, out_cnt, L"Analyzer", video ? RATA_ICON_AN_SCOPE : RATA_ICON_AN_SPECTRUM, true,
+                         video ? RATA_GRP_INSERT_VIDEO_ANA : RATA_GRP_INSERT_AUDIO_ANA, RATA_ACT_NONE, 0);
             }
             break;
         }
-
         case RATA_GRP_NODE_SR: {
             *out_w = 178;
             add_item(out, out_cnt, L"Engine rate", 0, false, -1, RATA_ACT_NODE_SR, 0);

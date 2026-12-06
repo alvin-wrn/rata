@@ -1,4 +1,5 @@
 #include "ui/rata_canvas.h"
+#include "ui/rata_catalog.h"
 #include "ui/rata_svg_icons.h"
 #include "common/rata_graph.h"
 #include "common/rata_variant.h"
@@ -826,13 +827,13 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             kind_col = is_dark ? RGB(192, 132, 252) : RGB(147, 51, 234);
             kind_lbl = "LAYOUT";
         } else if (nd->kind == RATA_NODE_AUDIO_PROC) {
-            ic = RATA_ICON_SLIDERS;
+            ic = rata_catalog_icon(nd->kind, nd->proc_type);
             kind_col = is_dark ? RGB(250, 204, 21) : RGB(202, 138, 4);
-            kind_lbl = "AUDIO PROCESSOR";
+            kind_lbl = rata_node_is_analyzer(nd) ? "AUDIO ANALYZER" : "AUDIO PROCESSOR";
         } else if (nd->kind == RATA_NODE_VIDEO_PROC) {
-            ic = RATA_ICON_SLIDERS;
+            ic = rata_catalog_icon(nd->kind, nd->proc_type);
             kind_col = is_dark ? RGB(244, 114, 182) : RGB(219, 39, 119);
-            kind_lbl = "VIDEO PROCESSOR";
+            kind_lbl = rata_node_is_analyzer(nd) ? "VIDEO ANALYZER" : "VIDEO PROCESSOR";
         } else if (nd->kind == RATA_NODE_AUDIO_ENC) {
             ic = RATA_ICON_ENCODER;
             kind_col = is_dark ? RGB(129, 140, 248) : RGB(79, 70, 229);
@@ -855,7 +856,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             else if (nd->kind == RATA_NODE_VAR_IN) { ic = RATA_ICON_VAR_IN;  kind_lbl = "VARIANT INPUT"; }
             else                                   { ic = RATA_ICON_VAR_OUT; kind_lbl = "VARIANT OUTPUT"; }
         }
-        bool bypassed = nd->bypass && rata_node_can_bypass(nd->kind);
+        bool bypassed = nd->bypass && rata_node_can_bypass(nd);
         if (nd->muted || bypassed) kind_col = th->text_muted;
 
         RataExportStatus ex_st;

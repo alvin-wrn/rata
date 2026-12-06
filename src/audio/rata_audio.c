@@ -247,6 +247,11 @@ struct RataAudioEngine {
 
     float           node_buf[RATA_MAX_NODES][RATA_MAX_STEP * 2u];
     float           dry_tmp[RATA_MAX_STEP * 2u];
+    /* Analyzer tap: the node whose analyzer is on screen copies what reaches it here, the UI
+       reads the newest frames (single writer: the audio thread; positions only grow) */
+    volatile LONG   tap_node;                         /* -1 none */
+    volatile LONG   tap_wpos;                         /* stereo frames written (wraps) */
+    float           tap_ring[RATA_AUDIO_TAP_FRAMES * 2u];
     float           ren_tmp[RATA_MAX_STEP * 12u];
 
     RataAsioBusShm* shm_bus[RATA_MAX_BUSES];
@@ -1006,6 +1011,16 @@ static void process_audio_proc_node(RataAudioEngine* eng, int i, uint32_t step, 
         }
     }
     rata_proc_process(&eng->dsp[i], nd, eng->node_buf[i], step, &ctx);
+    if (InterlockedCompareExchange(&eng->tap_node, 0, 0) == (LONG)i) {
+        uint32_t w = (uint32_t)InterlockedCompareExchange(&eng->tap_wpos, 0, 0);
+        const float* src = eng->node_buf[i];
+        for (uint32_t f = 0; f < step; ++f) {
+            uint32_t k = ((w + f) & (RATA_AUDIO_TAP_FRAMES - 1u)) * 2u;
+            eng->tap_ring[k]      = src[f * 2u];
+            eng->tap_ring[k + 1u] = src[f * 2u + 1u];
+        }
+        InterlockedExchangeAdd(&eng->tap_wpos, (LONG)step);
+    }
 }
 
 /* One engine block:
@@ -1840,6 +1855,7 @@ RataAudioEngine* rata_audio_start(RataAppState* st)
 {
     if (!st) return NULL;
     RataAudioEngine* eng = (RataAudioEngine*)calloc(1, sizeof(*eng));
+    if (eng) eng->tap_node = -1;
     if (!eng) return NULL;
 
     uint32_t init_sr = (st->cfg.sample_rate != 0u) ? clamp_valid_sr(st->cfg.sample_rate) : RATA_DEFAULT_SR;
@@ -1900,6 +1916,30 @@ void rata_audio_sync(RataAudioEngine* eng)
     InterlockedIncrement((LONG*)&eng->st->seq);
     InterlockedExchange(&eng->sync_req, 1);
     if (eng->wake_ev) SetEvent(eng->wake_ev);
+}
+
+void rata_audio_tap_set(RataAudioEngine* eng, int node_idx)
+{
+    if (!eng) return;
+    LONG want = (node_idx >= 0 && node_idx < RATA_MAX_NODES) ? (LONG)node_idx : -1;
+    if (InterlockedCompareExchange(&eng->tap_node, 0, 0) != want) InterlockedExchange(&eng->tap_node, want);
+}
+
+uint32_t rata_audio_tap_read(RataAudioEngine* eng, float* dst, uint32_t frames, uint32_t* out_sr)
+{
+    if (out_sr) *out_sr = eng && eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
+    if (!eng) { if (dst) memset(dst, 0, frames * 2u * sizeof(float)); return 0; }
+    if (frames > RATA_AUDIO_TAP_FRAMES) frames = RATA_AUDIO_TAP_FRAMES;
+    uint32_t end = (uint32_t)InterlockedCompareExchange(&eng->tap_wpos, 0, 0);
+    if (dst) {
+        uint32_t start = end - frames;
+        for (uint32_t f = 0; f < frames; ++f) {
+            uint32_t k = ((start + f) & (RATA_AUDIO_TAP_FRAMES - 1u)) * 2u;
+            dst[f * 2u]      = eng->tap_ring[k];
+            dst[f * 2u + 1u] = eng->tap_ring[k + 1u];
+        }
+    }
+    return end;
 }
 
 bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi, float* out_cents, float* out_hz)

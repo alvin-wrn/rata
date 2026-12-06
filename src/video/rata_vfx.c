@@ -81,7 +81,7 @@ void rata_vfx_thread_cleanup(void) {
    --------------------------------------------------------------------------------------------- */
 
 bool rata_vfx_is_table(int vproc_type) {
-    return rata_fx_def_video(vproc_type) != NULL;
+    return rata_fx_def_video(vproc_type) != NULL && !rata_vproc_is_analyzer(vproc_type);
 }
 
 bool rata_vfx_chain_has_table(const RataVideoFx* fx, int n) {

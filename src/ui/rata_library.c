@@ -1,6 +1,7 @@
 #include "ui/rata_library.h"
 #include "common/rata_node.h"
 #include "common/rata_preset.h"
+#include "ui/rata_catalog.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -8,7 +9,7 @@
 
 enum {
     G_INPUTS = 0, G_APPS, G_LOOPS, G_MONITORS, G_CAMERAS, G_WINDOWS,
-    G_APROC, G_VPROC,
+    G_APROC, G_AANA, G_VPROC, G_VANA,
     G_BUSES, G_LAYOUTS,
     G_ENCODERS, G_EXPORTS, G_OUTPUTS,
     G_PRESETS,
@@ -17,7 +18,7 @@ enum {
 
 static const int kGroupSection[G_COUNT] = {
     RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES,
-    RATA_LIB_PROCESS, RATA_LIB_PROCESS,
+    RATA_LIB_PROCESS, RATA_LIB_PROCESS, RATA_LIB_PROCESS, RATA_LIB_PROCESS,
     RATA_LIB_MIX, RATA_LIB_MIX,
     RATA_LIB_OUTPUT, RATA_LIB_OUTPUT, RATA_LIB_OUTPUT,
     RATA_LIB_PRESETS
@@ -25,7 +26,7 @@ static const int kGroupSection[G_COUNT] = {
 
 static const wchar_t* const kGroupTitle[G_COUNT] = {
     L"Audio inputs", L"Apps", L"Loopbacks", L"Monitors", L"Cameras", L"App windows",
-    L"Audio processors", L"Video processors",
+    L"Audio processors", L"Audio analyzers", L"Video processors", L"Video analyzers",
     L"App buses", L"Layouts",
     L"Encoders", L"Exports", L"Speakers & outputs",
     L"Presets"
@@ -33,7 +34,7 @@ static const wchar_t* const kGroupTitle[G_COUNT] = {
 
 static const wchar_t* const kGroupEmpty[G_COUNT] = {
     L"No input devices found", L"No app is playing audio", L"", L"No monitors found", L"No cameras found",
-    L"No open windows", L"", L"", L"", L"", L"", L"", L"No output devices found",
+    L"No open windows", L"", L"", L"", L"", L"", L"", L"", L"", L"No output devices found",
     L"No presets yet. Select nodes on the map, right-click › Preset › New…"
 };
 
@@ -41,39 +42,6 @@ static const wchar_t* const kSecName[RATA_LIB_SECTION_COUNT] = { L"Sources", L"P
 static const RataIconId kSecIcon[RATA_LIB_SECTION_COUNT] = {
     RATA_ICON_SOURCES, RATA_ICON_SLIDERS, RATA_ICON_MIX, RATA_ICON_EXPORT, RATA_ICON_PRESET
 };
-
-/* Audio processors by family, so related ones sit together */
-static const int kAprocOrder[RATA_APROC_COUNT] = {
-    RATA_APROC_COMPRESSOR, RATA_APROC_LIMITER, RATA_APROC_TRANSIENT, RATA_APROC_NORMALIZE, RATA_APROC_GAIN,
-    RATA_APROC_EQ, RATA_APROC_MIC,
-    RATA_APROC_OVERDRIVE, RATA_APROC_DISTORTION, RATA_APROC_FUZZ,
-    RATA_APROC_DELAY, RATA_APROC_REVERB,
-    RATA_APROC_TUNER, RATA_APROC_AUTOTUNE, RATA_APROC_PITCH, RATA_APROC_VIBRATO
-};
-
-static const wchar_t* aproc_family(int t) {
-    switch (t) {
-    case RATA_APROC_COMPRESSOR: case RATA_APROC_LIMITER: case RATA_APROC_TRANSIENT: return L"Dynamics";
-    case RATA_APROC_NORMALIZE:  case RATA_APROC_GAIN:                               return L"Level";
-    case RATA_APROC_EQ:         case RATA_APROC_MIC:                                return L"Tone";
-    case RATA_APROC_OVERDRIVE:  case RATA_APROC_DISTORTION: case RATA_APROC_FUZZ:   return L"Drive";
-    case RATA_APROC_DELAY:                                                           return L"Time";
-    case RATA_APROC_REVERB:                                                          return L"Space";
-    default:                                                                         return L"Pitch";
-    }
-}
-
-static const wchar_t* vproc_family(int t) {
-    switch (t) {
-    case RATA_VPROC_HSL:       return L"Color";
-    case RATA_VPROC_CURVE:     return L"Tone";
-    case RATA_VPROC_COLOR:     return L"Grading";
-    case RATA_VPROC_DETAIL:    return L"Detail";
-    case RATA_VPROC_KEYER:     return L"Key";
-    case RATA_VPROC_STYLIZE:   return L"Look";
-    default:                   return L"Geometry";
-    }
-}
 
 static COLORREF kind_col(RataNodeKind k, bool dark, const RataTheme* th) {
     switch (k) {
@@ -187,18 +155,22 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
         else wcscpy(it->meta, g == G_MONITORS ? L"Display" : g == G_CAMERAS ? L"Camera" : L"Window");
         it->on_map = count_nodes(st, RATA_NODE_SCREEN, sc->id, true, -1, 0);
     }
-    for (int k = 0; k < RATA_APROC_COUNT; ++k) {
-        int t = kAprocOrder[k];
-        it = new_item(lib, G_APROC, RATA_ACT_ADD_AUDIO_PROC, t, RATA_NODE_AUDIO_PROC, RATA_ICON_SLIDERS, kind_col(RATA_NODE_AUDIO_PROC, dark, th), rata_audio_proc_name(t));
-        if (!it) break;
-        wcscpy(it->meta, aproc_family(t));
-        it->on_map = count_nodes(st, RATA_NODE_AUDIO_PROC, NULL, false, t, 0);
-    }
-    for (int t = 0; t < RATA_VPROC_COUNT; ++t) {
-        it = new_item(lib, G_VPROC, RATA_ACT_ADD_VIDEO_PROC, t, RATA_NODE_VIDEO_PROC, RATA_ICON_SLIDERS, kind_col(RATA_NODE_VIDEO_PROC, dark, th), rata_video_proc_name(t));
-        if (!it) break;
-        wcscpy(it->meta, vproc_family(t));
-        it->on_map = count_nodes(st, RATA_NODE_VIDEO_PROC, NULL, false, t, 0);
+    /* Processors change the signal; analyzers only look at it (it passes unchanged) */
+    for (int m = 0; m < 2; ++m) {
+        RataNodeKind k = m ? RATA_NODE_VIDEO_PROC : RATA_NODE_AUDIO_PROC;
+        for (int ana = 0; ana < 2; ++ana) {
+            int types[RATA_APROC_COUNT];
+            int n = rata_catalog_list(k, ana != 0, types, RATA_APROC_COUNT);
+            int g = m ? (ana ? G_VANA : G_VPROC) : (ana ? G_AANA : G_APROC);
+            for (int i = 0; i < n; ++i) {
+                int t = types[i];
+                it = new_item(lib, g, m ? RATA_ACT_ADD_VIDEO_PROC : RATA_ACT_ADD_AUDIO_PROC, t, k, rata_catalog_icon(k, t),
+                              kind_col(k, dark, th), m ? rata_video_proc_name(t) : rata_audio_proc_name(t));
+                if (!it) break;
+                wcscpy(it->meta, rata_catalog_family(k, t));
+                it->on_map = count_nodes(st, k, NULL, false, t, 0);
+            }
+        }
     }
     for (int b = 0; b < RATA_MAX_BUSES; ++b) {
         const RataBus* bs = &st->buses[b];

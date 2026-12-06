@@ -18,6 +18,14 @@ void rata_audio_prepare_node(RataAudioEngine* eng, int node_idx);
 /* Signals engine that routing, mutes, DSP params, devices, buffer, or mode changed. */
 void rata_audio_sync(RataAudioEngine* eng);
 
+/* Analyzer tap: what reaches node_idx (an analyzer on screen) is kept in a ring of the last
+   RATA_AUDIO_TAP_FRAMES stereo frames; -1 stops it. One node at a time. */
+#define RATA_AUDIO_TAP_FRAMES 262144u   /* power of two: ~5.4 s at 48 kHz */
+void     rata_audio_tap_set(RataAudioEngine* eng, int node_idx);
+/* Copies the newest `frames` frames (interleaved L R) into dst (may be NULL) and returns the
+   tap's write position: frames counted since it started (wraps). out_sr: the engine rate. */
+uint32_t rata_audio_tap_read(RataAudioEngine* eng, float* dst, uint32_t frames, uint32_t* out_sr);
+
 /* Reads the latest detected pitch for node_idx when its tuner is ON. Returns true if a pitch is locked. */
 bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi, float* out_cents, float* out_hz);
 

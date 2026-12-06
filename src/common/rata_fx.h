@@ -265,6 +265,21 @@ enum { RATA_VTR_EDGE_BLACK = 0, RATA_VTR_EDGE_TRANSPARENT, RATA_VTR_EDGE_CLAMP, 
 /* ---- API ---------------------------------------------------------------------------------- */
 
 /* True for the audio processor types described here */
+/* ---- Analyzers (settings of what the inspector shows; the signal is not touched) ---------- */
+enum { RATA_AWF_CHANNELS = 0, RATA_AWF_TIME, RATA_AWF_GAIN, RATA_AWF_TRIGGER, RATA_AWF_FREEZE, RATA_AWF_COUNT };
+enum { RATA_AWF_CH_OVERLAY = 0, RATA_AWF_CH_SPLIT, RATA_AWF_CH_MIDSIDE, RATA_AWF_CH_MONO };
+enum { RATA_ASPC_CHANNELS = 0, RATA_ASPC_SIZE, RATA_ASPC_SMOOTH, RATA_ASPC_SLOPE, RATA_ASPC_FALL, RATA_ASPC_PEAK,
+       RATA_ASPC_F_LO, RATA_ASPC_F_HI, RATA_ASPC_FLOOR, RATA_ASPC_CEIL, RATA_ASPC_FREEZE, RATA_ASPC_COUNT };
+enum { RATA_ASPC_CH_SUM = 0, RATA_ASPC_CH_LR, RATA_ASPC_CH_MIDSIDE };
+enum { RATA_AST_GAIN = 0, RATA_AST_AUTO, RATA_AST_DECAY, RATA_AST_COUNT };
+enum { RATA_ALD_TARGET = 0, RATA_ALD_PEAK_WARN, RATA_ALD_HOLD, RATA_ALD_COUNT };
+enum { RATA_VHS_MODE = 0, RATA_VHS_SCALE, RATA_VHS_COUNT };
+enum { RATA_VHS_RGB = 0, RATA_VHS_LUMA, RATA_VHS_PARADE };
+enum { RATA_VWF_MODE = 0, RATA_VWF_INTENSITY, RATA_VWF_GUIDES, RATA_VWF_COUNT };
+enum { RATA_VWF_LUMA = 0, RATA_VWF_PARADE, RATA_VWF_OVERLAY };
+enum { RATA_VVS_ZOOM = 0, RATA_VVS_INTENSITY, RATA_VVS_TARGETS, RATA_VVS_SKIN, RATA_VVS_COUNT };
+
+/* An audio type with a table that runs DSP (analyzers have a table but no DSP) */
 bool             rata_fx_is_fx(int proc_type);
 const RataFxDef* rata_fx_def(int proc_type);           /* Audio; NULL for other types */
 const RataFxDef* rata_fx_def_video(int vproc_type);    /* Video; NULL for other types */

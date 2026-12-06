@@ -129,6 +129,10 @@ bool rata_screen_running_from_virtual_drive(void);
 void rata_screen_preview_sync(int node_idx, const RataAppState* st);
 bool rata_screen_preview_blit(uint32_t* dst_px, int dst_w, int dst_h, RECT box,
                               uint32_t bg_rgb, uint32_t* out_pw, uint32_t* out_ph);
+/* Copies the preview picture (BGRA, rows packed at its width, at most cap_w x cap_h) */
+bool rata_screen_preview_copy(uint32_t* dst, uint32_t cap_w, uint32_t cap_h, uint32_t* out_w, uint32_t* out_h);
+#define RATA_SCREEN_PREVIEW_MAX_W 320u
+#define RATA_SCREEN_PREVIEW_MAX_H 180u
 uint32_t rata_screen_preview_seq(void);
 
 #endif

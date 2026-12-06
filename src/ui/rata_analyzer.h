@@ -1,0 +1,25 @@
+#ifndef RATA_ANALYZER_H
+#define RATA_ANALYZER_H
+
+/* Analyzer displays for the inspector. Analyzers are passive nodes: the signal passes unchanged
+   and the node only looks at it. Audio analyzers read the engine tap (what reaches the node);
+   video analyzers read the inspector preview (the picture that reaches the node).
+   One analyzer is on screen at a time: its history (ballistics, persistence, loudness) is kept
+   here and starts over when another node is inspected. */
+
+#include "common/rata_types.h"
+#include "ui/rata_draw.h"
+#include "ui/rata_theme.h"
+
+struct RataAudioEngine;
+
+/* Draws the display of analyzer `nd` (index `node_idx`) at y in the column px..px+pw and returns
+   the y below it. Audio analyzers also point the engine tap at the node. */
+int  rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big,
+                          struct RataAudioEngine* audio, const RataNode* nd, int node_idx,
+                          int px, int pw, int y, POINT mpt);
+
+/* Call once per paint, after the inspector: stops the tap when no audio analyzer was drawn. */
+void rata_analyzer_frame_end(struct RataAudioEngine* audio);
+
+#endif

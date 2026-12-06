@@ -223,7 +223,11 @@ typedef enum RataMenuGroup {
     RATA_GRP_SEL_ADD,         /* selection > Add: Note, Variant */
     RATA_GRP_VAR_CTX,         /* the open variant's name: Open, Rename..., Add Position, Delete Variant */
     RATA_GRP_VTAB_CTX,        /* a position tab or chip: Rename..., Assign Key..., Clear Key, Delete Position */
-    RATA_GRP_PWIRE_CTX        /* a port wire: Mute, Delete Wire */
+    RATA_GRP_PWIRE_CTX,       /* a port wire: Mute, Delete Wire */
+    RATA_GRP_ADD_AUDIO_ANA,   /* Add > Audio > Analyzer */
+    RATA_GRP_ADD_VIDEO_ANA,   /* Add > Video > Analyzer */
+    RATA_GRP_INSERT_AUDIO_ANA,/* Insert > Analyzer (audio) */
+    RATA_GRP_INSERT_VIDEO_ANA /* Insert > Analyzer (video) */
 } RataMenuGroup;
 
 typedef struct RataMenuResult {

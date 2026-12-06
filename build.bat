@@ -81,6 +81,8 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_notes.c ^
     src\ui\rata_hotkeys.c ^
     src\ui\rata_varpanel.c ^
+    src\ui\rata_analyzer.c ^
+    src\ui\rata_catalog.c ^
     src\ui\rata_library.c ^
     src\ui\rata_textedit.c ^
     src\ui\rata_undo.c ^

@@ -65,6 +65,12 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     bool byp = nd->bypass;
 
     switch (nd->proc_type) {
+    case RATA_APROC_WAVEFORM:
+    case RATA_APROC_SPECTRUM:
+    case RATA_APROC_STEREO:
+    case RATA_APROC_LOUDNESS:
+        return;   /* Analyzers: audio passes unchanged (the engine's tap feeds the inspector) */
+
     case RATA_APROC_TUNER:
         /* Analysis only: audio passes through unchanged */
         if (nd->tuner_on && !byp) rata_proc_tuner_process(d, lr, step, ctx->sr);

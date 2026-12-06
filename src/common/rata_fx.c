@@ -1,4 +1,5 @@
 #include "rata_fx.h"
+#include "rata_node.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -311,7 +312,50 @@ typedef char kChk2[(NCH(kDrvCurves) == RATA_DRV_C_COUNT && NCH(kDlyParams) == RA
 typedef char kChk3[(NCH(kRvbParams) == RATA_RVB_COUNT && NCH(kRvbCurves) == RATA_RVB_C_COUNT && NCH(kMicParams) == RATA_MIC_COUNT && NCH(kMicCurves) == RATA_MIC_C_COUNT) ? 1 : -1];
 typedef char kChk4[(RATA_DRV_COUNT <= RATA_FX_MAX_PARAMS && RATA_DLY_COUNT <= RATA_FX_MAX_PARAMS && RATA_RVB_COUNT <= RATA_FX_MAX_PARAMS && RATA_MIC_COUNT <= RATA_FX_MAX_PARAMS) ? 1 : -1];
 
-static const RataFxDef kDefs[] = {    { RATA_APROC_OVERDRIVE,  RATA_DRV_COUNT, kOdParams,   RATA_DRV_C_COUNT, kDrvCurves },
+/* ---- Analyzers ---------------------------------------------------------------------------- */
+static const char* const kAwfCh[]   = { "L + R Overlaid", "L / R Split", "Mid / Side", "Mono Sum" };
+static const char* const kAspCh[]   = { "L + R Sum", "L / R", "Mid / Side" };
+static const char* const kAspSize[] = { "2048 (fast)", "4096", "8192", "16384 (fine)" };
+static const char* const kAspSm[]   = { "Off", "1/24 Octave", "1/12 Octave", "1/6 Octave", "1/3 Octave" };
+static const RataFxParamDesc kAwfParams[] = {
+    CHO("channels", "Channels", kAwfCh, RATA_AWF_CH_OVERLAY, -1, 0, "Display"),
+    NUM("time", "Time Window", "ms", 1, 1, 40.0f, 5.0f, 1000.0f, 1.0f, 4000.0f, -1, 0, NULL),
+    NUM("gain", "Vertical Gain", "dB", 1, 0, 0.0f, 0.0f, 24.0f, -12.0f, 60.0f, -1, 0, NULL),
+    TOG("trigger", "Trigger (rising zero crossing)", 1, -1, 0, NULL),
+    TOG("freeze", "Freeze", 0, -1, 0, NULL),
+};
+static const RataFxParamDesc kAspParams[] = {
+    CHO("channels", "Channels", kAspCh, RATA_ASPC_CH_SUM, -1, 0, "Analysis"),
+    CHO("size", "Resolution", kAspSize, 2, -1, 0, NULL),
+    CHO("smooth", "Smoothing", kAspSm, 2, -1, 0, NULL),
+    NUM("slope", "Slope", "dB/oct", 1, 0, 3.0f, 0.0f, 6.0f, -6.0f, 12.0f, -1, 0, NULL),
+    NUM("fall", "Fall Time", "ms", 0, 1, 400.0f, 20.0f, 3000.0f, 1.0f, 10000.0f, -1, 0, NULL),
+    TOG("peak", "Peak Hold", 1, -1, 0, NULL),
+    NUM("f_lo", "Lowest Frequency", "Hz", 0, 1, 20.0f, 10.0f, 1000.0f, 5.0f, 20000.0f, -1, 0, "Range"),
+    NUM("f_hi", "Highest Frequency", "Hz", 0, 1, 20000.0f, 1000.0f, 24000.0f, 100.0f, 96000.0f, -1, 0, NULL),
+    NUM("floor", "Floor", "dB", 0, 0, -96.0f, -144.0f, -40.0f, -200.0f, 0.0f, -1, 0, NULL),
+    NUM("ceil", "Ceiling", "dB", 0, 0, 0.0f, -40.0f, 12.0f, -100.0f, 40.0f, -1, 0, NULL),
+    TOG("freeze", "Freeze", 0, -1, 0, NULL),
+};
+static const RataFxParamDesc kAstParams[] = {
+    NUM("gain", "Display Gain", "dB", 1, 0, 0.0f, -12.0f, 24.0f, -24.0f, 60.0f, -1, 0, "Display"),
+    TOG("auto", "Auto Gain", 1, -1, 0, NULL),
+    NUM("decay", "Persistence", "ms", 0, 1, 250.0f, 20.0f, 2000.0f, 1.0f, 10000.0f, -1, 0, NULL),
+};
+static const RataFxParamDesc kAldParams[] = {
+    NUM("target", "Target Loudness", "LUFS", 1, 0, -14.0f, -30.0f, -6.0f, -60.0f, 0.0f, -1, 0, "Targets"),
+    NUM("peak_warn", "Peak Warning", "dBFS", 1, 0, -1.0f, -12.0f, 0.0f, -40.0f, 6.0f, -1, 0, NULL),
+    NUM("hold", "Peak Hold", "s", 1, 0, 2.0f, 0.0f, 10.0f, 0.0f, 60.0f, -1, 0, NULL),
+};
+typedef char kChkA1[(NCH(kAwfParams) == RATA_AWF_COUNT && NCH(kAspParams) == RATA_ASPC_COUNT &&
+                     NCH(kAstParams) == RATA_AST_COUNT && NCH(kAldParams) == RATA_ALD_COUNT) ? 1 : -1];
+
+static const RataFxDef kDefs[] = {
+    { RATA_APROC_WAVEFORM,   RATA_AWF_COUNT, kAwfParams,  0, NULL },
+    { RATA_APROC_SPECTRUM,   RATA_ASPC_COUNT, kAspParams,  0, NULL },
+    { RATA_APROC_STEREO,     RATA_AST_COUNT, kAstParams,  0, NULL },
+    { RATA_APROC_LOUDNESS,   RATA_ALD_COUNT, kAldParams,  0, NULL },
+    { RATA_APROC_OVERDRIVE,  RATA_DRV_COUNT, kOdParams,   RATA_DRV_C_COUNT, kDrvCurves },
     { RATA_APROC_DISTORTION, RATA_DRV_COUNT, kDistParams, RATA_DRV_C_COUNT, kDrvCurves },
     { RATA_APROC_FUZZ,       RATA_DRV_COUNT, kFuzzParams, RATA_DRV_C_COUNT, kDrvCurves },
     { RATA_APROC_DELAY,      RATA_DLY_COUNT, kDlyParams,  RATA_DLY_C_COUNT, kDlyCurves },
@@ -453,7 +497,31 @@ typedef char kChkV1[(NCH(kVccParams) == RATA_VCC_COUNT && NCH(kVccCurves) == RAT
 typedef char kChkV2[(NCH(kVkyParams) == RATA_VKY_COUNT && NCH(kVstParams) == RATA_VST_COUNT && NCH(kVtrParams) == RATA_VTR_COUNT) ? 1 : -1];
 typedef char kChkV3[(RATA_VCC_COUNT <= RATA_FX_MAX_PARAMS && RATA_VCC_C_COUNT <= RATA_FX_MAX_CURVES) ? 1 : -1];
 
+static const char* const kVhsMode[]  = { "RGB Overlaid", "Luma", "RGB Parade" };
+static const char* const kVhsScale[] = { "Linear", "Logarithmic" };
+static const char* const kVwfMode[]  = { "Luma", "RGB Parade", "RGB Overlaid" };
+static const char* const kVvsZoom[]  = { "1x", "2x", "4x" };
+static const RataFxParamDesc kVhsParams[] = {
+    CHO("mode", "Mode", kVhsMode, RATA_VHS_RGB, -1, 0, "Display"),
+    CHO("scale", "Scale", kVhsScale, 0, -1, 0, NULL),
+};
+static const RataFxParamDesc kVwfParams[] = {
+    CHO("mode", "Mode", kVwfMode, RATA_VWF_LUMA, -1, 0, "Display"),
+    NUM("intensity", "Trace Intensity", "%", 0, 0, 60.0f, 5.0f, 100.0f, 1.0f, 100.0f, -1, 0, NULL),
+    TOG("guides", "Level Guides", 1, -1, 0, NULL),
+};
+static const RataFxParamDesc kVvsParams[] = {
+    CHO("zoom", "Zoom", kVvsZoom, 0, -1, 0, "Display"),
+    NUM("intensity", "Trace Intensity", "%", 0, 0, 60.0f, 5.0f, 100.0f, 1.0f, 100.0f, -1, 0, NULL),
+    TOG("targets", "Color Targets (75%)", 1, -1, 0, NULL),
+    TOG("skin", "Skin Tone Line", 1, -1, 0, NULL),
+};
+typedef char kChkVA[(NCH(kVhsParams) == RATA_VHS_COUNT && NCH(kVwfParams) == RATA_VWF_COUNT && NCH(kVvsParams) == RATA_VVS_COUNT) ? 1 : -1];
+
 static const RataFxDef kVDefs[] = {
+    { RATA_VPROC_HISTOGRAM,   RATA_VHS_COUNT, kVhsParams, 0, NULL },
+    { RATA_VPROC_WAVEFORM,    RATA_VWF_COUNT, kVwfParams, 0, NULL },
+    { RATA_VPROC_VECTORSCOPE, RATA_VVS_COUNT, kVvsParams, 0, NULL },
     { RATA_VPROC_COLOR,     RATA_VCC_COUNT, kVccParams, RATA_VCC_C_COUNT, kVccCurves },
     { RATA_VPROC_DETAIL,    RATA_VDT_COUNT, kVdtParams, 0, NULL },
     { RATA_VPROC_KEYER,     RATA_VKY_COUNT, kVkyParams, 0, NULL },
@@ -476,7 +544,7 @@ const RataFxDef* rata_fx_def_for(bool video, int proc_type)
 
 bool rata_fx_is_fx(int proc_type)
 {
-    return rata_fx_def(proc_type) != NULL;
+    return rata_fx_def(proc_type) != NULL && !rata_aproc_is_analyzer(proc_type);
 }
 
 const RataFxDef* rata_fx_def(int proc_type)

@@ -114,7 +114,12 @@ typedef enum RataAudioProcType {
     RATA_APROC_REVERB     = 13,
     RATA_APROC_MIC        = 14, /* Mic placement in front of a speaker */
     RATA_APROC_TRANSIENT  = 15, /* Transient shaper (attack / sustain) */
-    RATA_APROC_COUNT      = 16
+    /* Analyzers: the signal passes unchanged, the inspector shows it */
+    RATA_APROC_WAVEFORM   = 16, /* Oscilloscope */
+    RATA_APROC_SPECTRUM   = 17, /* Frequency analyzer (FFT) */
+    RATA_APROC_STEREO     = 18, /* Goniometer, correlation, balance */
+    RATA_APROC_LOUDNESS   = 19, /* Peak, RMS, LUFS momentary / short-term */
+    RATA_APROC_COUNT      = 20
 } RataAudioProcType;
 
 typedef enum RataVideoProcType {
@@ -125,7 +130,11 @@ typedef enum RataVideoProcType {
     RATA_VPROC_KEYER      = 4, /* Chroma / luma key with alpha */
     RATA_VPROC_STYLIZE    = 5, /* Vignette, glow, grain, aberration ... */
     RATA_VPROC_TRANSFORM  = 6, /* Flip, rotate, zoom, pan, skew */
-    RATA_VPROC_COUNT      = 7
+    /* Analyzers: the picture passes unchanged, the inspector shows it */
+    RATA_VPROC_HISTOGRAM  = 7,
+    RATA_VPROC_WAVEFORM   = 8, /* Luma / RGB parade waveform monitor */
+    RATA_VPROC_VECTORSCOPE= 9,
+    RATA_VPROC_COUNT      = 10
 } RataVideoProcType;
 
 typedef enum RataAudioCodec {

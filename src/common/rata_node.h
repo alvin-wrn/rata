@@ -19,9 +19,22 @@ static inline bool rata_node_is_encoder(RataNodeKind k) {
     return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC;
 }
 
-/* Nodes that can be bypassed: one input passed straight to its output */
-static inline bool rata_node_can_bypass(RataNodeKind k) {
-    return k == RATA_NODE_AUDIO_PROC || k == RATA_NODE_VIDEO_PROC;
+/* Analyzers: processors that only look at the signal (it passes unchanged) */
+static inline bool rata_aproc_is_analyzer(int t) {
+    return t == RATA_APROC_TUNER || (t >= RATA_APROC_WAVEFORM && t <= RATA_APROC_LOUDNESS);
+}
+static inline bool rata_vproc_is_analyzer(int t) {
+    return t >= RATA_VPROC_HISTOGRAM && t <= RATA_VPROC_VECTORSCOPE;
+}
+static inline bool rata_node_is_analyzer(const RataNode* nd) {
+    return (nd->kind == RATA_NODE_AUDIO_PROC && rata_aproc_is_analyzer(nd->proc_type)) ||
+           (nd->kind == RATA_NODE_VIDEO_PROC && rata_vproc_is_analyzer(nd->proc_type));
+}
+
+/* Nodes that can be bypassed: one input passed straight to its output (an analyzer changes
+   nothing, there is nothing to bypass) */
+static inline bool rata_node_can_bypass(const RataNode* nd) {
+    return (nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_VIDEO_PROC) && !rata_node_is_analyzer(nd);
 }
 
 /* File and Stream exports: the destinations encoders feed */
@@ -47,13 +60,15 @@ static inline const char* rata_stream_service_url(int s) {
 static inline const char* rata_audio_proc_name(int t) {
     static const char* const names[RATA_APROC_COUNT] = {
         "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain",
-        "Overdrive", "Distortion", "Fuzz", "Delay", "Reverb", "Mic Placement", "Transient Shaper"
+        "Overdrive", "Distortion", "Fuzz", "Delay", "Reverb", "Mic Placement", "Transient Shaper",
+        "Waveform", "Spectrum", "Stereo", "Loudness"
     };
     return (t >= 0 && t < RATA_APROC_COUNT) ? names[t] : "Processor";
 }
 
 static inline const char* rata_video_proc_name(int t) {
-    static const char* const names[RATA_VPROC_COUNT] = { "Hue / Saturation", "Light Curve", "Color", "Detail", "Keyer", "Stylize", "Transform" };
+    static const char* const names[RATA_VPROC_COUNT] = { "Hue / Saturation", "Light Curve", "Color", "Detail", "Keyer", "Stylize", "Transform",
+                                                          "Histogram", "Waveform", "Vectorscope" };
     return (t >= 0 && t < RATA_VPROC_COUNT) ? names[t] : "Processor";
 }
 

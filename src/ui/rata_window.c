@@ -26,6 +26,7 @@
 #include "ui/rata_canvas.h"
 #include "ui/rata_hotkeys.h"
 #include "ui/rata_varpanel.h"
+#include "ui/rata_analyzer.h"
 #include "ui/rata_menu.h"
 #include "ui/rata_notes.h"
 #include "ui/rata_library.h"
@@ -2309,7 +2310,9 @@ static void lib_add_item(HWND hwnd, RataWinState* ws, const RataLibItem* it, int
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-static const char* lib_kind_label(RataNodeKind k) {
+static const char* lib_kind_label(RataNodeKind k, int proc_type) {
+    if (k == RATA_NODE_AUDIO_PROC && rata_aproc_is_analyzer(proc_type)) return "AUDIO ANALYZER";
+    if (k == RATA_NODE_VIDEO_PROC && rata_vproc_is_analyzer(proc_type)) return "VIDEO ANALYZER";
     switch (k) {
     case RATA_NODE_INPUT:      return "INPUT";
     case RATA_NODE_LOOPBACK:   return "LOOPBACK";
@@ -2414,7 +2417,7 @@ static void render_drag_ghost(RataWinState* ws, const RataTheme* th) {
     rata_draw_svg_icon(s, it->icon, ir, 16.0f, it->col, 1.0f);
     GdiFlush();
     rata_draw_text_utf8(s->hdc, (RECT){ ir.right + 4, rc.top + 10, rc.right - 10, rc.top + 30 },
-                        lib_kind_label(it->kind), it->col, ws->f_sm, DT_LEFT | DT_VCENTER);
+                        lib_kind_label(it->kind, (int)it->act.param), it->col, ws->f_sm, DT_LEFT | DT_VCENTER);
     rata_draw_text_utf8(s->hdc, (RECT){ rc.left + 10, rc.top + 34, rc.right - 10, rc.bottom - 8 },
                         it->name, th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
     GdiFlush();
@@ -3734,12 +3737,12 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             bool any_off = false;
             for (int i = 0; i < RATA_MAX_NODES; ++i) {
                 const RataNode* nd = &st->nodes[i];
-                if (nd->used && ws->sel_nodes[i] && rata_node_can_bypass(nd->kind) && !nd->bypass) any_off = true;
+                if (nd->used && ws->sel_nodes[i] && rata_node_can_bypass(nd) && !nd->bypass) any_off = true;
             }
             bool vid = false;
             for (int i = 0; i < RATA_MAX_NODES; ++i) {
                 RataNode* nd = &st->nodes[i];
-                if (!nd->used || !ws->sel_nodes[i] || !rata_node_can_bypass(nd->kind)) continue;
+                if (!nd->used || !ws->sel_nodes[i] || !rata_node_can_bypass(nd)) continue;
                 nd->bypass = any_off;
                 vid = vid || (nd->kind == RATA_NODE_VIDEO_PROC);
             }
@@ -6644,13 +6647,25 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
     const RataFxSettings* fx = &nd->fx;
     COLORREF col = fx->on ? th->accent_hi : th->text_muted;
 
-    ws->ih.fx_on = (RECT){ px + 12, y, px + 176, y + 22 };
-    fx_draw_btn(ws, th, ws->ih.fx_on, wtxt(nd->kind == RATA_NODE_VIDEO_PROC ? rata_video_proc_name(nd->proc_type)
-                                                                             : rata_audio_proc_name(nd->proc_type)), fx->on, mpt);
-    GdiFlush();
-    rata_draw_text(s->hdc, (RECT){ px + 182, y, px + pw - 14, y + 22 }, L"Dbl-click slider: default",
-                   th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
-    y += 30;
+    if (rata_node_is_analyzer(nd)) {
+        /* passive: nothing to switch off; the display is the point of the node */
+        SetRectEmpty(&ws->ih.fx_on);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 22 },
+                       nd->kind == RATA_NODE_VIDEO_PROC ? L"Analyzer  \u00B7  the picture passes unchanged"
+                                                        : L"Analyzer  \u00B7  the signal passes unchanged",
+                       th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 28;
+        y = rata_analyzer_render(s, th, ws->f_sm, ws->f_title, ws->audio, nd, (int)(nd - ws->app->nodes), px, pw, y, mpt);
+    } else {
+        ws->ih.fx_on = (RECT){ px + 12, y, px + 176, y + 22 };
+        fx_draw_btn(ws, th, ws->ih.fx_on, wtxt(nd->kind == RATA_NODE_VIDEO_PROC ? rata_video_proc_name(nd->proc_type)
+                                                                                 : rata_audio_proc_name(nd->proc_type)), fx->on, mpt);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ px + 182, y, px + pw - 14, y + 22 }, L"Dbl-click slider: default",
+                       th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 30;
+    }
     if (dyn_is_graph_node(nd)) y = render_dyn_graph(ws, th, nd, px, pw, y, mpt, col);
 
     const char* cur_sec = NULL;
@@ -7061,7 +7076,7 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
     draw_insp_sep(s, th, px, pw, y);
     y += 16;
 
-    if (rata_fx_is_fx(pt)) return render_fx_inspector(ws, th, nd, px, pw, y, mpt);
+    if (rata_fx_def(pt)) return render_fx_inspector(ws, th, nd, px, pw, y, mpt);   /* table-driven, analyzers too */
 
     if (pt == RATA_APROC_TUNER) {
     /* Chromatic Tuner (first raw unprocessed input signal) */
@@ -7626,8 +7641,8 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
         else                                           klbl = L"SCREEN";
     }
     else if (nd->kind == RATA_NODE_LAYOUT)     klbl = L"LAYOUT";
-    else if (nd->kind == RATA_NODE_AUDIO_PROC) klbl = L"AUDIO PROCESSOR";
-    else if (nd->kind == RATA_NODE_VIDEO_PROC) klbl = L"VIDEO PROCESSOR";
+    else if (nd->kind == RATA_NODE_AUDIO_PROC) klbl = rata_node_is_analyzer(nd) ? L"AUDIO ANALYZER" : L"AUDIO PROCESSOR";
+    else if (nd->kind == RATA_NODE_VIDEO_PROC) klbl = rata_node_is_analyzer(nd) ? L"VIDEO ANALYZER" : L"VIDEO PROCESSOR";
     else if (nd->kind == RATA_NODE_AUDIO_ENC)  klbl = L"AUDIO ENCODER";
     else if (nd->kind == RATA_NODE_VIDEO_ENC)  klbl = L"VIDEO ENCODER";
     else if (nd->kind == RATA_NODE_EXPORT)     klbl = L"FILE EXPORT";
@@ -7654,7 +7669,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     memset(&ws->ih, 0, sizeof(ws->ih));
     ws->lay_ui_cnt = 0;
 
-    if (nd->bypass && rata_node_can_bypass(nd->kind)) {
+    if (nd->bypass && rata_node_can_bypass(nd)) {
         insp_hint(ws, th, px, pw, y, L"Bypassed \u00B7 the signal passes through unchanged", RGB(217, 119, 6));
         y += 22;
     }
@@ -7975,6 +7990,7 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
         rata_text_hook_ctx = &g_note_hook;
     }
     render_node_inspector(ws, &th);
+    rata_analyzer_frame_end(ws->audio);
     rata_text_hook     = NULL;
     rata_text_hook_ctx = NULL;
     nu->anchor_clip = ws->r_insp_content;
@@ -8846,6 +8862,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && (ws->app->nodes[sni].tuner_on ||
+                                 (ws->app->nodes[sni].kind == RATA_NODE_AUDIO_PROC && rata_node_is_analyzer(&ws->app->nodes[sni])) ||
                                  (dyn_is_graph_node(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on) ||
                                  (ws->app->nodes[sni].at_on && ws->app->nodes[sni].at_mode >= RATA_AT_MIDI_FILE))) {
                     redraw = true;
@@ -11387,7 +11404,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         int can = 0, on = 0;
                         for (int i = 0; i < RATA_MAX_NODES; ++i) {
                             const RataNode* sn = &ws->app->nodes[i];
-                            if (!sn->used || !ws->sel_nodes[i] || !rata_node_can_bypass(sn->kind)) continue;
+                            if (!sn->used || !ws->sel_nodes[i] || !rata_node_can_bypass(sn)) continue;
                             can++;
                             if (sn->bypass) on++;
                         }

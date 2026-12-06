@@ -14,6 +14,7 @@
 #include "audio/rata_eq.h"
 #include "common/rata_graph.h"
 #include "common/rata_fx.h"
+#include "common/rata_node.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -774,6 +775,7 @@ static int resolve_fx_chain(const RataAppState* st, const int* procs, int nprocs
     for (int i = 0; i < nprocs && n < max; i++) {
         const RataNode* p = &st->nodes[procs[i]];
         if (!p->used || p->muted || p->bypass || p->kind != RATA_NODE_VIDEO_PROC) continue;
+        if (rata_vproc_is_analyzer(p->proc_type)) continue;   /* looks only: the picture passes */
         RataVideoFx* fx = &out[n];
         memset(fx, 0, sizeof(*fx));
         fx->type = (RataVideoProcType)p->proc_type;
@@ -3569,6 +3571,20 @@ bool rata_screen_preview_blit(uint32_t* dst_px, int dst_w, int dst_h, RECT box,
     if (out_ph) *out_ph = fit_h;
     LeaveCriticalSection(&g_pv.lock);
     return true;
+}
+
+bool rata_screen_preview_copy(uint32_t* dst, uint32_t cap_w, uint32_t cap_h, uint32_t* out_w, uint32_t* out_h) {
+    if (!g_scr_inited || !dst || !g_pv.px) return false;
+    EnterCriticalSection(&g_pv.lock);
+    bool ok = g_pv.valid && g_pv.pw >= 2u && g_pv.ph >= 2u;
+    if (ok) {
+        uint32_t w = g_pv.pw < cap_w ? g_pv.pw : cap_w, h = g_pv.ph < cap_h ? g_pv.ph : cap_h;
+        for (uint32_t y = 0; y < h; ++y) memcpy(dst + (size_t)y * w, g_pv.px + (size_t)y * SCR_PV_MAX_W, w * sizeof(uint32_t));
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+    }
+    LeaveCriticalSection(&g_pv.lock);
+    return ok;
 }
 
 uint32_t rata_screen_preview_seq(void) {

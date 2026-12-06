@@ -859,7 +859,7 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
     wide_to_utf8(nd->dev_id, u8, sizeof(u8));
     fprintf(f, "name=%s\ndev_id=%s\nbus_id=%u\nlayout_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
             nd->name, u8, (unsigned)nd->bus_id, (unsigned)nd->layout_id, nd->muted ? 1 : 0, nd->x - ox, nd->y - oy, nd->w, nd->h);
-    if (nd->bypass && rata_node_can_bypass(nd->kind)) fprintf(f, "bypass=1\n");
+    if (nd->bypass && rata_node_can_bypass(nd)) fprintf(f, "bypass=1\n");
     if (nd->variant) fprintf(f, "variant=%u\nvpos=%u\nparked=%d\n", (unsigned)nd->variant, (unsigned)nd->vpos, nd->parked ? 1 : 0);
     if (nd->var_ref) fprintf(f, "var_ref=%u\n", (unsigned)nd->var_ref);
     if (cx) {

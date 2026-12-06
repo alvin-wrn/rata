@@ -409,7 +409,23 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     /* RATA_ICON_VAR_IN: what comes in from the map, going down into the variant */
     { "M12 3 V14 M7.5 9.5 L12 14 L16.5 9.5 M4 16 V20 H20 V16", 1.75f, false },
     /* RATA_ICON_VAR_OUT: what leaves to the map, coming down out of the variant */
-    { "M4 8 V4 H20 V8 M12 10 V21 M7.5 16.5 L12 21 L16.5 16.5", 1.75f, false }
+    { "M4 8 V4 H20 V8 M12 10 V21 M7.5 16.5 L12 21 L16.5 16.5", 1.75f, false },
+    /* RATA_ICON_AN_WAVE: oscilloscope trace */
+    { "M2 12 H4.5 L6.5 7 L9 17 L11.5 4.5 L14 19.5 L16 8 L18 15 L19.5 12 H22", 1.75f, false },
+    /* RATA_ICON_AN_SPECTRUM: a spectrum over a baseline */
+    { "M3 20 H21 M3 16.5 C5.5 16.5 6 9 8.5 9 C10.5 9 10.5 13 12.5 13 C14.5 13 15 6 17 6 C19 6 19.5 12.5 21 15.5", 1.75f, false },
+    /* RATA_ICON_AN_STEREO: goniometer, circle with the L and R diagonals */
+    { "M3 12 A9 9 0 0 1 21 12 A9 9 0 0 1 3 12 Z M5.64 5.64 L18.36 18.36 M18.36 5.64 L5.64 18.36", 1.75f, false },
+    /* RATA_ICON_AN_LOUDNESS: needle meter */
+    { "M4.5 18 A9 9 0 1 1 19.5 18 M12 13.5 L16.5 8.5 M7.2 9.4 L8.4 10.4 M12 6 V7.6 M16.8 9.4 L15.6 10.4", 1.75f, false },
+    /* RATA_ICON_AN_TUNER: tuning fork */
+    { "M12 21 V13 M8 3 V9 A4 4 0 0 0 16 9 V3", 1.75f, false },
+    /* RATA_ICON_AN_HISTOGRAM: bars over a baseline */
+    { "M3 20 H21 M5 20 V16 M8 20 V11 M11 20 V6 M14 20 V9 M17 20 V14 M20 20 V17", 1.75f, false },
+    /* RATA_ICON_AN_SCOPE: waveform monitor, a trace in a frame */
+    { "M3 5 H21 V19 H3 Z M5.5 15 L8.5 10 L11 13 L14 8 L16.5 11.5 L18.5 9.5", 1.75f, false },
+    /* RATA_ICON_AN_VECTOR: vectorscope, circle, crosshair and the skin line */
+    { "M3 12 A9 9 0 0 1 21 12 A9 9 0 0 1 3 12 Z M12 6 V18 M6 12 H18 M12 12 L8.5 6.8", 1.75f, false }
 };
 
 void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, COLORREF col, float alpha) {
