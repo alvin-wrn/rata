@@ -4,6 +4,8 @@
 #include "audio/rata_midi.h"
 #include "common/rata_node.h"
 #include "common/rata_graph.h"
+#include "common/rata_preset.h"
+#include "ui/rata_notes.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -98,6 +100,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Add",          RATA_ICON_PLUS,   true, RATA_GRP_ADD,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Organization", RATA_ICON_LAYERS, true, RATA_GRP_ORG,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Customize",    RATA_ICON_EDIT,   true, RATA_GRP_CUSTOMIZE, RATA_ACT_NONE, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Note",         RATA_ICON_NOTE,   true, -1, RATA_ACT_NOTE_ADD_MAP, 0);
             break;
 
         case RATA_GRP_ADD:
@@ -106,6 +110,61 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Video",  RATA_ICON_VIDEO,  true, RATA_GRP_ADD_VIDEO, RATA_ACT_NONE, 0);
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Export", RATA_ICON_EXPORT, true, RATA_GRP_ADD_EXPORT, RATA_ACT_NONE, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Preset", RATA_ICON_PRESET, true, RATA_GRP_ADD_PRESET, RATA_ACT_NONE, 0);
+            break;
+
+        case RATA_GRP_ADD_PRESET:
+        case RATA_GRP_PRESET_UPDATE: {
+            *out_w = 220;
+            int np = 0;
+            const RataPresetInfo* pl = rata_preset_list(&np);
+            RataMenuAction act = (grp == RATA_GRP_ADD_PRESET) ? RATA_ACT_PRESET_APPLY : RATA_ACT_PRESET_UPDATE;
+            for (int i = 0; i < np && *out_cnt < MAX_DYN_ITEMS; ++i) {
+                wchar_t wname[96];
+                utf8_to_wide(pl[i].name, wname, 96);
+                add_item(out, out_cnt, wname, RATA_ICON_PRESET, true, -1, act, i);
+            }
+            if (*out_cnt == 0) {
+                add_item(out, out_cnt, L"(No presets yet)", 0, false, -1, RATA_ACT_NONE, 0);
+                out[0].disabled = true;
+            }
+            break;
+        }
+
+        case RATA_GRP_PRESET:
+            *out_w = 140;
+            add_item(out, out_cnt, L"New...", RATA_ICON_PLUS,    true, -1, RATA_ACT_PRESET_NEW, 0);
+            add_item(out, out_cnt, L"Update", RATA_ICON_PRESET,  true, RATA_GRP_PRESET_UPDATE, RATA_ACT_NONE, 0);
+            break;
+
+        case RATA_GRP_PRESET_CTX:
+            *out_w = 150;
+            add_item(out, out_cnt, L"Rename...", RATA_ICON_EDIT,  true, -1, RATA_ACT_PRESET_RENAME, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Delete",    RATA_ICON_TRASH, true, -1, RATA_ACT_PRESET_DELETE, 0);
+            break;
+
+        case RATA_GRP_NOTE_CTX:
+            *out_w = 140;
+            add_item(out, out_cnt, L"Edit",   RATA_ICON_EDIT,  true, -1, RATA_ACT_NOTE_EDIT, 0);
+            add_item(out, out_cnt, L"Color",  RATA_ICON_NOTE,  true, RATA_GRP_NOTE_COLOR, RATA_ACT_NONE, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_NOTE_DELETE, 0);
+            break;
+
+        case RATA_GRP_NOTE_COLOR: {
+            *out_w = 132;
+            int cur = (st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NOTES) ? st->notes[m->target_idx].color : -1;
+            for (int c = 0; c < RATA_NOTE_COLORS; ++c) {
+                add_item(out, out_cnt, rata_note_color_name(c), RATA_ICON_CHECK, c == cur, -1, RATA_ACT_NOTE_COLOR, c);
+            }
+            break;
+        }
+
+        case RATA_GRP_PARAM_CTX:
+            *out_w = 140;
+            add_item(out, out_cnt, L"Add Note", RATA_ICON_NOTE, true, -1, RATA_ACT_NOTE_ADD_PARAM, 0);
             break;
 
         case RATA_GRP_ADD_EXPORT:
@@ -361,6 +420,12 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (*out_cnt > 0) add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Organize", RATA_ICON_LAYERS, true, RATA_GRP_SEL_ORG, RATA_ACT_NONE, 0);
             if (!has_nodes) out[*out_cnt - 1].disabled = true;
+            if (has_nodes || (m && m->sel_note_cnt > 0)) {
+                add_item(out, out_cnt, L"Preset", RATA_ICON_PRESET, true, RATA_GRP_PRESET, RATA_ACT_NONE, 0);
+            }
+            if (m && m->sel_node_cnt == 1 && m->replace_node >= 0) {
+                add_item(out, out_cnt, L"Add Note", RATA_ICON_NOTE, true, -1, RATA_ACT_NOTE_ADD_NODE, m->replace_node);
+            }
             if (m && m->sel_bypass >= 0) {
                 add_item(out, out_cnt, m->sel_bypass ? L"Remove Bypass" : L"Bypass", RATA_ICON_LOOPBACK, true, -1, RATA_ACT_SEL_BYPASS, 0);
             }
@@ -940,6 +1005,10 @@ void rata_menu_close(RataMenuState* m) {
     if (!m) return;
     m->open = false;
     memset(m->panel_vis, 0, sizeof(m->panel_vis));
+}
+
+void rata_menu_relayout(RataMenuState* m, const RataAppState* st) {
+    relayout_panels(m, st);
 }
 
 bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st) {

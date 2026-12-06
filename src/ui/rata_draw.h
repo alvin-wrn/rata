@@ -37,5 +37,12 @@ void rata_draw_circle_aa(RataSurface* s, float cx, float cy, float radius, COLOR
 void rata_draw_line_aa(RataSurface* s, float x0, float y0, float x1, float y1, float thickness, COLORREF col, float alpha);
 void rata_draw_text(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font, UINT fmt);
 void rata_draw_text_utf8(HDC hdc, RECT r, const char* txt, COLORREF col, HFONT font, UINT fmt);
+void rata_draw_text_wrap(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font);
+int  rata_measure_text_wrap(HDC hdc, const wchar_t* txt, HFONT font, int width);
+
+/* Called by rata_draw_text before drawing, while set (single-line texts only) */
+typedef void (*RataTextHook)(void* ctx, HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font, UINT fmt);
+extern RataTextHook rata_text_hook;
+extern void*        rata_text_hook_ctx;
 
 #endif

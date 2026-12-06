@@ -315,6 +315,7 @@ void rata_draw_line_aa(RataSurface* s, float x0, float y0, float x1, float y1, f
 
 void rata_draw_text(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font, UINT fmt) {
     if (!hdc || !txt) return;
+    if (rata_text_hook) rata_text_hook(rata_text_hook_ctx, hdc, r, txt, col, font, fmt);
     HGDIOBJ of = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, col);
@@ -328,3 +329,27 @@ void rata_draw_text_utf8(HDC hdc, RECT r, const char* txt, COLORREF col, HFONT f
     MultiByteToWideChar(CP_UTF8, 0, txt, -1, wbuf, 256);
     rata_draw_text(hdc, r, wbuf, col, font, fmt);
 }
+
+/* Word-wrapped text, clipped to r; a line that does not fit fully is not drawn */
+void rata_draw_text_wrap(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font) {
+    if (!hdc || !txt || r.right <= r.left || r.bottom <= r.top) return;
+    HGDIOBJ of = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, col);
+    DrawTextW(hdc, txt, -1, &r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+    SelectObject(hdc, of);
+}
+
+/* Height the wrapped text takes at the given width */
+int rata_measure_text_wrap(HDC hdc, const wchar_t* txt, HFONT font, int width) {
+    if (!hdc || !txt || width <= 0) return 0;
+    RECT r = { 0, 0, width, 0 };
+    HGDIOBJ of = SelectObject(hdc, font);
+    DrawTextW(hdc, txt[0] ? txt : L" ", -1, &r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT);
+    SelectObject(hdc, of);
+    return (int)(r.bottom - r.top);
+}
+
+/* Optional observer of every text drawn (the inspector uses it to find setting labels) */
+RataTextHook rata_text_hook = NULL;
+void*        rata_text_hook_ctx = NULL;

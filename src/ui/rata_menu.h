@@ -120,7 +120,18 @@ typedef enum RataMenuAction {
     RATA_ACT_STR_SERVICE,       /* param: RataStreamService */
     RATA_ACT_SEL_BYPASS,        /* toggles bypass on the selected processors */
     RATA_ACT_SEL_CAM_REG,       /* registers / unregisters the selected Stream nodes' cameras */
-    RATA_ACT_FX_CHOICE          /* param: (parameter index << 8) | choice, on the target node */
+    RATA_ACT_FX_CHOICE,         /* param: (parameter index << 8) | choice, on the target node */
+    RATA_ACT_PRESET_NEW,        /* saves the selection as a new preset */
+    RATA_ACT_PRESET_UPDATE,     /* param: preset index, overwritten with the selection */
+    RATA_ACT_PRESET_APPLY,      /* param: preset index, placed at the menu position */
+    RATA_ACT_PRESET_RENAME,     /* target_idx: preset index */
+    RATA_ACT_PRESET_DELETE,     /* target_idx: preset index */
+    RATA_ACT_NOTE_ADD_MAP,      /* sticky note at the menu position */
+    RATA_ACT_NOTE_ADD_NODE,     /* target_idx: node */
+    RATA_ACT_NOTE_ADD_PARAM,    /* on the setting the menu was opened on */
+    RATA_ACT_NOTE_EDIT,         /* target_idx: note */
+    RATA_ACT_NOTE_DELETE,       /* target_idx: note */
+    RATA_ACT_NOTE_COLOR         /* target_idx: note, param: color */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -187,7 +198,14 @@ typedef enum RataMenuGroup {
     RATA_GRP_SEL_ALIGN,       /* Organize > Align */
     RATA_GRP_ADD_EXPORT,      /* Add > Export: File, Stream */
     RATA_GRP_STR_SERVICE,
-    RATA_GRP_FX_CHOICE        /* choices of parameter fx_param of the target node */
+    RATA_GRP_FX_CHOICE,       /* choices of parameter fx_param of the target node */
+    RATA_GRP_PRESET,          /* selection > Preset: New..., Update > */
+    RATA_GRP_PRESET_UPDATE,   /* the presets the selection can overwrite */
+    RATA_GRP_ADD_PRESET,      /* Add > Preset > the presets */
+    RATA_GRP_PRESET_CTX,      /* a preset in the library: Rename..., Delete */
+    RATA_GRP_NOTE_CTX,        /* a map note: Edit, Color >, Delete */
+    RATA_GRP_NOTE_COLOR,
+    RATA_GRP_PARAM_CTX        /* a setting label of the inspector: Add Note */
 } RataMenuGroup;
 
 typedef struct RataMenuResult {
@@ -211,6 +229,7 @@ typedef struct RataMenuState {
     int  ins_media;     /* RataMedia of the selected wires a processor can be inserted on, 0 = none/mixed */
     int  replace_node;  /* single selected node offered for Replace, -1 = none */
     int  fx_param;      /* RATA_GRP_FX_CHOICE: parameter whose choices are listed */
+    int  sel_note_cnt;  /* selected map notes (selection menu) */
 
     /* Active cascading path: up to 4 open levels */
     int  hov_row[4];
@@ -226,6 +245,8 @@ void rata_menu_open_fx_choice(RataMenuState* m, int node_idx, int param, RECT an
 void rata_menu_open_ctx(RataMenuState* m, int group, int target_idx, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_open_sel_ctx(RataMenuState* m, bool has_nodes, bool any_unmuted, int x, int y, int client_w, int client_h, const RataAppState* st);
 void rata_menu_close(RataMenuState* m);
+/* Lays the panels out again after the caller changed the state the items depend on */
+void rata_menu_relayout(RataMenuState* m, const RataAppState* st);
 
 bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st);
 RataMenuResult rata_menu_on_click(RataMenuState* m, int x, int y, const RataAppState* st, bool* out_consumed);

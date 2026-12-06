@@ -30,6 +30,8 @@ typedef struct RataCanvasOverlay {
     bool            marquee;
     RECT            marq_rc;
 
+    struct RataNotesUi* notes; /* Optional: map notes, node note tabs and their unfolded lists */
+
     const uint32_t* bg_px;     /* Optional pre-scaled BGRA pixels (size bg_w * bg_h covering vp) */
     int             bg_w;
     int             bg_h;
@@ -53,6 +55,9 @@ int  rata_canvas_hit_node(const RataAppState* st, RECT vp, int sx, int sy);
 int  rata_canvas_hit_wire(const RataAppState* st, RECT vp, int sx, int sy);
 bool rata_canvas_node_hits_rect(const RataAppState* st, RECT vp, int node_idx, RECT r);
 bool rata_canvas_wire_hits_rect(const RataAppState* st, RECT vp, int wire_idx, RECT r);
+
+/* Device node whose device is not on this machine (enumerated devices only): it has to be replaced */
+bool rata_canvas_node_missing(const RataAppState* st, int node_idx);
 
 bool rata_canvas_add_wire(RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin);
 

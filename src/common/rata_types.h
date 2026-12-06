@@ -447,6 +447,31 @@ typedef struct RataWire {
     float            vid_transp;      /* Layout view transparency 0 (opaque) .. 1 */
 } RataWire;
 
+/* Notes: written by the user to explain a setup.
+   Map notes are sticky notes on the map (world rectangle).
+   Node notes hang under a node and move with it.
+   Param notes belong to one setting of a node's inspector (key = that setting's label). */
+#define RATA_MAX_NOTES   128
+#define RATA_NOTE_TEXT   480
+#define RATA_NOTE_KEY    48
+#define RATA_NOTE_COLORS 5
+
+typedef enum RataNoteKind {
+    RATA_NOTE_MAP   = 0,
+    RATA_NOTE_NODE  = 1,
+    RATA_NOTE_PARAM = 2
+} RataNoteKind;
+
+typedef struct RataNote {
+    bool     used;
+    uint8_t  kind;                  /* RataNoteKind */
+    uint8_t  color;                 /* 0 .. RATA_NOTE_COLORS-1 */
+    int32_t  node;                  /* Node and param notes: the node they belong to */
+    char     key[RATA_NOTE_KEY];    /* Param notes: the setting (inspector label) */
+    float    x, y, w, h;            /* Map notes: world rectangle */
+    char     text[RATA_NOTE_TEXT];  /* UTF-8, may hold line breaks */
+} RataNote;
+
 typedef struct RataViewConfig {
     RataThemeId   theme;
     uint32_t      buffer_samples; /* 32, 64 (default), 128, 256, 512, 1024 */
@@ -478,6 +503,7 @@ typedef struct RataAppState {
     uint32_t          next_cam_id;       /* Next virtual camera id for a new Stream node */
     RataNode          nodes[RATA_MAX_NODES];
     RataWire          wires[RATA_MAX_WIRES];
+    RataNote          notes[RATA_MAX_NOTES];
     RataDeviceList    devs;
 } RataAppState;
 

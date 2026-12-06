@@ -391,7 +391,17 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     /* RATA_ICON_EXPORT: tray with down arrow */
     { "M12 3 V15 M7.5 10.5 L12 15 L16.5 10.5 M4 15 V20 H20 V15", 1.85f, false },
     /* RATA_ICON_STREAM: broadcast (dot with radiating arcs) */
-    { "M12 13.5 A1.5 1.5 0 1 0 12 10.5 A1.5 1.5 0 1 0 12 13.5 Z M8.5 8.5 A5 5 0 0 0 8.5 15.5 M15.5 8.5 A5 5 0 0 1 15.5 15.5 M5.5 5.5 A9 9 0 0 0 5.5 18.5 M18.5 5.5 A9 9 0 0 1 18.5 18.5", 1.75f, false }
+    { "M12 13.5 A1.5 1.5 0 1 0 12 10.5 A1.5 1.5 0 1 0 12 13.5 Z M8.5 8.5 A5 5 0 0 0 8.5 15.5 M15.5 8.5 A5 5 0 0 1 15.5 15.5 M5.5 5.5 A9 9 0 0 0 5.5 18.5 M18.5 5.5 A9 9 0 0 1 18.5 18.5", 1.75f, false },
+    /* RATA_ICON_NOTE: sticky note with a folded corner and two text lines */
+    { "M4 4 H20 V14 L14 20 H4 Z M14 20 V14 H20 M8 9 H16 M8 12.5 H12", 1.75f, false },
+    /* RATA_ICON_PRESET: stacked cards (a saved group of nodes) */
+    { "M7 8 H19 V20 H7 Z M4 16 V5 H15 M10 12 H16 M10 15.5 H14", 1.75f, false },
+    /* RATA_ICON_SEARCH: magnifier */
+    { "M10.5 17 A6.5 6.5 0 1 0 10.5 4 A6.5 6.5 0 1 0 10.5 17 Z M15.5 15.5 L20.5 20.5", 1.85f, false },
+    /* RATA_ICON_SOURCES: plug (a signal coming in) */
+    { "M9 3 V7 M15 3 V7 M6 7 H18 V11 A6 6 0 0 1 6 11 Z M12 17 V21", 1.75f, false },
+    /* RATA_ICON_MIX: merging paths */
+    { "M4 5 C10 5 10 12 15 12 H20 M4 19 C10 19 10 12 15 12 M17 9 L20 12 L17 15", 1.75f, false }
 };
 
 void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, COLORREF col, float alpha) {

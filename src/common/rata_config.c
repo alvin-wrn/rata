@@ -1,4 +1,5 @@
 #include "common/rata_config.h"
+#include "common/rata_preset.h"
 #include "common/rata_graph.h"
 #include "common/rata_node.h"
 
@@ -423,6 +424,75 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "str_cam_id") == 0)     { long c = atol(v); nd->str_cam_id = (c > 0 && c <= 0xFFFF) ? (uint32_t)c : 0u; }
 }
 
+/* ---------------------------------------------------------------------------------------------
+   Notes: text is one line in the file ("\n" and "\\" escaped)
+   --------------------------------------------------------------------------------------------- */
+
+static void write_escaped(FILE* f, const char* s) {
+    for (; *s; ++s) {
+        if (*s == '\\')      fputs("\\\\", f);
+        else if (*s == '\n') fputs("\\n", f);
+        else if (*s != '\r') fputc(*s, f);
+    }
+}
+
+static void unescape_into(const char* v, char* out, size_t cap) {
+    size_t n = 0;
+    for (; *v && n + 1 < cap; ++v) {
+        if (*v == '\\' && v[1] == 'n')       { out[n++] = '\n'; ++v; }
+        else if (*v == '\\' && v[1] == '\\') { out[n++] = '\\'; ++v; }
+        else out[n++] = *v;
+    }
+    /* never end inside a UTF-8 sequence */
+    while (n > 0 && ((unsigned char)out[n - 1] & 0xC0u) == 0x80u) {
+        size_t s = n - 1;
+        while (s > 0 && ((unsigned char)out[s] & 0xC0u) == 0x80u) --s;
+        unsigned char lead = (unsigned char)out[s];
+        size_t need = (lead >= 0xF0u) ? 4u : (lead >= 0xE0u) ? 3u : (lead >= 0xC0u) ? 2u : 1u;
+        if (n - s >= need) break;
+        n = s;
+    }
+    out[n] = '\0';
+}
+
+static void save_note(FILE* f, int i, const RataNote* n, int node, float ox, float oy) {
+    fprintf(f, "[note %d]\nkind=%d\nnode=%d\ncolor=%d\n", i, (int)n->kind, node, (int)n->color);
+    if (n->kind == RATA_NOTE_PARAM) fprintf(f, "key=%s\n", n->key);
+    if (n->kind == RATA_NOTE_MAP) fprintf(f, "x=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n", n->x - ox, n->y - oy, n->w, n->h);
+    fputs("text=", f);
+    write_escaped(f, n->text);
+    fputc('\n', f);
+}
+
+static void load_note_key(RataNote* n, const char* k, const char* v) {
+    if (strcmp(k, "kind") == 0)       { int kd = atoi(v); n->kind = (uint8_t)((kd >= 0 && kd <= RATA_NOTE_PARAM) ? kd : RATA_NOTE_MAP); }
+    else if (strcmp(k, "node") == 0)  n->node = atoi(v);
+    else if (strcmp(k, "color") == 0) { int c = atoi(v); n->color = (uint8_t)((c >= 0 && c < RATA_NOTE_COLORS) ? c : 0); }
+    else if (strcmp(k, "key") == 0)   snprintf(n->key, sizeof(n->key), "%s", v);
+    else if (strcmp(k, "x") == 0)     n->x = (float)atof(v);
+    else if (strcmp(k, "y") == 0)     n->y = (float)atof(v);
+    else if (strcmp(k, "w") == 0)     { float w = (float)atof(v); if (w >= 80.0f && w <= 2000.0f) n->w = w; }
+    else if (strcmp(k, "h") == 0)     { float h = (float)atof(v); if (h >= 50.0f && h <= 2000.0f) n->h = h; }
+    else if (strcmp(k, "text") == 0)  unescape_into(v, n->text, sizeof(n->text));
+}
+
+static void note_init(RataNote* n) {
+    memset(n, 0, sizeof(*n));
+    n->used = true;
+    n->node = -1;
+    n->w    = 200.0f;
+    n->h    = 130.0f;
+}
+
+/* Notes whose node is gone (or never loaded) are dropped */
+static void prune_notes(RataAppState* st) {
+    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+        RataNote* n = &st->notes[i];
+        if (!n->used || n->kind == RATA_NOTE_MAP) continue;
+        if (n->node < 0 || n->node >= RATA_MAX_NODES || !st->nodes[n->node].used) n->used = false;
+    }
+}
+
 static void load_wire_key(RataWire* wr, const char* k, const char* v) {
     if (strcmp(k, "src") == 0)               wr->src_node = atoi(v);
     else if (strcmp(k, "sp") == 0)           wr->src_pin  = atoi(v);
@@ -502,6 +572,7 @@ void rata_config_load(RataAppState* st) {
     int cur_layout = -1;
     int cur_node   = -1;
     int cur_wire   = -1;
+    int cur_note   = -1;
     bool skip_section = false;
 
     while (fgets(line, sizeof(line), f)) {
@@ -510,7 +581,7 @@ void rata_config_load(RataAppState* st) {
         if (!line[0] || line[0] == '#' || line[0] == ';') continue;
 
         if (line[0] == '[') {
-            cur_bus = cur_layout = cur_node = cur_wire = -1;
+            cur_bus = cur_layout = cur_node = cur_wire = cur_note = -1;
             skip_section = false;
             bool graph_ok = (version >= RATA_CONFIG_VERSION);
             if (strncmp(line, "[bus ", 5) == 0) {
@@ -551,8 +622,14 @@ void rata_config_load(RataAppState* st) {
                     wr->vid_h      = 1.0f;
                     wr->vid_aspect = RATA_ASP_FREE;
                 }
+            } else if (strncmp(line, "[note ", 6) == 0) {
+                int i = atoi(line + 6);
+                if (graph_ok && i >= 0 && i < RATA_MAX_NOTES) {
+                    cur_note = i;
+                    note_init(&st->notes[i]);
+                }
             }
-            skip_section = (cur_bus < 0 && cur_layout < 0 && cur_node < 0 && cur_wire < 0);
+            skip_section = (cur_bus < 0 && cur_layout < 0 && cur_node < 0 && cur_wire < 0 && cur_note < 0);
             continue;
         }
         if (skip_section) continue;
@@ -578,11 +655,14 @@ void rata_config_load(RataAppState* st) {
             load_node_key(&st->nodes[cur_node], k, v);
         } else if (cur_wire >= 0) {
             load_wire_key(&st->wires[cur_wire], k, v);
+        } else if (cur_note >= 0) {
+            load_note_key(&st->notes[cur_note], k, v);
         } else {
             load_view_key(st, k, v, &version);
         }
     }
     fclose(f);
+    prune_notes(st);
 
 
     if (version < RATA_CONFIG_VERSION) {
@@ -603,13 +683,67 @@ void rata_config_load(RataAppState* st) {
    Save
    --------------------------------------------------------------------------------------------- */
 
-static void save_node(FILE* f, int i, const RataNode* nd) {
+static void save_wire(FILE* f, int i, const RataWire* wr, int src, int dst, bool to_layout) {
+    fprintf(f, "[wire %d]\nsrc=%d\nsp=%d\ndst=%d\ndp=%d\nmuted=%d\n",
+            i, src, (int)wr->src_pin, dst, (int)wr->dst_pin, wr->muted ? 1 : 0);
+    if (to_layout) {
+        fprintf(f, "vid_x=%.4f\nvid_y=%.4f\nvid_w=%.4f\nvid_h=%.4f\nvid_black=%d\nvid_hidden=%d\nvid_z=%d\nvid_aspect=%d\nvid_fit=%d\nvid_lock_pos=%d\nvid_lock_ar=%d\n",
+                wr->vid_x, wr->vid_y, wr->vid_w, wr->vid_h, wr->vid_black ? 1 : 0, wr->vid_hidden ? 1 : 0,
+                (int)wr->vid_z, (int)wr->vid_aspect, (int)wr->vid_fit, wr->vid_lock_pos ? 1 : 0, wr->vid_lock_ar ? 1 : 0);
+        if (wr->vid_hotkey) fprintf(f, "vid_hotkey=%u\n", (unsigned)wr->vid_hotkey);
+        if (wr->vid_transp > 0.0005f) fprintf(f, "vid_opacity=%.3f\n", 1.0f - wr->vid_transp);
+    }
+}
+
+/* Preset files: positions relative to the group's corner, node indices local to the preset,
+   buses / layouts / devices also named (ids differ between setups), no stream key */
+typedef struct NodeSaveCtx {
+    const RataAppState* st;
+    const int*          remap;   /* config node index -> preset index, -1 = not in the preset */
+    float               ox, oy;
+} NodeSaveCtx;
+
+static const char* device_name_of(const RataAppState* st, const RataNode* nd) {
+    const RataDeviceList* d = &st->devs;
+    switch (nd->kind) {
+    case RATA_NODE_INPUT:
+        for (uint32_t i = 0; i < d->num_inputs; ++i) if (wcscmp(d->inputs[i].id, nd->dev_id) == 0) return d->inputs[i].name;
+        break;
+    case RATA_NODE_OUTPUT:
+    case RATA_NODE_LOOPBACK:
+        for (uint32_t i = 0; i < d->num_outputs; ++i) if (wcscmp(d->outputs[i].id, nd->dev_id) == 0) return d->outputs[i].name;
+        break;
+    case RATA_NODE_SCREEN:
+        for (uint32_t i = 0; i < d->num_screens; ++i) if (_wcsicmp(d->screens[i].id, nd->dev_id) == 0) return d->screens[i].name;
+        break;
+    default: break;
+    }
+    return NULL;
+}
+
+static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx) {
     char u8[1024];
+    float ox = cx ? cx->ox : 0.0f, oy = cx ? cx->oy : 0.0f;
     fprintf(f, "[node %d]\nkind=%d\nproc_type=%d\n", i, (int)nd->kind, (int)nd->proc_type);
     wide_to_utf8(nd->dev_id, u8, sizeof(u8));
     fprintf(f, "name=%s\ndev_id=%s\nbus_id=%u\nlayout_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
-            nd->name, u8, (unsigned)nd->bus_id, (unsigned)nd->layout_id, nd->muted ? 1 : 0, nd->x, nd->y, nd->w, nd->h);
+            nd->name, u8, (unsigned)nd->bus_id, (unsigned)nd->layout_id, nd->muted ? 1 : 0, nd->x - ox, nd->y - oy, nd->w, nd->h);
     if (nd->bypass && rata_node_can_bypass(nd->kind)) fprintf(f, "bypass=1\n");
+    if (cx) {
+        if (nd->kind == RATA_NODE_BUS) {
+            for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+                const RataBus* bs = &cx->st->buses[b];
+                if (bs->used && bs->id == nd->bus_id) fprintf(f, "ref_name=%s\nref_mono=%d\n", bs->name, bs->routing == RATA_ROUTING_MONO ? 1 : 0);
+            }
+        } else if (nd->kind == RATA_NODE_LAYOUT) {
+            for (int l = 0; l < RATA_MAX_LAYOUTS; ++l) {
+                const RataLayout* ly = &cx->st->layouts[l];
+                if (ly->used && ly->id == nd->layout_id) fprintf(f, "ref_name=%s\n", ly->name);
+            }
+        }
+        const char* dn = device_name_of(cx->st, nd);
+        if (dn) fprintf(f, "dev_name=%s\n", dn);
+    }
 
     switch (nd->kind) {
     case RATA_NODE_INPUT:
@@ -703,15 +837,21 @@ static void save_node(FILE* f, int i, const RataNode* nd) {
         for (int fi = 0; fi < RATA_EXPORT_MAX_FILES; ++fi) {
             const RataExportFile* ef = &nd->exp_files[fi];
             if (ef->enc_node < 0) continue;
+            int enc = ef->enc_node;
+            if (cx) {
+                enc = (enc < RATA_MAX_NODES) ? cx->remap[enc] : -1;
+                if (enc < 0) continue;
+            }
             wide_to_utf8(ef->dir, u8, sizeof(u8));
             fprintf(f, "exp_file%d_enc=%d\nexp_file%d_dir=%s\nexp_file%d_name=%s\n",
-                    fi, (int)ef->enc_node, fi, u8, fi, ef->name);
+                    fi, enc, fi, u8, fi, ef->name);
         }
         break;
 
     case RATA_NODE_STREAM: {
         char key_hex[2048];
-        secret_encrypt(nd->str_key, key_hex, sizeof(key_hex));
+        if (cx) key_hex[0] = '\0';   /* a preset never carries the stream key */
+        else    secret_encrypt(nd->str_key, key_hex, sizeof(key_hex));
         fprintf(f, "str_vcam=%d\nstr_rtmp=%d\nstr_service=%d\nstr_server=%s\nstr_key=%s\nstr_cam_id=%u\n",
                 nd->str_vcam ? 1 : 0, nd->str_rtmp ? 1 : 0, (int)nd->str_service, nd->str_server, key_hex,
                 (unsigned)nd->str_cam_id);
@@ -765,20 +905,253 @@ void rata_config_save(const RataAppState* st) {
         fprintf(f, "[layout %d]\nid=%u\nname=%s\n", i, (unsigned)l->id, l->name);
     }
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
-        if (st->nodes[i].used) save_node(f, i, &st->nodes[i]);
+        if (st->nodes[i].used) save_node(f, i, &st->nodes[i], NULL);
     }
     for (int i = 0; i < RATA_MAX_WIRES; ++i) {
         const RataWire* wr = &st->wires[i];
         if (!wr->used) continue;
-        fprintf(f, "[wire %d]\nsrc=%d\nsp=%d\ndst=%d\ndp=%d\nmuted=%d\n",
-                i, (int)wr->src_node, (int)wr->src_pin, (int)wr->dst_node, (int)wr->dst_pin, wr->muted ? 1 : 0);
-        if (wr->dst_node >= 0 && wr->dst_node < RATA_MAX_NODES && st->nodes[wr->dst_node].kind == RATA_NODE_LAYOUT) {
-            fprintf(f, "vid_x=%.4f\nvid_y=%.4f\nvid_w=%.4f\nvid_h=%.4f\nvid_black=%d\nvid_hidden=%d\nvid_z=%d\nvid_aspect=%d\nvid_fit=%d\nvid_lock_pos=%d\nvid_lock_ar=%d\n",
-                    wr->vid_x, wr->vid_y, wr->vid_w, wr->vid_h, wr->vid_black ? 1 : 0, wr->vid_hidden ? 1 : 0,
-                    (int)wr->vid_z, (int)wr->vid_aspect, (int)wr->vid_fit, wr->vid_lock_pos ? 1 : 0, wr->vid_lock_ar ? 1 : 0);
-            if (wr->vid_hotkey) fprintf(f, "vid_hotkey=%u\n", (unsigned)wr->vid_hotkey);
-            if (wr->vid_transp > 0.0005f) fprintf(f, "vid_opacity=%.3f\n", 1.0f - wr->vid_transp);
+        bool to_layout = wr->dst_node >= 0 && wr->dst_node < RATA_MAX_NODES && st->nodes[wr->dst_node].kind == RATA_NODE_LAYOUT;
+        save_wire(f, i, wr, wr->src_node, wr->dst_node, to_layout);
+    }
+    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+        const RataNote* n = &st->notes[i];
+        if (n->used) save_note(f, i, n, n->node, 0.0f, 0.0f);
+    }
+    fclose(f);
+}
+
+/* ---------------------------------------------------------------------------------------------
+   Presets: a saved group of nodes with their wires and notes, one file each in
+   %APPDATA%\RATA\Presets (file name = preset name)
+   --------------------------------------------------------------------------------------------- */
+
+void rata_preset_dir(wchar_t* out, size_t cap) {
+    wchar_t appdata[MAX_PATH] = L"";
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    if (n > 0 && n < MAX_PATH - 40) {
+        swprintf(out, cap, L"%ls\\RATA", appdata);
+        CreateDirectoryW(out, NULL);
+        swprintf(out, cap, L"%ls\\RATA\\Presets", appdata);
+    } else {
+        swprintf(out, cap, L"Presets");
+    }
+    CreateDirectoryW(out, NULL);
+}
+
+bool rata_preset_path_for(const char* name, wchar_t* out, size_t cap) {
+    wchar_t wn[96];
+    utf8_to_wide(name, wn, 96);
+    size_t len = wcslen(wn);
+    while (len > 0 && (wn[len - 1] == L' ' || wn[len - 1] == L'.')) wn[--len] = L'\0';
+    const wchar_t* s = wn;
+    while (*s == L' ') ++s;
+    if (!*s) return false;
+    for (const wchar_t* p = s; *p; ++p) {
+        if (*p < 32 || wcschr(L"<>:\"/\\|?*", *p)) return false;
+    }
+    wchar_t dir[MAX_PATH];
+    rata_preset_dir(dir, MAX_PATH);
+    swprintf(out, cap, L"%ls\\%ls.rpreset", dir, s);
+    return true;
+}
+
+bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool* sel_notes, const wchar_t* path) {
+    if (!st || !path) return false;
+    int remap[RATA_MAX_NODES];
+    int n_nodes = 0;
+    float ox = 1e30f, oy = 1e30f;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        remap[i] = -1;
+        if (!st->nodes[i].used || !sel_nodes || !sel_nodes[i]) continue;
+        remap[i] = n_nodes++;
+        if (st->nodes[i].x < ox) ox = st->nodes[i].x;
+        if (st->nodes[i].y < oy) oy = st->nodes[i].y;
+    }
+    int n_map = 0;
+    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+        const RataNote* n = &st->notes[i];
+        if (!n->used || n->kind != RATA_NOTE_MAP || !sel_notes || !sel_notes[i]) continue;
+        n_map++;
+        if (n->x < ox) ox = n->x;
+        if (n->y < oy) oy = n->y;
+    }
+    if (n_nodes == 0 && n_map == 0) return false;
+
+    /* Written next to the target first, then swapped in, so a failed write keeps the old file */
+    wchar_t tmp[MAX_PATH + 8];
+    swprintf(tmp, MAX_PATH + 8, L"%ls.tmp", path);
+    FILE* f = _wfopen(tmp, L"wb");
+    if (!f) return false;
+    NodeSaveCtx cx = { st, remap, ox, oy };
+    fprintf(f, "rata_preset=1\n");
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (remap[i] >= 0) save_node(f, remap[i], &st->nodes[i], &cx);
+    }
+    int wi = 0;
+    for (int i = 0; i < RATA_MAX_WIRES; ++i) {
+        const RataWire* wr = &st->wires[i];
+        if (!wr->used || wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES || wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) continue;
+        if (remap[wr->src_node] < 0 || remap[wr->dst_node] < 0) continue;
+        save_wire(f, wi++, wr, remap[wr->src_node], remap[wr->dst_node], st->nodes[wr->dst_node].kind == RATA_NODE_LAYOUT);
+    }
+    int ni = 0;
+    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+        const RataNote* n = &st->notes[i];
+        if (!n->used) continue;
+        if (n->kind == RATA_NOTE_MAP) {
+            if (sel_notes && sel_notes[i]) save_note(f, ni++, n, -1, ox, oy);
+        } else if (n->node >= 0 && n->node < RATA_MAX_NODES && remap[n->node] >= 0) {
+            save_note(f, ni++, n, remap[n->node], 0.0f, 0.0f);
+        }
+    }
+    bool ok = (fflush(f) == 0);
+    fclose(f);
+    if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp);   /* our own temporary file */
+        return false;
+    }
+    return true;
+}
+
+RataPreset* rata_preset_load(const wchar_t* path) {
+    FILE* f = _wfopen(path, L"rb");
+    if (!f) return NULL;
+    RataPreset* p = (RataPreset*)calloc(1, sizeof(RataPreset));
+    if (!p) { fclose(f); return NULL; }
+    char line[4096];
+    int cur_node = -1, cur_wire = -1, cur_note = -1;
+    bool is_preset = false;
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (!line[0] || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            cur_node = cur_wire = cur_note = -1;
+            if (strncmp(line, "[node ", 6) == 0) {
+                int i = atoi(line + 6);
+                if (i >= 0 && i < RATA_MAX_NODES) {
+                    cur_node = i;
+                    RataNode* nd = &p->nodes[i];
+                    memset(nd, 0, sizeof(*nd));
+                    nd->used = true;
+                    nd->w = 168.0f;
+                    nd->h = 68.0f;
+                    rata_node_init_defaults(nd);
+                    if (i + 1 > p->n_nodes) p->n_nodes = i + 1;
+                }
+            } else if (strncmp(line, "[wire ", 6) == 0) {
+                int i = atoi(line + 6);
+                if (i >= 0 && i < RATA_MAX_WIRES) {
+                    cur_wire = i;
+                    RataWire* wr = &p->wires[i];
+                    memset(wr, 0, sizeof(*wr));
+                    wr->used = true;
+                    wr->vid_w = 1.0f;
+                    wr->vid_h = 1.0f;
+                    wr->vid_aspect = RATA_ASP_FREE;
+                    if (i + 1 > p->n_wires) p->n_wires = i + 1;
+                }
+            } else if (strncmp(line, "[note ", 6) == 0) {
+                int i = atoi(line + 6);
+                if (i >= 0 && i < RATA_MAX_NOTES) {
+                    cur_note = i;
+                    note_init(&p->notes[i]);
+                    if (i + 1 > p->n_notes) p->n_notes = i + 1;
+                }
+            }
+            continue;
+        }
+        char* eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char* k = line;
+        const char* v = eq + 1;
+        if (cur_node >= 0) {
+            if (strcmp(k, "ref_name") == 0)      snprintf(p->ref_name[cur_node], sizeof(p->ref_name[0]), "%s", v);
+            else if (strcmp(k, "ref_mono") == 0) p->ref_mono[cur_node] = parse_bool(v);
+            else if (strcmp(k, "dev_name") == 0) snprintf(p->dev_name[cur_node], sizeof(p->dev_name[0]), "%s", v);
+            else                                 load_node_key(&p->nodes[cur_node], k, v);
+        } else if (cur_wire >= 0) {
+            load_wire_key(&p->wires[cur_wire], k, v);
+        } else if (cur_note >= 0) {
+            load_note_key(&p->notes[cur_note], k, v);
+        } else if (strcmp(k, "rata_preset") == 0) {
+            is_preset = true;
         }
     }
     fclose(f);
+    if (!is_preset) { free(p); return NULL; }
+    /* Drop references to nodes the file does not hold */
+    for (int i = 0; i < p->n_wires; ++i) {
+        RataWire* wr = &p->wires[i];
+        if (wr->used && (wr->src_node < 0 || wr->src_node >= p->n_nodes || !p->nodes[wr->src_node].used ||
+                         wr->dst_node < 0 || wr->dst_node >= p->n_nodes || !p->nodes[wr->dst_node].used)) wr->used = false;
+    }
+    for (int i = 0; i < p->n_notes; ++i) {
+        RataNote* n = &p->notes[i];
+        if (n->used && n->kind != RATA_NOTE_MAP &&
+            (n->node < 0 || n->node >= p->n_nodes || !p->nodes[n->node].used)) n->used = false;
+    }
+    return p;
+}
+
+/* Listing: name from the file name, counts from a quick scan */
+static RataPresetInfo g_presets[RATA_MAX_PRESETS];
+static int            g_n_presets = 0;
+
+static void scan_preset_info(RataPresetInfo* pi) {
+    FILE* f = _wfopen(pi->path, L"rb");
+    if (!f) return;
+    char line[512];
+    bool in_node = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '[') {
+            in_node = strncmp(line, "[node ", 6) == 0;
+            if (in_node) pi->n_nodes++;
+            else if (strncmp(line, "[note ", 6) == 0) pi->n_notes++;
+        } else if (in_node && strncmp(line, "kind=", 5) == 0) {
+            int k = atoi(line + 5);
+            if (k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT || k == RATA_NODE_VIDEO_PROC || k == RATA_NODE_VIDEO_ENC) pi->media |= 2u;
+            else if (k != RATA_NODE_EXPORT && k != RATA_NODE_STREAM) pi->media |= 1u;
+        }
+    }
+    fclose(f);
+}
+
+void rata_preset_refresh(void) {
+    g_n_presets = 0;
+    wchar_t dir[MAX_PATH], pat[MAX_PATH + 16];
+    rata_preset_dir(dir, MAX_PATH);
+    swprintf(pat, MAX_PATH + 16, L"%ls\\*.rpreset", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (g_n_presets >= RATA_MAX_PRESETS) break;
+        RataPresetInfo* pi = &g_presets[g_n_presets];
+        memset(pi, 0, sizeof(*pi));
+        swprintf(pi->path, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+        wchar_t nm[MAX_PATH];
+        wcsncpy(nm, fd.cFileName, MAX_PATH - 1);
+        nm[MAX_PATH - 1] = L'\0';
+        wchar_t* dot = wcsrchr(nm, L'.');
+        if (dot) *dot = L'\0';
+        wide_to_utf8(nm, pi->name, sizeof(pi->name));
+        scan_preset_info(pi);
+        g_n_presets++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    /* By name, case-insensitive */
+    for (int a = 1; a < g_n_presets; ++a) {
+        RataPresetInfo v = g_presets[a];
+        int b = a - 1;
+        while (b >= 0 && _stricmp(g_presets[b].name, v.name) > 0) { g_presets[b + 1] = g_presets[b]; --b; }
+        g_presets[b + 1] = v;
+    }
+}
+
+const RataPresetInfo* rata_preset_list(int* out_n) {
+    if (out_n) *out_n = g_n_presets;
+    return g_presets;
 }
