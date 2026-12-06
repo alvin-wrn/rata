@@ -181,6 +181,13 @@ static void edges_from_state(const RataAppState* st, EdgeSet* es) {
 }
 
 bool rata_graph_can_connect(const RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin) {
+    if (!node_ok(st, src_node) || !node_ok(st, dst_node)) return false;
+    /* A variant's nodes reach the rest of the map only through its ports */
+    if (st->nodes[src_node].variant != st->nodes[dst_node].variant) return false;
+    return rata_graph_can_connect_any_scope(st, src_node, src_pin, dst_node, dst_pin);
+}
+
+bool rata_graph_can_connect_any_scope(const RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin) {
     if (!st) return false;
     EdgeSet es; /* ~8 KB on the stack: callable from any thread */
     edges_from_state(st, &es);

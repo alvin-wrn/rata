@@ -55,7 +55,7 @@ int rata_notes_first(const RataAppState* st, int kind, int node, const char* key
 }
 
 int rata_notes_free_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) if (!st->notes[i].used) return i;
+    for (int i = 0; i < RATA_MAX_NOTES; ++i) if (!st->notes[i].used && !st->notes[i].parked) return i;   /* parked: another variant position's */
     return -1;
 }
 

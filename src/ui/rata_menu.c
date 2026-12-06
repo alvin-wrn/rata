@@ -428,8 +428,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (has_nodes || (m && m->sel_note_cnt > 0)) {
                 add_item(out, out_cnt, L"Preset", RATA_ICON_PRESET, true, RATA_GRP_PRESET, RATA_ACT_NONE, 0);
             }
-            if (m && m->sel_node_cnt == 1 && m->replace_node >= 0) {
-                add_item(out, out_cnt, L"Add Note", RATA_ICON_NOTE, true, -1, RATA_ACT_NOTE_ADD_NODE, m->replace_node);
+            if (has_nodes) {
+                add_item(out, out_cnt, L"Add", RATA_ICON_PLUS, true, RATA_GRP_SEL_ADD, RATA_ACT_NONE, 0);
             }
             add_item(out, out_cnt, L"Signal", RATA_ICON_AUDIO, true, RATA_GRP_SEL_SIGNAL, RATA_ACT_NONE, 0);
             if (m && m->sel_cam >= 0) {
@@ -439,6 +439,49 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             }
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
+            break;
+        }
+
+        case RATA_GRP_SEL_ADD:
+            *out_w = 136;
+            add_item(out, out_cnt, L"Note", RATA_ICON_NOTE, true, -1, RATA_ACT_NOTE_ADD_NODE, m ? m->replace_node : -1);
+            if (!m || m->sel_node_cnt != 1 || m->replace_node < 0) out[*out_cnt - 1].disabled = true;
+            add_item(out, out_cnt, L"Variant", RATA_ICON_LAYERS, true, -1, RATA_ACT_VAR_CREATE, 0);
+            break;
+
+        case RATA_GRP_VAR_CTX: {
+            *out_w = 168;
+            add_item(out, out_cnt, L"Rename...",    RATA_ICON_EDIT, true, -1, RATA_ACT_VAR_RENAME, 0);
+            add_item(out, out_cnt, L"Add Position", RATA_ICON_PLUS, true, -1, RATA_ACT_VAR_ADD_POS, 0);
+            bool full = m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_VARIANTS &&
+                        st->variants[m->target_idx].n_pos >= RATA_VARIANT_MAX_POS;
+            if (full) out[*out_cnt - 1].disabled = true;
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Delete Variant", RATA_ICON_TRASH, true, -1, RATA_ACT_VAR_DELETE, 0);
+            break;
+        }
+
+        case RATA_GRP_VTAB_CTX: {
+            *out_w = 168;
+            int v = m ? m->target_idx / 32 : -1, p = m ? m->target_idx % 32 : -1;
+            bool ok = st && v >= 0 && v < RATA_MAX_VARIANTS && st->variants[v].used && p < st->variants[v].n_pos;
+            add_item(out, out_cnt, L"Rename...", RATA_ICON_EDIT, true, -1, RATA_ACT_VAR_POS_RENAME, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Assign Key...", RATA_ICON_EDIT, true, -1, RATA_ACT_VAR_KEY, 0);
+            add_item(out, out_cnt, L"Clear Key", RATA_ICON_CLOSE, true, -1, RATA_ACT_VAR_KEY_CLEAR, 0);
+            if (!ok || !st->variants[v].hotkey[p]) out[*out_cnt - 1].disabled = true;
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Delete Position", RATA_ICON_TRASH, true, -1, RATA_ACT_VAR_DEL_POS, 0);
+            if (!ok || st->variants[v].n_pos <= 1) out[*out_cnt - 1].disabled = true;
+            break;
+        }
+
+        case RATA_GRP_PWIRE_CTX: {
+            *out_w = 148;
+            bool muted = (m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_PORT_WIRES && st->pwires[m->target_idx].used)
+                       ? st->pwires[m->target_idx].props.muted : false;
+            add_item(out, out_cnt, muted ? L"Unmute Wire" : L"Mute Wire", RATA_ICON_CLOSE, true, -1, RATA_ACT_PWIRE_MUTE, 0);
+            add_item(out, out_cnt, L"Delete Wire", RATA_ICON_TRASH, true, -1, RATA_ACT_PWIRE_DELETE, 0);
             break;
         }
 

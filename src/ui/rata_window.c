@@ -18,6 +18,7 @@
 #include "vcam/rata_vcam.h"
 #include "common/rata_node.h"
 #include "common/rata_graph.h"
+#include "common/rata_variant.h"
 #include "ui/rata_theme.h"
 #include "ui/rata_draw.h"
 #include "ui/rata_svg_icons.h"
@@ -65,6 +66,8 @@ typedef enum RataModalMode {
     MODAL_STREAM_KEY,
     MODAL_PRESET_NAME,      /* new preset from the selection */
     MODAL_PRESET_RENAME,    /* modal_bus_idx: preset index */
+    MODAL_RENAME_VARIANT,   /* modal_bus_idx: variant slot */
+    MODAL_RENAME_POSITION,  /* modal_bus_idx: variant slot * 32 + position */
     MODAL_NOTE              /* the note editor (its own drawing and keys) */
 } RataModalMode;
 
@@ -441,6 +444,23 @@ typedef struct RataWinState {
     int                hk_cap_wire;        /* Layout view whose hotkey is being typed (-1 none) */
     uint32_t           hk_sig;             /* what the registered hotkeys were made from */
     bool               hk_reg[RATA_MAX_WIRES];
+    /* Variants */
+    int                sel_pwire;          /* selected port wire (-1 none) */
+    int                hov_pwire;
+    RataVarHit         hov_var;
+    bool               wire_from_port;     /* wiring starts at a port pin */
+    int                wire_port_var;
+    int                wire_port_side;
+    int                wire_port_pin;
+    int                var_drag;           /* box moved by its header (-1 none) */
+    int                var_resize;         /* box resized by an edge or corner (-1 none) */
+    int                var_resize_edges;   /* RATA_VAR_EDGE_* */
+    float              var_drag_wx;
+    float              var_drag_wy;
+    uint32_t           var_sig;            /* rata_variant_signature at the last rebuild */
+    int                vhk_cap;            /* position whose key is being typed: var * 32 + pos, -1 none */
+    uint32_t           vhk_sig;
+    bool               vhk_reg[RATA_MAX_VARIANTS * RATA_VARIANT_MAX_POS];
     int                lay_drag_mode; /* 0=move, 1=TL, 2=TR, 3=BL, 4=BR */
     float              lay_drag_vx;
     float              lay_drag_vy;
@@ -735,7 +755,7 @@ static void save_window_placement(HWND hwnd, RataAppState* st) {
 
 static int find_free_node_slot(const RataAppState* st) {
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
-        if (!st->nodes[i].used) return i;
+        if (rata_node_slot_free(st, i)) return i;   /* parked nodes of other variant positions keep theirs */
     }
     return -1;
 }
@@ -769,6 +789,98 @@ static void delete_node_and_wires(RataWinState* ws, int node_idx) {
     }
     if (ws->notes_ui.open_node == node_idx)       ws->notes_ui.open_node = -1;
     if (ws->notes_ui.open_param_node == node_idx) ws->notes_ui.open_param_node = -1;
+}
+
+/* Before a node with inputs and outputs is deleted, what came into its input pin k goes on to
+   where its output pin k went: A -> B -> C becomes A -> C. Port wires of variants count as
+   ends too (a port -> B -> C becomes port -> C). Joins the rules refuse are left out. */
+static int add_wire_copy(RataAppState* st, const RataWire* w);
+
+typedef struct BridgeEnd {
+    int      node, pin;        /* node >= 0: a plain wire end */
+    int      var, side, port;  /* node < 0: a variant port pin */
+    int      bpin;             /* the pin of the deleted node */
+    bool     muted;
+    RataWire props;            /* outgoing ends: the settings the joined wire keeps */
+} BridgeEnd;
+
+static void bridge_node(RataAppState* st, int b) {
+    int nin = 0, nout = 0;
+    rata_graph_pin_counts(st, b, &nin, &nout);
+    if (nin <= 0 || nout <= 0) return;
+    static BridgeEnd ins[RATA_MAX_WIRES + RATA_MAX_PORT_WIRES], outs[RATA_MAX_WIRES + RATA_MAX_PORT_WIRES];
+    int ni = 0, no = 0;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        const RataWire* wr = &st->wires[w];
+        if (!wr->used || wr->derived) continue;
+        if (wr->dst_node == b && wr->src_node != b) {
+            BridgeEnd e = { wr->src_node, wr->src_pin, -1, 0, 0, wr->dst_pin, wr->muted, *wr };
+            ins[ni++] = e;
+        } else if (wr->src_node == b && wr->dst_node != b) {
+            BridgeEnd e = { wr->dst_node, wr->dst_pin, -1, 0, 0, wr->src_pin, wr->muted, *wr };
+            outs[no++] = e;
+        }
+    }
+    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+        const RataPortWire* p = &st->pwires[i];
+        if (!p->used || p->parked || p->node != b) continue;
+        bool into_b = p->inner ? (p->side == 0) : (p->side == 1);
+        BridgeEnd e = { -1, 0, p->variant, p->side, p->port_pin, p->node_pin, p->props.muted, p->props };
+        if (into_b) ins[ni++] = e; else outs[no++] = e;
+    }
+    for (int i = 0; i < ni; ++i) {
+        int k = ins[i].bpin % nout;
+        for (int o = 0; o < no; ++o) {
+            if (outs[o].bpin != k) continue;
+            const BridgeEnd* a = &ins[i];
+            const BridgeEnd* c = &outs[o];
+            if (a->node >= 0 && c->node >= 0) {
+                RataWire nw = c->props;
+                nw.src_node = a->node;
+                nw.src_pin  = a->pin;
+                nw.muted    = a->muted || c->muted;
+                add_wire_copy(st, &nw);
+            } else if (a->node >= 0) {
+                rata_variant_connect(st, c->var, c->side, c->port, a->node, false, a->pin, NULL);
+            } else if (c->node >= 0) {
+                rata_variant_connect(st, a->var, a->side, a->port, c->node, true, c->pin, NULL);
+            } else if (a->var == c->var && a->side == 0 && c->side == 1) {
+                rata_variant_connect_through(st, a->var, a->port, c->port, NULL);
+            }
+        }
+    }
+}
+
+/* Deletes the selected nodes (their wires joined across, see bridge_node), the selected wires
+   that touch none of them and the selected map notes */
+static void delete_selection(RataWinState* ws) {
+    RataAppState* st = ws->app;
+    if (ws->sel_pwire >= 0) {
+        rata_variant_remove_pwire(st, ws->sel_pwire);
+        ws->sel_pwire = -1;
+    }
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        RataWire* wr = &st->wires[w];
+        if (!wr->used || wr->derived || !ws->sel_wires[w]) continue;
+        bool touches = (st->nodes[wr->src_node].used && ws->sel_nodes[wr->src_node]) ||
+                       (st->nodes[wr->dst_node].used && ws->sel_nodes[wr->dst_node]);
+        if (touches) continue;   /* goes with its node, joined across */
+        wr->used = false;
+        ws->sel_wires[w] = false;
+    }
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!st->nodes[i].used || !ws->sel_nodes[i]) continue;
+        bridge_node(st, i);
+        delete_node_and_wires(ws, i);
+    }
+    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
+        if (st->notes[n].used && ws->sel_notes[n]) {
+            st->notes[n].used = false;
+            ws->sel_notes[n]  = false;
+        }
+    }
+    memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+    rata_variant_rebuild(st);
 }
 
 /* The registered cameras of the Stream nodes about to be deleted (`single`, or the
@@ -976,9 +1088,14 @@ static int add_wire_copy(RataAppState* st, const RataWire* w) {
     }
     if (!rata_graph_can_connect(st, w->src_node, w->src_pin, w->dst_node, w->dst_pin)) return 0;
     for (int i = 0; i < RATA_MAX_WIRES; ++i) {
-        if (!st->wires[i].used) {
-            st->wires[i]      = *w;
-            st->wires[i].used = true;
+        if (rata_wire_slot_free(st, i)) {
+            st->wires[i]          = *w;
+            st->wires[i].used     = true;
+            st->wires[i].parked   = false;
+            st->wires[i].derived  = false;
+            st->wires[i].pw_owner = -1;
+            st->wires[i].variant  = st->nodes[w->src_node].variant;
+            st->wires[i].vpos     = st->nodes[w->src_node].vpos;
             return 1;
         }
     }
@@ -1038,7 +1155,7 @@ static void replace_nodes_with(RataWinState* ws, const bool* olds, int new_idx) 
     int ns = 0;
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
         const RataWire* wr = &st->wires[w];
-        if (!wr->used) continue;
+        if (!wr->used || wr->derived) continue;   /* port wires were moved above */
         bool s_old = wr->src_node >= 0 && wr->src_node < RATA_MAX_NODES && olds[wr->src_node];
         bool d_old = wr->dst_node >= 0 && wr->dst_node < RATA_MAX_NODES && olds[wr->dst_node];
         if (s_old != d_old) saved[ns++] = *wr;   /* both inside: dropped with the old nodes */
@@ -1050,6 +1167,27 @@ static void replace_nodes_with(RataWinState* ws, const bool* olds, int new_idx) 
         const RataNode* on = &st->nodes[nt->node];
         bool same_settings = (on->kind == nn->kind && on->proc_type == nn->proc_type);
         if (nt->kind == RATA_NOTE_NODE || same_settings) nt->node = new_idx;
+    }
+    /* Inside a variant the new node takes the old one's place there, port wires included */
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!olds[i] || i == new_idx || !st->nodes[i].used) continue;
+        if (st->nodes[i].variant && rata_variant_kind_ok(nn->kind)) {
+            nn->variant = st->nodes[i].variant;
+            nn->vpos    = st->nodes[i].vpos;
+        }
+        break;
+    }
+    for (int p = 0; p < RATA_MAX_PORT_WIRES; ++p) {
+        RataPortWire* pw = &st->pwires[p];
+        if (!pw->used || pw->node < 0 || pw->node >= RATA_MAX_NODES || pw->node == new_idx || !olds[pw->node]) continue;
+        if (pw->inner != (nn->variant != 0)) continue;
+        int nin2 = 0, nout2 = 0;
+        rata_graph_pin_counts(st, new_idx, &nin2, &nout2);
+        bool node_in = pw->inner ? (pw->side == 0) : (pw->side == 1);
+        int n = node_in ? nin2 : nout2;
+        if (n <= 0) continue;
+        pw->node = new_idx;
+        pw->node_pin %= n;
     }
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         if (olds[i] && i != new_idx && st->nodes[i].used) delete_node_and_wires(ws, i);
@@ -1092,6 +1230,7 @@ static bool selected_pair(const RataWinState* ws, int* a, int* b) {
 /* Same kind, or kinds that replace each other (two processors, two inputs...) */
 static bool nodes_swappable(const RataAppState* st, int a, int b) {
     if (a < 0 || b < 0 || !st->nodes[a].used || !st->nodes[b].used) return false;
+    if (st->nodes[a].variant != st->nodes[b].variant) return false;   /* one inside a variant, one out */
     if (st->nodes[a].kind == st->nodes[b].kind) return true;
     int ga = rata_menu_replace_group(st, a);
     return ga >= 0 && ga == rata_menu_replace_group(st, b);
@@ -1211,6 +1350,11 @@ static int add_node_at_screen_ex(RataWinState* ws, RataNodeKind kind, int proc_t
         }
         rata_export_update_live(st);
     }
+    if (!st->nodes[slot].variant) {
+        /* added inside a variant box: it joins the shown position */
+        int v = rata_variant_at_point(st, wx, wy);
+        if (v >= 0) rata_variant_join(st, v, slot);
+    }
 
     memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
     memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
@@ -1284,6 +1428,8 @@ static void insert_processors(RataWinState* ws, bool audio, int ptype) {
         if (P < 0) break;
         st->nodes[P].x = wx - 0.5f * st->nodes[P].w;
         st->nodes[P].y = wy - 0.5f * st->nodes[P].h;
+        st->nodes[P].variant = sn->variant;   /* inserted inside a variant: it joins that position */
+        st->nodes[P].vpos    = sn->vpos;
 
         for (int j = 0; j < nsel; ++j) {
             if (sel[j].src_node == S) st->wires[sel_idx[j]].used = false;
@@ -1410,6 +1556,7 @@ static size_t modal_max_len(const RataWinState* ws) {
     if (ws->modal_mode == MODAL_ZOOM || ws->modal_mode == MODAL_BG_OPACITY) return 3u;
     if (modal_is_wide(ws)) return sizeof(ws->modal_buf) - 1u;
     if (ws->modal_mode == MODAL_PRESET_NAME || ws->modal_mode == MODAL_PRESET_RENAME) return 90u;   /* UTF-8 bytes */
+    if (ws->modal_mode == MODAL_RENAME_POSITION) return RATA_VARIANT_POS_NAME - 4u;   /* short: it is a tab */
     return 44u;
 }
 
@@ -1568,6 +1715,30 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                 set_toast(ws, L"Bus created \u2014 right-click in Buses panel to register", 2400);
                 rata_config_save(st);
             }
+        }
+    } else if (ws->modal_mode == MODAL_RENAME_VARIANT) {
+        int idx = ws->modal_bus_idx;
+        if (idx >= 0 && idx < RATA_MAX_VARIANTS && st->variants[idx].used) {
+            char name[48];
+            copy_trunc(name, sizeof(name), ws->modal_buf);
+            size_t l = strlen(name);
+            while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
+            if (name[0]) {
+                snprintf(st->variants[idx].name, sizeof(st->variants[idx].name), "%s", name);
+                rata_config_save(st);
+            }
+        }
+    } else if (ws->modal_mode == MODAL_RENAME_POSITION) {
+        int v = ws->modal_bus_idx / 32, p = ws->modal_bus_idx % 32;
+        if (ws->modal_bus_idx >= 0 && v < RATA_MAX_VARIANTS && st->variants[v].used && p < st->variants[v].n_pos) {
+            /* Empty: the tab shows the position's number again */
+            char name[RATA_VARIANT_POS_NAME];
+            copy_trunc(name, sizeof(name), ws->modal_buf);
+            size_t l = strlen(name);
+            while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
+            snprintf(st->variants[v].pos_name[p], sizeof(st->variants[v].pos_name[p]), "%s", name);
+            rata_variant_fit(st, v);
+            rata_config_save(st);
         }
     } else if (ws->modal_mode == MODAL_RENAME_BUS) {
         int idx = ws->modal_bus_idx;
@@ -1924,6 +2095,16 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
 /* ---- Library, presets and notes ------------------------------------------------------------ */
 
 static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, int target_idx);
+static void variant_resync(HWND hwnd, RataWinState* ws, const RataNode* before);
+static void variant_switch_ui(HWND hwnd, RataWinState* ws, int v, int pos);
+static void variant_add_pos_ui(HWND hwnd, RataWinState* ws, int v);
+static void variant_delete_pos_ui(HWND hwnd, RataWinState* ws, int v, int pos);
+static void variant_dissolve_ui(HWND hwnd, RataWinState* ws, int v);
+static void variant_create_ui(HWND hwnd, RataWinState* ws);
+static void variant_join_dropped(HWND hwnd, RataWinState* ws, const bool* nodes);
+static void variant_place_notes(RataWinState* ws, const bool* notes, int one);
+static int  variant_wiring_drop(RataWinState* ws, int x, int y, const char** err);
+static void toast_utf8(RataWinState* ws, const char* msg, DWORD ms);
 
 /* Middle of the map area left visible by the side panels */
 static void visible_map_center(const RataWinState* ws, int* out_x, int* out_y) {
@@ -2167,6 +2348,7 @@ static void note_add(RataWinState* ws, int kind, int node, const char* key, int 
         rata_canvas_screen_to_world(&st->cfg, vp, (float)sx, (float)sy, &wx, &wy);
         n->x = wx;
         n->y = wy;
+        variant_place_notes(ws, NULL, slot);
     } else if (kind == RATA_NOTE_NODE) {
         ws->notes_ui.open_node = node;
     } else {
@@ -2759,7 +2941,7 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
 
     int need = 0, room = 0;
     for (int i = 0; i < p->n_nodes; ++i) if (p->nodes[i].used) need++;
-    for (int i = 0; i < RATA_MAX_NODES; ++i) if (!st->nodes[i].used) room++;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (rata_node_slot_free(st, i)) room++;
     if (need > room) {
         free(p);
         set_toast(ws, L"Not enough room on the map for this preset (node limit)", 2600);
@@ -2797,9 +2979,42 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
     static int map[RATA_MAX_NODES];
     int missing = 0, streams = 0, dropped = 0;
     for (int i = 0; i < RATA_MAX_NODES; ++i) map[i] = -1;
+    /* The preset's variants get free variant slots; without one their nodes come in plain
+       (the active position only) */
+    int vmap[RATA_MAX_VARIANTS];
+    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+        vmap[v] = -1;
+        if (!p->variants[v].used) continue;
+        for (int k = 0; k < RATA_MAX_VARIANTS; ++k) {
+            if (st->variants[k].used) continue;
+            bool taken = false;
+            for (int j = 0; j < v && !taken; ++j) taken = (vmap[j] == k);
+            if (taken) continue;
+            vmap[v] = k;
+            break;
+        }
+        if (vmap[v] < 0) { dropped++; continue; }
+        RataVariant* va = &st->variants[vmap[v]];
+        *va = p->variants[v];
+        va->used = true;
+        va->x += dx;
+        va->y += dy;
+        if (st->next_variant_id == 0) st->next_variant_id = 1;
+        va->id = st->next_variant_id++;
+        if (va->active >= va->n_pos) va->active = 0;
+    }
     for (int i = 0; i < p->n_nodes; ++i) {
         RataNode* nd = &p->nodes[i];
         if (!nd->used) continue;
+        int pv = (int)nd->variant - 1;
+        if (pv >= 0 && (pv >= RATA_MAX_VARIANTS || vmap[pv] < 0)) {
+            if (nd->parked) continue;
+            nd->variant = 0; nd->vpos = 0;
+        } else if (pv >= 0) {
+            nd->variant = (uint8_t)(vmap[pv] + 1);
+        } else {
+            nd->parked = false;
+        }
         nd->x += dx;
         nd->y += dy;
         if (nd->kind == RATA_NODE_BUS) {
@@ -2858,9 +3073,9 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
         int slot = find_free_node_slot(st);
         if (slot < 0) { dropped++; continue; }
         st->nodes[slot] = *nd;
-        st->nodes[slot].used = true;
+        st->nodes[slot].used = !nd->parked;
         map[i] = slot;
-        ws->sel_nodes[slot] = true;
+        if (!nd->parked) ws->sel_nodes[slot] = true;
     }
     /* Export sections point at the preset's encoders: now at their new slots */
     for (int i = 0; i < p->n_nodes; ++i) {
@@ -2877,6 +3092,20 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
         if (map[c.src_node] < 0 || map[c.dst_node] < 0) continue;
         c.src_node = map[c.src_node];
         c.dst_node = map[c.dst_node];
+        if (c.parked || st->nodes[c.src_node].parked || st->nodes[c.dst_node].parked) {
+            /* a wire of a position not shown: kept as it is, checked when the position comes in */
+            if (!c.parked || !st->nodes[c.src_node].parked || !st->nodes[c.dst_node].parked) continue;
+            for (int k = 0; k < RATA_MAX_WIRES; ++k) {
+                if (!rata_wire_slot_free(st, k)) continue;
+                c.used     = false;
+                c.derived  = false;
+                c.pw_owner = -1;
+                c.variant  = st->nodes[c.src_node].variant;
+                st->wires[k] = c;
+                break;
+            }
+            continue;
+        }
         if (c.vid_hotkey) {
             for (int k = 0; k < RATA_MAX_WIRES; ++k) {
                 if (st->wires[k].used && st->wires[k].vid_hotkey == c.vid_hotkey) { c.vid_hotkey = 0; break; }
@@ -2884,6 +3113,21 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
         }
         add_wire_copy(st, &c);
     }
+    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+        RataPortWire c = p->pwires[i];
+        if (!c.used || c.variant >= RATA_MAX_VARIANTS || vmap[c.variant] < 0) continue;
+        if (c.node >= 0) {
+            if (c.node >= p->n_nodes || map[c.node] < 0) continue;
+            c.node = map[c.node];
+        }
+        c.variant = (uint8_t)vmap[c.variant];
+        for (int k = 0; k < RATA_MAX_PORT_WIRES; ++k) {
+            if (st->pwires[k].used) continue;
+            st->pwires[k] = c;
+            break;
+        }
+    }
+    rata_variant_rebuild(st);
     int notes_lost = 0;
     for (int i = 0; i < p->n_notes; ++i) {
         RataNote nt = p->notes[i];
@@ -2892,14 +3136,24 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
             nt.x += dx;
             nt.y += dy;
             nt.node = -1;
+            /* A note of a variant that came along stays in its position */
+            int pv = (int)nt.variant - 1;
+            if (pv >= 0 && pv < RATA_MAX_VARIANTS && vmap[pv] >= 0) {
+                nt.variant = (uint8_t)(vmap[pv] + 1);
+                if (nt.parked) nt.used = false;
+            } else {
+                if (nt.parked) continue;
+                nt.variant = 0; nt.vpos = 0;
+            }
         } else {
+            nt.variant = 0; nt.vpos = 0; nt.parked = false;
             if (nt.node < 0 || nt.node >= p->n_nodes || map[nt.node] < 0) continue;
             nt.node = map[nt.node];
         }
         int slot = rata_notes_free_slot(st);
         if (slot < 0) { notes_lost++; continue; }
         st->notes[slot] = nt;
-        if (nt.kind == RATA_NOTE_MAP) ws->sel_notes[slot] = true;
+        if (nt.kind == RATA_NOTE_MAP && nt.used) ws->sel_notes[slot] = true;
     }
     free(p);
 
@@ -3223,9 +3477,10 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_NODE_DELETE:
             if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
                 if (!release_cameras(hwnd, ws, target_idx)) break;
+                bridge_node(st, target_idx);
                 delete_node_and_wires(ws, target_idx);
-                rata_audio_sync(ws->audio);
-                rata_config_save(st);
+                rata_variant_rebuild(st);
+                variant_resync(hwnd, ws, NULL);
             }
             break;
         case RATA_ACT_SEL_ORG_CENTER:
@@ -3248,6 +3503,55 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             if (selected_pair(ws, &a, &b)) swap_nodes(ws, a, b);
             break;
         }
+        case RATA_ACT_VAR_CREATE:
+            variant_create_ui(hwnd, ws);
+            break;
+        case RATA_ACT_VAR_RENAME:
+            if (target_idx >= 0 && target_idx < RATA_MAX_VARIANTS && st->variants[target_idx].used) {
+                open_modal(ws, MODAL_RENAME_VARIANT, target_idx, st->variants[target_idx].name);
+            }
+            break;
+        case RATA_ACT_VAR_ADD_POS:
+            if (target_idx >= 0 && target_idx < RATA_MAX_VARIANTS) variant_add_pos_ui(hwnd, ws, target_idx);
+            break;
+        case RATA_ACT_VAR_DELETE:
+            if (target_idx >= 0 && target_idx < RATA_MAX_VARIANTS) variant_dissolve_ui(hwnd, ws, target_idx);
+            break;
+        case RATA_ACT_VAR_KEY:
+        case RATA_ACT_VAR_KEY_CLEAR:
+        case RATA_ACT_VAR_DEL_POS:
+        case RATA_ACT_VAR_POS_RENAME: {
+            int v = target_idx / 32, p = target_idx % 32;
+            if (target_idx < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used || p >= st->variants[v].n_pos) break;
+            if (res.action == RATA_ACT_VAR_POS_RENAME) {
+                open_modal(ws, MODAL_RENAME_POSITION, target_idx, st->variants[v].pos_name[p]);
+            } else if (res.action == RATA_ACT_VAR_KEY) {
+                ws->vhk_cap = target_idx;
+                wchar_t msg[96];
+                swprintf(msg, 96, L"Press the key for position %d (Esc: cancel, Delete: none)", p + 1);
+                set_toast(ws, msg, 8000);
+            } else if (res.action == RATA_ACT_VAR_KEY_CLEAR) {
+                st->variants[v].hotkey[p] = 0;
+                rata_config_save(st);
+            } else {
+                variant_delete_pos_ui(hwnd, ws, v, p);
+            }
+            break;
+        }
+        case RATA_ACT_PWIRE_MUTE:
+            if (target_idx >= 0 && target_idx < RATA_MAX_PORT_WIRES && st->pwires[target_idx].used) {
+                st->pwires[target_idx].props.muted = !st->pwires[target_idx].props.muted;
+                rata_variant_rebuild(st);
+                variant_resync(hwnd, ws, NULL);
+            }
+            break;
+        case RATA_ACT_PWIRE_DELETE:
+            if (target_idx >= 0 && target_idx < RATA_MAX_PORT_WIRES && st->pwires[target_idx].used) {
+                rata_variant_remove_pwire(st, target_idx);
+                if (ws->sel_pwire == target_idx) ws->sel_pwire = -1;
+                variant_resync(hwnd, ws, NULL);
+            }
+            break;
         case RATA_ACT_SEL_ALIGN_H:
         case RATA_ACT_SEL_ALIGN_V:
             align_selected(ws, res.action == RATA_ACT_SEL_ALIGN_H);
@@ -3324,25 +3628,8 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         }
         case RATA_ACT_SEL_DELETE: {
             if (!release_cameras(hwnd, ws, -1)) break;
-            for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-                if (st->wires[w].used && ws->sel_wires[w]) {
-                    st->wires[w].used = false;
-                    ws->sel_wires[w]  = false;
-                }
-            }
-            for (int i = 0; i < RATA_MAX_NODES; ++i) {
-                if (st->nodes[i].used && ws->sel_nodes[i]) {
-                    delete_node_and_wires(ws, i);
-                }
-            }
-            for (int n = 0; n < RATA_MAX_NOTES; ++n) {
-                if (st->notes[n].used && ws->sel_notes[n]) {
-                    st->notes[n].used = false;
-                    ws->sel_notes[n]  = false;
-                }
-            }
-            rata_audio_sync(ws->audio);
-            rata_config_save(st);
+            delete_selection(ws);
+            variant_resync(hwnd, ws, NULL);
             break;
         }
         case RATA_ACT_PRESET_NEW: {
@@ -7398,6 +7685,12 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     } else if (ws->modal_mode == MODAL_PRESET_RENAME) {
         title  = L"Rename Preset";
         ok_lbl = L"Rename";
+    } else if (ws->modal_mode == MODAL_RENAME_VARIANT) {
+        title  = L"Rename Variant";
+        ok_lbl = L"Rename";
+    } else if (ws->modal_mode == MODAL_RENAME_POSITION) {
+        title  = L"Rename Position (empty: its number)";
+        ok_lbl = L"Rename";
     } else if (ws->modal_mode == MODAL_DSP_VAL || ws->modal_mode == MODAL_EXPORT_NAME || modal_is_wide(ws)) {
         MultiByteToWideChar(CP_UTF8, 0, ws->modal_title, -1, wtitle, 70);
         ok_lbl = (ws->modal_mode == MODAL_DSP_VAL) ? L"Apply" : L"Save";
@@ -7460,6 +7753,14 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     ov.mouse_y        = ws->mouse_y;
     ov.marquee        = ws->marquee;
     ov.marq_rc        = norm_rect(ws->marq_x0, ws->marq_y0, ws->marq_x1, ws->marq_y1);
+    ov.sel_pwire      = ws->sel_pwire;
+    ov.hov_pwire      = ws->hov_pwire;
+    ov.hov_var        = ws->hov_var;
+    ov.wire_from_port = ws->wire_from_port;
+    ov.wire_port_var  = ws->wire_port_var;
+    ov.wire_port_side = ws->wire_port_side;
+    ov.wire_port_pin  = ws->wire_port_pin;
+    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) rata_variant_fit(ws->app, v);   /* the box follows its nodes */
     if (ws->bg_src_px) {
         int vw = vp.right - vp.left, vh = vp.bottom - vp.top;
         ensure_bg_cover_cache(ws, vw, vh);
@@ -7576,7 +7877,7 @@ static int qwerty_key_to_midi_offset(WPARAM wp, LPARAM lp) {
    registered ASIO bus or camera) or touch a running recording is put back as it was. */
 static bool undo_busy(HWND hwnd, const RataWinState* ws) {
     return GetCapture() == hwnd || (GetKeyState(VK_LBUTTON) & 0x8000) ||
-           ws->modal_mode != MODAL_NONE || ws->hk_cap_wire >= 0;
+           ws->modal_mode != MODAL_NONE || ws->hk_cap_wire >= 0 || ws->vhk_cap >= 0;
 }
 
 static void undo_step(HWND hwnd, RataWinState* ws, bool redo) {
@@ -7624,6 +7925,13 @@ static void undo_step(HWND hwnd, RataWinState* ws, bool redo) {
         return;
     }
 
+    rata_variant_rebuild(st);   /* the derived wires follow the port wires put back */
+    ws->var_sig   = rata_variant_signature(st);
+    ws->sel_pwire = -1;
+    ws->hov_pwire = -1;
+    ws->var_drag  = -1;
+    ws->var_resize = -1;
+
     /* Nodes that left or changed kind stop what they were running */
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         if (!before[i].used || (st->nodes[i].used && st->nodes[i].kind == before[i].kind)) continue;
@@ -7666,7 +7974,7 @@ static void undo_step(HWND hwnd, RataWinState* ws, bool redo) {
 static void map_select_all(HWND hwnd, RataWinState* ws) {
     RataAppState* st = ws->app;
     for (int i = 0; i < RATA_MAX_NODES; ++i) ws->sel_nodes[i] = st->nodes[i].used;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) ws->sel_wires[w] = st->wires[w].used;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) ws->sel_wires[w] = st->wires[w].used && !st->wires[w].derived;
     for (int n = 0; n < RATA_MAX_NOTES; ++n) ws->sel_notes[n] = st->notes[n].used && st->notes[n].kind == RATA_NOTE_MAP;
     InvalidateRect(hwnd, NULL, FALSE);
 }
@@ -7859,6 +8167,301 @@ static void hotkey_capture_key(HWND hwnd, RataWinState* ws, WPARAM vk) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+/* ---- Variants ------------------------------------------------------------------------------
+   The variant module changes the state; here the engines follow. `before` is the node array
+   from before the change (NULL: the nodes did not change, only wiring). */
+static void variant_resync(HWND hwnd, RataWinState* ws, const RataNode* before) {
+    RataAppState* st = ws->app;
+    for (int i = 0; before && i < RATA_MAX_NODES; ++i) {
+        if (!before[i].used || (st->nodes[i].used && st->nodes[i].kind == before[i].kind)) continue;
+        if (before[i].kind == RATA_NODE_EXPORT) rata_export_stop(i);
+        if (before[i].kind == RATA_NODE_STREAM) rata_stream_stop(i);
+    }
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (!st->nodes[i].used) ws->sel_nodes[i] = false;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) if (!st->wires[w].used || st->wires[w].derived) ws->sel_wires[w] = false;
+    if (ws->sel_pwire >= 0 && (!st->pwires[ws->sel_pwire].used || st->pwires[ws->sel_pwire].parked)) ws->sel_pwire = -1;
+    if (ws->insp_node_idx >= 0 && !st->nodes[ws->insp_node_idx].used) {
+        ws->insp_node_idx = -1;
+        rata_screen_preview_sync(-1, NULL);
+    }
+    if (ws->notes_ui.open_node >= 0       && !st->nodes[ws->notes_ui.open_node].used)       ws->notes_ui.open_node = -1;
+    if (ws->notes_ui.open_param_node >= 0 && !st->nodes[ws->notes_ui.open_param_node].used) ws->notes_ui.open_param_node = -1;
+    ws->hov_wire     = -1;
+    ws->hov_pin_node = -1;
+    ws->hov_pwire    = -1;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used) continue;
+        bool changed = !before || memcmp(&before[i], nd, sizeof(RataNode)) != 0;
+        if (nd->kind == RATA_NODE_AUDIO_PROC && changed) rata_audio_prepare_node(ws->audio, i);
+        if (nd->kind == RATA_NODE_EXPORT) rata_export_sync_sections(st, i);
+    }
+    if (get_active_insp_node(ws) >= 0) rata_screen_preview_sync(get_active_insp_node(ws), st);
+    rata_audio_sync(ws->audio);
+    rata_export_update_live(st);
+    rata_config_save(st);
+    ws->var_sig = rata_variant_signature(st);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* Something the variants depend on changed (a node or wire deleted, undo...): make the
+   derived wires again */
+static void variant_poll(HWND hwnd, RataWinState* ws) {
+    uint32_t sig = rata_variant_signature(ws->app);
+    if (sig == ws->var_sig) return;
+    rata_variant_rebuild(ws->app);
+    variant_resync(hwnd, ws, NULL);
+}
+
+static HCURSOR variant_edge_cursor(int edges) {
+    bool h = (edges & (RATA_VAR_EDGE_L | RATA_VAR_EDGE_R)) != 0, v = (edges & (RATA_VAR_EDGE_T | RATA_VAR_EDGE_B)) != 0;
+    if (h && v) {
+        bool nwse = ((edges & RATA_VAR_EDGE_L) != 0) == ((edges & RATA_VAR_EDGE_T) != 0);
+        return LoadCursor(NULL, nwse ? IDC_SIZENWSE : IDC_SIZENESW);
+    }
+    return LoadCursor(NULL, h ? IDC_SIZEWE : IDC_SIZENS);
+}
+
+/* Map notes moved or made on the map: inside a box they belong to its shown position */
+static void variant_place_notes(RataWinState* ws, const bool* notes, int one) {
+    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
+        if ((notes && notes[n]) || n == one) rata_variant_note_place(ws->app, n);
+    }
+}
+
+static void toast_utf8(RataWinState* ws, const char* msg, DWORD ms) {
+    wchar_t w[200];
+    MultiByteToWideChar(CP_UTF8, 0, msg, -1, w, 200);
+    set_toast(ws, w, ms);
+}
+
+static void variant_switch_ui(HWND hwnd, RataWinState* ws, int v, int pos) {
+    RataAppState* st = ws->app;
+    if (v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used || pos < 0 || pos >= st->variants[v].n_pos) return;
+    if (st->variants[v].active == pos) return;
+    static RataNode before[RATA_MAX_NODES];
+    memcpy(before, st->nodes, sizeof(before));
+    rata_variant_switch(st, v, pos);
+    variant_resync(hwnd, ws, before);
+    wchar_t msg[96], nm[48];
+    MultiByteToWideChar(CP_UTF8, 0, st->variants[v].name, -1, nm, 48);
+    swprintf(msg, 96, L"%ls · position %d", nm, pos + 1);
+    set_toast(ws, msg, 1200);
+}
+
+static void variant_add_pos_ui(HWND hwnd, RataWinState* ws, int v) {
+    const char* err = NULL;
+    static RataNode before[RATA_MAX_NODES];
+    memcpy(before, ws->app->nodes, sizeof(before));
+    if (!rata_variant_add_position(ws->app, v, &err)) {
+        if (err) toast_utf8(ws, err, 2600);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
+    variant_resync(hwnd, ws, before);
+    wchar_t msg[96];
+    swprintf(msg, 96, L"Position %d: changes made now stay in it", ws->app->variants[v].active + 1);
+    set_toast(ws, msg, 2400);
+}
+
+static void variant_delete_pos_ui(HWND hwnd, RataWinState* ws, int v, int pos) {
+    static RataNode before[RATA_MAX_NODES];
+    memcpy(before, ws->app->nodes, sizeof(before));
+    if (!rata_variant_delete_position(ws->app, v, pos)) return;
+    variant_resync(hwnd, ws, before);
+    set_toast(ws, L"Position deleted", 1400);
+}
+
+static void variant_dissolve_ui(HWND hwnd, RataWinState* ws, int v) {
+    RataAppState* st = ws->app;
+    if (v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used) return;
+    int n_pos = st->variants[v].n_pos;
+    static RataNode before[RATA_MAX_NODES];
+    memcpy(before, st->nodes, sizeof(before));
+    rata_variant_dissolve(st, v);
+    variant_resync(hwnd, ws, before);
+    set_toast(ws, n_pos > 1 ? L"Variant removed: the shown position stays as plain nodes (Ctrl+Z brings it back)"
+                            : L"Variant removed: its nodes stay, wired as before", 3200);
+}
+
+static void variant_create_ui(HWND hwnd, RataWinState* ws) {
+    const char* err = NULL;
+    int v = rata_variant_create(ws->app, ws->sel_nodes, ws->sel_notes, &err);
+    if (v < 0) {
+        if (err) toast_utf8(ws, err, 3000);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
+    variant_resync(hwnd, ws, NULL);
+    set_toast(ws, L"Variant created · + adds a position", 2400);
+}
+
+/* End of a wiring drag. -1: a plain wire between nodes of one scope (the caller wires it),
+   0: refused (*err, or dropped on nothing), 1: a port wire was made. */
+static int variant_wiring_drop(RataWinState* ws, int x, int y, const char** err) {
+    RataAppState* st = ws->app;
+    RECT vp = get_canvas_vp(ws);
+    RataVarHit vh;
+    bool port = rata_canvas_hit_variant(st, vp, x, y, &vh) && vh.kind == RATA_VHIT_PORT;
+    int pn = -1, pi = 0;
+    bool pin_in = false;
+    bool pin = rata_canvas_hit_pin(st, vp, x, y, &pn, &pin_in, &pi);
+    if (port && pin) {
+        float px, py, nx, ny;
+        rata_canvas_port_pos(st, vp, vh.var, vh.side, vh.pin, &px, &py);
+        rata_canvas_get_pin_pos(st, vp, pn, pin_in, pi, &nx, &ny);
+        float dp = ((float)x - px) * ((float)x - px) + ((float)y - py) * ((float)y - py);
+        float dn = ((float)x - nx) * ((float)x - nx) + ((float)y - ny) * ((float)y - ny);
+        if (dn < dp) port = false; else pin = false;
+    }
+    if (ws->wire_from_port) {
+        int v = ws->wire_port_var, side = ws->wire_port_side, pp = ws->wire_port_pin;
+        if (pin) return rata_variant_connect(st, v, side, pp, pn, pin_in, pi, err) ? 1 : 0;
+        if (port && vh.var == v && vh.side != side) {
+            int in_pin  = (side == 0) ? pp : vh.pin;
+            int out_pin = (side == 0) ? vh.pin : pp;
+            return rata_variant_connect_through(st, v, in_pin, out_pin, err) ? 1 : 0;
+        }
+        if (port && vh.var != v) *err = "Variants don't wire to each other: go through a node";
+        return 0;
+    }
+    if (port) {
+        return rata_variant_connect(st, vh.var, vh.side, vh.pin, ws->wire_src_node, ws->wire_src_is_in,
+                                    ws->wire_src_pin, err) ? 1 : 0;
+    }
+    if (pin && pn != ws->wire_src_node && pin_in != ws->wire_src_is_in &&
+        st->nodes[pn].variant != st->nodes[ws->wire_src_node].variant) {
+        *err = "A wire goes into or out of a variant through its ports";
+        return 0;
+    }
+    return -1;
+}
+
+/* A node without wires dropped inside a box joins it */
+static void variant_join_dropped(HWND hwnd, RataWinState* ws, const bool* nodes) {
+    RataAppState* st = ws->app;
+    bool any = false;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!nodes[i] || !st->nodes[i].used || st->nodes[i].variant) continue;
+        const RataNode* nd = &st->nodes[i];
+        int v = rata_variant_at_point(st, nd->x + 0.5f * nd->w, nd->y + 0.5f * nd->h);
+        if (v >= 0 && rata_variant_join(st, v, i)) any = true;
+    }
+    if (any) variant_resync(hwnd, ws, NULL);
+}
+
+/* Position keys: with Ctrl / Alt / Shift, F-keys or the numpad they are global (registered
+   with Windows); a bare letter or digit works while RATA has the focus */
+#define RATA_VHOTKEY_BASE 0x5400
+
+static bool hotkey_global_ok(uint16_t hk) {
+    unsigned vk = hk & 0xFFu, mods = hk >> 8;
+    if (mods) return true;
+    return (vk >= VK_F1 && vk <= VK_F24 && vk != VK_F12) || (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) ||
+           vk == VK_PAUSE || vk == VK_SCROLL || vk == VK_INSERT || vk == VK_HOME || vk == VK_END ||
+           vk == VK_PRIOR || vk == VK_NEXT;
+}
+
+static void vhotkeys_sync(HWND hwnd, RataWinState* ws) {
+    bool capturing = ws->vhk_cap >= 0 || ws->hk_cap_wire >= 0;
+    uint32_t sig = 2166136261u;
+    for (int v = 0; v < RATA_MAX_VARIANTS && !capturing; ++v) {
+        const RataVariant* va = &ws->app->variants[v];
+        if (!va->used) continue;
+        for (int p = 0; p < va->n_pos; ++p) {
+            if (va->hotkey[p] && hotkey_global_ok(va->hotkey[p])) sig = (sig ^ ((uint32_t)(v * 16 + p) * 65536u + va->hotkey[p])) * 16777619u;
+        }
+    }
+    if (capturing) sig = 0;
+    if (sig == ws->vhk_sig) return;
+    ws->vhk_sig = sig;
+    for (int k = 0; k < RATA_MAX_VARIANTS * RATA_VARIANT_MAX_POS; ++k) {
+        if (ws->vhk_reg[k]) { UnregisterHotKey(hwnd, RATA_VHOTKEY_BASE + k); ws->vhk_reg[k] = false; }
+    }
+    if (capturing) return;
+    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+        const RataVariant* va = &ws->app->variants[v];
+        if (!va->used) continue;
+        for (int p = 0; p < va->n_pos; ++p) {
+            uint16_t hk = va->hotkey[p];
+            if (!hk || !hotkey_global_ok(hk)) continue;
+            int k = v * RATA_VARIANT_MAX_POS + p;
+            if (RegisterHotKey(hwnd, RATA_VHOTKEY_BASE + k, (UINT)(hk >> 8) | MOD_NOREPEAT, hk & 0xFFu)) ws->vhk_reg[k] = true;
+        }
+    }
+}
+
+static void vhotkeys_unregister_all(HWND hwnd, RataWinState* ws) {
+    for (int k = 0; k < RATA_MAX_VARIANTS * RATA_VARIANT_MAX_POS; ++k) {
+        if (ws->vhk_reg[k]) { UnregisterHotKey(hwnd, RATA_VHOTKEY_BASE + k); ws->vhk_reg[k] = false; }
+    }
+    ws->vhk_sig = 0;
+}
+
+/* A key typed while a position's key is being set */
+static void vhotkey_capture_key(HWND hwnd, RataWinState* ws, WPARAM vk) {
+    int v = ws->vhk_cap / 32, p = ws->vhk_cap % 32;
+    RataAppState* st = ws->app;
+    if (v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used || p >= st->variants[v].n_pos) { ws->vhk_cap = -1; return; }
+    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN ||
+        vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+        vk == VK_LMENU || vk == VK_RMENU || vk == VK_CAPITAL || vk == VK_APPS) return;   /* wait for the key */
+    UINT mods = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+    if (GetKeyState(VK_MENU) & 0x8000)    mods |= MOD_ALT;
+    if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= MOD_SHIFT;
+    if (vk == VK_ESCAPE && !mods) {
+        set_toast(ws, L"Key not changed", 1200);
+    } else if ((vk == VK_BACK || vk == VK_DELETE) && !mods) {
+        st->variants[v].hotkey[p] = 0;
+        rata_config_save(st);
+        set_toast(ws, L"Key cleared", 1200);
+    } else if (vk == VK_F12 && !mods) {
+        set_toast(ws, L"F12 is reserved by Windows: add Ctrl, Alt or Shift", 2400);
+        return;   /* still waiting */
+    } else {
+        uint16_t hk = (uint16_t)((vk & 0xFFu) | (mods << 8));
+        wchar_t name[48], msg[160];
+        hotkey_name(hk, name, 48);
+        bool moved = false;
+        for (int u = 0; u < RATA_MAX_VARIANTS; ++u) {
+            RataVariant* o = &st->variants[u];
+            if (!o->used) continue;
+            for (int q = 0; q < o->n_pos; ++q) if ((u != v || q != p) && o->hotkey[q] == hk) { o->hotkey[q] = 0; moved = true; }
+        }
+        for (int w = 0; w < RATA_MAX_WIRES; ++w) if (st->wires[w].vid_hotkey == hk) { st->wires[w].vid_hotkey = 0; moved = true; }
+        st->variants[v].hotkey[p] = hk;
+        rata_config_save(st);
+        if (moved) swprintf(msg, 160, L"%ls moved to position %d", name, p + 1);
+        else if (hotkey_global_ok(hk)) swprintf(msg, 160, L"%ls switches to position %d, also from other apps", name, p + 1);
+        else swprintf(msg, 160, L"%ls switches to position %d while RATA has the focus", name, p + 1);
+        set_toast(ws, msg, 2800);
+    }
+    ws->vhk_cap = -1;
+    vhotkeys_sync(hwnd, ws);
+    hotkeys_sync(hwnd, ws);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* A key pressed in RATA that switches a position (keys Windows does not deliver as hotkeys) */
+static bool vhotkey_local(HWND hwnd, RataWinState* ws, WPARAM vk) {
+    UINT mods = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+    if (GetKeyState(VK_MENU) & 0x8000)    mods |= MOD_ALT;
+    if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= MOD_SHIFT;
+    uint16_t hk = (uint16_t)((vk & 0xFFu) | (mods << 8));
+    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+        const RataVariant* va = &ws->app->variants[v];
+        if (!va->used) continue;
+        for (int p = 0; p < va->n_pos; ++p) {
+            if (va->hotkey[p] != hk || ws->vhk_reg[v * RATA_VARIANT_MAX_POS + p]) continue;
+            variant_switch_ui(hwnd, ws, v, p);
+            return true;
+        }
+    }
+    return false;
+}
+
 static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     RataWinState* ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
@@ -7883,6 +8486,13 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->eq_drag_pt         = -1;
             ws->lay_drag_wire      = -1;
             ws->hk_cap_wire        = -1;
+            ws->sel_pwire          = -1;
+            ws->hov_pwire          = -1;
+            ws->hov_var.kind       = RATA_VHIT_NONE;
+            ws->hov_var.var        = -1;
+            ws->var_drag           = -1;
+            ws->var_resize         = -1;
+            ws->vhk_cap            = -1;
             ws->lay_op_wire        = -1;
             ws->scr_crop_drag_mode = -1;
             ws->f_title = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -8012,7 +8622,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
             if (ws && wp == RATA_TIMER_ANIM) {
+                if (!undo_busy(hwnd, ws)) variant_poll(hwnd, ws);   /* before the undo poll: one step */
                 hotkeys_sync(hwnd, ws);
+                vhotkeys_sync(hwnd, ws);
                 bool redraw = rata_canvas_tick_anim(&ws->app->cfg, &ws->anim);
                 if (ws->toast[0] && GetTickCount() >= ws->toast_until) {
                     ws->toast[0] = L'\0';
@@ -8077,9 +8689,15 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 } else if (ws->note_resizing || (ws->modal_mode == MODAL_NONE && !ws->dragging_nodes && !ws->panning &&
                            note_hit_type_at(ws, pt) == RATA_NH_MAP_RESIZE)) {
                     SetCursor(LoadCursor(NULL, IDC_SIZENWSE));
-                } else if (ws->panning || ws->dragging_nodes || ws->panel_dragging) {
+                } else if (ws->var_resize >= 0) {
+                    SetCursor(variant_edge_cursor(ws->var_resize_edges));
+                } else if (ws->modal_mode == MODAL_NONE && !ws->dragging_nodes && !ws->panning &&
+                           ws->var_drag < 0 && ws->hov_var.kind == RATA_VHIT_RESIZE) {
+                    SetCursor(variant_edge_cursor(ws->hov_var.tab));
+                } else if (ws->panning || ws->dragging_nodes || ws->panel_dragging || ws->var_drag >= 0) {
                     SetCursor(LoadCursor(NULL, IDC_SIZEALL));
-                } else if (ws->wiring || ws->hov_pin_node >= 0) {
+                } else if (ws->wiring || ws->hov_pin_node >= 0 ||
+                           (ws->modal_mode == MODAL_NONE && ws->hov_var.kind == RATA_VHIT_PORT)) {
                     SetCursor(LoadCursor(NULL, IDC_CROSS));
                 } else {
                     SetCursor(LoadCursor(NULL, IDC_ARROW));
@@ -8448,6 +9066,26 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
+            if (ws->var_drag >= 0) {
+                RECT vp = get_canvas_vp(ws);
+                float wx = 0.0f, wy = 0.0f;
+                rata_canvas_screen_to_world(&ws->app->cfg, vp, (float)x, (float)y, &wx, &wy);
+                rata_variant_move(ws->app, ws->var_drag, wx - ws->var_drag_wx, wy - ws->var_drag_wy);
+                ws->var_drag_wx = wx;
+                ws->var_drag_wy = wy;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
+            if (ws->var_resize >= 0) {
+                RECT vp = get_canvas_vp(ws);
+                float wx = 0.0f, wy = 0.0f;
+                rata_canvas_screen_to_world(&ws->app->cfg, vp, (float)x, (float)y, &wx, &wy);
+                rata_variant_resize(ws->app, ws->var_resize, ws->var_resize_edges, wx, wy);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
             if (ws->panning) {
                 float dx = (float)(x - ws->pan_last_x);
                 float dy = (float)(y - ws->pan_last_y);
@@ -8517,9 +9155,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     ws->hov_pin_node = -1;
                     ws->hov_wire     = ws->wiring ? -1 : rata_canvas_hit_wire(ws->app, vp, x, y);
                 }
+                if (!rata_canvas_hit_variant(ws->app, vp, x, y, &ws->hov_var)) ws->hov_var.var = -1;
+                ws->hov_pwire = (ws->wiring || ws->hov_pin_node >= 0 || ws->hov_wire >= 0) ? -1 : rata_canvas_hit_pwire(ws->app, vp, x, y);
             } else {
                 ws->hov_pin_node = -1;
                 ws->hov_wire     = -1;
+                ws->hov_pwire    = -1;
+                ws->hov_var.kind = RATA_VHIT_NONE;
+                ws->hov_var.var  = -1;
             }
 
             InvalidateRect(hwnd, NULL, FALSE);
@@ -8560,6 +9203,23 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 goto handle_lbuttondown;
             }
             if (ws->modal_mode == MODAL_NONE && !ws->menu.open && rata_notes_hit(&ws->notes_ui, pt, 1)) return 0;
+            if (ws->modal_mode == MODAL_NONE && !ws->menu.open) {
+                /* Variant header: double-click the name renames the variant, a tab its position */
+                RECT vp = get_canvas_vp(ws);
+                RataVarHit vh;
+                if (PtInRect(&vp, pt) && rata_canvas_hit_variant(ws->app, vp, pt.x, pt.y, &vh)) {
+                    if (vh.kind == RATA_VHIT_HEADER) {
+                        open_modal(ws, MODAL_RENAME_VARIANT, vh.var, ws->app->variants[vh.var].name);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (vh.kind == RATA_VHIT_TAB) {
+                        open_modal(ws, MODAL_RENAME_POSITION, vh.var * 32 + vh.tab, ws->app->variants[vh.var].pos_name[vh.tab]);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                }
+            }
             if (!ws->menu.open) {
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt) && PtInRect(&ws->r_insp_content, pt)) {
@@ -8746,6 +9406,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             rata_undo_poll(&ws->undo, ws->app, false, GetTickCount(), true);   /* a new action starts a new step */
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             POINT pt = { x, y };
+            if (ws->vhk_cap >= 0) { ws->vhk_cap = -1; set_toast(ws, L"Key not changed", 1200); InvalidateRect(hwnd, NULL, FALSE); }
             int hk_was_cap = ws->hk_cap_wire;
             if (hk_was_cap >= 0) { ws->hk_cap_wire = -1; InvalidateRect(hwnd, NULL, FALSE); }
 
@@ -9896,9 +10557,36 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
 
+                ws->sel_pwire = -1;
                 /* 1) Pin hit -> ALWAYS start wiring first so panning/nodes never interfere */
                 int pn = -1, pi = 0; bool pin_in = false;
+                RataVarHit vh;
+                bool on_var = rata_canvas_hit_variant(ws->app, vp, x, y, &vh);
+                if (on_var && vh.kind == RATA_VHIT_PORT) {
+                    /* a port pin: the node pin may be as close, the port wins only when it is closer */
+                    float px, py;
+                    rata_canvas_port_pos(ws->app, vp, vh.var, vh.side, vh.pin, &px, &py);
+                    float dport = ((float)x - px) * ((float)x - px) + ((float)y - py) * ((float)y - py);
+                    bool node_closer = false;
+                    if (rata_canvas_hit_pin(ws->app, vp, x, y, &pn, &pin_in, &pi)) {
+                        float nx, ny;
+                        rata_canvas_get_pin_pos(ws->app, vp, pn, pin_in, pi, &nx, &ny);
+                        node_closer = ((float)x - nx) * ((float)x - nx) + ((float)y - ny) * ((float)y - ny) < dport;
+                    }
+                    if (!node_closer) {
+                        ws->wiring         = true;
+                        ws->wire_from_port = true;
+                        ws->wire_port_var  = vh.var;
+                        ws->wire_port_side = vh.side;
+                        ws->wire_port_pin  = vh.pin;
+                        SetCapture(hwnd);
+                        SetCursor(LoadCursor(NULL, IDC_CROSS));
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                }
                 if (rata_canvas_hit_pin(ws->app, vp, x, y, &pn, &pin_in, &pi)) {
+                    ws->wire_from_port = false;
                     ws->wiring         = true;
                     ws->wire_src_node  = pn;
                     ws->wire_src_is_in = pin_in;
@@ -9911,6 +10599,26 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
                 bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 bool shift = (GetKeyState(VK_SHIFT)   & 0x8000) != 0;
+
+                /* 1c) Variant header: position tabs, + (new position), drag the box; its edges resize it */
+                if (on_var && !ctrl) {
+                    if (vh.kind == RATA_VHIT_TAB)    { variant_switch_ui(hwnd, ws, vh.var, vh.tab); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                    if (vh.kind == RATA_VHIT_ADD)    { variant_add_pos_ui(hwnd, ws, vh.var); return 0; }
+                    if (vh.kind == RATA_VHIT_RESIZE) {
+                        ws->var_resize       = vh.var;
+                        ws->var_resize_edges = vh.tab;
+                        SetCapture(hwnd);
+                        SetCursor(variant_edge_cursor(vh.tab));
+                        return 0;
+                    }
+                    if (vh.kind == RATA_VHIT_HEADER) {
+                        ws->var_drag = vh.var;
+                        rata_canvas_screen_to_world(&ws->app->cfg, vp, (float)x, (float)y, &ws->var_drag_wx, &ws->var_drag_wy);
+                        SetCapture(hwnd);
+                        SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+                        return 0;
+                    }
+                }
 
                 /* 2) Ctrl + Left-drag -> marquee box selection of nodes & wires (Ctrl+Click toggles single item) */
                 if (ctrl) {
@@ -9999,7 +10707,18 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
 
-                /* 4) Wire hit -> select wire */
+                /* 4) Port wire hit -> select it alone (Delete / M / right-click act on it) */
+                int hit_pw = rata_canvas_hit_pwire(ws->app, vp, x, y);
+                if (hit_pw >= 0) {
+                    memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                    memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                    memset(ws->sel_notes, 0, sizeof(ws->sel_notes));
+                    ws->sel_pwire = hit_pw;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+
+                /* 4b) Wire hit -> select wire */
                 int hit_w = rata_canvas_hit_wire(ws->app, vp, x, y);
                 if (hit_w >= 0) {
                     if (shift) {
@@ -10103,6 +10822,31 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
+            if (ws->var_drag >= 0 || ws->var_resize >= 0) {
+                ws->var_drag   = -1;
+                ws->var_resize = -1;
+                ReleaseCapture();
+                SetCursor(LoadCursor(NULL, IDC_ARROW));
+                rata_config_save(ws->app);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
+            const char* vw_err = NULL;
+            int vw = ws->wiring ? variant_wiring_drop(ws, x, y, &vw_err) : -1;
+            if (vw >= 0) {
+                /* One end is a variant port (or the wire would cross a variant's edge) */
+                if (vw == 1) variant_resync(hwnd, ws, NULL);
+                else if (vw_err) toast_utf8(ws, vw_err, 2400);
+                ws->wiring         = false;
+                ws->wire_from_port = false;
+                ws->hov_pin_node   = -1;
+                ReleaseCapture();
+                SetCursor(LoadCursor(NULL, IDC_ARROW));
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+
             if (ws->wiring) {
                 RECT vp = get_canvas_vp(ws);
                 int pn = -1, pi = 0; bool pin_in = false;
@@ -10138,6 +10882,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             if (ws->note_drag >= 0) {
+                if (!ws->note_resizing) variant_place_notes(ws, ws->sel_notes, ws->note_drag);
                 ws->note_drag     = -1;
                 ws->note_resizing = false;
                 ReleaseCapture();
@@ -10150,6 +10895,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ws->dragging_nodes = false;
                 ReleaseCapture();
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
+                variant_join_dropped(hwnd, ws, ws->sel_nodes);
+                variant_place_notes(ws, ws->sel_notes, -1);
                 rata_config_save(ws->app);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -10337,6 +11084,33 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int hit_m = (hit_n < 0 && nh0) ? nh0->note : -1;   /* map note */
                 int hit_w = (hit_n < 0 && hit_m < 0) ? rata_canvas_hit_wire(ws->app, vp, x, y) : -1;
 
+                /* Variant header / position tab / port wire menus */
+                if (hit_n < 0 && hit_m < 0 && hit_w < 0) {
+                    RataVarHit rvh;
+                    if (rata_canvas_hit_variant(ws->app, vp, x, y, &rvh)) {
+                        if (rvh.kind == RATA_VHIT_TAB) {
+                            rata_menu_open_ctx(&ws->menu, RATA_GRP_VTAB_CTX, rvh.var * 32 + rvh.tab, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                        if (rvh.kind == RATA_VHIT_HEADER || rvh.kind == RATA_VHIT_ADD || rvh.kind == RATA_VHIT_RESIZE) {
+                            rata_menu_open_ctx(&ws->menu, RATA_GRP_VAR_CTX, rvh.var, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                    }
+                    int hit_pw = rata_canvas_hit_pwire(ws->app, vp, x, y);
+                    if (hit_pw >= 0) {
+                        memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
+                        memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
+                        memset(ws->sel_notes, 0, sizeof(ws->sel_notes));
+                        ws->sel_pwire = hit_pw;
+                        rata_menu_open_ctx(&ws->menu, RATA_GRP_PWIRE_CTX, hit_pw, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                }
+
                 if (hit_n >= 0 || hit_w >= 0 || hit_m >= 0) {
                     bool clicked_selected = (hit_n >= 0 && ws->sel_nodes[hit_n]) ||
                                             (hit_w >= 0 && ws->sel_wires[hit_w]) ||
@@ -10488,13 +11262,20 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 layout_solo_toggle(hwnd, ws, (int)wp - RATA_HOTKEY_BASE);
                 return 0;
             }
+            if (ws && wp >= RATA_VHOTKEY_BASE && wp < (WPARAM)(RATA_VHOTKEY_BASE + RATA_MAX_VARIANTS * RATA_VARIANT_MAX_POS)) {
+                int k = (int)wp - RATA_VHOTKEY_BASE;
+                variant_switch_ui(hwnd, ws, k / RATA_VARIANT_MAX_POS, k % RATA_VARIANT_MAX_POS);
+                return 0;
+            }
             break;
         case WM_SYSKEYDOWN:
             if (ws && ws->hk_cap_wire >= 0) { hotkey_capture_key(hwnd, ws, wp); return 0; }
+            if (ws && ws->vhk_cap >= 0)     { vhotkey_capture_key(hwnd, ws, wp); return 0; }
             break;
         case WM_KEYDOWN: {
             if (!ws) break;
             if (ws->hk_cap_wire >= 0) { hotkey_capture_key(hwnd, ws, wp); return 0; }
+            if (ws->vhk_cap >= 0)     { vhotkey_capture_key(hwnd, ws, wp); return 0; }
             if (ws->modal_mode == MODAL_NOTE) {
                 note_editor_key(hwnd, ws, wp);
                 return 0;
@@ -10541,6 +11322,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     if (wp == 'A') { map_select_all(hwnd, ws); return 0; }
                 }
+                if (!(lp & (1 << 30)) && vhotkey_local(hwnd, ws, wp)) return 0;   /* a position key */
                 if (handle_kbd_midi_key(hwnd, ws, wp, lp, true)) {
                     return 0;
                 }
@@ -10549,32 +11331,20 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
                     }
-                    bool changed = false;
-                    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-                        if (ws->app->wires[w].used && ws->sel_wires[w]) {
-                            ws->app->wires[w].used = false;
-                            ws->sel_wires[w] = false;
-                            changed = true;
-                        }
-                    }
-                    for (int i = 0; i < RATA_MAX_NODES; ++i) {
-                        if (ws->app->nodes[i].used && ws->sel_nodes[i]) {
-                            delete_node_and_wires(ws, i);
-                            changed = true;
-                        }
-                    }
-                    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
-                        if (ws->app->notes[n].used && ws->sel_notes[n]) {
-                            ws->app->notes[n].used = false;
-                            ws->sel_notes[n] = false;
-                            changed = true;
-                        }
-                    }
+                    bool changed = ws->sel_pwire >= 0;
+                    for (int w = 0; w < RATA_MAX_WIRES && !changed; ++w) changed = ws->app->wires[w].used && ws->sel_wires[w];
+                    for (int i = 0; i < RATA_MAX_NODES && !changed; ++i) changed = ws->app->nodes[i].used && ws->sel_nodes[i];
+                    for (int n = 0; n < RATA_MAX_NOTES && !changed; ++n) changed = ws->app->notes[n].used && ws->sel_notes[n];
                     if (changed) {
-                        rata_audio_sync(ws->audio);
-                        rata_config_save(ws->app);
-                        InvalidateRect(hwnd, NULL, FALSE);
+                        delete_selection(ws);
+                        variant_resync(hwnd, ws, NULL);
                     }
+                    return 0;
+                }
+                if (wp == 'M' && ws->sel_pwire >= 0 && ws->app->pwires[ws->sel_pwire].used) {
+                    ws->app->pwires[ws->sel_pwire].props.muted = !ws->app->pwires[ws->sel_pwire].props.muted;
+                    rata_variant_rebuild(ws->app);
+                    variant_resync(hwnd, ws, NULL);
                     return 0;
                 }
                 if (wp == 'M') {
@@ -10671,6 +11441,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 KillTimer(hwnd, RATA_TIMER_ANIM);
                 KillTimer(hwnd, RATA_TIMER_DEV_REFRESH);
                 hotkeys_unregister_all(hwnd, ws);
+                vhotkeys_unregister_all(hwnd, ws);
                 MSG dm;
                 while (PeekMessageW(&dm, hwnd, RATA_MSG_DEV_READY, RATA_MSG_DEV_READY, PM_REMOVE)) {
                     free((void*)dm.lParam);

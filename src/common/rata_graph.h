@@ -20,6 +20,9 @@ RataMedia rata_graph_pin_media(const RataAppState* st, int node, bool is_in, int
 /* True when a new wire src_node:src_pin -> dst_node:dst_pin is allowed (media types,
    per-kind rules, single-input pins, duplicates, no Layout inside a Layout, no cycles). */
 bool rata_graph_can_connect(const RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin);
+/* The same rules without the variant scope check (both ends in one scope): the wires a
+   variant makes from its port wires cross it on purpose. */
+bool rata_graph_can_connect_any_scope(const RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin);
 
 /* Removes every wire that is no longer valid (bad indices, rules). Returns removed count. */
 int  rata_graph_prune_invalid(RataAppState* st);

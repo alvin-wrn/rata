@@ -9,9 +9,11 @@ typedef struct SnapHead {
     uint32_t   next_bus_id;
     uint32_t   next_layout_id;
     uint32_t   next_cam_id;
-    uint16_t   n_nodes, n_wires, n_notes, pad;
+    uint32_t   next_variant_id;
+    uint16_t   n_nodes, n_wires, n_notes, n_pwires;
     RataBus    buses[RATA_MAX_BUSES];
     RataLayout layouts[RATA_MAX_LAYOUTS];
+    RataVariant variants[RATA_MAX_VARIANTS];
 } SnapHead;
 
 struct RataUndoSnap {
@@ -25,11 +27,17 @@ static void norm_node(RataNode* n) {
     n->lay_solo_wire = -1;
 }
 
+/* Parked nodes and wires (variant positions not shown) are part of the map too */
+static bool node_kept(const RataAppState* st, int i) { return st->nodes[i].used || st->nodes[i].parked; }
+static bool wire_kept(const RataAppState* st, int i) { return st->wires[i].used || st->wires[i].parked; }
+static bool note_kept(const RataAppState* st, int i) { return st->notes[i].used || st->notes[i].parked; }
+
 static size_t snap_size(const RataAppState* st) {
     size_t s = sizeof(SnapHead);
-    for (int i = 0; i < RATA_MAX_NODES; ++i) if (st->nodes[i].used) s += sizeof(int32_t) + sizeof(RataNode);
-    for (int i = 0; i < RATA_MAX_WIRES; ++i) if (st->wires[i].used) s += sizeof(int32_t) + sizeof(RataWire);
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) if (st->notes[i].used) s += sizeof(int32_t) + sizeof(RataNote);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (node_kept(st, i)) s += sizeof(int32_t) + sizeof(RataNode);
+    for (int i = 0; i < RATA_MAX_WIRES; ++i) if (wire_kept(st, i)) s += sizeof(int32_t) + sizeof(RataWire);
+    for (int i = 0; i < RATA_MAX_NOTES; ++i) if (note_kept(st, i)) s += sizeof(int32_t) + sizeof(RataNote);
+    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) if (st->pwires[i].used) s += sizeof(int32_t) + sizeof(RataPortWire);
     return s;
 }
 
@@ -39,12 +47,14 @@ static void capture_into(const RataAppState* st, uint8_t* p) {
     h->next_bus_id    = st->next_bus_id;
     h->next_layout_id = st->next_layout_id;
     h->next_cam_id    = st->next_cam_id;
+    h->next_variant_id = st->next_variant_id;
+    memcpy(h->variants, st->variants, sizeof(h->variants));
     memcpy(h->buses, st->buses, sizeof(h->buses));
     memcpy(h->layouts, st->layouts, sizeof(h->layouts));
     for (int i = 0; i < RATA_MAX_BUSES; ++i) h->buses[i].registered = false;   /* h is the aligned start */
     uint8_t* q = p + sizeof(SnapHead);
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
-        if (!st->nodes[i].used) continue;
+        if (!node_kept(st, i)) continue;
         int32_t idx = i;
         memcpy(q, &idx, sizeof(idx)); q += sizeof(idx);
         static RataNode tmp;
@@ -55,18 +65,25 @@ static void capture_into(const RataAppState* st, uint8_t* p) {
         h->n_nodes++;
     }
     for (int i = 0; i < RATA_MAX_WIRES; ++i) {
-        if (!st->wires[i].used) continue;
+        if (!wire_kept(st, i)) continue;
         int32_t idx = i;
         memcpy(q, &idx, sizeof(idx)); q += sizeof(idx);
         memcpy(q, &st->wires[i], sizeof(RataWire)); q += sizeof(RataWire);
         h->n_wires++;
     }
     for (int i = 0; i < RATA_MAX_NOTES; ++i) {
-        if (!st->notes[i].used) continue;
+        if (!note_kept(st, i)) continue;
         int32_t idx = i;
         memcpy(q, &idx, sizeof(idx)); q += sizeof(idx);
         memcpy(q, &st->notes[i], sizeof(RataNote)); q += sizeof(RataNote);
         h->n_notes++;
+    }
+    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+        if (!st->pwires[i].used) continue;
+        int32_t idx = i;
+        memcpy(q, &idx, sizeof(idx)); q += sizeof(idx);
+        memcpy(q, &st->pwires[i], sizeof(RataPortWire)); q += sizeof(RataPortWire);
+        h->n_pwires++;
     }
 }
 
@@ -112,6 +129,8 @@ static void restore(const RataUndoSnap* s, RataAppState* st) {
     st->next_bus_id    = h->next_bus_id;
     st->next_layout_id = h->next_layout_id;
     st->next_cam_id    = h->next_cam_id;
+    st->next_variant_id = h->next_variant_id;
+    memcpy(st->variants, h->variants, sizeof(st->variants));
 
     static bool keep[RATA_MAX_NODES];
     static uint8_t cam_reg[RATA_MAX_NODES];
@@ -122,10 +141,12 @@ static void restore(const RataUndoSnap* s, RataAppState* st) {
         kind[i]    = st->nodes[i].kind;
         cam_reg[i] = st->nodes[i].str_cam_reg;
         solo[i]    = st->nodes[i].lay_solo_wire;
-        st->nodes[i].used = false;
+        st->nodes[i].used   = false;
+        st->nodes[i].parked = false;
     }
-    for (int i = 0; i < RATA_MAX_WIRES; ++i) st->wires[i].used = false;
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) st->notes[i].used = false;
+    for (int i = 0; i < RATA_MAX_WIRES; ++i) { st->wires[i].used = false; st->wires[i].parked = false; st->wires[i].derived = false; }
+    for (int i = 0; i < RATA_MAX_NOTES; ++i) { st->notes[i].used = false; st->notes[i].parked = false; }
+    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) st->pwires[i].used = false;
 
     const uint8_t* q = s->data + sizeof(SnapHead);
     for (int k = 0; k < h->n_nodes; ++k) {
@@ -151,6 +172,12 @@ static void restore(const RataUndoSnap* s, RataAppState* st) {
         memcpy(&idx, q, sizeof(idx)); q += sizeof(idx);
         if (idx >= 0 && idx < RATA_MAX_NOTES) memcpy(&st->notes[idx], q, sizeof(RataNote));
         q += sizeof(RataNote);
+    }
+    for (int k = 0; k < h->n_pwires; ++k) {
+        int32_t idx;
+        memcpy(&idx, q, sizeof(idx)); q += sizeof(idx);
+        if (idx >= 0 && idx < RATA_MAX_PORT_WIRES) memcpy(&st->pwires[idx], q, sizeof(RataPortWire));
+        q += sizeof(RataPortWire);
     }
 }
 

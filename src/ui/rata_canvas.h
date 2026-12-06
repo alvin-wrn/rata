@@ -12,6 +12,25 @@ typedef struct RataCanvasAnim {
     float target_pan_y;
 } RataCanvasAnim;
 
+/* What a point hits on a variant box */
+typedef enum RataVarHitKind {
+    RATA_VHIT_NONE = 0,
+    RATA_VHIT_HEADER,    /* the header row (drag moves the box, right-click its menu) */
+    RATA_VHIT_TAB,       /* position tab `tab` */
+    RATA_VHIT_ADD,       /* the + tab: new position */
+    RATA_VHIT_RESIZE,    /* an edge or corner: tab holds the RATA_VAR_EDGE_* flags */
+    RATA_VHIT_PORT,      /* port pin: side 0 input (top), 1 output (bottom), pin 0 video, 1/2 audio L/R */
+    RATA_VHIT_BODY       /* inside the box, on nothing else */
+} RataVarHitKind;
+
+typedef struct RataVarHit {
+    int kind;            /* RataVarHitKind */
+    int var;
+    int tab;
+    int side;
+    int pin;
+} RataVarHit;
+
 typedef struct RataCanvasOverlay {
     const bool* sel_nodes;     /* size RATA_MAX_NODES */
     const bool* sel_wires;     /* size RATA_MAX_WIRES */
@@ -29,6 +48,15 @@ typedef struct RataCanvasOverlay {
 
     bool            marquee;
     RECT            marq_rc;
+
+    /* Variants */
+    int         sel_pwire;      /* selected port wire, -1 none */
+    int         hov_pwire;
+    RataVarHit  hov_var;        /* header element / port pin under the mouse */
+    bool        wire_from_port; /* wiring starts at a port pin (wire_port_*) instead of a node pin */
+    int         wire_port_var;
+    int         wire_port_side;
+    int         wire_port_pin;
 
     struct RataNotesUi* notes; /* Optional: map notes, node note tabs and their unfolded lists */
 
@@ -60,6 +88,12 @@ bool rata_canvas_wire_hits_rect(const RataAppState* st, RECT vp, int wire_idx, R
 bool rata_canvas_node_missing(const RataAppState* st, int node_idx);
 
 bool rata_canvas_add_wire(RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin);
+
+/* Variants: screen position of a port pin, what a point hits on the boxes (ports first,
+   then the header elements, then the body), the port wire under a point */
+void rata_canvas_port_pos(const RataAppState* st, RECT vp, int v, int side, int pin, float* out_sx, float* out_sy);
+bool rata_canvas_hit_variant(const RataAppState* st, RECT vp, int sx, int sy, RataVarHit* out);
+int  rata_canvas_hit_pwire(const RataAppState* st, RECT vp, int sx, int sy);
 
 void rata_canvas_render(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th,
                         const RataCanvasOverlay* ov, HFONT f_bold, HFONT f_sm);

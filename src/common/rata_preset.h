@@ -28,12 +28,17 @@ typedef struct RataPreset {
     RataWire wires[RATA_MAX_WIRES];                /* node indices into nodes[] */
     int      n_notes;
     RataNote notes[RATA_MAX_NOTES];                /* node indices into nodes[]; map notes relative */
+    /* Variants come whole (every position): nodes carry variant = index + 1 into variants[];
+       parked nodes / wires belong to positions that are not the active one */
+    RataVariant  variants[RATA_MAX_VARIANTS];      /* box relative like the nodes */
+    RataPortWire pwires[RATA_MAX_PORT_WIRES];      /* node indices into nodes[], variant into variants[] */
 } RataPreset;
 
 void  rata_preset_dir(wchar_t* out, size_t cap);                         /* created when missing */
 bool  rata_preset_path_for(const char* name, wchar_t* out, size_t cap);  /* false: not a valid file name */
 
-/* Selected nodes (all their wires between them, their node / param notes) and selected map notes */
+/* Selected nodes (all their wires between them, their node / param notes) and selected map notes.
+   A selected node inside a variant brings the whole variant. */
 bool  rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool* sel_notes, const wchar_t* path);
 
 /* Heap copy (free() it), NULL when the file cannot be read or is not a preset */

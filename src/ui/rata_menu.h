@@ -132,7 +132,17 @@ typedef enum RataMenuAction {
     RATA_ACT_NOTE_ADD_PARAM,    /* on the setting the menu was opened on */
     RATA_ACT_NOTE_EDIT,         /* target_idx: note */
     RATA_ACT_NOTE_DELETE,       /* target_idx: note */
-    RATA_ACT_NOTE_COLOR         /* target_idx: note, param: color */
+    RATA_ACT_NOTE_COLOR,        /* target_idx: note, param: color */
+    RATA_ACT_VAR_CREATE,        /* the selected nodes become a variant */
+    RATA_ACT_VAR_RENAME,        /* target_idx: variant */
+    RATA_ACT_VAR_ADD_POS,       /* target_idx: variant */
+    RATA_ACT_VAR_DELETE,        /* target_idx: variant; the nodes stay */
+    RATA_ACT_VAR_KEY,           /* target_idx: variant * 32 + position: type its key */
+    RATA_ACT_VAR_KEY_CLEAR,     /* target_idx: variant * 32 + position */
+    RATA_ACT_VAR_DEL_POS,       /* target_idx: variant * 32 + position */
+    RATA_ACT_VAR_POS_RENAME,    /* target_idx: variant * 32 + position */
+    RATA_ACT_PWIRE_MUTE,        /* target_idx: port wire */
+    RATA_ACT_PWIRE_DELETE       /* target_idx: port wire */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -208,7 +218,11 @@ typedef enum RataMenuGroup {
     RATA_GRP_NOTE_COLOR,
     RATA_GRP_PARAM_CTX,       /* a setting label of the inspector: Add Note */
     RATA_GRP_SEL_MOVE,        /* Organize > Move: Center, Left, Right, Top, Bottom */
-    RATA_GRP_SEL_SIGNAL       /* selection > Signal: Bypass, Mute */
+    RATA_GRP_SEL_SIGNAL,      /* selection > Signal: Bypass, Mute */
+    RATA_GRP_SEL_ADD,         /* selection > Add: Note, Variant */
+    RATA_GRP_VAR_CTX,         /* a variant header: Rename..., Add Position, Delete Variant */
+    RATA_GRP_VTAB_CTX,        /* a position tab: Assign Key..., Clear Key, Delete Position */
+    RATA_GRP_PWIRE_CTX        /* a port wire: Mute, Delete Wire */
 } RataMenuGroup;
 
 typedef struct RataMenuResult {

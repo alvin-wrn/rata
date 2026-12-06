@@ -419,6 +419,13 @@ typedef struct RataNode {
     char                str_key[256];      /* Stream key (stored encrypted with DPAPI) */
     uint32_t            str_cam_id;        /* Virtual camera id (1..65535), its own CLSID */
     uint8_t             str_cam_reg;       /* RataVcamReg, read from the registry (not saved) */
+
+    /* Variant membership (see RataVariant): variant slot + 1 (0 = none) and the position the
+       node belongs to. A node of a position that is not the active one is parked: used is
+       false (the engine and the map skip it) and parked keeps its slot taken. */
+    uint8_t             variant;
+    uint8_t             vpos;
+    bool                parked;
 } RataNode;
 
 typedef struct RataWire {
@@ -445,7 +452,49 @@ typedef struct RataWire {
        0 = none. Global: works while another program has the focus. */
     uint16_t         vid_hotkey;
     float            vid_transp;      /* Layout view transparency 0 (opaque) .. 1 */
+    /* Variants: a wire between two nodes of one position belongs to it (parked with it).
+       A derived wire is made by the variant from its port wires (src -> port -> dst): the
+       engine plays it, the map draws the port wires instead; never saved. */
+    uint8_t          variant;         /* slot + 1, 0 = none */
+    uint8_t          vpos;
+    bool             parked;
+    bool             derived;
+    int16_t          pw_owner;        /* derived: the port wire whose settings it carries */
 } RataWire;
+
+/* Variants: a box of nodes with positions. Switching the position swaps what is inside
+   (other nodes, settings, wiring) while everything outside stays as it is. The box has
+   ports: on top a video in and audio in L/R, at the bottom the same three out. A port pin
+   joins the wires that reach it from outside with the wires that leave it inside. */
+#define RATA_MAX_VARIANTS     16
+#define RATA_VARIANT_MAX_POS  16
+#define RATA_MAX_PORT_WIRES   128
+#define RATA_VPORT_PINS       3       /* 0 video, 1 audio L, 2 audio R */
+#define RATA_VARIANT_POS_NAME 24
+
+typedef struct RataVariant {
+    bool     used;
+    uint32_t id;                      /* >= 1, in creation order */
+    char     name[48];
+    uint8_t  n_pos;                   /* >= 1 */
+    uint8_t  active;                  /* 0 .. n_pos-1 */
+    uint16_t hotkey[RATA_VARIANT_MAX_POS];  /* per position, vid_hotkey format, 0 = none */
+    char     pos_name[RATA_VARIANT_MAX_POS][RATA_VARIANT_POS_NAME];  /* UTF-8, "" = its number */
+    float    x, y, w, h;              /* world rectangle: the user's size, grown to hold the nodes inside */
+} RataVariant;
+
+typedef struct RataPortWire {
+    bool     used;
+    bool     parked;                  /* inner wire of a position that is not active */
+    uint8_t  variant;                 /* slot */
+    uint8_t  pos;                     /* inner wires: their position */
+    uint8_t  side;                    /* 0: input port (top), 1: output port (bottom) */
+    bool     inner;                   /* inside the box (to / from a node of the variant) */
+    uint8_t  port_pin;                /* 0 .. RATA_VPORT_PINS-1 */
+    int32_t  node;                    /* the node at the other end; -1: through to the output port's same pin */
+    int32_t  node_pin;
+    RataWire props;                   /* settings given to the engine wires it makes (mute, layout view) */
+} RataPortWire;
 
 /* Notes: written by the user to explain a setup.
    Map notes are sticky notes on the map (world rectangle).
@@ -472,6 +521,11 @@ typedef struct RataNote {
     float    x, y, w, h;            /* Map notes: world rectangle */
     char     title[RATA_NOTE_TITLE]; /* UTF-8, optional */
     char     text[RATA_NOTE_TEXT];  /* UTF-8, may hold line breaks */
+    /* Map notes inside a variant belong to one position; parked (used = false) while another
+       position is shown. Node and param notes follow their node. */
+    uint8_t  variant;               /* slot + 1, 0 = none */
+    uint8_t  vpos;
+    bool     parked;
 } RataNote;
 
 typedef struct RataViewConfig {
@@ -506,6 +560,9 @@ typedef struct RataAppState {
     RataNode          nodes[RATA_MAX_NODES];
     RataWire          wires[RATA_MAX_WIRES];
     RataNote          notes[RATA_MAX_NOTES];
+    RataVariant       variants[RATA_MAX_VARIANTS];
+    uint32_t          next_variant_id;
+    RataPortWire      pwires[RATA_MAX_PORT_WIRES];
     RataDeviceList    devs;
 } RataAppState;
 
