@@ -42,6 +42,7 @@ echo [RATA] Building bin\rata.exe...
     src\audio\rata_midi.c ^
     src\audio\processors\rata_proc.c ^
     src\audio\processors\rata_proc_tuner.c ^
+    src\audio\processors\rata_proc_loudness.c ^
     src\audio\processors\rata_proc_autotune.c ^
     src\audio\processors\rata_proc_vibrato.c ^
     src\audio\processors\rata_proc_pitch.c ^

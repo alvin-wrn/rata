@@ -20,6 +20,35 @@ typedef struct RataEqBiquad {
     float z1[2], z2[2];
 } RataEqBiquad;
 
+/* Loudness analyzer (ITU-R BS.1770): metered in the audio thread for every Loudness node, so
+   nothing is missed while the inspector is closed, the window is minimized or the UI is busy.
+   Every 100 ms block publishes momentary (400 ms) and short-term (3 s) loudness and the block's
+   sample peak into a ring the UI reads by block number; momentary values above -70 LUFS fill the
+   histogram the integrated (gated) loudness is computed from. */
+#define RATA_LOUD_HIST 600u            /* 60 s of 100 ms blocks */
+#define RATA_LOUD_BINS 750             /* 0.1 LU bins from -70 LUFS */
+#define RATA_LOUD_BIN_LO (-70.0f)
+
+typedef struct RataLoudMeter {
+    bool          armed;               /* false: the next block starts the meter over */
+    uint32_t      sr, blk_len, blk_pos;
+    double        kf[2][5];            /* [stage] b0 b1 b2 a1 a2 */
+    double        kz[2][2][2];         /* [channel][stage] state */
+    double        acc;
+    float         bpk[2];
+    double        blk[30];             /* mean square of the last 30 blocks, newest first */
+    int           blk_n;
+    volatile LONG reset_req;           /* the UI asks for a fresh start (Integrated reset) */
+    volatile LONG gen;                 /* +1 at each start over */
+    volatile LONG seq;                 /* blocks published since the engine started */
+    volatile LONG seq0;                /* seq at the last start over: older blocks belong to before */
+    float         mom[RATA_LOUD_HIST]; /* [block % RATA_LOUD_HIST], LUFS (-200: none yet) */
+    float         sht[RATA_LOUD_HIST];
+    float         pk[2][RATA_LOUD_HIST]; /* linear sample peak of the block */
+    uint32_t      ig[RATA_LOUD_BINS];
+    float         max_pk;              /* linear, since the start */
+} RataLoudMeter;
+
 /* Runtime state of one Audio Processor node. Heavy instances (pitch shifters, auto-tune,
    tuner ring) are created outside the audio thread and handed over by the engine. */
 typedef struct RataProcState {
@@ -73,6 +102,9 @@ typedef struct RataProcState {
     volatile LONG tuner_midi;
     float         tuner_cents;
     float         tuner_hz;
+
+    /* Loudness analyzer */
+    RataLoudMeter loud;
 } RataProcState;
 
 /* Per-block context supplied by the engine */
@@ -89,6 +121,9 @@ void  rata_proc_blend_dry_wet(float* wet_lr, const float* dry_lr, uint32_t step,
 static inline float rata_proc_clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 /* One file per processor */
+void  rata_proc_loudness_process(RataLoudMeter* m, const float* lr, uint32_t step, uint32_t sr);
+/* Gated integrated loudness (LUFS, -200 when none) from a copy of RataLoudMeter.ig */
+float rata_proc_loudness_integrated(const uint32_t* ig);
 void  rata_proc_tuner_process(RataProcState* d, const float* lr, uint32_t step, uint32_t sr);
 void  rata_proc_tuner_bypass(RataProcState* d);
 

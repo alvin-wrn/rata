@@ -19,6 +19,9 @@ int  rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT
                           struct RataAudioEngine* audio, const RataNode* nd, int node_idx,
                           int px, int pw, int y, POINT mpt);
 
+/* A click in the inspector: true when an analyzer took it (Loudness: the Integrated box resets) */
+bool rata_analyzer_click(POINT pt);
+
 /* Call once per paint, after the inspector: stops the tap when no audio analyzer was drawn. */
 void rata_analyzer_frame_end(struct RataAudioEngine* audio);
 

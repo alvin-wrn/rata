@@ -6850,6 +6850,10 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
     RataFxSettings* fx = &nd->fx;
+    if (rata_node_is_analyzer(nd) && rata_analyzer_click(pt)) {
+        InvalidateRect(hwnd, NULL, FALSE);
+        return true;
+    }
     if (PtInRect(&ws->ih.fx_on, pt)) {
         fx->on = !fx->on;
         fx_after_edit(hwnd, ws, true);

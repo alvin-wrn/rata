@@ -1908,7 +1908,10 @@ void rata_audio_sync(RataAudioEngine* eng)
     drain_retired_dsp(eng);
     for (int i = 0; i < RATA_MAX_NODES; i++) {
         const RataNode* nd = &eng->st->nodes[i];
-        if (!nd->used) continue;
+        if (!nd->used) {
+            InterlockedExchange(&eng->dsp[i].loud.reset_req, 1);   /* a node made later in this slot starts fresh */
+            continue;
+        }
         bool at, vib, pitch, tuner;
         node_proc_needs(nd, &at, &vib, &pitch, &tuner);
         prepare_node_dsp_instances(eng, i, at, vib, pitch, tuner, false);
@@ -1940,6 +1943,45 @@ uint32_t rata_audio_tap_read(RataAudioEngine* eng, float* dst, uint32_t frames, 
         }
     }
     return end;
+}
+
+uint32_t rata_audio_tap_read_from(RataAudioEngine* eng, float* dst, uint32_t* pos, uint32_t max_frames,
+                                  uint32_t* out_sr, uint32_t* out_lost)
+{
+    if (out_sr) *out_sr = eng && eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
+    if (out_lost) *out_lost = 0;
+    if (!eng || !pos) return 0;
+    uint32_t end = (uint32_t)InterlockedCompareExchange(&eng->tap_wpos, 0, 0);
+    uint32_t avail = end - *pos;
+    /* keep a block of margin: the writer may be filling the oldest slots right now */
+    const uint32_t keep = RATA_AUDIO_TAP_FRAMES - 2u * RATA_PROC_MAX_STEP;
+    if (avail > keep) {
+        if (out_lost) *out_lost = avail - keep;
+        *pos = end - keep;
+        avail = keep;
+    }
+    uint32_t n = avail < max_frames ? avail : max_frames;
+    if (dst) {
+        for (uint32_t f = 0; f < n; ++f) {
+            uint32_t k = ((*pos + f) & (RATA_AUDIO_TAP_FRAMES - 1u)) * 2u;
+            dst[f * 2u]      = eng->tap_ring[k];
+            dst[f * 2u + 1u] = eng->tap_ring[k + 1u];
+        }
+    }
+    *pos += n;
+    return n;
+}
+
+const struct RataLoudMeter* rata_audio_node_loudness(RataAudioEngine* eng, int node_idx)
+{
+    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return NULL;
+    return &eng->dsp[node_idx].loud;
+}
+
+void rata_audio_loudness_reset(RataAudioEngine* eng, int node_idx)
+{
+    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
+    InterlockedExchange(&eng->dsp[node_idx].loud.reset_req, 1);
 }
 
 bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi, float* out_cents, float* out_hz)

@@ -64,11 +64,14 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     /* Node bypass: every processor takes its own 'off' path, so its state resets the same way */
     bool byp = nd->bypass;
 
+    if (nd->proc_type != RATA_APROC_LOUDNESS) d->loud.armed = false;   /* a Loudness node later starts fresh */
     switch (nd->proc_type) {
+    case RATA_APROC_LOUDNESS:
+        rata_proc_loudness_process(&d->loud, lr, step, ctx->sr);
+        return;   /* measures only: the audio passes unchanged */
     case RATA_APROC_WAVEFORM:
     case RATA_APROC_SPECTRUM:
     case RATA_APROC_STEREO:
-    case RATA_APROC_LOUDNESS:
         return;   /* Analyzers: audio passes unchanged (the engine's tap feeds the inspector) */
 
     case RATA_APROC_TUNER:

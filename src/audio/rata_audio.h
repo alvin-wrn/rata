@@ -25,6 +25,15 @@ void     rata_audio_tap_set(RataAudioEngine* eng, int node_idx);
 /* Copies the newest `frames` frames (interleaved L R) into dst (may be NULL) and returns the
    tap's write position: frames counted since it started (wraps). out_sr: the engine rate. */
 uint32_t rata_audio_tap_read(RataAudioEngine* eng, float* dst, uint32_t frames, uint32_t* out_sr);
+/* Reads the tap in order from *pos (a write position from an earlier call), at most
+   max_frames, and advances *pos past what was read. When *pos fell behind the ring, the frames
+   that were overwritten are skipped and counted in *out_lost. Returns the frames read. */
+uint32_t rata_audio_tap_read_from(RataAudioEngine* eng, float* dst, uint32_t* pos, uint32_t max_frames,
+                                  uint32_t* out_sr, uint32_t* out_lost);
+/* The Loudness node's meter (filled by the audio thread; read only), NULL if none */
+struct RataLoudMeter;
+const struct RataLoudMeter* rata_audio_node_loudness(RataAudioEngine* eng, int node_idx);
+void     rata_audio_loudness_reset(RataAudioEngine* eng, int node_idx);
 
 /* Reads the latest detected pitch for node_idx when its tuner is ON. Returns true if a pitch is locked. */
 bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi, float* out_cents, float* out_hz);

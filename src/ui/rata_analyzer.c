@@ -2,6 +2,7 @@
 #include "common/rata_fx.h"
 #include "common/rata_node.h"
 #include "audio/rata_audio.h"
+#include "audio/processors/rata_proc.h"
 #include "video/rata_screen.h"
 #include <math.h>
 #include <stdio.h>
@@ -12,10 +13,9 @@
 #define FFT_MAX    16384
 #define SPEC_COLS  1024
 #define SQ_MAX     280                  /* goniometer / vectorscope side, at most */
-#define TAP_MAX    131072u              /* frames read at once, at most */
-#define LD_BLOCKS  30                   /* 100 ms loudness blocks: 3 s short-term */
-#define LD_HIST    300                  /* 30 s of history at 10 per second */
-#define LD_BINS    800                  /* integrated: 0.1 LU bins from -70 LUFS */
+#define TAP_MAX    RATA_AUDIO_TAP_FRAMES   /* g_tap holds the whole ring */
+#define TAP_READ   (RATA_AUDIO_TAP_FRAMES - 4096u)   /* read at most: clear of the block being written */
+#define LD_SHOW    300                  /* loudness history on screen: 30 s of 100 ms blocks */
 #define VW_MAX_W   1024
 #define VW_MAX_H   200
 
@@ -37,24 +37,17 @@ typedef struct AnState {
     int       gon_side;
     float     gon[SQ_MAX * SQ_MAX];
     float     gon_env, s_lr, s_ll, s_rr;
-    /* loudness */
-    uint32_t  ld_sr;
-    double    kf[2][2][5];              /* [channel][stage] b0 b1 b2 a1 a2 */
-    double    kz[2][2][2];              /* [channel][stage] state */
-    double    blk_acc;
-    uint32_t  blk_len, blk_pos;
-    double    blk[LD_BLOCKS];
-    int       blk_n;
-    float     hist_m[LD_HIST], hist_s[LD_HIST];
-    int       hist_n, hist_w;
-    float     mom, sht;
-    uint32_t  ig_cnt[LD_BINS];
-    double    ig_sum[LD_BINS];
-    float     pk[2], pk_hold[2], pk_hold_t[2], pk_max;
+    /* loudness (the meter runs in the audio thread; these are the display's ballistics) */
+    LONG      ld_seen;
+    float     pk[2], pk_hold[2], pk_hold_t[2];
+    RECT      ld_reset;                 /* the Integrated box: a click starts it over */
+    struct RataAudioEngine* ld_audio;
+    int       ld_node;
 } AnState;
 
 static AnState  g_an = { .node = -1 };
-static bool     g_tap_used;
+static bool     g_tap_used;            /* this paint pointed the tap at an analyzer */
+static bool     g_audio_drawn;         /* this paint drew an audio analyzer */
 static float    g_tap[TAP_MAX * 2u];
 static float    g_re[FFT_MAX], g_im[FFT_MAX];
 static float    g_win[FFT_MAX];
@@ -109,7 +102,8 @@ static void an_begin(const RataNode* nd, int idx, struct RataAudioEngine* audio)
         g_an.kind = (int)nd->kind;
         g_an.type = nd->proc_type;
         g_an.last_ms = now;
-        g_an.pk_max = 0.0f;
+        g_an.pk[0] = g_an.pk[1] = g_an.pk_hold[0] = g_an.pk_hold[1] = -200.0f;
+        g_an.ld_seen = -1;
         if (audio) {
             uint32_t sr = 0;
             g_an.start_wpos = g_an.last_wpos = rata_audio_tap_read(audio, NULL, 0, &sr);
@@ -121,7 +115,7 @@ static void an_begin(const RataNode* nd, int idx, struct RataAudioEngine* audio)
 
 /* The newest n frames into g_tap; frames from before this analyzer came on screen read as silence. */
 static uint32_t tap_fetch(struct RataAudioEngine* audio, uint32_t n, uint32_t* sr) {
-    if (n > TAP_MAX) n = TAP_MAX;
+    if (n > TAP_READ) n = TAP_READ;
     uint32_t end = rata_audio_tap_read(audio, g_tap, n, sr);
     uint32_t avail = end - g_an.start_wpos;
     if (avail < n) memset(g_tap, 0, (size_t)(n - avail) * 2u * sizeof(float));
@@ -181,6 +175,13 @@ static int spectrum_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
     int nch = chm == RATA_ASPC_CH_SUM ? 1 : 2;
     float flo = v[RATA_ASPC_F_LO], fhi = v[RATA_ASPC_F_HI];
     float dlo = v[RATA_ASPC_FLOOR], dhi = v[RATA_ASPC_CEIL];
+    /* nothing exists above Nyquist: the axis ends there whatever the range asks */
+    uint32_t sr = 48000;
+    if (audio) rata_audio_tap_read(audio, NULL, 0, &sr);
+    float nyq = 0.5f * (float)sr;
+    bool cut = fhi > nyq;
+    if (cut) fhi = nyq;
+    if (flo > fhi * 0.5f) flo = fhi * 0.5f;
     if (fhi < flo * 2.0f) fhi = flo * 2.0f;
     if (dhi < dlo + 12.0f) dhi = dlo + 12.0f;
 
@@ -194,7 +195,6 @@ static int spectrum_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
             for (int x = 0; x < SPEC_COLS; ++x) g_an.spec[c][x] = g_an.peak[c][x] = -200.0f;
     }
 
-    uint32_t sr = 48000;
     bool frozen = v[RATA_ASPC_FREEZE] >= 0.5f;
     if (!frozen) {
         tap_fetch(audio, (uint32_t)n, &sr);
@@ -248,8 +248,6 @@ static int spectrum_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
                 *pk = *sp > *pk ? *sp : *pk - 3.0f * g_an.dt;
             }
         }
-    } else if (audio) {
-        rata_audio_tap_read(audio, NULL, 0, &sr);
     }
 
     /* grid */
@@ -314,8 +312,10 @@ static int spectrum_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
     int yt = pr.bottom + 18;
     const wchar_t* chn = chm == RATA_ASPC_CH_LR ? L"L  /  R" : chm == RATA_ASPC_CH_MIDSIDE ? L"Mid  /  Side" : L"L + R";
     wchar_t left[64];
-    swprintf(left, 64, L"%ls%ls", chn, frozen ? L"  ·  Frozen" : L"");
-    flush_text(s, (RECT){ px + 12, yt, px + pw / 2, yt + 18 }, left, frozen ? th->accent_hi : th->text_soft, f_sm, DT_LEFT | DT_VCENTER);
+    if (cut) swprintf(left, 64, L"%ls  ·  to %.1f kHz (Nyquist)%ls", chn, (double)(nyq / 1000.0f), frozen ? L"  ·  Frozen" : L"");
+    else swprintf(left, 64, L"%ls%ls", chn, frozen ? L"  ·  Frozen" : L"");
+    /* the hover readout takes the right half; otherwise the caption has the whole line */
+    flush_text(s, (RECT){ px + 12, yt, info[0] ? px + pw / 3 : px + pw - 14, yt + 18 }, left, frozen ? th->accent_hi : th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     flush_text(s, (RECT){ px + pw / 3, yt, px + pw - 14, yt + 18 }, info, th->text, f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
     if (nch == 2) {
         rata_fill_rect(s, (RECT){ px + 12, yt + 22, px + 22, yt + 24 }, th->accent_hi, 1.0f);
@@ -373,10 +373,10 @@ static int waveform_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
         rata_audio_tap_read(audio, NULL, 0, &sr);
         uint32_t n = (uint32_t)(v[RATA_AWF_TIME] * 0.001f * (float)sr);
         if (n < 16) n = 16;
-        if (n > TAP_MAX / 2) n = TAP_MAX / 2;
+        if (n > TAP_READ - 4096u) n = TAP_READ - 4096u;   /* 1 s up to 192 kHz, with room for the trigger */
         bool trig = v[RATA_AWF_TRIGGER] >= 0.5f;
         uint32_t extra = trig ? (n < 4096 ? 4096 : n) : 0;
-        if (n + extra > TAP_MAX) extra = TAP_MAX - n;
+        if (n + extra > TAP_READ) extra = TAP_READ - n;
         tap_fetch(audio, n + extra, &sr);
         uint32_t off = extra;
         if (trig) {
@@ -484,12 +484,11 @@ static int stereo_render(RataSurface* s, const RataTheme* th, HFONT f_sm, struct
     if (g_an.gon_side != side) { g_an.gon_side = side; memset(g_an.gon, 0, sizeof(g_an.gon)); }
     RECT pr = { px + (pw - side) / 2, y, px + (pw - side) / 2 + side, y + side };
 
+    /* in order from where the last frame left off; after a long pause only the newest 16384 */
     uint32_t sr = 48000;
     uint32_t end = rata_audio_tap_read(audio, NULL, 0, &sr);
-    uint32_t nn = end - g_an.last_wpos;
-    if (nn > 16384u) nn = 16384u;
-    g_an.last_wpos = end;
-    if (nn) tap_fetch(audio, nn, &sr);
+    if (end - g_an.last_wpos > 16384u) g_an.last_wpos = end - 16384u;
+    uint32_t nn = rata_audio_tap_read_from(audio, g_tap, &g_an.last_wpos, 16384u, &sr, NULL);
 
     float decay = expf(-g_an.dt / fmaxf(0.01f, v[RATA_AST_DECAY] * 0.001f));
     for (int i = 0; i < side * side; ++i) g_an.gon[i] *= decay;
@@ -553,130 +552,56 @@ static int stereo_render(RataSurface* s, const RataTheme* th, HFONT f_sm, struct
     return yb + 32;
 }
 
-/* ---- audio: loudness (ITU-R BS.1770 K-weighting; momentary 400 ms, short-term 3 s) ---------- */
+/* ---- audio: loudness (metered in the audio thread, ITU-R BS.1770) -------------------------- */
 
-static void ld_coeffs(uint32_t sr) {
-    double fs = (double)sr;
-    /* stage 1: high shelf */
-    double f0 = 1681.974450955533, G = 3.999843853973347, Q = 0.7071752369554196;
-    double K = tan(AN_PI * f0 / fs), Vh = pow(10.0, G / 20.0), Vb = pow(Vh, 0.4996667741545416);
-    double a0 = 1.0 + K / Q + K * K;
-    double s1[5] = { (Vh + Vb * K / Q + K * K) / a0, 2.0 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0,
-                     2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0 };
-    /* stage 2: high pass */
-    f0 = 38.13547087602444; Q = 0.5003270373238773;
-    K = tan(AN_PI * f0 / fs);
-    a0 = 1.0 + K / Q + K * K;
-    double s2[5] = { 1.0, -2.0, 1.0, 2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0 };
-    for (int c = 0; c < 2; ++c) {
-        memcpy(g_an.kf[c][0], s1, sizeof(s1));
-        memcpy(g_an.kf[c][1], s2, sizeof(s2));
-    }
-    memset(g_an.kz, 0, sizeof(g_an.kz));
-    g_an.ld_sr = sr;
-    g_an.blk_len = sr / 10u;
-    g_an.blk_pos = 0;
-    g_an.blk_acc = 0.0;
-}
+static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big, struct RataAudioEngine* audio,
+                           const RataNode* nd, int node_idx, int px, int pw, int y, POINT mpt) {
+    const float* v = nd->fx.val;
+    const RataLoudMeter* m = rata_audio_node_loudness(audio, node_idx);
+    if (!m) return y;
+    float target = v[RATA_ALD_TARGET], warn = v[RATA_ALD_PEAK_WARN], hold_s = v[RATA_ALD_HOLD];
+    LONG seq  = InterlockedCompareExchange((volatile LONG*)&m->seq, 0, 0);
+    LONG seq0 = InterlockedCompareExchange((volatile LONG*)&m->seq0, 0, 0);
+    g_an.ld_audio = audio;
+    g_an.ld_node = node_idx;
 
-static inline double ld_biquad(const double* k, double* z, double x) {
-    double y = k[0] * x + z[0];
-    z[0] = k[1] * x - k[3] * y + z[1];
-    z[1] = k[2] * x - k[4] * y;
-    return y;
-}
-
-static float lufs_of(double e) { return e > 1e-12 ? (float)(-0.691 + 10.0 * log10(e)) : -200.0f; }
-
-static float ld_integrated(void) {
-    double se = 0.0; uint32_t sn = 0;
-    for (int b = 0; b < LD_BINS; ++b) { se += g_an.ig_sum[b]; sn += g_an.ig_cnt[b]; }
-    if (!sn) return -200.0f;
-    float rel = lufs_of(se / (double)sn) - 10.0f;
-    int b0 = (int)((rel + 70.0f) * 10.0f);
-    if (b0 < 0) b0 = 0;
-    se = 0.0; sn = 0;
-    for (int b = b0; b < LD_BINS; ++b) { se += g_an.ig_sum[b]; sn += g_an.ig_cnt[b]; }
-    return sn ? lufs_of(se / (double)sn) : -200.0f;
-}
-
-static void ld_process(struct RataAudioEngine* audio, float hold_s) {
-    uint32_t sr = 48000;
-    uint32_t end = rata_audio_tap_read(audio, NULL, 0, &sr);
-    if (g_an.ld_sr != sr) ld_coeffs(sr);
-    uint32_t nn = end - g_an.last_wpos;
-    if (nn > TAP_MAX) nn = TAP_MAX;
-    g_an.last_wpos = end;
+    /* peak meters: the block peaks published since the last frame */
+    LONG from = g_an.ld_seen < 0 ? seq - 1 : g_an.ld_seen;
+    if (from < seq0) from = seq0;
+    if (seq - from > (LONG)RATA_LOUD_HIST - 8) from = seq - ((LONG)RATA_LOUD_HIST - 8);
     float pk[2] = { 0.0f, 0.0f };
-    if (nn) {
-        tap_fetch(audio, nn, &sr);
-        for (uint32_t i = 0; i < nn; ++i) {
-            double e = 0.0;
-            for (int c = 0; c < 2; ++c) {
-                float x = g_tap[i * 2 + c];
-                float ax = fabsf(x);
-                if (ax > pk[c]) pk[c] = ax;
-                double z = ld_biquad(g_an.kf[c][1], g_an.kz[c][1], ld_biquad(g_an.kf[c][0], g_an.kz[c][0], x));
-                e += z * z;
-            }
-            g_an.blk_acc += e;
-            if (++g_an.blk_pos >= g_an.blk_len) {
-                for (int b = LD_BLOCKS - 1; b > 0; --b) g_an.blk[b] = g_an.blk[b - 1];
-                g_an.blk[0] = g_an.blk_acc / (double)g_an.blk_len;
-                if (g_an.blk_n < LD_BLOCKS) g_an.blk_n++;
-                g_an.blk_acc = 0.0; g_an.blk_pos = 0;
-                double m = 0.0, st = 0.0;
-                for (int b = 0; b < 4; ++b) m += g_an.blk[b];
-                for (int b = 0; b < LD_BLOCKS; ++b) st += g_an.blk[b];
-                m /= 4.0; st /= (double)LD_BLOCKS;
-                g_an.mom = g_an.blk_n >= 4 ? lufs_of(m) : -200.0f;
-                g_an.sht = g_an.blk_n >= LD_BLOCKS ? lufs_of(st) : g_an.mom;
-                if (g_an.blk_n >= 4 && g_an.mom > -70.0f) {
-                    int bin = (int)((g_an.mom + 70.0f) * 10.0f);
-                    if (bin >= LD_BINS) bin = LD_BINS - 1;
-                    g_an.ig_cnt[bin]++;
-                    g_an.ig_sum[bin] += m;
-                }
-                memmove(&g_an.hist_m[0], &g_an.hist_m[1], (LD_HIST - 1) * sizeof(float));
-                memmove(&g_an.hist_s[0], &g_an.hist_s[1], (LD_HIST - 1) * sizeof(float));
-                g_an.hist_m[LD_HIST - 1] = g_an.mom;
-                g_an.hist_s[LD_HIST - 1] = g_an.sht;
-                if (g_an.hist_n < LD_HIST) g_an.hist_n++;
-            }
-        }
+    for (LONG b = from; b < seq; ++b) {
+        uint32_t k = (uint32_t)b % RATA_LOUD_HIST;
+        for (int c = 0; c < 2; ++c) if (m->pk[c][k] > pk[c]) pk[c] = m->pk[c][k];
     }
+    g_an.ld_seen = seq;
     for (int c = 0; c < 2; ++c) {
         float d = db_of(pk[c]);
         g_an.pk[c] = d > g_an.pk[c] ? d : fmaxf(d, g_an.pk[c] - 24.0f * g_an.dt);
         if (d >= g_an.pk_hold[c] || g_an.pk_hold_t[c] <= 0.0f) { g_an.pk_hold[c] = fmaxf(d, g_an.pk[c]); g_an.pk_hold_t[c] = hold_s; }
         else g_an.pk_hold_t[c] -= g_an.dt;
-        if (pk[c] > g_an.pk_max) g_an.pk_max = pk[c];
     }
-}
-
-static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big, struct RataAudioEngine* audio,
-                           const RataNode* nd, int px, int pw, int y) {
-    const float* v = nd->fx.val;
-    float target = v[RATA_ALD_TARGET], warn = v[RATA_ALD_PEAK_WARN];
-    if (g_an.hist_n == 0 && g_an.blk_n == 0 && g_an.ld_sr == 0) {
-        for (int i = 0; i < LD_HIST; ++i) g_an.hist_m[i] = g_an.hist_s[i] = -200.0f;
-        g_an.pk[0] = g_an.pk[1] = g_an.pk_hold[0] = g_an.pk_hold[1] = -200.0f;
-        g_an.mom = g_an.sht = -200.0f;
-    }
-    ld_process(audio, v[RATA_ALD_HOLD]);
-    float integ = ld_integrated();
+    bool have = seq - 1 >= seq0 && seq > 0;
+    uint32_t kl = have ? (uint32_t)(seq - 1) % RATA_LOUD_HIST : 0;
+    float mom = have ? m->mom[kl] : -200.0f, sht = have ? m->sht[kl] : -200.0f;
+    static uint32_t ig[RATA_LOUD_BINS];
+    memcpy(ig, m->ig, sizeof(ig));
+    float integ = rata_proc_loudness_integrated(ig);
+    float max_pk = m->max_pk;
 
     /* readouts */
     const wchar_t* names[3] = { L"Momentary", L"Short-term", L"Integrated" };
-    float vals[3] = { g_an.mom, g_an.sht, integ };
+    float vals[3] = { mom, sht, integ };
     int cw = (pw - 24) / 3;
     for (int i = 0; i < 3; ++i) {
         RECT r = { px + 12 + i * cw, y, px + 12 + (i + 1) * cw - 6, y + 50 };
-        rata_fill_round_rect(s, r, 4.0f, th->bg_canvas, th->border, 0.8f);
-        flush_text(s, (RECT){ r.left + 8, r.top + 4, r.right - 6, r.top + 18 }, names[i], th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
+        bool hov = i == 2 && PtInRect(&r, mpt);
+        rata_fill_round_rect(s, r, 4.0f, hov ? th->bg_hover : th->bg_canvas, hov ? th->border_strong : th->border, 0.8f);
+        flush_text(s, (RECT){ r.left + 8, r.top + 4, r.right - 6, r.top + 18 }, hov ? L"Click to reset" : names[i],
+                   hov ? th->accent_hi : th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
         wchar_t t[24];
         COLORREF col = th->text;
-        if (vals[i] <= -69.95f) wcscpy(t, L"—");
+        if (vals[i] <= -69.95f) wcscpy(t, L"\u2014");
         else {
             swprintf(t, 24, L"%.1f", (double)vals[i]);
             float dlt = vals[i] - target;
@@ -684,6 +609,7 @@ static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
         }
         flush_text(s, (RECT){ r.left + 8, r.top + 18, r.right - 40, r.bottom - 4 }, t, col, f_big, DT_LEFT | DT_VCENTER);
         flush_text(s, (RECT){ r.right - 44, r.top + 18, r.right - 6, r.bottom - 6 }, L"LUFS", th->text_muted, f_sm, DT_RIGHT | DT_BOTTOM | DT_SINGLELINE);
+        if (i == 2) g_an.ld_reset = r;
     }
     y += 58;
 
@@ -704,16 +630,18 @@ static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     for (int x = hr.left + 2; x < hr.right - 2; x += 8) hline(s, x, x + 4 < hr.right - 2 ? x + 4 : hr.right - 2, ty, kColOk, 0.85f);
     int hw = hr.right - hr.left - 2;
     for (int pass = 0; pass < 2; ++pass) {
-        const float* hv = pass ? g_an.hist_s : g_an.hist_m;
         float xp = 0.0f, yp = 0.0f;
-        bool have = false;
-        for (int i = 0; i < LD_HIST; ++i) {
-            float d = hv[i];
-            float xx = (float)(hr.left + 1) + (float)i * (float)(hw - 1) / (float)(LD_HIST - 1);
-            if (d <= lo) { have = false; continue; }
+        bool on = false;
+        for (int i = 0; i < LD_SHOW; ++i) {
+            LONG b = seq - LD_SHOW + i;
+            float xx = (float)(hr.left + 1) + (float)i * (float)(hw - 1) / (float)(LD_SHOW - 1);
+            if (b < seq0 || b < 0) { on = false; continue; }
+            uint32_t k = (uint32_t)b % RATA_LOUD_HIST;
+            float d = pass ? m->sht[k] : m->mom[k];
+            if (d <= lo) { on = false; continue; }
             float yy = (float)(hr.bottom - 1) - (fminf(d, hi) - lo) * sc;
-            if (have) rata_draw_line_aa(s, xp, yp, xx, yy, pass ? 1.8f : 1.0f, pass ? th->accent_hi : th->text_soft, pass ? 1.0f : 0.5f);
-            xp = xx; yp = yy; have = true;
+            if (on) rata_draw_line_aa(s, xp, yp, xx, yy, pass ? 1.8f : 1.0f, pass ? th->accent_hi : th->text_soft, pass ? 1.0f : 0.5f);
+            xp = xx; yp = yy; on = true;
         }
     }
     flush_text(s, (RECT){ hr.left + 6, hr.top + 3, hr.right - 6, hr.top + 17 }, L"Last 30 s", th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
@@ -739,18 +667,17 @@ static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
         flush_text(s, (RECT){ mr.left - 2, mr.bottom + 2, mr.right + 2, mr.bottom + 16 }, c ? L"R" : L"L", th->text_muted, f_sm, DT_CENTER | DT_VCENTER);
     }
     y = hr.bottom + 20;
-    wchar_t t[128], a[16], b[16], m[16];
-    if (g_an.pk_hold[0] <= -119.0f) wcscpy(a, L"—"); else swprintf(a, 16, L"%.1f", (double)g_an.pk_hold[0]);
-    if (g_an.pk_hold[1] <= -119.0f) wcscpy(b, L"—"); else swprintf(b, 16, L"%.1f", (double)g_an.pk_hold[1]);
-    if (g_an.pk_max <= 1e-6f) wcscpy(m, L"—"); else swprintf(m, 16, L"%.1f", (double)db_of(g_an.pk_max));
-    swprintf(t, 128, L"Sample peak  L %ls  ·  R %ls  ·  Max %ls dBFS", a, b, m);
-    bool over = db_of(g_an.pk_max) > warn;
+    wchar_t t[128], a[16], b[16], mx[16];
+    if (g_an.pk_hold[0] <= -119.0f) wcscpy(a, L"\u2014"); else swprintf(a, 16, L"%.1f", (double)g_an.pk_hold[0]);
+    if (g_an.pk_hold[1] <= -119.0f) wcscpy(b, L"\u2014"); else swprintf(b, 16, L"%.1f", (double)g_an.pk_hold[1]);
+    if (max_pk <= 1e-6f) wcscpy(mx, L"\u2014"); else swprintf(mx, 16, L"%.1f", (double)db_of(max_pk));
+    swprintf(t, 128, L"Sample peak  L %ls  \u00B7  R %ls  \u00B7  Max %ls dBFS", a, b, mx);
+    bool over = max_pk > 1e-6f && db_of(max_pk) > warn;
     flush_text(s, (RECT){ px + 12, y, px + pw - 14, y + 18 }, t, over ? th->danger : th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-    flush_text(s, (RECT){ px + 12, y + 18, px + pw - 14, y + 36 }, L"Integrated and max peak: since this node was selected",
+    flush_text(s, (RECT){ px + 12, y + 18, px + pw - 14, y + 36 }, L"Measured all the time  \u00B7  click Integrated to reset",
                th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return y + 44;
 }
-
 /* ---- video ----------------------------------------------------------------------------------- */
 
 static inline void px_rgb(uint32_t p, int* r, int* g, int* b) { *r = (int)((p >> 16) & 255u); *g = (int)((p >> 8) & 255u); *b = (int)(p & 255u); }
@@ -808,11 +735,23 @@ static int histogram_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
     int yt = pr.bottom + 4;
     flush_text(s, (RECT){ pr.left, yt, pr.left + 40, yt + 14 }, L"0", th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
     flush_text(s, (RECT){ pr.right - 40, yt, pr.right, yt + 14 }, L"255", th->text_muted, f_sm, DT_RIGHT | DT_VCENTER);
-    float sh = np ? 100.0f * (float)h[3][0] / (float)np : 0.0f, hl = np ? 100.0f * (float)h[3][255] / (float)np : 0.0f;
-    wchar_t t[96];
-    swprintf(t, 96, L"Clipped  ·  shadows %.1f%%  ·  highlights %.1f%%", (double)sh, (double)hl);
-    flush_text(s, (RECT){ px + 12, yt + 16, px + pw - 14, yt + 34 }, t, (sh > 1.0f || hl > 1.0f) ? th->accent_hi : th->text_soft, f_sm, DT_LEFT | DT_VCENTER);
-    return yt + 42;
+    /* per channel: a channel at 0 or 255 is clipped even when the luma is not */
+    float hi_c[3], lo_c[3];
+    bool warn_hi = false, warn_lo = false;
+    for (int c = 0; c < 3; ++c) {
+        hi_c[c] = np ? 100.0f * (float)h[c][255] / (float)np : 0.0f;
+        lo_c[c] = np ? 100.0f * (float)h[c][0] / (float)np : 0.0f;
+        if (hi_c[c] > 1.0f) warn_hi = true;
+        if (lo_c[c] > 1.0f) warn_lo = true;
+    }
+    wchar_t t[128];
+    swprintf(t, 128, L"Clipped highlights  R %.1f  ·  G %.1f  ·  B %.1f %%", (double)hi_c[0], (double)hi_c[1], (double)hi_c[2]);
+    flush_text(s, (RECT){ px + 12, yt + 16, px + pw - 14, yt + 34 }, t, warn_hi ? th->accent_hi : th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    swprintf(t, 128, L"Clipped shadows  R %.1f  ·  G %.1f  ·  B %.1f %%", (double)lo_c[0], (double)lo_c[1], (double)lo_c[2]);
+    flush_text(s, (RECT){ px + 12, yt + 34, px + pw - 14, yt + 52 }, t, warn_lo ? th->accent_hi : th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    swprintf(t, 128, L"Measured on the %ux%u preview", iw, ih);
+    flush_text(s, (RECT){ px + 12, yt + 52, px + pw - 14, yt + 70 }, t, th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    return yt + 78;
 }
 
 static void acc_show(RataSurface* s, const float* acc, int W, int H, int ox, int oy, float k, COLORREF col) {
@@ -960,14 +899,17 @@ int rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT 
     if (!s || !th || !nd || !rata_node_is_analyzer(nd)) return y;
     if (nd->kind == RATA_NODE_AUDIO_PROC) {
         if (nd->proc_type == RATA_APROC_TUNER || !audio) return y;
-        rata_audio_tap_set(audio, node_idx);
-        g_tap_used = true;
+        if (nd->proc_type != RATA_APROC_LOUDNESS) {   /* Loudness reads its own meter */
+            rata_audio_tap_set(audio, node_idx);
+            g_tap_used = true;
+        }
+        g_audio_drawn = true;
         an_begin(nd, node_idx, audio);
         switch (nd->proc_type) {
         case RATA_APROC_WAVEFORM: return waveform_render(s, th, f_sm, audio, nd, px, pw, y);
         case RATA_APROC_SPECTRUM: return spectrum_render(s, th, f_sm, audio, nd, px, pw, y, mpt);
         case RATA_APROC_STEREO:   return stereo_render(s, th, f_sm, audio, nd, px, pw, y);
-        case RATA_APROC_LOUDNESS: return loudness_render(s, th, f_sm, f_big, audio, nd, px, pw, y);
+        case RATA_APROC_LOUDNESS: return loudness_render(s, th, f_sm, f_big, audio, nd, node_idx, px, pw, y, mpt);
         default: return y;
         }
     }
@@ -982,8 +924,17 @@ int rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT 
     }
 }
 
+bool rata_analyzer_click(POINT pt) {
+    if (g_an.node >= 0 && g_an.ld_audio && g_an.type == RATA_APROC_LOUDNESS && g_an.kind == RATA_NODE_AUDIO_PROC && PtInRect(&g_an.ld_reset, pt)) {
+        rata_audio_loudness_reset(g_an.ld_audio, g_an.ld_node);
+        return true;
+    }
+    return false;
+}
+
 void rata_analyzer_frame_end(struct RataAudioEngine* audio) {
     if (!g_tap_used && audio) rata_audio_tap_set(audio, -1);
-    if (!g_tap_used && g_an.kind == RATA_NODE_AUDIO_PROC) g_an.node = -1;
+    if (!g_audio_drawn && g_an.kind == RATA_NODE_AUDIO_PROC) g_an.node = -1;
     g_tap_used = false;
+    g_audio_drawn = false;
 }
