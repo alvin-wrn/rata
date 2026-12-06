@@ -53,6 +53,7 @@ typedef struct AnState {
 
 static AnState  g_an = { .node = -1 };
 static bool     g_tap_used;            /* this paint pointed the tap at an analyzer */
+static bool     g_video_drawn;         /* this paint drew a video analyzer (keeps g_full alive) */
 static bool     g_audio_drawn;         /* this paint drew an audio analyzer */
 static float    g_tap[TAP_MAX * 2u];
 static float    g_re[FFT_MAX], g_im[FFT_MAX];
@@ -1729,6 +1730,7 @@ int rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT 
         }
     }
     an_begin(nd, node_idx, NULL);
+    g_video_drawn = true;
     /* Measure the picture at output resolution; the 320x180 preview stands in until the first
        full-size frame is ready. Each new frame bumps g_frame_id, and the scopes count it once. */
     rata_screen_analysis_request();
@@ -1769,6 +1771,9 @@ bool rata_analyzer_click(POINT pt) {
 void rata_analyzer_frame_end(struct RataAudioEngine* audio) {
     if (!g_tap_used && audio) rata_audio_tap_set(audio, -1);
     if (!g_audio_drawn && g_an.kind == RATA_NODE_AUDIO_PROC) g_an.node = -1;
+    /* No video analyzer on screen: give back the output-resolution analysis frame (~8 MB) */
+    if (!g_video_drawn && g_full) { free(g_full); g_full = NULL; g_full_seq = 0xFFFFFFFFu; }
     g_tap_used = false;
     g_audio_drawn = false;
+    g_video_drawn = false;
 }

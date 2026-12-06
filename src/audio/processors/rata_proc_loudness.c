@@ -46,6 +46,7 @@ static void loud_start(RataLoudMeter* m, uint32_t sr) {
     }
     memset(m->tp_x, 0, sizeof(m->tp_x));
     m->tp_pos = 0;
+    m->tp_quiet[0] = m->tp_quiet[1] = 0;
     m->btp[0] = m->btp[1] = 0.0f;
     m->max_tp = 0.0f;
     m->sr = sr;
@@ -111,17 +112,21 @@ void rata_proc_loudness_process(RataLoudMeter* m, const float* lr, uint32_t step
             float ax = fabsf(x);
             if (ax > m->bpk[c]) m->bpk[c] = ax;
             if (ax > m->max_pk) m->max_pk = ax;
-            /* true peak: the 4 interpolated points between this sample and the previous ones */
+            /* true peak: the 4 interpolated points between this sample and the previous ones.
+               While the 12-sample window stays near silent, the oversampling is all ~0, so skip it. */
             float* xr = m->tp_x[c];
             xr[m->tp_pos] = xr[m->tp_pos + 12] = x;
-            const float* xs = xr + m->tp_pos;          /* xs[12 - j] = x[t - j] */
+            m->tp_quiet[c] = (ax < 1e-5f) ? m->tp_quiet[c] + 1 : 0;
             float tpk = m->btp[c];
-            for (int p = 0; p < 4; ++p) {
-                const float* h = m->tp_h[p];
-                float y = 0.0f;
-                for (int j = 0; j < 12; ++j) y += h[j] * xs[12 - j];
-                float ay = fabsf(y);
-                if (ay > tpk) tpk = ay;
+            if (m->tp_quiet[c] < 12) {
+                const float* xs = xr + m->tp_pos;      /* xs[12 - j] = x[t - j] */
+                for (int p = 0; p < 4; ++p) {
+                    const float* h = m->tp_h[p];
+                    float y = 0.0f;
+                    for (int j = 0; j < 12; ++j) y += h[j] * xs[12 - j];
+                    float ay = fabsf(y);
+                    if (ay > tpk) tpk = ay;
+                }
             }
             if (ax > tpk) tpk = ax;
             m->btp[c] = tpk;

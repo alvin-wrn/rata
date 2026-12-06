@@ -432,6 +432,18 @@ typedef struct RataWinState {
     RECT               r_insp_content;
     RECT               r_insp_close;
     RECT               r_insp_mute;
+    /* Animation-only repaint: when only an inspector meter/graph is animating, the map and
+       library are untouched, so paint_window keeps them from the last frame and redraws just the
+       inspector over a saved copy of the canvas behind its (translucent) panel. */
+    bool               paint_anim;
+    bool               paint_from_timer; /* this repaint was triggered by the animation timer */
+    DWORD              last_anim_paint;
+    uint32_t*          insp_bg;          /* saved canvas pixels behind the inspector panel */
+    int                insp_bg_w, insp_bg_h;
+    bool               insp_bg_valid;
+    uint32_t*          lib_cache;        /* saved library panel; reused on timer-driven repaints */
+    int                lib_cache_w, lib_cache_h;
+    bool               lib_cache_valid;
     RataInspHits       ih;
     int                scr_crop_drag_mode; /* -1=none, 0=move, 1=TL, 2=TR, 3=BL, 4=BR */
     float              scr_crop_dx;
@@ -8137,6 +8149,53 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     rata_te_draw_line(&ws->modal_te, s, ws->r_modal_input, &ts);
 }
 
+/* Save / restore the surface pixels behind the inspector panel (see paint_anim). */
+static void insp_bg_save(RataWinState* ws) {
+    int pw = RATA_RIGHT_W, px = ws->w - pw, py = RATA_TB_H, h = ws->h - RATA_SB_H - py;
+    if (px < 0 || h <= 0 || !ws->surf.px) { ws->insp_bg_valid = false; return; }
+    if (ws->insp_bg_w != pw || ws->insp_bg_h != h) {
+        free(ws->insp_bg);
+        ws->insp_bg = (uint32_t*)malloc((size_t)pw * (size_t)h * sizeof(uint32_t));
+        ws->insp_bg_w = pw; ws->insp_bg_h = h;
+    }
+    if (!ws->insp_bg) { ws->insp_bg_valid = false; ws->insp_bg_w = ws->insp_bg_h = 0; return; }
+    for (int y = 0; y < h; ++y)
+        memcpy(ws->insp_bg + (size_t)y * pw,
+               ws->surf.px + (size_t)(py + y) * ws->surf.w + px, (size_t)pw * sizeof(uint32_t));
+    ws->insp_bg_valid = true;
+}
+static void insp_bg_load(RataWinState* ws) {
+    int pw = ws->insp_bg_w, px = ws->w - pw, py = RATA_TB_H, h = ws->insp_bg_h;
+    if (!ws->insp_bg || !ws->insp_bg_valid || px < 0 || h <= 0 || !ws->surf.px) return;
+    for (int y = 0; y < h; ++y)
+        memcpy(ws->surf.px + (size_t)(py + y) * ws->surf.w + px,
+               ws->insp_bg + (size_t)y * pw, (size_t)pw * sizeof(uint32_t));
+}
+/* The library panel occupies the left strip; it never changes while only animation is driving
+   repaints, so it is saved once and copied back instead of being redrawn (its ~5 ms). */
+static void lib_cache_store(RataWinState* ws) {
+    int pw = RATA_LEFT_W, py = RATA_TB_H, h = ws->h - RATA_SB_H - py;
+    if (pw > ws->w) pw = ws->w;
+    if (h <= 0 || !ws->surf.px) { ws->lib_cache_valid = false; return; }
+    if (ws->lib_cache_w != pw || ws->lib_cache_h != h) {
+        free(ws->lib_cache);
+        ws->lib_cache = (uint32_t*)malloc((size_t)pw * (size_t)h * sizeof(uint32_t));
+        ws->lib_cache_w = pw; ws->lib_cache_h = h;
+    }
+    if (!ws->lib_cache) { ws->lib_cache_valid = false; ws->lib_cache_w = ws->lib_cache_h = 0; return; }
+    for (int y = 0; y < h; ++y)
+        memcpy(ws->lib_cache + (size_t)y * pw,
+               ws->surf.px + (size_t)(py + y) * ws->surf.w, (size_t)pw * sizeof(uint32_t));
+    ws->lib_cache_valid = true;
+}
+static void lib_cache_blit(RataWinState* ws) {
+    int pw = ws->lib_cache_w, py = RATA_TB_H, h = ws->lib_cache_h;
+    if (!ws->lib_cache || !ws->lib_cache_valid || h <= 0 || !ws->surf.px) return;
+    for (int y = 0; y < h; ++y)
+        memcpy(ws->surf.px + (size_t)(py + y) * ws->surf.w,
+               ws->lib_cache + (size_t)y * pw, (size_t)pw * sizeof(uint32_t));
+}
+
 static void paint_window(HWND hwnd, RataWinState* ws) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -8146,14 +8205,23 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     ws->h = cr.bottom - cr.top;
     if (ws->w <= 0 || ws->h <= 0) { EndPaint(hwnd, &ps); return; }
 
+    int prev_w = ws->surf.w, prev_h = ws->surf.h;
     rata_surface_resize(&ws->surf, hdc, ws->w, ws->h);
     if (!ws->surf.px) { EndPaint(hwnd, &ps); return; }
+    if (ws->surf.w != prev_w || ws->surf.h != prev_h) { ws->insp_bg_valid = false; ws->lib_cache_valid = false; }
+    bool from_timer = ws->paint_from_timer; ws->paint_from_timer = false;
 
     RataTheme th = rata_get_theme(ws->app->cfg.theme);
     RataAppState* st = ws->app;
     variant_panel_layout(ws);
     RECT base = get_base_vp(ws);
     RECT vp = get_canvas_vp(ws);
+
+    /* Animation-only frame: the map and library are unchanged, so skip re-rendering them and
+       keep what the surface already holds; only the inspector (a meter / graph) is redrawn. */
+    int anim_node = get_active_insp_node(ws);
+    bool anim = ws->paint_anim && !st->map_scope && ws->insp_bg_valid && anim_node >= 0 && ws->w >= 500 &&
+                !ws->menu.open && ws->modal_mode == MODAL_NONE;
 
     RataCanvasOverlay ov;
     memset(&ov, 0, sizeof(ov));
@@ -8200,34 +8268,48 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     nu->f_note_link  = ws->f_note_link;
     ov.notes      = nu;
 
-    if (st->map_scope) {
-        /* The main map as it waits behind (its view, its scope), dimmed; then the inside in
-           the panel. Only the inside's notes answer the mouse. */
-        float z = st->cfg.zoom, px = st->cfg.pan_x, py = st->cfg.pan_y;
-        st->cfg.zoom = st->main_zoom; st->cfg.pan_x = st->main_pan_x; st->cfg.pan_y = st->main_pan_y;
-        rata_canvas_set_scope(0);
-        int open_node = nu->open_node;
-        nu->open_node = -1;
-        ov_main.notes = nu;
-        rata_canvas_render(&ws->surf, base, st, &th, &ov_main, ws->f_bold, ws->f_sm);
-        nu->open_node = open_node;
-        rata_canvas_set_scope(st->map_scope);
-        st->cfg.zoom = z; st->cfg.pan_x = px; st->cfg.pan_y = py;
-        rata_notes_begin_frame(nu);
-        rata_varpanel_render_back(&ws->surf, &ws->vpanel, base, &th);
-        rata_surface_set_clip(&ws->surf, vp);
-        rata_canvas_render(&ws->surf, vp, st, &th, &ov, ws->f_bold, ws->f_sm);
-        rata_surface_clear_clip(&ws->surf);
-        int cap = (ws->vhk_cap >= 0 && ws->vhk_cap / 32 == (int)st->map_scope - 1) ? ws->vhk_cap % 32 : -1;
-        rata_varpanel_render_chrome(&ws->surf, &ws->vpanel, &st->variants[st->map_scope - 1], &th,
-                                    ws->f_bold, ws->f_sm, ws->f_reg, ws->vp_hov, cap);
+    int an = get_active_insp_node(ws);
+    if (!anim) {
+        if (st->map_scope) {
+            /* The main map as it waits behind (its view, its scope), dimmed; then the inside in
+               the panel. Only the inside's notes answer the mouse. */
+            float z = st->cfg.zoom, px = st->cfg.pan_x, py = st->cfg.pan_y;
+            st->cfg.zoom = st->main_zoom; st->cfg.pan_x = st->main_pan_x; st->cfg.pan_y = st->main_pan_y;
+            rata_canvas_set_scope(0);
+            int open_node = nu->open_node;
+            nu->open_node = -1;
+            ov_main.notes = nu;
+            rata_canvas_render(&ws->surf, base, st, &th, &ov_main, ws->f_bold, ws->f_sm);
+            nu->open_node = open_node;
+            rata_canvas_set_scope(st->map_scope);
+            st->cfg.zoom = z; st->cfg.pan_x = px; st->cfg.pan_y = py;
+            rata_notes_begin_frame(nu);
+            rata_varpanel_render_back(&ws->surf, &ws->vpanel, base, &th);
+            rata_surface_set_clip(&ws->surf, vp);
+            rata_canvas_render(&ws->surf, vp, st, &th, &ov, ws->f_bold, ws->f_sm);
+            rata_surface_clear_clip(&ws->surf);
+            int cap = (ws->vhk_cap >= 0 && ws->vhk_cap / 32 == (int)st->map_scope - 1) ? ws->vhk_cap % 32 : -1;
+            rata_varpanel_render_chrome(&ws->surf, &ws->vpanel, &st->variants[st->map_scope - 1], &th,
+                                        ws->f_bold, ws->f_sm, ws->f_reg, ws->vp_hov, cap);
+        } else {
+            rata_canvas_render(&ws->surf, vp, st, &th, &ov, ws->f_bold, ws->f_sm);
+        }
+        /* The library never changes during animation, so on a timer-driven repaint copy it back
+           from the cache (over the freshly drawn canvas) instead of redrawing it. */
+        if (from_timer && ws->lib_cache_valid && ws->left_open && !ws->lib.search_focus && !st->map_scope) {
+            lib_cache_blit(ws);
+        } else {
+            render_library(ws, &th);
+            if (ws->left_open && !st->map_scope) lib_cache_store(ws); else ws->lib_cache_valid = false;
+        }
+        /* Keep a copy of the canvas behind the inspector so an animation frame can repaint just
+           the inspector without the translucent panel darkening the stale pixels each time. */
+        if (an >= 0 && ws->w >= 500) insp_bg_save(ws);
     } else {
-        rata_canvas_render(&ws->surf, vp, st, &th, &ov, ws->f_bold, ws->f_sm);
+        insp_bg_load(ws);
     }
-    render_library(ws, &th);
 
     /* The inspector's setting labels are collected as note anchors while it is drawn */
-    int an = get_active_insp_node(ws);
     nu->anchor_node = an;
     nu->n_anchors   = 0;
     nu->insp_left   = ws->w - RATA_RIGHT_W;
@@ -8245,13 +8327,24 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     rata_text_hook_ctx = NULL;
     nu->anchor_clip = ws->r_insp_content;
     if (an >= 0) rata_notes_draw_param(nu, &ws->surf, vp, ws->app, &th);
-    render_titlebar(ws, hwnd, &th);
-    render_statusbar(ws, &th);
-    render_drag_ghost(ws, &th);
-    rata_menu_render(&ws->menu, &ws->surf, ws->app, &th, ws->f_reg);
-    render_modal(ws, &th);
+    if (!anim) {
+        /* Title bar, status bar, drag ghost, menu and modal do not change while only a meter
+           animates, so an animation frame leaves them as the surface already holds them. */
+        render_titlebar(ws, hwnd, &th);
+        render_statusbar(ws, &th);
+        render_drag_ghost(ws, &th);
+        rata_menu_render(&ws->menu, &ws->surf, ws->app, &th, ws->f_reg);
+        render_modal(ws, &th);
+    }
 
-    BitBlt(hdc, 0, 0, ws->w, ws->h, ws->surf.hdc, 0, 0, SRCCOPY);
+    if (anim) {
+        /* Only the inspector changed: copy just its column to the window. */
+        int bx = ws->w - RATA_RIGHT_W, bw = RATA_RIGHT_W, by = RATA_TB_H, bh = ws->h - RATA_SB_H - by;
+        if (bx < 0) { bx = 0; bw = ws->w; }
+        BitBlt(hdc, bx, by, bw, bh, ws->surf.hdc, bx, by, SRCCOPY);
+    } else {
+        BitBlt(hdc, 0, 0, ws->w, ws->h, ws->surf.hdc, 0, 0, SRCCOPY);
+    }
     EndPaint(hwnd, &ps);
 }
 
@@ -8947,6 +9040,10 @@ static bool vhotkey_local(HWND hwnd, RataWinState* ws, WPARAM vk) {
 static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     RataWinState* ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
+    /* Any message other than the animation tick and the paint it triggers is a real change, so it
+       cancels the animation-only repaint: the next WM_PAINT redraws the whole window. */
+    if (ws && msg != WM_TIMER && msg != WM_PAINT) { ws->paint_anim = false; ws->paint_from_timer = false; }
+
     switch (msg) {
         case WM_CREATE: {
             CREATESTRUCTW* cs = (CREATESTRUCTW*)lp;
@@ -9106,6 +9203,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 hotkeys_sync(hwnd, ws);
                 vhotkeys_sync(hwnd, ws);
                 bool redraw = rata_canvas_tick_anim(&ws->app->cfg, &ws->anim);
+                bool redraw_insp = false;   /* only an inspector meter/graph animates */
                 if (ws->toast[0] && GetTickCount() >= ws->toast_until) {
                     ws->toast[0] = L'\0';
                     redraw = true;
@@ -9115,7 +9213,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                  (ws->app->nodes[sni].kind == RATA_NODE_AUDIO_PROC && rata_node_is_analyzer(&ws->app->nodes[sni])) ||
                                  (dyn_is_graph_node(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on) ||
                                  (ws->app->nodes[sni].at_on && ws->app->nodes[sni].at_mode >= RATA_AT_MIDI_FILE))) {
-                    redraw = true;
+                    redraw_insp = true;
                 }
                 DWORD now_ms = GetTickCount();
                 if (now_ms - ws->undo_poll_ms >= 50u) {
@@ -9152,7 +9250,17 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         }
                     }
                 }
-                if (redraw) InvalidateRect(hwnd, NULL, FALSE);
+                if (redraw) {
+                    ws->paint_anim = false;
+                    ws->paint_from_timer = true;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                } else if (redraw_insp && (uint32_t)(now_ms - ws->last_anim_paint) >= 30u) {
+                    /* Inspector-only animation: ~33 fps, and paint_window keeps the map/library */
+                    ws->last_anim_paint = now_ms;
+                    ws->paint_anim = true;
+                    ws->paint_from_timer = true;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
             }
             return 0;
         case WM_SETCURSOR:
@@ -11911,6 +12019,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (ws->watcher) { rata_devices_watch_stop(ws->watcher); ws->watcher = NULL; }
                 rata_config_save(ws->app);
                 free_bg_images(ws);
+                free(ws->insp_bg); ws->insp_bg = NULL;
+                free(ws->lib_cache); ws->lib_cache = NULL;
                 rata_surface_free(&ws->surf);
                 if (ws->f_title) DeleteObject(ws->f_title);
                 if (ws->f_bold)  DeleteObject(ws->f_bold);

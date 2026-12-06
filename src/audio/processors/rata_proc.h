@@ -51,6 +51,7 @@ typedef struct RataLoudMeter {
     float         tp_h[4][12];
     float         tp_x[2][24];         /* last 12 input samples, written twice (no wrap) */
     int           tp_pos;
+    int           tp_quiet[2];         /* consecutive near-silent samples: skip oversampling */
     float         btp[2];
     float         tp[2][RATA_LOUD_HIST]; /* linear true peak of the block */
     float         max_tp;              /* linear, since the start */
