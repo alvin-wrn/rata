@@ -120,6 +120,7 @@ typedef enum RataMenuAction {
     RATA_ACT_STR_SERVICE,       /* param: RataStreamService */
     RATA_ACT_SEL_BYPASS,        /* toggles bypass on the selected processors */
     RATA_ACT_SEL_CAM_REG,       /* registers / unregisters the selected Stream nodes' cameras */
+    RATA_ACT_SEL_SWAP,          /* the two selected nodes trade places and wires, each keeping its settings */
     RATA_ACT_FX_CHOICE,         /* param: (parameter index << 8) | choice, on the target node */
     RATA_ACT_PRESET_NEW,        /* saves the selection as a new preset */
     RATA_ACT_PRESET_UPDATE,     /* param: preset index, overwritten with the selection */
@@ -231,6 +232,7 @@ typedef struct RataMenuState {
     int  ins_media;     /* RataMedia of the selected wires a processor can be inserted on, 0 = none/mixed */
     int  replace_node;  /* first selected node, offered for Replace (all selected nodes become one), -1 = none */
     bool replace_mixed; /* the selected nodes are of kinds no single node replaces */
+    bool sel_swap;      /* exactly two selected nodes of the same type: offer Swap */
     int  fx_param;      /* RATA_GRP_FX_CHOICE: parameter whose choices are listed */
     int  sel_note_cnt;  /* selected map notes (selection menu) */
 

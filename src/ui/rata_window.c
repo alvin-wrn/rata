@@ -1077,6 +1077,93 @@ static void replace_nodes_with(RataWinState* ws, const bool* olds, int new_idx) 
     }
 }
 
+/* The two selected nodes, when exactly two are */
+static bool selected_pair(const RataWinState* ws, int* a, int* b) {
+    int n = 0;
+    *a = *b = -1;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!ws->app->nodes[i].used || !ws->sel_nodes[i]) continue;
+        if (n == 0) *a = i; else if (n == 1) *b = i;
+        n++;
+    }
+    return n == 2;
+}
+
+/* Same kind, or kinds that replace each other (two processors, two inputs...) */
+static bool nodes_swappable(const RataAppState* st, int a, int b) {
+    if (a < 0 || b < 0 || !st->nodes[a].used || !st->nodes[b].used) return false;
+    if (st->nodes[a].kind == st->nodes[b].kind) return true;
+    int ga = rata_menu_replace_group(st, a);
+    return ga >= 0 && ga == rata_menu_replace_group(st, b);
+}
+
+/* a and b trade places on the map and in the wiring, each keeping its own settings and
+   notes: a chain A -> B becomes B -> A */
+static void swap_nodes(RataWinState* ws, int a, int b) {
+    RataAppState* st = ws->app;
+    if (!nodes_swappable(st, a, b)) return;
+    if (node_is_recording(st, a) || node_is_recording(st, b)) {
+        set_toast(ws, L"Can't swap a node that is recording or live", 2400);
+        return;
+    }
+    RataNode* na = &st->nodes[a];
+    RataNode* nb = &st->nodes[b];
+    float cax = na->x + 0.5f * na->w, cay = na->y + 0.5f * na->h;
+    float cbx = nb->x + 0.5f * nb->w, cby = nb->y + 0.5f * nb->h;
+    na->x = cbx - 0.5f * na->w;  na->y = cby - 0.5f * na->h;
+    nb->x = cax - 0.5f * nb->w;  nb->y = cay - 0.5f * nb->h;
+
+    int ain = 0, aout = 0, bin = 0, bout = 0;
+    rata_graph_pin_counts(st, a, &ain, &aout);
+    rata_graph_pin_counts(st, b, &bin, &bout);
+    int lost = 0;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        RataWire* wr = &st->wires[w];
+        if (!wr->used) continue;
+        bool ok = true;
+        if (wr->src_node == a || wr->src_node == b) {
+            int to = (wr->src_node == a) ? b : a, n = (to == a) ? aout : bout;
+            if (n <= 0) ok = false; else { wr->src_node = to; wr->src_pin %= n; }
+        }
+        if (wr->dst_node == a || wr->dst_node == b) {
+            int to = (wr->dst_node == a) ? b : a, n = (to == a) ? ain : bin;
+            if (n <= 0) ok = false; else { wr->dst_node = to; wr->dst_pin %= n; }
+        }
+        if (!ok) { wr->used = false; ws->sel_wires[w] = false; lost++; }
+    }
+    /* Two wires the pin folding made identical: one stays */
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        const RataWire* x = &st->wires[w];
+        if (!x->used) continue;
+        for (int k = w + 1; k < RATA_MAX_WIRES; ++k) {
+            RataWire* y = &st->wires[k];
+            if (y->used && y->src_node == x->src_node && y->dst_node == x->dst_node &&
+                y->src_pin == x->src_pin && y->dst_pin == x->dst_pin) {
+                y->used = false; ws->sel_wires[k] = false; lost++;
+            }
+        }
+    }
+
+    int both[2] = { a, b };
+    for (int k = 0; k < 2; ++k) {
+        int i = both[k];
+        if (st->nodes[i].kind == RATA_NODE_AUDIO_PROC) rata_audio_prepare_node(ws->audio, i);
+        if (st->nodes[i].kind == RATA_NODE_EXPORT)     rata_export_sync_sections(st, i);
+    }
+    if (get_active_insp_node(ws) >= 0) rata_screen_preview_sync(get_active_insp_node(ws), st);   /* the one previewed */
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (st->nodes[i].used && st->nodes[i].kind == RATA_NODE_EXPORT) rata_export_sync_sections(st, i);
+    }
+    rata_audio_sync(ws->audio);
+    rata_export_update_live(st);
+    rata_config_save(st);
+    if (lost > 0) {
+        wchar_t msg[96];
+        swprintf(msg, 96, L"Swapped — %d wire%ls could not be kept", lost, lost == 1 ? L"" : L"s");
+        set_toast(ws, msg, 2600);
+    }
+}
+
 static void replace_node_wires(RataWinState* ws, int old_idx, int new_idx) {
     static bool one[RATA_MAX_NODES];
     memset(one, 0, sizeof(one));
@@ -3154,6 +3241,11 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             if (rata_canvas_organize_selected(st, ws->sel_nodes, dir)) {
                 rata_config_save(st);
             }
+            break;
+        }
+        case RATA_ACT_SEL_SWAP: {
+            int a, b;
+            if (selected_pair(ws, &a, &b)) swap_nodes(ws, a, b);
             break;
         }
         case RATA_ACT_SEL_ALIGN_H:
@@ -7558,11 +7650,8 @@ static void undo_step(HWND hwnd, RataWinState* ws, bool redo) {
         if (!nd->used) continue;
         if (nd->kind == RATA_NODE_AUDIO_PROC) rata_audio_prepare_node(ws->audio, i);
         if (nd->kind == RATA_NODE_EXPORT)     rata_export_sync_sections(st, i);
-        if (memcmp(nd, &before[i], sizeof(RataNode)) != 0 &&
-            (nd->kind == RATA_NODE_SCREEN || nd->kind == RATA_NODE_VIDEO_PROC || nd->kind == RATA_NODE_LAYOUT)) {
-            rata_screen_preview_sync(i, st);
-        }
     }
+    if (get_active_insp_node(ws) >= 0) rata_screen_preview_sync(get_active_insp_node(ws), st);   /* the one previewed */
     rata_stream_sync_cameras(st);
     rata_asio_sync_registry(st);
     rata_audio_sync(ws->audio);
@@ -10329,6 +10418,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     ws->menu.replace_node  = single_n;
                     ws->menu.replace_mixed = repl_mixed;
+                    {
+                        int sa = -1, sb = -1;
+                        ws->menu.sel_swap = sel_n_cnt == 2 && selected_pair(ws, &sa, &sb) && nodes_swappable(ws->app, sa, sb);
+                    }
                     rata_menu_relayout(&ws->menu, ws->app);
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;

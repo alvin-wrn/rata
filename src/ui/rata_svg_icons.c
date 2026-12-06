@@ -401,7 +401,9 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     /* RATA_ICON_SOURCES: plug (a signal coming in) */
     { "M9 3 V7 M15 3 V7 M6 7 H18 V11 A6 6 0 0 1 6 11 Z M12 17 V21", 1.75f, false },
     /* RATA_ICON_MIX: merging paths */
-    { "M4 5 C10 5 10 12 15 12 H20 M4 19 C10 19 10 12 15 12 M17 9 L20 12 L17 15", 1.75f, false }
+    { "M4 5 C10 5 10 12 15 12 H20 M4 19 C10 19 10 12 15 12 M17 9 L20 12 L17 15", 1.75f, false },
+    /* RATA_ICON_SWAP: two arrows trading places */
+    { "M4 8 H19 M15 4 L19 8 L15 12 M20 16 H5 M9 12 L5 16 L9 20", 1.75f, false }
 };
 
 void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, COLORREF col, float alpha) {

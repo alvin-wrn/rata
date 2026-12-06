@@ -41,6 +41,7 @@ typedef enum RataIconId {
     RATA_ICON_SEARCH,
     RATA_ICON_SOURCES,
     RATA_ICON_MIX,
+    RATA_ICON_SWAP,
     RATA_ICON_COUNT
 } RataIconId;
 
