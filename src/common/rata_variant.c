@@ -4,9 +4,18 @@
 #include <string.h>
 #include <wchar.h>
 
+/* World size of the nodes a variant puts on the maps */
+#define VAR_NODE_W      168.0f
+#define VAR_NODE_H      96.0f    /* Variant: kind, name and a row of position tabs */
+#define VAR_PORT_NODE_H 68.0f    /* Variant In / Variant Out */
+
 /* ---------------------------------------------------------------------------------------------
    Basics
    --------------------------------------------------------------------------------------------- */
+
+bool rata_variant_is_special(RataNodeKind k) {
+    return k == RATA_NODE_VARIANT || k == RATA_NODE_VAR_IN || k == RATA_NODE_VAR_OUT;
+}
 
 bool rata_variant_kind_ok(RataNodeKind k) {
     switch (k) {
@@ -42,21 +51,21 @@ static bool is_map_member(const RataNote* nt, int v) {
     return (nt->used || nt->parked) && nt->kind == RATA_NOTE_MAP && nt->variant == (uint8_t)(v + 1);
 }
 
-void rata_variant_note_place(RataAppState* st, int note) {
-    if (!st || note < 0 || note >= RATA_MAX_NOTES) return;
-    RataNote* nt = &st->notes[note];
-    if (!nt->used || nt->kind != RATA_NOTE_MAP) return;
-    int v = rata_variant_at_point(st, nt->x + 0.5f * nt->w, nt->y + 0.5f * nt->h);
-    if (v < 0) { nt->variant = 0; nt->vpos = 0; return; }
-    if (nt->variant == (uint8_t)(v + 1) && nt->vpos == st->variants[v].active) return;
-    nt->variant = (uint8_t)(v + 1);
-    nt->vpos    = st->variants[v].active;
+/* A node a position holds (not the fixed Variant In / Variant Out) */
+static bool is_member(const RataNode* nd, int v) {
+    return (nd->used || nd->parked) && nd->variant == (uint8_t)(v + 1) && !rata_variant_is_special(nd->kind);
 }
 
 RataMedia rata_variant_port_media(int pin) {
     if (pin == 0) return RATA_MEDIA_VIDEO;
     if (pin == 1 || pin == 2) return RATA_MEDIA_AUDIO;
     return RATA_MEDIA_NONE;
+}
+
+void rata_variant_pos_label(const RataVariant* va, int k, char* out, int cap) {
+    if (cap <= 0) return;
+    if (k >= 0 && k < RATA_VARIANT_MAX_POS && va->pos_name[k][0]) snprintf(out, (size_t)cap, "%s", va->pos_name[k]);
+    else snprintf(out, (size_t)cap, "%d", k + 1);
 }
 
 int rata_variant_of_node(const RataAppState* st, int node) {
@@ -68,22 +77,56 @@ int rata_variant_of_node(const RataAppState* st, int node) {
     return v;
 }
 
-void rata_variant_port_world(const RataAppState* st, int v, int side, int pin, float* wx, float* wy) {
-    const RataVariant* va = &st->variants[v];
-    float x = va->x + 30.0f;
-    if (pin == 1) x = va->x + va->w - 64.0f;
-    if (pin == 2) x = va->x + va->w - 30.0f;
-    if (wx) *wx = x;
-    if (wy) *wy = side ? (va->y + va->h) : va->y;
-}
-
-int rata_variant_at_point(const RataAppState* st, float wx, float wy) {
-    for (int v = RATA_MAX_VARIANTS - 1; v >= 0; --v) {
-        const RataVariant* va = &st->variants[v];
-        if (!va->used) continue;
-        if (wx >= va->x && wx <= va->x + va->w && wy >= va->y && wy <= va->y + va->h) return v;
+int rata_variant_node(const RataAppState* st, int v, RataNodeKind kind) {
+    if (!st || v < 0 || v >= RATA_MAX_VARIANTS) return -1;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (nd->used && nd->kind == kind && nd->var_ref == (uint8_t)(v + 1)) return i;
     }
     return -1;
+}
+
+bool rata_variant_pin_port(const RataAppState* st, int node, bool is_in, int pin, int* v, int* side, bool* inner) {
+    if (!st || node < 0 || node >= RATA_MAX_NODES || pin < 0 || pin >= RATA_VPORT_PINS) return false;
+    const RataNode* nd = &st->nodes[node];
+    if (!nd->used || !rata_variant_is_special(nd->kind)) return false;
+    int vv = (int)nd->var_ref - 1;
+    if (vv < 0 || vv >= RATA_MAX_VARIANTS || !st->variants[vv].used) return false;
+    int sd;
+    bool in_;
+    if (nd->kind == RATA_NODE_VARIANT)     { sd = is_in ? 0 : 1; in_ = false; }
+    else if (nd->kind == RATA_NODE_VAR_IN) { if (is_in) return false;  sd = 0; in_ = true; }
+    else                                   { if (!is_in) return false; sd = 1; in_ = true; }
+    if (v) *v = vv;
+    if (side) *side = sd;
+    if (inner) *inner = in_;
+    return true;
+}
+
+bool rata_variant_pwire_ends(const RataAppState* st, int pw, int* sn, int* sp, int* dn, int* dp) {
+    if (!st || pw < 0 || pw >= RATA_MAX_PORT_WIRES) return false;
+    const RataPortWire* p = &st->pwires[pw];
+    if (!p->used || p->variant >= RATA_MAX_VARIANTS || !st->variants[p->variant].used) return false;
+    int v = p->variant;
+    int a, ap, b, bp;
+    if (!p->inner) {
+        int vn = rata_variant_node(st, v, RATA_NODE_VARIANT);
+        if (p->side == 0) { a = p->node; ap = p->node_pin; b = vn; bp = p->port_pin; }
+        else              { a = vn; ap = p->port_pin; b = p->node; bp = p->node_pin; }
+    } else if (p->side == 0) {
+        a = rata_variant_node(st, v, RATA_NODE_VAR_IN); ap = p->port_pin;
+        if (p->node < 0) { b = rata_variant_node(st, v, RATA_NODE_VAR_OUT); bp = p->node_pin; }
+        else             { b = p->node; bp = p->node_pin; }
+    } else {
+        a = p->node; ap = p->node_pin;
+        b = rata_variant_node(st, v, RATA_NODE_VAR_OUT); bp = p->port_pin;
+    }
+    if (a < 0 || b < 0 || a >= RATA_MAX_NODES || b >= RATA_MAX_NODES) return false;
+    if (sn) *sn = a;
+    if (sp) *sp = ap;
+    if (dn) *dn = b;
+    if (dp) *dp = bp;
+    return true;
 }
 
 static int free_wire_slot(const RataAppState* st) {
@@ -99,6 +142,15 @@ static int free_node_slot(const RataAppState* st) {
 static int free_pwire_slot(const RataAppState* st) {
     for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) if (!st->pwires[i].used) return i;
     return -1;
+}
+
+static void drop_node(RataAppState* st, int i) {
+    RataNode* nd = &st->nodes[i];
+    nd->used = false; nd->parked = false; nd->variant = 0; nd->vpos = 0; nd->var_ref = 0;
+    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
+        RataNote* nt = &st->notes[n];
+        if (nt->used && nt->kind != RATA_NOTE_MAP && nt->node == i) nt->used = false;
+    }
 }
 
 /* Settings of a new port wire: the defaults of a plain wire (a Layout view fills the canvas,
@@ -125,140 +177,81 @@ static void default_props(const RataAppState* st, RataWire* p, int layout_node) 
 }
 
 /* ---------------------------------------------------------------------------------------------
-   Box geometry
+   The Variant, Variant In and Variant Out nodes
    --------------------------------------------------------------------------------------------- */
 
-/* Characters of a UTF-8 string */
-static int utf8_chars(const char* s) {
-    int n = 0;
-    for (; *s; ++s) if (((unsigned char)*s & 0xC0u) != 0x80u) n++;
-    return n;
-}
-
-void rata_variant_pos_label(const RataVariant* va, int k, char* out, int cap) {
-    if (cap <= 0) return;
-    if (k >= 0 && k < RATA_VARIANT_MAX_POS && va->pos_name[k][0]) snprintf(out, (size_t)cap, "%s", va->pos_name[k]);
-    else snprintf(out, (size_t)cap, "%d", k + 1);
-}
-
-static float tab_width(const RataVariant* va, int k) {
-    if (k < 0 || k >= va->n_pos || k >= RATA_VARIANT_MAX_POS || !va->pos_name[k][0]) return RATA_VAR_TAB_W;
-    float w = 14.0f + RATA_VAR_TAB_CHAR * (float)utf8_chars(va->pos_name[k]);
-    return (w > RATA_VAR_TAB_W) ? w : RATA_VAR_TAB_W;
-}
-
-void rata_variant_tab_rect(const RataVariant* va, int k, float* x, float* y, float* w, float* h) {
-    float tx = va->x + RATA_VAR_NAME_X + RATA_VAR_NAME_W;
-    for (int i = 0; i < k; ++i) tx += tab_width(va, i) + RATA_VAR_TAB_GAP;
-    *x = tx;
-    *y = va->y + RATA_VAR_HEADER_Y + 2.0f;
-    *w = tab_width(va, k);
-    *h = RATA_VAR_HEADER_H - 4.0f;
-}
-
-/* Wide enough for the name, every tab and the + tab */
-static float min_width(const RataVariant* va) {
-    float w = RATA_VAR_NAME_X + RATA_VAR_NAME_W;
-    for (int k = 0; k <= va->n_pos; ++k) w += tab_width(va, k) + RATA_VAR_TAB_GAP;
-    w += RATA_VAR_NAME_X;
-    return (w > RATA_VAR_MIN_W) ? w : RATA_VAR_MIN_W;
-}
-
-/* World bounds of what the active position holds: its nodes, plus its map notes when asked */
-static bool content_bounds(const RataAppState* st, int v, bool notes, float* x0, float* y0, float* x1, float* y1) {
+/* World bounds of the nodes of the active position */
+static bool members_bounds(const RataAppState* st, int v, float* x0, float* y0, float* x1, float* y1) {
     bool any = false;
-    for (int i = 0; i < RATA_MAX_NODES + (notes ? RATA_MAX_NOTES : 0); ++i) {
-        float ax, ay, aw, ah;
-        if (i < RATA_MAX_NODES) {
-            const RataNode* nd = &st->nodes[i];
-            if (!nd->used || nd->variant != (uint8_t)(v + 1)) continue;
-            ax = nd->x; ay = nd->y; aw = nd->w; ah = nd->h;
-        } else {
-            const RataNote* nt = &st->notes[i - RATA_MAX_NODES];
-            if (!nt->used || !is_map_member(nt, v)) continue;
-            ax = nt->x; ay = nt->y; aw = nt->w; ah = nt->h;
-        }
-        if (!any) { *x0 = ax; *y0 = ay; *x1 = ax + aw; *y1 = ay + ah; any = true; continue; }
-        if (ax < *x0) *x0 = ax;
-        if (ay < *y0) *y0 = ay;
-        if (ax + aw > *x1) *x1 = ax + aw;
-        if (ay + ah > *y1) *y1 = ay + ah;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used || !is_member(nd, v)) continue;
+        if (!any) { *x0 = nd->x; *y0 = nd->y; *x1 = nd->x + nd->w; *y1 = nd->y + nd->h; any = true; continue; }
+        if (nd->x < *x0) *x0 = nd->x;
+        if (nd->y < *y0) *y0 = nd->y;
+        if (nd->x + nd->w > *x1) *x1 = nd->x + nd->w;
+        if (nd->y + nd->h > *y1) *y1 = nd->y + nd->h;
     }
     return any;
 }
 
-void rata_variant_fit(RataAppState* st, int v) {
-    RataVariant* va = &st->variants[v];
-    if (!va->used) return;
-    float min_w = min_width(va);
-    bool fresh = va->w <= 0.0f || va->h <= 0.0f;
-    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    if (!content_bounds(st, v, fresh, &x0, &y0, &x1, &y1)) {
-        if (va->w < min_w) va->w = min_w;
-        if (va->h < RATA_VAR_MIN_H) va->h = RATA_VAR_MIN_H;
-        return;
-    }
-    float cx0 = x0 - RATA_VAR_PAD_X, cy0 = y0 - RATA_VAR_PAD_TOP;
-    float cx1 = x1 + RATA_VAR_PAD_X, cy1 = y1 + RATA_VAR_PAD_BOT;
-    if (fresh) {
-        va->x = cx0; va->y = cy0; va->w = cx1 - cx0; va->h = cy1 - cy0;
-        if (va->w < min_w) { va->x -= 0.5f * (min_w - va->w); va->w = min_w; }
-        if (va->h < RATA_VAR_MIN_H) va->h = RATA_VAR_MIN_H;
-        return;
-    }
-    /* The user's size stays; it only grows to hold the nodes and the header */
-    float bx0 = va->x, by0 = va->y, bx1 = va->x + va->w, by1 = va->y + va->h;
-    if (cx0 < bx0) bx0 = cx0;
-    if (cy0 < by0) by0 = cy0;
-    if (cx1 > bx1) bx1 = cx1;
-    if (cy1 > by1) by1 = cy1;
-    if (bx1 - bx0 < min_w) bx1 = bx0 + min_w;
-    if (by1 - by0 < RATA_VAR_MIN_H) by1 = by0 + RATA_VAR_MIN_H;
-    va->x = bx0; va->y = by0; va->w = bx1 - bx0; va->h = by1 - by0;
+/* (cx, top): the node's top edge, centred on cx */
+/* A special node carries its variant's name (node and variant live in one struct: no snprintf) */
+static void copy_name(char* dst, size_t cap, const char* src) {
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memmove(dst, src, n);
+    dst[n] = '\0';
 }
 
-void rata_variant_resize(RataAppState* st, int v, int edges, float wx, float wy) {
-    if (!st || v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used) return;
-    RataVariant* va = &st->variants[v];
-    float min_w = min_width(va);
-    float x0 = va->x, y0 = va->y, x1 = va->x + va->w, y1 = va->y + va->h;
-    float cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
-    bool any = content_bounds(st, v, false, &cx0, &cy0, &cx1, &cy1);
-    if (edges & RATA_VAR_EDGE_L) {
-        float lim = x1 - min_w;
-        if (any && cx0 - RATA_VAR_PAD_X < lim) lim = cx0 - RATA_VAR_PAD_X;
-        x0 = (wx < lim) ? wx : lim;
-    }
-    if (edges & RATA_VAR_EDGE_R) {
-        float lim = x0 + min_w;
-        if (any && cx1 + RATA_VAR_PAD_X > lim) lim = cx1 + RATA_VAR_PAD_X;
-        x1 = (wx > lim) ? wx : lim;
-    }
-    if (edges & RATA_VAR_EDGE_T) {
-        float lim = y1 - RATA_VAR_MIN_H;
-        if (any && cy0 - RATA_VAR_PAD_TOP < lim) lim = cy0 - RATA_VAR_PAD_TOP;
-        y0 = (wy < lim) ? wy : lim;
-    }
-    if (edges & RATA_VAR_EDGE_B) {
-        float lim = y0 + RATA_VAR_MIN_H;
-        if (any && cy1 + RATA_VAR_PAD_BOT > lim) lim = cy1 + RATA_VAR_PAD_BOT;
-        y1 = (wy > lim) ? wy : lim;
-    }
-    va->x = x0; va->y = y0; va->w = x1 - x0; va->h = y1 - y0;
+static void make_special(RataAppState* st, int slot, RataNodeKind kind, int v, float cx, float top) {
+    RataNode* nd = &st->nodes[slot];
+    memset(nd, 0, sizeof(*nd));
+    nd->used    = true;
+    nd->kind    = kind;
+    nd->var_ref = (uint8_t)(v + 1);
+    nd->variant = (kind == RATA_NODE_VARIANT) ? 0 : (uint8_t)(v + 1);
+    nd->w       = VAR_NODE_W;
+    nd->h       = (kind == RATA_NODE_VARIANT) ? VAR_NODE_H : VAR_PORT_NODE_H;
+    nd->x       = cx - 0.5f * nd->w;
+    nd->y       = top;
+    nd->lay_solo_wire = -1;
+    copy_name(nd->name, sizeof(nd->name), st->variants[v].name);
 }
 
-void rata_variant_move(RataAppState* st, int v, float dx, float dy) {
-    RataVariant* va = &st->variants[v];
-    if (!va->used) return;
-    va->x += dx;
-    va->y += dy;
+/* Drops the nodes whose variant is gone (and doubles), keeps the rest in their scope and puts
+   back the missing ones: the Variant node where the active position's nodes are (they keep
+   their world place inside), Variant In above them and Variant Out below. */
+static void ensure_nodes(RataAppState* st) {
+    bool seen[RATA_MAX_VARIANTS][3];
+    memset(seen, 0, sizeof(seen));
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         RataNode* nd = &st->nodes[i];
-        if ((nd->used || nd->parked) && nd->variant == (uint8_t)(v + 1)) { nd->x += dx; nd->y += dy; }
+        if (!rata_variant_is_special(nd->kind)) continue;
+        if (!nd->used && !nd->parked) { nd->var_ref = 0; continue; }
+        int v = (int)nd->var_ref - 1;
+        int k = (int)nd->kind - (int)RATA_NODE_VARIANT;
+        if (v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used || seen[v][k]) { drop_node(st, i); continue; }
+        seen[v][k]  = true;
+        nd->used    = true;
+        nd->parked  = false;
+        nd->vpos    = 0;
+        nd->variant = (k == 0) ? 0 : (uint8_t)(v + 1);
+        if (strcmp(nd->name, st->variants[v].name) != 0) copy_name(nd->name, sizeof(nd->name), st->variants[v].name);
     }
-    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
-        RataNote* nt = &st->notes[n];
-        if (is_map_member(nt, v)) { nt->x += dx; nt->y += dy; }
+    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+        if (!st->variants[v].used || (seen[v][0] && seen[v][1] && seen[v][2])) continue;
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        if (!members_bounds(st, v, &x0, &y0, &x1, &y1)) { x0 = x1 = 0.0f; y0 = y1 = 0.0f; }
+        float cx = 0.5f * (x0 + x1);
+        for (int k = 0; k < 3; ++k) {
+            if (seen[v][k]) continue;
+            int s = free_node_slot(st);
+            if (s < 0) return;
+            if (k == 0)      make_special(st, s, RATA_NODE_VARIANT, v, cx, 0.5f * (y0 + y1) - 0.5f * VAR_NODE_H);
+            else if (k == 1) make_special(st, s, RATA_NODE_VAR_IN,  v, cx, y0 - 150.0f);
+            else             make_special(st, s, RATA_NODE_VAR_OUT, v, cx, y1 + 90.0f);
+        }
     }
 }
 
@@ -333,13 +326,14 @@ static bool pwire_valid(const RataAppState* st, const RataPortWire* p) {
     const RataVariant* va = &st->variants[p->variant];
     if (p->inner && p->pos >= va->n_pos) return false;
     if (p->node < 0) {
-        /* through: input port -> output port, inside */
+        /* through: Variant In straight to Variant Out */
         return p->inner && p->side == 0 && p->node_pin >= 0 && p->node_pin < RATA_VPORT_PINS &&
                rata_variant_port_media(p->node_pin) == rata_variant_port_media(p->port_pin);
     }
     if (p->node >= RATA_MAX_NODES) return false;
     const RataNode* nd = &st->nodes[p->node];
     if (!nd->used && !nd->parked) return false;
+    if (rata_variant_is_special(nd->kind)) return false;   /* variants don't wire to each other */
     if (p->inner) {
         if (nd->variant != (uint8_t)(p->variant + 1) || nd->vpos != p->pos) return false;
     } else {
@@ -377,6 +371,8 @@ int rata_variant_rebuild(RataAppState* st) {
     /* Membership left over by deleted nodes, wires or variants */
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         RataNode* nd = &st->nodes[i];
+        if (rata_variant_is_special(nd->kind)) continue;   /* ensure_nodes looks after them */
+        nd->var_ref = 0;
         if (!nd->used && !nd->parked) { nd->variant = 0; nd->vpos = 0; continue; }
         int v = (int)nd->variant - 1;
         if (nd->variant && (v >= RATA_MAX_VARIANTS || !st->variants[v].used || nd->vpos >= st->variants[v].n_pos)) {
@@ -385,6 +381,7 @@ int rata_variant_rebuild(RataAppState* st) {
         }
         if (!nd->variant && nd->parked) { nd->parked = false; nd->used = false; }
     }
+    ensure_nodes(st);
     for (int n = 0; n < RATA_MAX_NOTES; ++n) {
         RataNote* nt = &st->notes[n];
         if (nt->kind != RATA_NOTE_MAP || (!nt->used && !nt->parked)) {
@@ -446,7 +443,6 @@ int rata_variant_rebuild(RataAppState* st) {
                 }
             }
         }
-        rata_variant_fit(st, v);
     }
     return fails;
 }
@@ -464,12 +460,16 @@ uint32_t rata_variant_signature(const RataAppState* st) {
         /* Nothing derived: only leftovers to clean (a variant removed by undo) */
         for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) MIX(st->pwires[i].used);
         for (int w = 0; w < RATA_MAX_WIRES; ++w) MIX(st->wires[w].derived | (st->wires[w].parked << 1));
-        for (int i = 0; i < RATA_MAX_NODES; ++i) MIX(st->nodes[i].parked | (st->nodes[i].variant << 1));
+        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+            const RataNode* nd = &st->nodes[i];
+            MIX(nd->parked | (nd->variant << 1) | ((uint32_t)nd->var_ref << 9) | ((uint32_t)nd->used << 17));
+        }
         return h;
     }
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         const RataNode* nd = &st->nodes[i];
         MIX(nd->used | (nd->parked << 1) | (nd->variant << 2) | (nd->vpos << 10) | ((uint32_t)nd->kind << 18));
+        MIX(nd->var_ref);
     }
     for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
         const RataPortWire* p = &st->pwires[i];
@@ -523,10 +523,14 @@ int rata_variant_create(RataAppState* st, const bool* sel, const bool* sel_notes
         mem[i] = sel[i] && st->nodes[i].used;
         if (!mem[i]) continue;
         n_mem++;
+        if (rata_variant_is_special(st->nodes[i].kind)) { *err = "A variant can't go inside another variant"; return -1; }
         if (!rata_variant_kind_ok(st->nodes[i].kind)) { *err = "Only sources, processors and layouts can go in a variant"; return -1; }
         if (st->nodes[i].variant) { *err = "A selected node already belongs to a variant"; return -1; }
     }
     if (n_mem == 0) { *err = "Select the nodes for the variant first"; return -1; }
+    int free_nodes = 0;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (rata_node_slot_free(st, i)) free_nodes++;
+    if (free_nodes < 3) { *err = "No room for the variant's nodes (it takes 3 of the 64 nodes)"; return -1; }
     for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
         const RataPortWire* p = &st->pwires[i];
         if (p->used && !p->inner && p->node >= 0 && p->node < RATA_MAX_NODES && mem[p->node]) {
@@ -558,7 +562,7 @@ int rata_variant_create(RataAppState* st, const bool* sel, const bool* sel_notes
                 }
             }
             if (n_w != n_o * n_i) {
-                *err = "The wires crossing the selection can't share the variant's ports: add the nodes they join";
+                *err = "The wires crossing the selection can't share the variant's pins: add the nodes they join";
                 return -1;
             }
             need_pw += n_o + n_i;
@@ -619,33 +623,40 @@ int rata_variant_create(RataAppState* st, const bool* sel, const bool* sel_notes
     }
     for (int n = 0; sel_notes && n < RATA_MAX_NOTES; ++n) {
         RataNote* nt = &st->notes[n];
-        if (sel_notes[n] && nt->used && nt->kind == RATA_NOTE_MAP) { nt->variant = (uint8_t)(v + 1); nt->vpos = 0; }
+        if (sel_notes[n] && nt->used && nt->kind == RATA_NOTE_MAP && nt->variant == 0) { nt->variant = (uint8_t)(v + 1); nt->vpos = 0; }
     }
 
     RataVariant* va = &st->variants[v];
-    memset(va, 0, sizeof(*va));   /* w = h = 0: the first fit wraps the box around its content */
+    memset(va, 0, sizeof(*va));   /* view_zoom 0: its inside is fitted the first time it opens */
     va->used = true;
     if (st->next_variant_id == 0) st->next_variant_id = 1;
     va->id = st->next_variant_id++;
     snprintf(va->name, sizeof(va->name), "Variant %u", (unsigned)va->id);
     va->n_pos  = 1;
     va->active = 0;
-    rata_variant_rebuild(st);
+    rata_variant_rebuild(st);   /* makes the Variant node where the selection was, and In / Out around it */
     return v;
-}
-
-static void drop_node(RataAppState* st, int i) {
-    RataNode* nd = &st->nodes[i];
-    nd->used = false; nd->parked = false; nd->variant = 0; nd->vpos = 0;
-    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
-        RataNote* nt = &st->notes[n];
-        if (nt->used && nt->kind != RATA_NOTE_MAP && nt->node == i) nt->used = false;
-    }
 }
 
 bool rata_variant_dissolve(RataAppState* st, int v) {
     if (v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used) return false;
     rata_variant_rebuild(st);
+    /* The active position's nodes and map notes move to where the Variant node is */
+    int vn = rata_variant_node(st, v, RATA_NODE_VARIANT);
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    if (vn >= 0 && members_bounds(st, v, &x0, &y0, &x1, &y1)) {
+        const RataNode* vnd = &st->nodes[vn];
+        float dx = (vnd->x + 0.5f * vnd->w) - 0.5f * (x0 + x1);
+        float dy = (vnd->y + 0.5f * vnd->h) - 0.5f * (y0 + y1);
+        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+            RataNode* nd = &st->nodes[i];
+            if (nd->used && is_member(nd, v)) { nd->x += dx; nd->y += dy; }
+        }
+        for (int n = 0; n < RATA_MAX_NOTES; ++n) {
+            RataNote* nt = &st->notes[n];
+            if (nt->used && is_map_member(nt, v)) { nt->x += dx; nt->y += dy; }
+        }
+    }
     /* What the ports joined becomes plain wires */
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
         RataWire* wr = &st->wires[w];
@@ -657,6 +668,7 @@ bool rata_variant_dissolve(RataAppState* st, int v) {
     }
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         RataNode* nd = &st->nodes[i];
+        if (rata_variant_is_special(nd->kind) && nd->var_ref == (uint8_t)(v + 1)) { drop_node(st, i); continue; }
         if (nd->variant != (uint8_t)(v + 1)) continue;
         if (nd->parked) drop_node(st, i);
         else if (nd->used) { nd->variant = 0; nd->vpos = 0; }
@@ -695,7 +707,7 @@ bool rata_variant_add_position(RataAppState* st, int v, const char** err) {
 
     int n_nodes = 0, n_wires = 0, n_pw = 0, f_nodes = 0, f_wires = 0, f_pw = 0;
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
-        if (st->nodes[i].used && st->nodes[i].variant == (uint8_t)(v + 1)) n_nodes++;
+        if (st->nodes[i].used && is_member(&st->nodes[i], v)) n_nodes++;
         if (rata_node_slot_free(st, i)) f_nodes++;
     }
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
@@ -714,7 +726,7 @@ bool rata_variant_add_position(RataAppState* st, int v, const char** err) {
         if (!nt->used) { if (rata_note_slot_free(st, n)) f_notes++; continue; }
         if (is_map_member(nt, v)) n_notes++;
         else if (nt->kind != RATA_NOTE_MAP && nt->node >= 0 && nt->node < RATA_MAX_NODES &&
-                 st->nodes[nt->node].used && st->nodes[nt->node].variant == (uint8_t)(v + 1)) n_notes++;
+                 st->nodes[nt->node].used && is_member(&st->nodes[nt->node], v)) n_notes++;
     }
     if (n_nodes > f_nodes) { *err = "No room for more nodes (positions count toward the 64 nodes)"; return false; }
     if (n_wires > f_wires) { *err = "No room for more wires"; return false; }
@@ -725,7 +737,7 @@ bool rata_variant_add_position(RataAppState* st, int v, const char** err) {
     int map[RATA_MAX_NODES];
     for (int i = 0; i < RATA_MAX_NODES; ++i) map[i] = -1;
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
-        if (!st->nodes[i].used || st->nodes[i].variant != (uint8_t)(v + 1)) continue;
+        if (!st->nodes[i].used || !is_member(&st->nodes[i], v)) continue;
         int c = free_node_slot(st);
         if (c < 0) break;
         st->nodes[c] = st->nodes[i];
@@ -842,7 +854,7 @@ bool rata_variant_switch(RataAppState* st, int v, int pos) {
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         RataNode* nd = &st->nodes[i];
         leaving[i] = false;
-        if (nd->variant != mv) continue;
+        if (!is_member(nd, v)) continue;
         if (nd->used && nd->vpos == a)           { nd->used = false; nd->parked = true; leaving[i] = true; }
         else if (nd->parked && nd->vpos == pos)  { nd->used = true;  nd->parked = false; }
     }
@@ -865,7 +877,7 @@ bool rata_variant_switch(RataAppState* st, int v, int pos) {
     memset(done, 0, sizeof(done));
     for (int e = 0; e < RATA_MAX_NODES; ++e) {
         const RataNode* ne = &st->nodes[e];
-        if (done[e] || !ne->used || ne->variant != mv || leaving[e]) continue;
+        if (done[e] || !ne->used || !is_member(ne, v) || leaving[e]) continue;
         for (int l = 0; l < RATA_MAX_NODES; ++l) {
             if (!leaving[l] || done[l] || !same_source(ne, &st->nodes[l])) continue;
             swap_slots(st, e, l);
@@ -885,7 +897,7 @@ bool rata_variant_delete_position(RataAppState* st, int v, int pos) {
     uint8_t mv = (uint8_t)(v + 1);
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         RataNode* nd = &st->nodes[i];
-        if (nd->variant != mv || (!nd->used && !nd->parked)) continue;
+        if (!is_member(nd, v)) continue;
         if (nd->vpos == pos) drop_node(st, i);
         else if (nd->vpos > pos) nd->vpos--;
     }
@@ -920,7 +932,7 @@ bool rata_variant_delete_position(RataAppState* st, int v, int pos) {
 }
 
 /* ---------------------------------------------------------------------------------------------
-   Wiring the ports
+   Port wires
    --------------------------------------------------------------------------------------------- */
 
 static bool add_pwire(RataAppState* st, const RataPortWire* np, const char** err) {
@@ -936,7 +948,7 @@ static bool add_pwire(RataAppState* st, const RataPortWire* np, const char** err
     st->pwires[s] = *np;
     st->pwires[s].used = true;
     int after = rata_variant_rebuild(st);
-    if (after > before) {
+    if (after > before || !st->pwires[s].used) {
         st->pwires[s].used = false;
         rata_variant_rebuild(st);
         *err = "This connection is not allowed";
@@ -945,16 +957,16 @@ static bool add_pwire(RataAppState* st, const RataPortWire* np, const char** err
     return true;
 }
 
-bool rata_variant_connect(RataAppState* st, int v, int side, int pin, int node, bool node_is_in,
-                          int node_pin, const char** err) {
-    static const char* e_dummy;
-    if (!err) err = &e_dummy;
+/* A node pin to a port pin: a node inside gets an inner port wire (Variant In -> its input,
+   its output -> Variant Out), a node on the map an outer one (its output -> Variant node,
+   Variant node -> its input) */
+static bool connect_node(RataAppState* st, int v, int side, int pin, int node, bool node_is_in,
+                         int node_pin, const char** err) {
     *err = "This connection is not allowed";
-    if (v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used) return false;
-    if (side < 0 || side > 1 || pin < 0 || pin >= RATA_VPORT_PINS) return false;
     if (node < 0 || node >= RATA_MAX_NODES || !st->nodes[node].used) return false;
+    if (rata_variant_is_special(st->nodes[node].kind)) { *err = "Variants don't wire to each other: go through a node"; return false; }
     bool member = st->nodes[node].variant == (uint8_t)(v + 1);
-    if (!member && st->nodes[node].variant) { *err = "Variants don't wire to each other: go through a node"; return false; }
+    if (!member && st->nodes[node].variant) return false;
     bool want_in = member ? (side == 0) : (side == 1);
     if (node_is_in != want_in) return false;
     if (rata_graph_pin_media(st, node, node_is_in, node_pin) != rata_variant_port_media(pin)) {
@@ -977,12 +989,8 @@ bool rata_variant_connect(RataAppState* st, int v, int side, int pin, int node, 
     return true;
 }
 
-bool rata_variant_connect_through(RataAppState* st, int v, int in_pin, int out_pin, const char** err) {
-    static const char* e_dummy;
-    if (!err) err = &e_dummy;
-    *err = "This connection is not allowed";
-    if (v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used) return false;
-    if (in_pin < 0 || in_pin >= RATA_VPORT_PINS || out_pin < 0 || out_pin >= RATA_VPORT_PINS) return false;
+/* Inside: a Variant In pin straight to a Variant Out pin */
+static bool connect_through(RataAppState* st, int v, int in_pin, int out_pin, const char** err) {
     if (rata_variant_port_media(in_pin) != rata_variant_port_media(out_pin)) {
         *err = "Video and audio pins don't connect";
         return false;
@@ -1002,18 +1010,30 @@ bool rata_variant_connect_through(RataAppState* st, int v, int in_pin, int out_p
     return true;
 }
 
+bool rata_variant_connect_pins(RataAppState* st, int sn, int sp, int dn, int dp, const char** err) {
+    static const char* e_dummy;
+    if (!err) err = &e_dummy;
+    *err = "This connection is not allowed";
+    int vs = -1, ss = 0, vd = -1, sd = 0;
+    bool is_ = false, id_ = false;
+    bool s_port = rata_variant_pin_port(st, sn, false, sp, &vs, &ss, &is_);
+    bool d_port = rata_variant_pin_port(st, dn, true, dp, &vd, &sd, &id_);
+    if (s_port && d_port) {
+        if (vs == vd && is_ && id_ && ss == 0 && sd == 1) return connect_through(st, vs, sp, dp, err);
+        *err = "Variants don't wire to each other: go through a node";
+        return false;
+    }
+    if (s_port) return connect_node(st, vs, ss, sp, dn, true, dp, err);
+    if (d_port) return connect_node(st, vd, sd, dp, sn, false, sp, err);
+    return false;
+}
+
 bool rata_variant_join(RataAppState* st, int v, int node) {
     if (v < 0 || v >= RATA_MAX_VARIANTS || !st->variants[v].used) return false;
     if (node < 0 || node >= RATA_MAX_NODES || !st->nodes[node].used || st->nodes[node].variant) return false;
     if (!rata_variant_kind_ok(st->nodes[node].kind)) return false;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-        const RataWire* wr = &st->wires[w];
-        if (wr->used && (wr->src_node == node || wr->dst_node == node)) return false;
-    }
-    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) if (st->pwires[i].used && st->pwires[i].node == node) return false;
     st->nodes[node].variant = (uint8_t)(v + 1);
     st->nodes[node].vpos    = st->variants[v].active;
-    rata_variant_fit(st, v);
     return true;
 }
 

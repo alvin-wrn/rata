@@ -36,6 +36,9 @@ void rata_graph_pin_counts(const RataAppState* st, int node, int* out_in, int* o
         case RATA_NODE_AUDIO_ENC:  nin = nout = 2; break;
         case RATA_NODE_EXPORT:
         case RATA_NODE_STREAM:     nin = 3; break;
+        case RATA_NODE_VARIANT:    nin = nout = RATA_VPORT_PINS; break;
+        case RATA_NODE_VAR_IN:     nout = RATA_VPORT_PINS; break;
+        case RATA_NODE_VAR_OUT:    nin = RATA_VPORT_PINS; break;
         default: break;
         }
     }
@@ -53,7 +56,10 @@ RataMedia rata_graph_pin_media(const RataAppState* st, int node, bool is_in, int
     case RATA_NODE_VIDEO_PROC:
     case RATA_NODE_VIDEO_ENC:  return RATA_MEDIA_VIDEO;
     case RATA_NODE_EXPORT:
-    case RATA_NODE_STREAM:     return (pin == 0) ? RATA_MEDIA_VIDEO : RATA_MEDIA_AUDIO;
+    case RATA_NODE_STREAM:
+    case RATA_NODE_VARIANT:
+    case RATA_NODE_VAR_IN:
+    case RATA_NODE_VAR_OUT:    return (pin == 0) ? RATA_MEDIA_VIDEO : RATA_MEDIA_AUDIO;
     default:                   return RATA_MEDIA_AUDIO;
     }
 }
@@ -76,6 +82,9 @@ static bool wire_alone_ok(const RataAppState* st, int sn, int sp, int dn, int dp
 
     RataNodeKind sk = st->nodes[sn].kind;
     RataNodeKind dk = st->nodes[dn].kind;
+    /* A variant's pins take port wires (rata_variant), never plain wires */
+    if (sk == RATA_NODE_VARIANT || sk == RATA_NODE_VAR_IN || sk == RATA_NODE_VAR_OUT ||
+        dk == RATA_NODE_VARIANT || dk == RATA_NODE_VAR_IN || dk == RATA_NODE_VAR_OUT) return false;
     if (sk == RATA_NODE_AUDIO_ENC || sk == RATA_NODE_VIDEO_ENC) {
         if (dk != RATA_NODE_EXPORT && dk != RATA_NODE_STREAM) return false; /* Encoders only feed exports */
         if (sk == RATA_NODE_AUDIO_ENC && dp != sp + 1) return false; /* L -> pin 1, R -> pin 2 */
@@ -182,7 +191,7 @@ static void edges_from_state(const RataAppState* st, EdgeSet* es) {
 
 bool rata_graph_can_connect(const RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin) {
     if (!node_ok(st, src_node) || !node_ok(st, dst_node)) return false;
-    /* A variant's nodes reach the rest of the map only through its ports */
+    /* A variant's nodes reach the rest of the map only through its pins */
     if (st->nodes[src_node].variant != st->nodes[dst_node].variant) return false;
     return rata_graph_can_connect_any_scope(st, src_node, src_pin, dst_node, dst_pin);
 }

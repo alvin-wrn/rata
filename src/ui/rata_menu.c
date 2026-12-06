@@ -446,11 +446,13 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             *out_w = 136;
             add_item(out, out_cnt, L"Note", RATA_ICON_NOTE, true, -1, RATA_ACT_NOTE_ADD_NODE, m ? m->replace_node : -1);
             if (!m || m->sel_node_cnt != 1 || m->replace_node < 0) out[*out_cnt - 1].disabled = true;
-            add_item(out, out_cnt, L"Variant", RATA_ICON_LAYERS, true, -1, RATA_ACT_VAR_CREATE, 0);
+            add_item(out, out_cnt, L"Variant", RATA_ICON_VARIANT, true, -1, RATA_ACT_VAR_CREATE, 0);
             break;
 
         case RATA_GRP_VAR_CTX: {
             *out_w = 168;
+            add_item(out, out_cnt, L"Open",         RATA_ICON_VARIANT, true, -1, RATA_ACT_VAR_OPEN, 0);
+            if (st && st->map_scope) out[*out_cnt - 1].disabled = true;   /* the panel is open already */
             add_item(out, out_cnt, L"Rename...",    RATA_ICON_EDIT, true, -1, RATA_ACT_VAR_RENAME, 0);
             add_item(out, out_cnt, L"Add Position", RATA_ICON_PLUS, true, -1, RATA_ACT_VAR_ADD_POS, 0);
             bool full = m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_VARIANTS &&

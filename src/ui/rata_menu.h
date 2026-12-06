@@ -134,6 +134,7 @@ typedef enum RataMenuAction {
     RATA_ACT_NOTE_DELETE,       /* target_idx: note */
     RATA_ACT_NOTE_COLOR,        /* target_idx: note, param: color */
     RATA_ACT_VAR_CREATE,        /* the selected nodes become a variant */
+    RATA_ACT_VAR_OPEN,          /* target_idx: variant: its panel */
     RATA_ACT_VAR_RENAME,        /* target_idx: variant */
     RATA_ACT_VAR_ADD_POS,       /* target_idx: variant */
     RATA_ACT_VAR_DELETE,        /* target_idx: variant; the nodes stay */
@@ -220,8 +221,8 @@ typedef enum RataMenuGroup {
     RATA_GRP_SEL_MOVE,        /* Organize > Move: Center, Left, Right, Top, Bottom */
     RATA_GRP_SEL_SIGNAL,      /* selection > Signal: Bypass, Mute */
     RATA_GRP_SEL_ADD,         /* selection > Add: Note, Variant */
-    RATA_GRP_VAR_CTX,         /* a variant header: Rename..., Add Position, Delete Variant */
-    RATA_GRP_VTAB_CTX,        /* a position tab: Assign Key..., Clear Key, Delete Position */
+    RATA_GRP_VAR_CTX,         /* a Variant node: Open, Rename..., Add Position, Delete Variant */
+    RATA_GRP_VTAB_CTX,        /* a position tab or chip: Rename..., Assign Key..., Clear Key, Delete Position */
     RATA_GRP_PWIRE_CTX        /* a port wire: Mute, Delete Wire */
 } RataMenuGroup;
 

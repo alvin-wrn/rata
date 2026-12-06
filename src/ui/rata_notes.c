@@ -116,7 +116,7 @@ RECT rata_note_map_rect(const RataAppState* st, RECT vp, const RataNote* n) {
 }
 
 bool rata_note_map_hits_rect(const RataAppState* st, RECT vp, const RataNote* n, RECT r) {
-    if (!n->used || n->kind != RATA_NOTE_MAP) return false;
+    if (!n->used || n->kind != RATA_NOTE_MAP || n->variant != rata_canvas_scope()) return false;
     RECT nr = rata_note_map_rect(st, vp, n), out;
     return IntersectRect(&out, &nr, &r) != 0;
 }
@@ -432,7 +432,7 @@ void rata_notes_draw_map(RataNotesUi* ui, RataSurface* s, RECT vp, const RataApp
     bool dark = (st->cfg.theme == RATA_THEME_DARK);
     for (int i = 0; i < RATA_MAX_NOTES; ++i) {
         const RataNote* n = &st->notes[i];
-        if (!n->used || n->kind != RATA_NOTE_MAP) continue;
+        if (!n->used || n->kind != RATA_NOTE_MAP || n->variant != rata_canvas_scope()) continue;
         RECT rc = rata_note_map_rect(st, vp, n);
         if (rc.right < vp.left - 20 || rc.left > vp.right + 20 || rc.bottom < vp.top - 20 || rc.top > vp.bottom + 20) continue;
         bool sel = ui->sel_notes && ui->sel_notes[i];
@@ -562,7 +562,7 @@ void rata_notes_draw_node_tab(RataNotesUi* ui, RataSurface* s, RECT node_rc, flo
 
 void rata_notes_draw_node_list(RataNotesUi* ui, RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th) {
     int node = ui->open_node;
-    if (node < 0 || node >= RATA_MAX_NODES || !st->nodes[node].used) return;
+    if (!rata_canvas_node_shown(st, node)) return;
     const RataNode* nd = &st->nodes[node];
     float x0, y0, x1, y1;
     rata_canvas_world_to_screen(&st->cfg, vp, nd->x, nd->y, &x0, &y0);

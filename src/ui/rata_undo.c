@@ -49,6 +49,10 @@ static void capture_into(const RataAppState* st, uint8_t* p) {
     h->next_cam_id    = st->next_cam_id;
     h->next_variant_id = st->next_variant_id;
     memcpy(h->variants, st->variants, sizeof(h->variants));
+    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+        /* how an inside was last looked at is not a change */
+        h->variants[v].view_zoom = 0.0f; h->variants[v].view_pan_x = 0.0f; h->variants[v].view_pan_y = 0.0f;
+    }
     memcpy(h->buses, st->buses, sizeof(h->buses));
     memcpy(h->layouts, st->layouts, sizeof(h->layouts));
     for (int i = 0; i < RATA_MAX_BUSES; ++i) h->buses[i].registered = false;   /* h is the aligned start */
@@ -130,7 +134,18 @@ static void restore(const RataUndoSnap* s, RataAppState* st) {
     st->next_layout_id = h->next_layout_id;
     st->next_cam_id    = h->next_cam_id;
     st->next_variant_id = h->next_variant_id;
-    memcpy(st->variants, h->variants, sizeof(st->variants));
+    {
+        /* views stay as they are for the variants still there */
+        RataVariant cur[RATA_MAX_VARIANTS];
+        memcpy(cur, st->variants, sizeof(cur));
+        memcpy(st->variants, h->variants, sizeof(st->variants));
+        for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+            if (!cur[v].used || !st->variants[v].used || cur[v].id != st->variants[v].id) continue;
+            st->variants[v].view_zoom  = cur[v].view_zoom;
+            st->variants[v].view_pan_x = cur[v].view_pan_x;
+            st->variants[v].view_pan_y = cur[v].view_pan_y;
+        }
+    }
 
     static bool keep[RATA_MAX_NODES];
     static uint8_t cam_reg[RATA_MAX_NODES];

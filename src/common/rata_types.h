@@ -91,7 +91,10 @@ typedef enum RataNodeKind {
     RATA_NODE_VIDEO_ENC   = 10, /* Video encoding settings: 1 in, 1 out (to Export) */
     RATA_NODE_EXPORT      = 11, /* File export: writes the connected encoders to files: video in + 2 audio in */
     RATA_NODE_STREAM      = 12, /* Stream export: virtual camera and/or RTMP(S) server, same pins as File */
-    RATA_NODE_KIND_COUNT  = 13
+    RATA_NODE_VARIANT     = 13, /* A variant on the map (var_ref): video + audio L/R in and out */
+    RATA_NODE_VAR_IN      = 14, /* Inside a variant: what reaches the variant's inputs (3 out) */
+    RATA_NODE_VAR_OUT     = 15, /* Inside a variant: what leaves by the variant's outputs (3 in) */
+    RATA_NODE_KIND_COUNT  = 16
 } RataNodeKind;
 
 typedef enum RataAudioProcType {
@@ -426,6 +429,8 @@ typedef struct RataNode {
     uint8_t             variant;
     uint8_t             vpos;
     bool                parked;
+    /* Variant, Variant In and Variant Out nodes: the variant they stand for (slot + 1) */
+    uint8_t             var_ref;
 } RataNode;
 
 typedef struct RataWire {
@@ -462,10 +467,12 @@ typedef struct RataWire {
     int16_t          pw_owner;        /* derived: the port wire whose settings it carries */
 } RataWire;
 
-/* Variants: a box of nodes with positions. Switching the position swaps what is inside
-   (other nodes, settings, wiring) while everything outside stays as it is. The box has
-   ports: on top a video in and audio in L/R, at the bottom the same three out. A port pin
-   joins the wires that reach it from outside with the wires that leave it inside. */
+/* Variants: a group of nodes with positions, shown on the map as one Variant node. Switching
+   the position swaps what is inside (other nodes, settings, wiring) while everything outside
+   stays as it is. Its inside is a map of its own with two fixed nodes: Variant In (what the
+   Variant node receives) and Variant Out (what it gives). Its pins: video and audio L/R, in
+   and out. The wires that reach a pin from outside and the ones that leave it inside are
+   port wires; the engine plays plain wires made from them. */
 #define RATA_MAX_VARIANTS     16
 #define RATA_VARIANT_MAX_POS  16
 #define RATA_MAX_PORT_WIRES   128
@@ -480,7 +487,8 @@ typedef struct RataVariant {
     uint8_t  active;                  /* 0 .. n_pos-1 */
     uint16_t hotkey[RATA_VARIANT_MAX_POS];  /* per position, vid_hotkey format, 0 = none */
     char     pos_name[RATA_VARIANT_MAX_POS][RATA_VARIANT_POS_NAME];  /* UTF-8, "" = its number */
-    float    x, y, w, h;              /* world rectangle: the user's size, grown to hold the nodes inside */
+    float    view_zoom;               /* how its inside map was last shown (zoom 0: not yet) */
+    float    view_pan_x, view_pan_y;
 } RataVariant;
 
 typedef struct RataPortWire {
@@ -488,10 +496,10 @@ typedef struct RataPortWire {
     bool     parked;                  /* inner wire of a position that is not active */
     uint8_t  variant;                 /* slot */
     uint8_t  pos;                     /* inner wires: their position */
-    uint8_t  side;                    /* 0: input port (top), 1: output port (bottom) */
-    bool     inner;                   /* inside the box (to / from a node of the variant) */
+    uint8_t  side;                    /* 0: the variant's inputs, 1: its outputs */
+    bool     inner;                   /* inside (Variant In / Out to a node of the variant), else on the map */
     uint8_t  port_pin;                /* 0 .. RATA_VPORT_PINS-1 */
-    int32_t  node;                    /* the node at the other end; -1: through to the output port's same pin */
+    int32_t  node;                    /* the node at the other end; -1: Variant In straight to Variant Out pin node_pin */
     int32_t  node_pin;
     RataWire props;                   /* settings given to the engine wires it makes (mute, layout view) */
 } RataPortWire;
@@ -563,6 +571,10 @@ typedef struct RataAppState {
     RataVariant       variants[RATA_MAX_VARIANTS];
     uint32_t          next_variant_id;
     RataPortWire      pwires[RATA_MAX_PORT_WIRES];
+    /* Runtime: the map shown (0 the main map, v + 1 the inside of variant v). While a variant's
+       inside is shown, cfg zoom / pan are its view and the main map's wait here. */
+    uint8_t           map_scope;
+    float             main_zoom, main_pan_x, main_pan_y;
     RataDeviceList    devs;
 } RataAppState;
 

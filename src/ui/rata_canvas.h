@@ -12,25 +12,6 @@ typedef struct RataCanvasAnim {
     float target_pan_y;
 } RataCanvasAnim;
 
-/* What a point hits on a variant box */
-typedef enum RataVarHitKind {
-    RATA_VHIT_NONE = 0,
-    RATA_VHIT_HEADER,    /* the header row (drag moves the box, right-click its menu) */
-    RATA_VHIT_TAB,       /* position tab `tab` */
-    RATA_VHIT_ADD,       /* the + tab: new position */
-    RATA_VHIT_RESIZE,    /* an edge or corner: tab holds the RATA_VAR_EDGE_* flags */
-    RATA_VHIT_PORT,      /* port pin: side 0 input (top), 1 output (bottom), pin 0 video, 1/2 audio L/R */
-    RATA_VHIT_BODY       /* inside the box, on nothing else */
-} RataVarHitKind;
-
-typedef struct RataVarHit {
-    int kind;            /* RataVarHitKind */
-    int var;
-    int tab;
-    int side;
-    int pin;
-} RataVarHit;
-
 typedef struct RataCanvasOverlay {
     const bool* sel_nodes;     /* size RATA_MAX_NODES */
     const bool* sel_wires;     /* size RATA_MAX_WIRES */
@@ -52,11 +33,8 @@ typedef struct RataCanvasOverlay {
     /* Variants */
     int         sel_pwire;      /* selected port wire, -1 none */
     int         hov_pwire;
-    RataVarHit  hov_var;        /* header element / port pin under the mouse */
-    bool        wire_from_port; /* wiring starts at a port pin (wire_port_*) instead of a node pin */
-    int         wire_port_var;
-    int         wire_port_side;
-    int         wire_port_pin;
+    int         hov_tab_node;   /* Variant node whose position tab hov_tab is under the mouse, -1 none */
+    int         hov_tab;
 
     struct RataNotesUi* notes; /* Optional: map notes, node note tabs and their unfolded lists */
 
@@ -64,6 +42,12 @@ typedef struct RataCanvasOverlay {
     int             bg_w;
     int             bg_h;
 } RataCanvasOverlay;
+
+/* The map the canvas shows and hits: 0 the main map, v + 1 the inside of variant v. A node
+   belongs to the map shown when it is used and its variant is the scope. */
+void    rata_canvas_set_scope(uint8_t scope);
+uint8_t rata_canvas_scope(void);
+bool    rata_canvas_node_shown(const RataAppState* st, int node_idx);
 
 void rata_canvas_world_to_screen(const RataViewConfig* cfg, RECT vp, float wx, float wy, float* out_sx, float* out_sy);
 void rata_canvas_screen_to_world(const RataViewConfig* cfg, RECT vp, float sx, float sy, float* out_wx, float* out_wy);
@@ -89,11 +73,10 @@ bool rata_canvas_node_missing(const RataAppState* st, int node_idx);
 
 bool rata_canvas_add_wire(RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin);
 
-/* Variants: screen position of a port pin, what a point hits on the boxes (ports first,
-   then the header elements, then the body), the port wire under a point */
-void rata_canvas_port_pos(const RataAppState* st, RECT vp, int v, int side, int pin, float* out_sx, float* out_sy);
-bool rata_canvas_hit_variant(const RataAppState* st, RECT vp, int sx, int sy, RataVarHit* out);
+/* Variants: the port wire under a point (drawn on the pins of the Variant, Variant In and
+   Variant Out nodes), the position tab under a point on a Variant node */
 int  rata_canvas_hit_pwire(const RataAppState* st, RECT vp, int sx, int sy);
+bool rata_canvas_hit_var_tab(const RataAppState* st, RECT vp, int sx, int sy, int* out_node, int* out_pos);
 
 void rata_canvas_render(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th,
                         const RataCanvasOverlay* ov, HFONT f_bold, HFONT f_sm);
