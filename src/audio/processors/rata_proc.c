@@ -72,6 +72,7 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     case RATA_APROC_WAVEFORM:
     case RATA_APROC_SPECTRUM:
     case RATA_APROC_STEREO:
+    case RATA_APROC_TONALITY:
         return;   /* Analyzers: audio passes unchanged (the engine's tap feeds the inspector) */
 
     case RATA_APROC_TUNER:

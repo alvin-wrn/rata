@@ -349,14 +349,28 @@ static const RataFxParamDesc kAldParams[] = {
     NUM("peak_warn", "True Peak Warning", "dBTP", 1, 0, -1.0f, -12.0f, 0.0f, -40.0f, 6.0f, -1, 0, NULL),
     NUM("hold", "Peak Hold", "s", 1, 0, 2.0f, 0.0f, 10.0f, 0.0f, 60.0f, -1, 0, NULL),
 };
+static const char* const kTonMode[]   = { "Real-time", "Temporal" };
+static const char* const kTonScales[] = { "Auto", "Western (12-tone)", "Microtonal (maqam)" };
+static const char* const kTonSize[]   = { "4096 (fast)", "8192", "16384 (fine)" };
+static const RataFxParamDesc kTonParams[] = {
+    CHO("mode", "Mode", kTonMode, RATA_ATON_MODE_LIVE, -1, 0, "Analysis"),
+    CHO("scales", "Scale Set", kTonScales, RATA_ATON_SC_AUTO, -1, 0, NULL),
+    CHO("size", "Resolution", kTonSize, 1, -1, 0, NULL),
+    NUM("smooth", "Smoothing", "s", 1, 1, 0.3f, 0.05f, 1.0f, 0.02f, 3.0f, RATA_ATON_MODE, 1u << RATA_ATON_MODE_LIVE, NULL),
+    NUM("window", "Window", "s", 1, 1, 12.0f, 2.0f, 60.0f, 1.0f, 300.0f, RATA_ATON_MODE, 1u << RATA_ATON_MODE_TEMPORAL, NULL),
+    NUM("ref", "Reference A4", "Hz", 1, 0, 440.0f, 415.0f, 466.0f, 390.0f, 494.0f, -1, 0, NULL),
+    TOG("freeze", "Freeze", 0, -1, 0, NULL),
+};
 typedef char kChkA1[(NCH(kAwfParams) == RATA_AWF_COUNT && NCH(kAspParams) == RATA_ASPC_COUNT &&
-                     NCH(kAstParams) == RATA_AST_COUNT && NCH(kAldParams) == RATA_ALD_COUNT) ? 1 : -1];
+                     NCH(kAstParams) == RATA_AST_COUNT && NCH(kAldParams) == RATA_ALD_COUNT &&
+                     NCH(kTonParams) == RATA_ATON_COUNT) ? 1 : -1];
 
 static const RataFxDef kDefs[] = {
     { RATA_APROC_WAVEFORM,   RATA_AWF_COUNT, kAwfParams,  0, NULL },
     { RATA_APROC_SPECTRUM,   RATA_ASPC_COUNT, kAspParams,  0, NULL },
     { RATA_APROC_STEREO,     RATA_AST_COUNT, kAstParams,  0, NULL },
     { RATA_APROC_LOUDNESS,   RATA_ALD_COUNT, kAldParams,  0, NULL },
+    { RATA_APROC_TONALITY,   RATA_ATON_COUNT, kTonParams, 0, NULL },
     { RATA_APROC_OVERDRIVE,  RATA_DRV_COUNT, kOdParams,   RATA_DRV_C_COUNT, kDrvCurves },
     { RATA_APROC_DISTORTION, RATA_DRV_COUNT, kDistParams, RATA_DRV_C_COUNT, kDrvCurves },
     { RATA_APROC_FUZZ,       RATA_DRV_COUNT, kFuzzParams, RATA_DRV_C_COUNT, kDrvCurves },

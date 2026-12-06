@@ -21,7 +21,7 @@ static inline bool rata_node_is_encoder(RataNodeKind k) {
 
 /* Analyzers: processors that only look at the signal (it passes unchanged) */
 static inline bool rata_aproc_is_analyzer(int t) {
-    return t == RATA_APROC_TUNER || (t >= RATA_APROC_WAVEFORM && t <= RATA_APROC_LOUDNESS);
+    return t == RATA_APROC_TUNER || (t >= RATA_APROC_WAVEFORM && t <= RATA_APROC_TONALITY);
 }
 static inline bool rata_vproc_is_analyzer(int t) {
     return t >= RATA_VPROC_HISTOGRAM && t <= RATA_VPROC_ATTENTION;
@@ -61,7 +61,7 @@ static inline const char* rata_audio_proc_name(int t) {
     static const char* const names[RATA_APROC_COUNT] = {
         "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain",
         "Overdrive", "Distortion", "Fuzz", "Delay", "Reverb", "Mic Placement", "Transient Shaper",
-        "Waveform", "Spectrum", "Stereo", "Loudness"
+        "Waveform", "Spectrum", "Stereo", "Loudness", "Tonality"
     };
     return (t >= 0 && t < RATA_APROC_COUNT) ? names[t] : "Processor";
 }

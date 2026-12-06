@@ -10,7 +10,7 @@ static const int kAudioProc[] = {
     RATA_APROC_AUTOTUNE, RATA_APROC_PITCH, RATA_APROC_VIBRATO
 };
 static const int kAudioAna[] = {
-    RATA_APROC_WAVEFORM, RATA_APROC_SPECTRUM, RATA_APROC_STEREO, RATA_APROC_LOUDNESS, RATA_APROC_TUNER
+    RATA_APROC_WAVEFORM, RATA_APROC_SPECTRUM, RATA_APROC_STEREO, RATA_APROC_LOUDNESS, RATA_APROC_TONALITY, RATA_APROC_TUNER
 };
 static const int kVideoProc[] = {
     RATA_VPROC_HSL, RATA_VPROC_CURVE, RATA_VPROC_COLOR,
@@ -72,6 +72,7 @@ const wchar_t* rata_catalog_family(RataNodeKind kind, int t) {
         case RATA_APROC_SPECTRUM:                                                        return L"FFT";
         case RATA_APROC_STEREO:                                                          return L"Phase";
         case RATA_APROC_LOUDNESS:                                                        return L"LUFS";
+        case RATA_APROC_TONALITY:                                                        return L"Key";
         default:                                                                         return L"Pitch";
         }
     }
@@ -98,6 +99,7 @@ RataIconId rata_catalog_icon(RataNodeKind kind, int t) {
         case RATA_APROC_SPECTRUM: return RATA_ICON_AN_SPECTRUM;
         case RATA_APROC_STEREO:   return RATA_ICON_AN_STEREO;
         case RATA_APROC_LOUDNESS: return RATA_ICON_AN_LOUDNESS;
+        case RATA_APROC_TONALITY: return RATA_ICON_AN_TONALITY;
         case RATA_APROC_TUNER:    return RATA_ICON_AN_TUNER;
         default:                  return RATA_ICON_SLIDERS;
         }

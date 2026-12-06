@@ -119,7 +119,8 @@ typedef enum RataAudioProcType {
     RATA_APROC_SPECTRUM   = 17, /* Frequency analyzer (FFT) */
     RATA_APROC_STEREO     = 18, /* Goniometer, correlation, balance */
     RATA_APROC_LOUDNESS   = 19, /* Peak, RMS, LUFS momentary / short-term */
-    RATA_APROC_COUNT      = 20
+    RATA_APROC_TONALITY   = 20, /* Key / scale (chromagram): modes, harmonic minor, maqamat */
+    RATA_APROC_COUNT      = 21
 } RataAudioProcType;
 
 typedef enum RataVideoProcType {

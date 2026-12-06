@@ -420,6 +420,8 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     { "M4.5 18 A9 9 0 1 1 19.5 18 M12 13.5 L16.5 8.5 M7.2 9.4 L8.4 10.4 M12 6 V7.6 M16.8 9.4 L15.6 10.4", 1.75f, false },
     /* RATA_ICON_AN_TUNER: tuning fork */
     { "M12 21 V13 M8 3 V9 A4 4 0 0 0 16 9 V3", 1.75f, false },
+    /* RATA_ICON_AN_TONALITY: sharp sign (musical key) */
+    { "M9.5 4 V20 M14.5 4 V20 M6.5 9.2 L17.5 7 M6.5 16.2 L17.5 14", 1.75f, false },
     /* RATA_ICON_AN_HISTOGRAM: bars over a baseline */
     { "M3 20 H21 M5 20 V16 M8 20 V11 M11 20 V6 M14 20 V9 M17 20 V14 M20 20 V17", 1.75f, false },
     /* RATA_ICON_AN_SCOPE: waveform monitor, a trace in a frame */
