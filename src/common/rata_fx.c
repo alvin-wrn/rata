@@ -356,7 +356,7 @@ static const RataFxParamDesc kTonParams[] = {
     TOG("micro", "Microtonal scales", 1, -1, 0, NULL),
     CHO("size", "Resolution", kTonSize, 1, -1, 0, NULL),
     NUM("smooth", "Smoothing", "s", 1, 1, 0.3f, 0.05f, 1.0f, 0.02f, 3.0f, RATA_ATON_MODE, 1u << RATA_ATON_MODE_LIVE, NULL),
-    NUM("window", "Window", "s", 1, 1, 12.0f, 2.0f, 60.0f, 1.0f, 300.0f, RATA_ATON_MODE, 1u << RATA_ATON_MODE_TEMPORAL, NULL),
+    NUM("window", "Response Time", "s", 1, 1, 12.0f, 2.0f, 60.0f, 1.0f, 300.0f, RATA_ATON_MODE, 1u << RATA_ATON_MODE_TEMPORAL, NULL),
     NUM("ref", "Reference A4", "Hz", 1, 0, 440.0f, 415.0f, 466.0f, 390.0f, 494.0f, -1, 0, NULL),
     TOG("freeze", "Freeze", 0, -1, 0, NULL),
 };

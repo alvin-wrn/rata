@@ -2,6 +2,7 @@
 #include "common/rata_fx.h"
 #include "common/rata_node.h"
 #include "audio/rata_audio.h"
+#include "audio/rata_tonality.h"
 #include "audio/processors/rata_proc.h"
 #include "video/rata_screen.h"
 #include <math.h>
@@ -10,7 +11,7 @@
 #include <wchar.h>
 
 #define AN_PI      3.14159265358979323846
-#define FFT_MAX    16384
+#define FFT_MAX    65536                /* Tonality at 192 kHz; the others stop at 16384 */
 #define SPEC_COLS  1024
 #define SG_ROWS    200                  /* spectrogram history: 5 s at 40 rows a second */
 #define SG_RATE    40.0f
@@ -50,11 +51,12 @@ typedef struct AnState {
     struct RataAudioEngine* ld_audio;
     int       ld_node;
     /* tonality (key / scale): smoothed quarter-tone chromagram and the last detection */
-    float     ton_c24[24];              /* 0 = C, 2 units per semitone; a rolling average */
-    float     ton_env;                  /* smoothed spectral level, for the silence gate */
-    bool      ton_have;
-    int       ton_tonic, ton_scale, ton_alt_tonic, ton_alt_scale;
-    float     ton_conf, ton_alt_conf, ton_neutral;
+    float     ton_c24[RATA_TON_PC];     /* 0 = C, 2 units per semitone; an exponential average */
+    float     ton_env, ton_tonal;       /* smoothed level and tonalness, for the silence and noise gates */
+    bool      ton_have, ton_micro;
+    float     ton_ref;                  /* the grid (ton_micro, ton_ref) the average was made on */
+    RataTonKey ton_key, ton_alt;
+    float     ton_neutral;
 } AnState;
 
 static AnState  g_an = { .node = -1 };
@@ -1801,205 +1803,120 @@ static int attention_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
 }
 
 /* ---- audio: tonality (key / scale) --------------------------------------------------------
-   The chromagram (energy per pitch class, folded over octaves) is averaged over a few seconds
-   and matched against weighted scale profiles for every tonic: the Western modes and the
-   harmonic / melodic minor and harmonic major on the 12-tone grid, and the main maqamat on a
-   quarter-tone (24) grid, so neutral (half-flat) degrees are caught. The best correlation names
-   the key and its notes are spelled out. After Krumhansl & Schmuckler's profile matching. */
+   The pitch classes of the notes sounding (rata_tonality.c) are averaged over time and matched
+   against every key. */
 
-typedef struct TonScale { const wchar_t* name; uint8_t micro; uint8_t deg[7]; } TonScale;
-static const TonScale kScaleDefs[] = {       /* deg: 24-TET units from the tonic (2 = one semitone) */
-    { L"Major",          0, { 0, 4, 8, 10, 14, 18, 22 } },
-    { L"Dorian",         0, { 0, 4, 6, 10, 14, 18, 20 } },
-    { L"Phrygian",       0, { 0, 2, 6, 10, 14, 16, 20 } },
-    { L"Lydian",         0, { 0, 4, 8, 12, 14, 18, 22 } },
-    { L"Mixolydian",     0, { 0, 4, 8, 10, 14, 18, 20 } },
-    { L"Minor",          0, { 0, 4, 6, 10, 14, 16, 20 } },
-    { L"Locrian",        0, { 0, 2, 6, 10, 12, 16, 20 } },
-    { L"Harmonic Minor", 0, { 0, 4, 6, 10, 14, 16, 22 } },
-    { L"Melodic Minor",  0, { 0, 4, 6, 10, 14, 18, 22 } },
-    { L"Harmonic Major", 0, { 0, 4, 8, 10, 14, 16, 22 } },
-    { L"Rast",           1, { 0, 4, 7, 10, 14, 18, 21 } },   /* neutral 3rd and 7th */
-    { L"Bayati",         1, { 0, 3, 6, 10, 14, 16, 20 } },   /* neutral 2nd */
-    { L"Sikah",          1, { 0, 3, 7, 10, 13, 17, 20 } },
-    { L"Saba",           1, { 0, 3, 6, 8, 14, 16, 22 } },
-};
-#define TON_NSCALE ((int)(sizeof(kScaleDefs) / sizeof(kScaleDefs[0])))
-
-static void ton_profile(const TonScale* sc, float* p) {
-    for (int i = 0; i < 24; ++i) p[i] = 0.0f;
-    for (int d = 0; d < 7; ++d) {
-        int u = sc->deg[d];
-        float w = 1.0f;
-        if (u == 0) w = 3.0f;                            /* tonic */
-        else if (u == 14) w = 2.0f;                      /* perfect fifth */
-        else if (u == 6 || u == 7 || u == 8) w = 1.5f;   /* third (minor / neutral / major) */
-        p[u] = w;
+/* The newest n frames as the power of L and R, averaged: each channel has its own spectrum, so
+   content that is out of phase between them does not cancel. One complex FFT carries both. */
+static float ton_spectrum(int n) {
+    fft_prepare(n);
+    for (int i = 0; i < n; ++i) { g_re[i] = g_tap[i * 2] * g_win[i]; g_im[i] = g_tap[i * 2 + 1] * g_win[i]; }
+    fft_run(g_re, g_im, n);
+    float norm = 4.0f / ((float)n * (float)n);       /* Hann: a full-scale sine in both reads 1 */
+    double sum = 0.0;
+    for (int k = 0; k <= n / 2; ++k) {
+        int q = (n - k) & (n - 1);
+        g_pow[0][k] = (g_re[k] * g_re[k] + g_im[k] * g_im[k] + g_re[q] * g_re[q] + g_im[q] * g_im[q]) * norm;
+        sum += g_pow[0][k];
     }
-}
-
-static float ton_corr(const float* a, const float* b) {   /* Pearson correlation over 24 bins */
-    double ma = 0.0, mb = 0.0;
-    for (int i = 0; i < 24; ++i) { ma += a[i]; mb += b[i]; }
-    ma /= 24.0; mb /= 24.0;
-    double num = 0.0, da = 0.0, db = 0.0;
-    for (int i = 0; i < 24; ++i) { double x = a[i] - ma, yv = b[i] - mb; num += x * yv; da += x * x; db += yv * yv; }
-    if (da < 1e-12 || db < 1e-12) return 0.0f;
-    return (float)(num / sqrt(da * db));
-}
-
-/* Commonness prior: when two scales fit the chroma equally (a bare triad fits a scale and its
-   harmonic variant alike), prefer the everyday one. Strong evidence for a raised 6th/7th or a
-   neutral degree still overcomes it. Indexed like kScaleDefs. */
-static const float kScalePrior[TON_NSCALE] = {
-    0.06f, 0.03f, 0.03f, 0.03f, 0.03f, 0.06f, 0.02f, 0.03f, 0.02f, 0.00f, 0.01f, 0.01f, 0.00f, 0.00f
-};
-static void ton_detect(const float* c24, bool western, bool micro, AnState* a) {
-    float best = -2.0f, best2 = -2.0f, bestr = 0.0f, best2r = 0.0f;
-    int bt = 0, bs = 0, at = 0, as = 0;
-    float rot[24], prof[24];
-    for (int si = 0; si < TON_NSCALE; ++si) {
-        if (kScaleDefs[si].micro ? !micro : !western) continue;
-        ton_profile(&kScaleDefs[si], prof);
-        for (int t = 0; t < 12; ++t) {
-            int off = 2 * t;
-            for (int i = 0; i < 24; ++i) rot[i] = c24[(off + i) % 24];
-            float r = ton_corr(rot, prof);
-            float sc = r + kScalePrior[si];
-            if (sc > best)       { best2 = best; best2r = bestr; at = bt; as = bs; best = sc; bestr = r; bt = t; bs = si; }
-            else if (sc > best2) { best2 = sc; best2r = r; at = t; as = si; }
-        }
-    }
-    a->ton_tonic = bt; a->ton_scale = bs; a->ton_conf = bestr;
-    a->ton_alt_tonic = at; a->ton_alt_scale = as; a->ton_alt_conf = best2r;
-}
-
-static const int     kLetterSemi[7] = { 0, 2, 4, 5, 7, 9, 11 };
-static const wchar_t kLetterCh[7]   = { L'C', L'D', L'E', L'F', L'G', L'A', L'B' };
-static const struct { int letter; int acc; } kTonicSpell[12] = {
-    { 0, 0 }, { 1, -1 }, { 1, 0 }, { 2, -1 }, { 2, 0 }, { 3, 0 },
-    { 3, 1 }, { 4, 0 }, { 5, -1 }, { 5, 0 }, { 6, -1 }, { 6, 0 }
-};
-/* Names one scale degree so the seven notes land on seven ascending letters, with the
-   accidental in quarter-tones (b, half-flat, natural, half-sharp, #). */
-static void ton_spell(int tonic, int scale, int degree, wchar_t* out, int cap) {
-    int li = (kTonicSpell[tonic].letter + degree) % 7;
-    int actual = (2 * tonic + kScaleDefs[scale].deg[degree]) % 24;
-    int natural = (2 * kLetterSemi[li]) % 24;
-    int diff = ((actual - natural) % 24 + 24) % 24;
-    if (diff > 12) diff -= 24;
-    const wchar_t* acc = diff <= -2 ? L"b" : diff == -1 ? L"½b" : diff == 0 ? L"" : diff == 1 ? L"½#" : L"#";
-    swprintf(out, cap, L"%lc%ls", (wint_t)kLetterCh[li], acc);
+    return (float)sqrt(sum);
 }
 
 static int tonality_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big,
                            struct RataAudioEngine* audio, const RataNode* nd, int px, int pw, int y) {
     const float* v = nd->fx.val;
     static const int kSizes[3] = { 4096, 8192, 16384 };
-    int n = kSizes[(int)clampf(v[RATA_ATON_SIZE], 0.0f, 2.0f)];
-    bool western = true;                           /* the 12-tone scales are always detected */
-    bool micro   = v[RATA_ATON_MICRO] >= 0.5f;      /* maqam / quarter-tone scales: toggle */
+    int n48 = kSizes[(int)clampf(v[RATA_ATON_SIZE], 0.0f, 2.0f)];
+    bool micro = v[RATA_ATON_MICRO] >= 0.5f;        /* quarter-tone grid and maqamat; the 12-tone scales are always on */
     float ref = v[RATA_ATON_REF]; if (ref < 390.0f) ref = 440.0f;
     int  mode = (int)clampf(v[RATA_ATON_MODE], 0.0f, 1.0f);
-    /* Real-time: a short smoothing, so the read follows the chord sounding now.
-       Temporal: a long window, so the chromagram averages a whole section into one key. */
+    /* Both modes average exponentially; this is the time constant. Real-time: short, so the read
+       follows the chord sounding now. Temporal: long, so a whole section settles into one key. */
     float resp = mode == RATA_ATON_MODE_TEMPORAL ? fmaxf(0.5f, v[RATA_ATON_WINDOW]) : fmaxf(0.03f, v[RATA_ATON_SMOOTH]);
     bool frozen = v[RATA_ATON_FREEZE] >= 0.5f;
-    uint32_t sr = 48000;
 
     if (!frozen) {
-        tap_fetch(audio, (uint32_t)n, &sr);
-        fft_prepare(n);
-        for (int i = 0; i < n; ++i) { g_re[i] = 0.5f * (g_tap[i * 2] + g_tap[i * 2 + 1]) * g_win[i]; g_im[i] = 0.0f; }
-        fft_run(g_re, g_im, n);
-        float df = (float)sr / (float)n;
-        int half = n / 2;
-        int k0 = (int)(55.0f / df);   if (k0 < 1) k0 = 1;
-        int k1 = (int)(2100.0f / df); if (k1 > half) k1 = half;
-        float cnow[24];
-        for (int i = 0; i < 24; ++i) cnow[i] = 0.0f;
-        double etot = 0.0;
-        for (int k = k0; k <= k1; ++k) {
-            float f = (float)k * df;
-            float mag = sqrtf(g_re[k] * g_re[k] + g_im[k] * g_im[k]);
-            int ui = (int)lroundf(2.0f * (69.0f + 12.0f * log2f(f / ref))) % 24;
-            if (ui < 0) ui += 24;
-            cnow[ui] += mag;
-            etot += mag;
+        if (g_an.ton_micro != micro || g_an.ton_ref != ref) {   /* another grid: the average starts over */
+            memset(g_an.ton_c24, 0, sizeof(g_an.ton_c24));
+            g_an.ton_have = false;
+            g_an.ton_micro = micro;
+            g_an.ton_ref = ref;
         }
-        float env = (float)etot;
-        g_an.ton_env = fmaxf(env, g_an.ton_env * expf(-g_an.dt / 0.5f));
-        if (env > 1e-4f && env > 0.15f * g_an.ton_env) {   /* signal present: fold into the average */
-            float sum = 0.0f;
-            for (int i = 0; i < 24; ++i) sum += cnow[i];
-            if (sum > 1e-9f) {
-                float a = expf(-g_an.dt / resp);
-                for (int i = 0; i < 24; ++i) g_an.ton_c24[i] = g_an.ton_c24[i] * a + (cnow[i] / sum) * (1.0f - a);
-                g_an.ton_have = true;
+        uint32_t sr = 48000;
+        uint32_t end = rata_audio_tap_read(audio, NULL, 0, &sr);
+        int n = n48 * (sr > 100000u ? 4 : sr > 50000u ? 2 : 1);   /* the size is for 44.1 / 48 kHz: same span at any rate */
+        uint32_t fresh = end - g_an.last_wpos;
+        /* a frame per 1/16 window of new audio, once the window is full */
+        if (fresh >= (uint32_t)n / 16u && end - g_an.start_wpos >= (uint32_t)n) {
+            g_an.last_wpos = tap_fetch(audio, (uint32_t)n, &sr);
+            float dt = clampf((float)fresh / (float)sr, 0.0f, 0.25f);
+            float env = ton_spectrum(n);
+            g_an.ton_env = fmaxf(env, g_an.ton_env * expf(-dt / 0.5f));
+            RataTonFrame fr;
+            /* silence, dying tails and noise leave the average alone. Noise shows peaks by chance:
+               a frame has to look tonal, and so do the last moments as a whole */
+            if (env > 0.1f * g_an.ton_env && rata_ton_analyze(g_pow[0], n / 2 + 1, (float)sr / (float)n, ref, micro, &fr)) {
+                g_an.ton_tonal = fr.tonal + (g_an.ton_tonal - fr.tonal) * expf(-dt / 0.6f);
+                if (fr.tonal >= 0.4f && g_an.ton_tonal >= 0.45f) {
+                    float a = expf(-dt / resp);
+                    for (int i = 0; i < RATA_TON_PC; ++i) g_an.ton_c24[i] = g_an.ton_c24[i] * a + fr.chroma[i] * (1.0f - a);
+                    g_an.ton_have = true;
+                }
             }
         }
     }
     if (g_an.ton_have) {
-        ton_detect(g_an.ton_c24, western, micro, &g_an);
+        rata_ton_detect(g_an.ton_c24, g_an.ton_micro, &g_an.ton_key, &g_an.ton_alt);
         float odd = 0.0f, all = 1e-9f;
-        for (int i = 0; i < 24; ++i) { all += g_an.ton_c24[i]; if (i & 1) odd += g_an.ton_c24[i]; }
+        for (int i = 0; i < RATA_TON_PC; ++i) { all += g_an.ton_c24[i]; if (i & 1) odd += g_an.ton_c24[i]; }
         g_an.ton_neutral = odd / all;
     }
+    micro = g_an.ton_micro;                          /* frozen: show the grid the average was made on */
+    if (frozen && g_an.ton_ref > 0.0f) ref = g_an.ton_ref;
 
-    static const wchar_t* kSemi[12] = { L"C", L"C#", L"D", L"D#", L"E", L"F", L"F#", L"G", L"G#", L"A", L"A#", L"B" };
+    const RataTonKey* key = &g_an.ton_key;
+    const RataTonKey* alt = &g_an.ton_alt;
     int x0 = px + 12, x1 = px + pw - 14;
     bool live = (mode == RATA_ATON_MODE_LIVE);
-    bool listening = !g_an.ton_have || g_an.ton_conf < 0.1f;
-
-    /* pitch classes sounding now (chord tones): the strongest semitone bins, loudest first */
-    wchar_t notes[80] = L"";
-    int nnotes = 0;
-    {
-        float mx = 1e-6f;
-        for (int sd = 0; sd < 12; ++sd) mx = fmaxf(mx, g_an.ton_c24[2 * sd]);
-        int ord[12], nc = 0;
-        for (int sd = 0; sd < 12; ++sd) if (g_an.ton_c24[2 * sd] >= 0.45f * mx) ord[nc++] = sd;
-        for (int a = 0; a < nc; ++a) for (int b = a + 1; b < nc; ++b)
-            if (g_an.ton_c24[2 * ord[b]] > g_an.ton_c24[2 * ord[a]]) { int tt = ord[a]; ord[a] = ord[b]; ord[b] = tt; }
-        if (nc > 6) nc = 6;
-        for (int i = 0; i < nc; ++i) { if (i) wcscat(notes, L"  "); wcscat(notes, kSemi[ord[i]]); }
-        nnotes = nc;
-    }
+    bool listening = !g_an.ton_have || key->match < 0.3f;
+    float match = clampf(key->match * 100.0f, 0.0f, 100.0f);
+    wchar_t tn[12];
+    rata_ton_spell(key->tonic, key->scale, 0, tn, 12);
 
     if (live) {
-        /* Real-time: lead with the notes sounding now (chord read), key guess beneath */
-        bool quiet = !g_an.ton_have || nnotes == 0;
-        const wchar_t* big = quiet ? L"Listening…" : notes;
-        flush_text(s, (RECT){ x0, y, x1, y + 34 }, big, quiet ? th->text_muted : th->accent_hi, f_big, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        /* Real-time: lead with the notes sounding now (chord read), loudest first, key guess beneath */
+        wchar_t notes[80] = L"";
+        int ord[RATA_TON_PC], nc = 0;
+        float mx = 1e-6f;
+        for (int i = 0; i < RATA_TON_PC; ++i) mx = fmaxf(mx, g_an.ton_c24[i]);
+        for (int i = 0; i < RATA_TON_PC; ++i) if (g_an.ton_c24[i] >= 0.3f * mx) ord[nc++] = i;
+        for (int a = 0; a < nc; ++a) for (int b = a + 1; b < nc; ++b)
+            if (g_an.ton_c24[ord[b]] > g_an.ton_c24[ord[a]]) { int tt = ord[a]; ord[a] = ord[b]; ord[b] = tt; }
+        if (nc > 6) nc = 6;
+        for (int i = 0; i < nc; ++i) { if (i) wcscat(notes, L"  "); wcscat(notes, rata_ton_pc_name(ord[i])); }
+        bool quiet = !g_an.ton_have || nc == 0;
+        flush_text(s, (RECT){ x0, y, x1, y + 34 }, quiet ? L"Listening…" : notes, quiet ? th->text_muted : th->accent_hi, f_big, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         y += 38;
         wchar_t sub[96];
         if (quiet || listening) wcscpy(sub, L"Play or hold a chord to read its notes");
-        else {
-            wchar_t tn[8];
-            ton_spell(g_an.ton_tonic, g_an.ton_scale, 0, tn, 8);
-            swprintf(sub, 96, L"Key  ~  %ls %ls  (%.0f %%)", tn, kScaleDefs[g_an.ton_scale].name, (double)clampf(g_an.ton_conf * 100.0f, 0.0f, 100.0f));
-        }
+        else swprintf(sub, 96, L"Key  ~  %ls %ls  ·  match %.0f %%", tn, rata_ton_scale_name(key->scale), (double)match);
         flush_text(s, (RECT){ x0, y, x1, y + 18 }, sub, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         y += 24;
     } else {
         /* Temporal: lead with the overall key, its scale notes beneath */
         wchar_t keystr[64];
         if (listening) wcscpy(keystr, L"Collecting…");
-        else {
-            wchar_t tn[8];
-            ton_spell(g_an.ton_tonic, g_an.ton_scale, 0, tn, 8);
-            swprintf(keystr, 64, L"%ls %ls", tn, kScaleDefs[g_an.ton_scale].name);
-        }
-        flush_text(s, (RECT){ x0, y, x1 - 56, y + 34 }, keystr, listening ? th->text_muted : th->accent_hi, f_big, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        else swprintf(keystr, 64, L"%ls %ls", tn, rata_ton_scale_name(key->scale));
+        flush_text(s, (RECT){ x0, y, x1 - 86, y + 34 }, keystr, listening ? th->text_muted : th->accent_hi, f_big, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         if (!listening) {
             wchar_t cf[24];
-            swprintf(cf, 24, L"%.0f %%", (double)clampf(g_an.ton_conf * 100.0f, 0.0f, 100.0f));
-            flush_text(s, (RECT){ x1 - 56, y + 6, x1, y + 34 }, cf, th->text_soft, f_sm, DT_RIGHT | DT_VCENTER);
+            swprintf(cf, 24, L"Match %.0f %%", (double)match);
+            flush_text(s, (RECT){ x1 - 86, y, x1, y + 34 }, cf, th->text_soft, f_sm, DT_RIGHT | DT_VCENTER);
         }
         y += 38;
         if (!listening) {
-            wchar_t line[96] = L"";
-            for (int d = 0; d < 7; ++d) { wchar_t nn[8]; ton_spell(g_an.ton_tonic, g_an.ton_scale, d, nn, 8); if (d) wcscat(line, L"   "); wcscat(line, nn); }
+            wchar_t line[128] = L"";
+            for (int d = 0; d < 7; ++d) { wchar_t nn[12]; rata_ton_spell(key->tonic, key->scale, d, nn, 12); if (d) wcscat(line, L"   "); wcscat(line, nn); }
             flush_text(s, (RECT){ x0, y, x1, y + 18 }, line, th->text, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         } else {
             flush_text(s, (RECT){ x0, y, x1, y + 18 }, L"Play the section to find its overall key", th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
@@ -2007,45 +1924,54 @@ static int tonality_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
         y += 24;
     }
 
-    /* chromagram: 24 quarter-tone bars, scale degrees highlighted, 12 semitone labels */
+    /* chromagram: a bar per quarter-tone (or per semitone), scale degrees highlighted, the tonic
+       marked on the base line, 12 semitone labels */
     RECT pr = { px + 24, y, px + pw - 14, y + 92 };
     frame_box(s, th, pr);
     int W = pr.right - pr.left - 2, H = pr.bottom - pr.top - 4;
+    int step = micro ? 1 : 2;
     float cmax = 1e-6f;
-    for (int i = 0; i < 24; ++i) cmax = fmaxf(cmax, g_an.ton_c24[i]);
-    bool in24[24];
-    for (int i = 0; i < 24; ++i) in24[i] = false;
-    if (!listening) for (int d = 0; d < 7; ++d) in24[(2 * g_an.ton_tonic + kScaleDefs[g_an.ton_scale].deg[d]) % 24] = true;
-    for (int i = 0; i < 24; ++i) {
-        int bx0 = pr.left + 1 + i * W / 24, bx1 = pr.left + 1 + (i + 1) * W / 24;
-        int inset = (i & 1) ? 3 : 1;
+    bool in24[RATA_TON_PC] = { false };
+    for (int i = 0; i < RATA_TON_PC; ++i) cmax = fmaxf(cmax, g_an.ton_c24[i]);
+    if (!listening) for (int d = 0; d < 7; ++d) in24[rata_ton_degree(key->tonic, key->scale, d)] = true;
+    for (int i = 0; i < RATA_TON_PC; i += step) {
+        int bx0 = pr.left + 1 + i * W / RATA_TON_PC, bx1 = pr.left + 1 + (i + step) * W / RATA_TON_PC;
+        int inset = !micro ? 4 : (i & 1) ? 3 : 1;
         float hgt = g_an.ton_c24[i] / cmax;
         int top = pr.bottom - 2 - (int)(hgt * (float)H);
         if (hgt > 0.01f) rata_fill_rect(s, (RECT){ bx0 + inset, top, bx1 - inset, pr.bottom - 2 }, in24[i] ? th->accent_hi : th->text_soft, in24[i] ? 0.9f : 0.4f);
-    }
-    for (int sd = 0; sd < 12; ++sd) {
-        int bx = pr.left + 1 + (2 * sd) * W / 24;
-        bool tonic = !listening && !live && sd == g_an.ton_tonic;
-        flush_text(s, (RECT){ bx - 6, pr.bottom + 2, bx + W / 12, pr.bottom + 16 }, kSemi[sd], tonic ? th->accent_hi : th->text_muted, f_sm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        bool tonic = !listening && !live && i == key->tonic;
+        if (tonic) rata_fill_rect(s, (RECT){ bx0, pr.bottom - 1, bx1, pr.bottom + 1 }, th->accent_hi, 1.0f);
+        if (!(i & 1)) {
+            int cx = (bx0 + bx1) / 2;
+            flush_text(s, (RECT){ cx - 16, pr.bottom + 2, cx + 16, pr.bottom + 16 }, rata_ton_pc_name(i), tonic ? th->accent_hi : th->text_muted, f_sm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
     y = pr.bottom + 20;
 
     wchar_t t[160];
-    if (!listening && g_an.ton_alt_conf > 0.0f) {
-        wchar_t an[8];
-        ton_spell(g_an.ton_alt_tonic, g_an.ton_alt_scale, 0, an, 8);
-        swprintf(t, 160, L"Also likely  %ls %ls  ·  neutral content %.0f %%",
-                 an, kScaleDefs[g_an.ton_alt_scale].name, (double)(g_an.ton_neutral * 100.0f));
+    if (!listening) {
+        /* how far behind the second key is says more about certainty than the match itself */
+        float lead = (key->score - alt->score) * 100.0f;
+        wchar_t an[12];
+        rata_ton_spell(alt->tonic, alt->scale, 0, an, 12);
+        swprintf(t, 160, L"%ls  %ls %ls  ·  %.1f pts behind", lead < 2.0f ? L"Nearly tied with" : L"Also likely", an, rata_ton_scale_name(alt->scale), (double)lead);
         flush_text(s, (RECT){ x0, y, x1, y + 18 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     }
     y += 18;
+    if (micro) {
+        if (!listening) {
+            swprintf(t, 160, L"Quarter-tone notes  %.0f %%", (double)(g_an.ton_neutral * 100.0f));
+            flush_text(s, (RECT){ x0, y, x1, y + 18 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        y += 18;
+    }
     const wchar_t* scn = micro ? L"12-tone + maqam" : L"12-tone";
     if (live) swprintf(t, 160, L"Real-time  ·  %ls scales  ·  A4 = %.0f Hz%ls", scn, (double)ref, frozen ? L"  ·  Frozen" : L"");
-    else      swprintf(t, 160, L"Temporal %.0f s  ·  %ls scales  ·  A4 = %.0f Hz%ls", (double)fmaxf(0.5f, v[RATA_ATON_WINDOW]), scn, (double)ref, frozen ? L"  ·  Frozen" : L"");
+    else      swprintf(t, 160, L"Response %.0f s  ·  %ls scales  ·  A4 = %.0f Hz%ls", (double)resp, scn, (double)ref, frozen ? L"  ·  Frozen" : L"");
     flush_text(s, (RECT){ x0, y, x1, y + 18 }, t, frozen ? th->accent_hi : th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return y + 26;
 }
-
 /* ---- entry --------------------------------------------------------------------------------- */
 
 int rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big,
