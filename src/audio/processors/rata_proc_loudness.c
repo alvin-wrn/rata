@@ -29,6 +29,25 @@ static void loud_start(RataLoudMeter* m, uint32_t sr) {
     memset(m->kz, 0, sizeof(m->kz));
     memset(m->blk, 0, sizeof(m->blk));
     memset(m->ig, 0, sizeof(m->ig));
+    memset(m->st_ig, 0, sizeof(m->st_ig));
+    /* true-peak interpolator: h[n] = sinc((n - 23.5) / 4) * Blackman, phase p takes h[4j + p];
+       each phase is normalized to unity gain so a DC input reads its own level */
+    for (int p = 0; p < 4; ++p) {
+        double sum = 0.0;
+        for (int j = 0; j < 12; ++j) {
+            int n = 4 * j + p;
+            double t = ((double)n - 23.5) / 4.0;
+            double sn = fabs(t) < 1e-9 ? 1.0 : sin(LD_PI * t) / (LD_PI * t);
+            double w = 0.42 - 0.5 * cos(2.0 * LD_PI * ((double)n + 0.5) / 48.0) + 0.08 * cos(4.0 * LD_PI * ((double)n + 0.5) / 48.0);
+            m->tp_h[p][j] = (float)(sn * w);
+            sum += sn * w;
+        }
+        for (int j = 0; j < 12; ++j) m->tp_h[p][j] = (float)(m->tp_h[p][j] / sum);
+    }
+    memset(m->tp_x, 0, sizeof(m->tp_x));
+    m->tp_pos = 0;
+    m->btp[0] = m->btp[1] = 0.0f;
+    m->max_tp = 0.0f;
     m->sr = sr;
     m->blk_len = (sr ? sr : 48000u) / 10u;
     m->blk_pos = 0;
@@ -64,15 +83,23 @@ static void publish_block(RataLoudMeter* m) {
         if (bin >= RATA_LOUD_BINS) bin = RATA_LOUD_BINS - 1;
         m->ig[bin]++;
     }
+    if (m->blk_n >= 30 && ls > RATA_LOUD_BIN_LO) {
+        int bin = (int)((ls - RATA_LOUD_BIN_LO) * 10.0f);
+        if (bin >= RATA_LOUD_BINS) bin = RATA_LOUD_BINS - 1;
+        m->st_ig[bin]++;
+    }
     uint32_t k = (uint32_t)m->seq % RATA_LOUD_HIST;
     m->mom[k] = lm;
     m->sht[k] = ls;
     m->pk[0][k] = m->bpk[0];
     m->pk[1][k] = m->bpk[1];
+    m->tp[0][k] = m->btp[0];
+    m->tp[1][k] = m->btp[1];
     InterlockedIncrement(&m->seq);   /* full barrier: the entry is written before it is counted */
     m->acc = 0.0;
     m->blk_pos = 0;
     m->bpk[0] = m->bpk[1] = 0.0f;
+    m->btp[0] = m->btp[1] = 0.0f;
 }
 
 void rata_proc_loudness_process(RataLoudMeter* m, const float* lr, uint32_t step, uint32_t sr) {
@@ -84,10 +111,26 @@ void rata_proc_loudness_process(RataLoudMeter* m, const float* lr, uint32_t step
             float ax = fabsf(x);
             if (ax > m->bpk[c]) m->bpk[c] = ax;
             if (ax > m->max_pk) m->max_pk = ax;
+            /* true peak: the 4 interpolated points between this sample and the previous ones */
+            float* xr = m->tp_x[c];
+            xr[m->tp_pos] = xr[m->tp_pos + 12] = x;
+            const float* xs = xr + m->tp_pos;          /* xs[12 - j] = x[t - j] */
+            float tpk = m->btp[c];
+            for (int p = 0; p < 4; ++p) {
+                const float* h = m->tp_h[p];
+                float y = 0.0f;
+                for (int j = 0; j < 12; ++j) y += h[j] * xs[12 - j];
+                float ay = fabsf(y);
+                if (ay > tpk) tpk = ay;
+            }
+            if (ax > tpk) tpk = ax;
+            m->btp[c] = tpk;
+            if (tpk > m->max_tp) m->max_tp = tpk;
             double z = biquad(m->kf[1], m->kz[c][1], biquad(m->kf[0], m->kz[c][0], (double)x));
             e += z * z;
         }
         m->acc += e;
+        if (++m->tp_pos >= 12) m->tp_pos = 0;
         if (++m->blk_pos >= m->blk_len) publish_block(m);
     }
     /* keep denormals out of the filter state during silence */
@@ -118,4 +161,33 @@ float rata_proc_loudness_integrated(const uint32_t* ig) {
         sn += ig[b];
     }
     return sn ? lufs_of(se / (double)sn) : -200.0f;
+}
+
+float rata_proc_loudness_range(const uint32_t* st_ig) {
+    /* EBU Tech 3342: short-term values above -70 LUFS, relative gate 20 LU under their power
+       mean, then the spread between the 10th and the 95th percentile */
+    double se = 0.0;
+    uint64_t sn = 0;
+    for (int b = 0; b < RATA_LOUD_BINS; ++b) {
+        if (!st_ig[b]) continue;
+        double l = RATA_LOUD_BIN_LO + ((double)b + 0.5) * 0.1;
+        se += (double)st_ig[b] * pow(10.0, (l + 0.691) / 10.0);
+        sn += st_ig[b];
+    }
+    if (sn < 10) return -1.0f;
+    float rel = lufs_of(se / (double)sn) - 20.0f;
+    int b0 = (int)ceilf((rel - RATA_LOUD_BIN_LO) * 10.0f - 0.5f);
+    if (b0 < 0) b0 = 0;
+    uint64_t n = 0;
+    for (int b = b0; b < RATA_LOUD_BINS; ++b) n += st_ig[b];
+    if (n < 10) return -1.0f;
+    uint64_t q10 = (n * 10u + 99u) / 100u, q95 = (n * 95u + 99u) / 100u, acc = 0;
+    int lo = -1, hi = -1;
+    for (int b = b0; b < RATA_LOUD_BINS; ++b) {
+        acc += st_ig[b];
+        if (lo < 0 && acc >= q10) lo = b;
+        if (hi < 0 && acc >= q95) { hi = b; break; }
+    }
+    if (lo < 0 || hi < 0) return -1.0f;
+    return (float)(hi - lo) * 0.1f;
 }

@@ -47,6 +47,15 @@ typedef struct RataLoudMeter {
     float         pk[2][RATA_LOUD_HIST]; /* linear sample peak of the block */
     uint32_t      ig[RATA_LOUD_BINS];
     float         max_pk;              /* linear, since the start */
+    /* True peak (BS.1770-4 annex 2): 4x oversampling, 48-tap windowed sinc in 4 phases */
+    float         tp_h[4][12];
+    float         tp_x[2][24];         /* last 12 input samples, written twice (no wrap) */
+    int           tp_pos;
+    float         btp[2];
+    float         tp[2][RATA_LOUD_HIST]; /* linear true peak of the block */
+    float         max_tp;              /* linear, since the start */
+    /* Short-term values above -70 LUFS, 0.1 LU bins: Loudness Range (EBU Tech 3342) */
+    uint32_t      st_ig[RATA_LOUD_BINS];
 } RataLoudMeter;
 
 /* Runtime state of one Audio Processor node. Heavy instances (pitch shifters, auto-tune,
@@ -124,6 +133,8 @@ static inline float rata_proc_clampf(float v, float lo, float hi) { return v < l
 void  rata_proc_loudness_process(RataLoudMeter* m, const float* lr, uint32_t step, uint32_t sr);
 /* Gated integrated loudness (LUFS, -200 when none) from a copy of RataLoudMeter.ig */
 float rata_proc_loudness_integrated(const uint32_t* ig);
+/* Loudness Range (LU, negative when there is not enough) from a copy of RataLoudMeter.st_ig */
+float rata_proc_loudness_range(const uint32_t* st_ig);
 void  rata_proc_tuner_process(RataProcState* d, const float* lr, uint32_t step, uint32_t sr);
 void  rata_proc_tuner_bypass(RataProcState* d);
 

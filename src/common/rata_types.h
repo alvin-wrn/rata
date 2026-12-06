@@ -134,7 +134,9 @@ typedef enum RataVideoProcType {
     RATA_VPROC_HISTOGRAM  = 7,
     RATA_VPROC_WAVEFORM   = 8, /* Luma / RGB parade waveform monitor */
     RATA_VPROC_VECTORSCOPE= 9,
-    RATA_VPROC_COUNT      = 10
+    RATA_VPROC_PALETTE    = 10, /* Color proportions and the harmony that fits them */
+    RATA_VPROC_ATTENTION  = 11, /* Saliency map, predicted gaze path, composition */
+    RATA_VPROC_COUNT      = 12
 } RataVideoProcType;
 
 typedef enum RataAudioCodec {

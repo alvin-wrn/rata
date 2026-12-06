@@ -317,6 +317,7 @@ static const char* const kAwfCh[]   = { "L + R Overlaid", "L / R Split", "Mid / 
 static const char* const kAspCh[]   = { "L + R Sum", "L / R", "Mid / Side" };
 static const char* const kAspSize[] = { "2048 (fast)", "4096", "8192", "16384 (fine)" };
 static const char* const kAspSm[]   = { "Off", "1/24 Octave", "1/12 Octave", "1/6 Octave", "1/3 Octave" };
+static const char* const kAspView[] = { "Curve", "Spectrogram", "Curve + Spectrogram" };
 static const RataFxParamDesc kAwfParams[] = {
     CHO("channels", "Channels", kAwfCh, RATA_AWF_CH_OVERLAY, -1, 0, "Display"),
     NUM("time", "Time Window", "ms", 1, 1, 40.0f, 5.0f, 1000.0f, 1.0f, 4000.0f, -1, 0, NULL),
@@ -336,6 +337,7 @@ static const RataFxParamDesc kAspParams[] = {
     NUM("floor", "Floor", "dB", 0, 0, -96.0f, -144.0f, -40.0f, -200.0f, 0.0f, -1, 0, NULL),
     NUM("ceil", "Ceiling", "dB", 0, 0, 0.0f, -40.0f, 12.0f, -100.0f, 40.0f, -1, 0, NULL),
     TOG("freeze", "Freeze", 0, -1, 0, NULL),
+    CHO("view", "View", kAspView, RATA_ASPC_VIEW_CURVE, -1, 0, "Display"),
 };
 static const RataFxParamDesc kAstParams[] = {
     NUM("gain", "Display Gain", "dB", 1, 0, 0.0f, -12.0f, 24.0f, -24.0f, 60.0f, -1, 0, "Display"),
@@ -344,7 +346,7 @@ static const RataFxParamDesc kAstParams[] = {
 };
 static const RataFxParamDesc kAldParams[] = {
     NUM("target", "Target Loudness", "LUFS", 1, 0, -14.0f, -30.0f, -6.0f, -60.0f, 0.0f, -1, 0, "Targets"),
-    NUM("peak_warn", "Peak Warning", "dBFS", 1, 0, -1.0f, -12.0f, 0.0f, -40.0f, 6.0f, -1, 0, NULL),
+    NUM("peak_warn", "True Peak Warning", "dBTP", 1, 0, -1.0f, -12.0f, 0.0f, -40.0f, 6.0f, -1, 0, NULL),
     NUM("hold", "Peak Hold", "s", 1, 0, 2.0f, 0.0f, 10.0f, 0.0f, 60.0f, -1, 0, NULL),
 };
 typedef char kChkA1[(NCH(kAwfParams) == RATA_AWF_COUNT && NCH(kAspParams) == RATA_ASPC_COUNT &&
@@ -516,12 +518,28 @@ static const RataFxParamDesc kVvsParams[] = {
     TOG("targets", "Color Targets (75%)", 1, -1, 0, NULL),
     TOG("skin", "Skin Tone Line", 1, -1, 0, NULL),
 };
-typedef char kChkVA[(NCH(kVhsParams) == RATA_VHS_COUNT && NCH(kVwfParams) == RATA_VWF_COUNT && NCH(kVvsParams) == RATA_VVS_COUNT) ? 1 : -1];
+static const char* const kVplMode[] = { "Measured", "Monochromatic", "Analogous", "Complementary", "Split Complementary", "Triadic", "Tetradic" };
+static const RataFxParamDesc kVplParams[] = {
+    CHO("harmony", "Harmony", kVplMode, RATA_VPL_COMPLEMENTARY, -1, 0, "Palette"),
+    NUM("colors", "Colors", "", 0, 0, 5.0f, 3.0f, 8.0f, 3.0f, 8.0f, -1, 0, NULL),
+    TOG("neutrals", "Count Neutrals", 0, -1, 0, NULL),
+};
+static const char* const kVatView[] = { "Heatmap + Gaze Path", "Heatmap", "Gaze Path" };
+static const RataFxParamDesc kVatParams[] = {
+    CHO("view", "View", kVatView, RATA_VAT_BOTH, -1, 0, "Display"),
+    NUM("fixations", "Fixations", "", 0, 0, 5.0f, 2.0f, 10.0f, 1.0f, 12.0f, -1, 0, NULL),
+    NUM("center_bias", "Center Bias", "%", 0, 0, 30.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    TOG("thirds", "Rule of Thirds", 1, -1, 0, NULL),
+};
+typedef char kChkVA[(NCH(kVhsParams) == RATA_VHS_COUNT && NCH(kVwfParams) == RATA_VWF_COUNT && NCH(kVvsParams) == RATA_VVS_COUNT &&
+                     NCH(kVplParams) == RATA_VPL_COUNT && NCH(kVatParams) == RATA_VAT_COUNT && NCH(kVplMode) == RATA_VPL_MODE_COUNT) ? 1 : -1];
 
 static const RataFxDef kVDefs[] = {
     { RATA_VPROC_HISTOGRAM,   RATA_VHS_COUNT, kVhsParams, 0, NULL },
     { RATA_VPROC_WAVEFORM,    RATA_VWF_COUNT, kVwfParams, 0, NULL },
     { RATA_VPROC_VECTORSCOPE, RATA_VVS_COUNT, kVvsParams, 0, NULL },
+    { RATA_VPROC_PALETTE,     RATA_VPL_COUNT, kVplParams, 0, NULL },
+    { RATA_VPROC_ATTENTION,   RATA_VAT_COUNT, kVatParams, 0, NULL },
     { RATA_VPROC_COLOR,     RATA_VCC_COUNT, kVccParams, RATA_VCC_C_COUNT, kVccCurves },
     { RATA_VPROC_DETAIL,    RATA_VDT_COUNT, kVdtParams, 0, NULL },
     { RATA_VPROC_KEYER,     RATA_VKY_COUNT, kVkyParams, 0, NULL },

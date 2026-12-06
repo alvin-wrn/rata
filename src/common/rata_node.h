@@ -24,7 +24,7 @@ static inline bool rata_aproc_is_analyzer(int t) {
     return t == RATA_APROC_TUNER || (t >= RATA_APROC_WAVEFORM && t <= RATA_APROC_LOUDNESS);
 }
 static inline bool rata_vproc_is_analyzer(int t) {
-    return t >= RATA_VPROC_HISTOGRAM && t <= RATA_VPROC_VECTORSCOPE;
+    return t >= RATA_VPROC_HISTOGRAM && t <= RATA_VPROC_ATTENTION;
 }
 static inline bool rata_node_is_analyzer(const RataNode* nd) {
     return (nd->kind == RATA_NODE_AUDIO_PROC && rata_aproc_is_analyzer(nd->proc_type)) ||
@@ -68,7 +68,7 @@ static inline const char* rata_audio_proc_name(int t) {
 
 static inline const char* rata_video_proc_name(int t) {
     static const char* const names[RATA_VPROC_COUNT] = { "Hue / Saturation", "Light Curve", "Color", "Detail", "Keyer", "Stylize", "Transform",
-                                                          "Histogram", "Waveform", "Vectorscope" };
+                                                          "Histogram", "Waveform", "Vectorscope", "Palette", "Attention" };
     return (t >= 0 && t < RATA_VPROC_COUNT) ? names[t] : "Processor";
 }
 

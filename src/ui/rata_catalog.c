@@ -19,7 +19,7 @@ static const int kVideoProc[] = {
     RATA_VPROC_TRANSFORM
 };
 static const int kVideoAna[] = {
-    RATA_VPROC_HISTOGRAM, RATA_VPROC_WAVEFORM, RATA_VPROC_VECTORSCOPE
+    RATA_VPROC_HISTOGRAM, RATA_VPROC_WAVEFORM, RATA_VPROC_VECTORSCOPE, RATA_VPROC_PALETTE, RATA_VPROC_ATTENTION
 };
 
 #define N_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
@@ -85,6 +85,8 @@ const wchar_t* rata_catalog_family(RataNodeKind kind, int t) {
     case RATA_VPROC_HISTOGRAM:   return L"Levels";
     case RATA_VPROC_WAVEFORM:    return L"Scope";
     case RATA_VPROC_VECTORSCOPE: return L"Chroma";
+    case RATA_VPROC_PALETTE:     return L"Harmony";
+    case RATA_VPROC_ATTENTION:   return L"Gaze";
     default:                     return L"Geometry";
     }
 }
@@ -105,6 +107,8 @@ RataIconId rata_catalog_icon(RataNodeKind kind, int t) {
         case RATA_VPROC_HISTOGRAM:   return RATA_ICON_AN_HISTOGRAM;
         case RATA_VPROC_WAVEFORM:    return RATA_ICON_AN_SCOPE;
         case RATA_VPROC_VECTORSCOPE: return RATA_ICON_AN_VECTOR;
+        case RATA_VPROC_PALETTE:     return RATA_ICON_AN_PALETTE;
+        case RATA_VPROC_ATTENTION:   return RATA_ICON_AN_ATTENTION;
         default:                     return RATA_ICON_SLIDERS;
         }
     }

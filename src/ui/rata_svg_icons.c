@@ -425,7 +425,11 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     /* RATA_ICON_AN_SCOPE: waveform monitor, a trace in a frame */
     { "M3 5 H21 V19 H3 Z M5.5 15 L8.5 10 L11 13 L14 8 L16.5 11.5 L18.5 9.5", 1.75f, false },
     /* RATA_ICON_AN_VECTOR: vectorscope, circle, crosshair and the skin line */
-    { "M3 12 A9 9 0 0 1 21 12 A9 9 0 0 1 3 12 Z M12 6 V18 M6 12 H18 M12 12 L8.5 6.8", 1.75f, false }
+    { "M3 12 A9 9 0 0 1 21 12 A9 9 0 0 1 3 12 Z M12 6 V18 M6 12 H18 M12 12 L8.5 6.8", 1.75f, false },
+    /* RATA_ICON_AN_PALETTE: three swatches of unequal width (proportions) under a hue arc */
+    { "M3 15 H21 V20 H3 Z M11 15 V20 M17 15 V20 M5 10.5 A8 8 0 0 1 19 10.5 M12 4 V6.5", 1.75f, false },
+    /* RATA_ICON_AN_ATTENTION: an eye over a gaze path of three fixations */
+    { "M2.5 9 C6 3.5 18 3.5 21.5 9 C18 14.5 6 14.5 2.5 9 Z M12 7.2 A1.8 1.8 0 1 0 12 10.8 A1.8 1.8 0 1 0 12 7.2 Z M5 20 L11 17.5 L18 20.5", 1.75f, false }
 };
 
 void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, COLORREF col, float alpha) {
