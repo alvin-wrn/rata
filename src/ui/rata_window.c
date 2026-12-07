@@ -10943,7 +10943,7 @@ static bool shot_open(RataSurface* s, int w, int h) {
     return false;
 }
 
-/* The map in view from end to end at 100%, whatever part of it is on the screen; nothing selected */
+/* The map in view (the inside of the open variant, if there is one) from end to end at 100%, whatever part of it is on the screen; nothing selected */
 static bool shot_map(RataWinState* ws, RataSurface* s) {
     RataAppState*  st   = ws->app;
     RataViewConfig view = st->cfg;
@@ -10969,7 +10969,7 @@ static bool shot_map(RataWinState* ws, RataSurface* s) {
         ov.hov_wire = ov.hov_pin_node = ov.hov_pwire = ov.hov_tab_node = -1;
         ov.mouse_x  = ov.mouse_y = -10000;
         ov.notes    = nu;
-        if (ws->bg_src_px) {
+        if (ws->bg_src_px && !st->map_scope) {          /* a variant's inside has no picture behind, as on the screen */
             ensure_bg_cover_cache(ws, w * s->scale, h * s->scale);
             ov.bg_px  = ws->bg_scaled_px ? ws->bg_scaled_px : ws->bg_src_px;
             ov.bg_w   = ws->bg_scaled_px ? ws->bg_scaled_w  : ws->bg_src_w;
