@@ -73,6 +73,10 @@ A more elaborate setup might involve multiple audio sources, parallel processing
 
 Both belong on the same canvas.
 
+![One-Person Live Concert: camera, visuals, voice, guitar, and backing track routed to a stream and a recording](assets/one-person-live-concert.webp)
+
+*The "One-Person Live Concert" preset: a camera over visuals, a voice, a guitar with switchable channels, and a backing track, all streamed and recorded from the same map. On the right, the inspector of the voice compressor.*
+
 ## Audio
 
 RATA builds upon the audio engine and custom DSP experiments originally developed for LAD.
@@ -174,6 +178,10 @@ RATA includes dedicated analytical instruments that can be connected to differen
 | Tonality | Musical note, scale, and tonal structure estimation, including experimental microtonal analysis. |
 | Diagnosis | Detection of common sound problems, with a proposed processing chain to repair them. |
 | Match | Comparison of two sounds, with a proposed processing chain to bring one closer to the other. |
+
+![Diagnosis analyzer listening to the system audio, with one problem found](assets/diagnosis.webp)
+
+*Diagnosis listening to the computer's audio next to the "Analyze What's Playing" preset. It found noise in the pauses and offers to look for a repair.*
 
 ### Video analysis
 
