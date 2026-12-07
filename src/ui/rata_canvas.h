@@ -71,7 +71,8 @@ void rata_canvas_node_pin_counts(const RataAppState* st, int node_idx, int* out_
 bool rata_canvas_get_pin_pos(const RataAppState* st, RECT vp, int node_idx, bool is_in, int pin_idx, float* out_sx, float* out_sy);
 bool rata_canvas_hit_pin(const RataAppState* st, RECT vp, int sx, int sy, int* out_node, bool* out_is_in, int* out_pin);
 int  rata_canvas_hit_node(const RataAppState* st, RECT vp, int sx, int sy);
-/* Analyzer node: the point of the screen in the units of what it shows, with (0, 0) at its corner */
+/* Analyzer node: the box of what it shows, below its name, in units of its own; and the point of the screen there */
+RECT  rata_canvas_an_box(const RataNode* nd);
 POINT rata_canvas_an_point(const RataAppState* st, RECT vp, int node_idx, int sx, int sy);
 /* Some of the node is within the viewport (the map shown) and drawn large enough to be read */
 bool rata_canvas_an_visible(const RataAppState* st, RECT vp, int node_idx);

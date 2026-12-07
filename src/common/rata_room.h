@@ -10,7 +10,8 @@
 
 #define RATA_CARD_W       168.0f
 #define RATA_CARD_H       68.0f
-#define RATA_ROOM_HEAD    34      /* of an analyzer: its name, above what it sees */
+#define RATA_ROOM_HEAD    26.0f   /* of an analyzer: its name, above what it sees */
+#define RATA_ROOM_SCALE   0.6f    /* what it sees is laid out in units of its own, this large on the map */
 #define RATA_PICTURE_H    200     /* the picture of a Monitor or an Attention goes in this height, whatever its shape */
 
 /* The size of a node, in map units */

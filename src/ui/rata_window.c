@@ -10711,7 +10711,7 @@ static void analyzers_frame(RataWinState* ws, RECT base, RECT vp, const RataThem
         const RataNode* nd = &st->nodes[i];
         if (!nd->used || shown[i] || nd->kind != RATA_NODE_AUDIO_PROC || !rata_node_is_analyzer(nd)) continue;
         rata_surface_set_clip(s, (RECT){ 0, 0, 0, 0 });
-        rata_analyzer_draw(s, th, ws->f_sm, ws->f_title, ws->audio, nd, i, (RECT){ 0, RATA_ROOM_HEAD, (int)nd->w, (int)nd->h }, (POINT){ -10000, -10000 });
+        rata_analyzer_draw(s, th, ws->f_sm, ws->f_title, ws->audio, nd, i, rata_canvas_an_box(nd), (POINT){ -10000, -10000 });
         rata_surface_clear_clip(s);
     }
 }

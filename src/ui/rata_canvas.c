@@ -834,14 +834,19 @@ void rata_canvas_free_fonts(void) {
 
 #define AN_ZOOM_MIN 0.30f       /* from further away an analyzer is its name */
 
+RECT rata_canvas_an_box(const RataNode* nd) {
+    return (RECT){ 0, 0, (LONG)(nd->w / RATA_ROOM_SCALE + 0.5f), (LONG)((nd->h - RATA_ROOM_HEAD) / RATA_ROOM_SCALE + 0.5f) };
+}
+
+/* The corner of that box on the screen */
 static void an_origin(const RataAppState* st, RECT vp, int node, float* x, float* y) {
-    rata_canvas_world_to_screen(&st->cfg, vp, st->nodes[node].x, st->nodes[node].y, x, y);
+    rata_canvas_world_to_screen(&st->cfg, vp, st->nodes[node].x, st->nodes[node].y + RATA_ROOM_HEAD, x, y);
     *x = floorf(*x + 0.5f);          /* as rata_view_begin does */
     *y = floorf(*y + 0.5f);
 }
 
 POINT rata_canvas_an_point(const RataAppState* st, RECT vp, int node, int sx, int sy) {
-    float ox, oy, z = st->cfg.zoom;
+    float ox, oy, z = st->cfg.zoom * RATA_ROOM_SCALE;
     an_origin(st, vp, node, &ox, &oy);
     return (POINT){ (LONG)floorf(((float)sx + 0.5f - ox) / z), (LONG)floorf(((float)sy + 0.5f - oy) / z) };
 }
@@ -855,13 +860,15 @@ bool rata_canvas_an_visible(const RataAppState* st, RECT vp, int node) {
     return x1 > (float)vp.left && x0 < (float)vp.right && y1 > (float)vp.top && y0 < (float)vp.bottom;
 }
 
+#define AN_HEAD_SCALE 0.8f      /* the name, between that of a card and the rest */
+
 /* The inside of an analyzer: its name and, below, what it sees */
 static void render_analyzer(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th, const RataCanvasOverlay* ov,
                             int node, RataIconId ic, COLORREF col, bool rests, HFONT f_bold, HFONT f_sm) {
     const RataNode* nd = &st->nodes[node];
-    float ox, oy, z = st->cfg.zoom;
-    int   w = (int)nd->w, h = (int)nd->h;
-    an_origin(st, vp, node, &ox, &oy);
+    float ox, oy, z = st->cfg.zoom * AN_HEAD_SCALE;
+    int   w = (int)(nd->w / AN_HEAD_SCALE), h = (int)(RATA_ROOM_HEAD / AN_HEAD_SCALE);
+    rata_canvas_world_to_screen(&st->cfg, vp, nd->x, nd->y, &ox, &oy);
     RECT ir = { (int)(ox + 10.0f * z), (int)(oy + 8.0f * z), (int)(ox + 30.0f * z), (int)(oy + 28.0f * z) };
     rata_draw_svg_icon(s, ic, ir, 18.0f * z, col, 1.0f);
     rata_view_begin(s, ox, oy, z);
@@ -878,16 +885,22 @@ static void render_analyzer(RataSurface* s, RECT vp, const RataAppState* st, con
     }
     /* its type too, when it has another name */
     const char* type = nd->kind == RATA_NODE_AUDIO_PROC ? rata_audio_proc_name(nd->proc_type) : rata_video_proc_name(nd->proc_type);
-    if (type && strncmp(nd->name, type, strlen(type)) != 0) {
-        rata_draw_text_utf8(s->hdc, (RECT){ x1 - 110, 8, x1, 29 }, type, th->text_muted, f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
-        x1 -= 116;
+    if (!tag && type && strncmp(nd->name, type, strlen(type)) != 0) {
+        rata_draw_text_utf8(s->hdc, (RECT){ x1 - 76, 8, x1, 29 }, type, th->text_muted, f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+        x1 -= 80;
     }
     rata_draw_text_utf8(s->hdc, (RECT){ 36, 8, x1, 29 }, nd->name, nd->muted || rests ? th->text_muted : th->text, f_bold,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     GdiFlush();
+    rata_view_end(s);
+
+    RECT box = rata_canvas_an_box(nd);
+    an_origin(st, vp, node, &ox, &oy);
+    rata_view_begin(s, ox, oy, st->cfg.zoom * RATA_ROOM_SCALE);
+    rata_surface_set_clip(s, (RECT){ 0, -8, box.right, box.bottom });   /* the top label of a scale is half above */
     POINT m = { -10000, -10000 };
     if (ov->hov_an == node) m = rata_canvas_an_point(st, vp, node, ov->mouse_x, ov->mouse_y);
-    rata_analyzer_draw(s, th, f_sm, ov->f_big, ov->audio, nd, node, (RECT){ 0, RATA_ROOM_HEAD, w, h }, m);
+    rata_analyzer_draw(s, th, f_sm, ov->f_big, ov->audio, nd, node, box, m);
     rata_view_end(s);
 }
 

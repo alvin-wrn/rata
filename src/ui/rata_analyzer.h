@@ -20,7 +20,7 @@ void rata_analyzer_frame(const RataAppState* st, struct RataAudioEngine* audio, 
 void rata_analyzer_freeze(bool on);
 bool rata_analyzer_frozen(void);
 
-/* What analyzer nd sees, in box: as wide as the node and as high as rata_node_room says, less the head.
+/* What analyzer nd sees, in box: the node less its head, in units of RATA_ROOM_SCALE.
    Within rata_view_begin box, mpt and the points below are in its units */
 void rata_analyzer_draw(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big, struct RataAudioEngine* audio,
                         const RataNode* nd, int node_idx, RECT box, POINT mpt);

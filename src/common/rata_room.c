@@ -4,8 +4,10 @@
 #include <math.h>
 #include <stdlib.h>
 
+/* In the units of what an analyzer sees */
 #define AN_W     340.0f
 #define AN_WIDE  680.0f          /* Diagnosis and Match: graph and advice side by side */
+
 #define GAP_X    40.0f           /* at most this much is kept free beside and below */
 #define GAP_Y    60.0f
 
@@ -38,7 +40,8 @@ void rata_node_room(const RataNode* nd, float* w, float* h) {
     case RATA_VPROC_ASSIST:      body = RATA_PICTURE_H + 88 + (on(nd, RATA_VAS_FALSE) ? 28 : 0); break;
     default: break;
     }
-    *h = (float)(RATA_ROOM_HEAD + body);
+    *w = roundf(*w * RATA_ROOM_SCALE);
+    *h = RATA_ROOM_HEAD + roundf((float)body * RATA_ROOM_SCALE);
 }
 
 /* A node or a map note, as it was (o) and as it will be */
