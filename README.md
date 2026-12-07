@@ -19,7 +19,13 @@
 >
 > The complete source code is available in this repository. If you are uncomfortable running the distributed binaries, you can inspect the source, build RATA yourself, or wait until the detection has been independently reviewed.
 >
-> An installer may eventually be provided once development settles down.
+> **If you trust RATA, you can exclude it from Windows Defender:**
+>
+> 1. Create a folder for RATA.
+> 2. Open **Windows Security → Virus & threat protection → Manage settings → Add or remove exclusions** and add that folder.
+> 3. Download the ZIP into that folder and extract it there.
+>
+> Defender won't scan anything inside an excluded folder, so keep only RATA in it.
 
 ## What is RATA?
 
@@ -224,7 +230,7 @@ Instead of providing a collection of fixed devices, RATA attempts to provide fle
 
 ### Nonlinear processing
 
-The Drive processor explores different approaches to:
+The Drive processors (Overdrive, Distortion, and Fuzz) explore different approaches to:
 
 - Overdrive, distortion, and fuzz.
 - Configurable nonlinear transfer functions.
