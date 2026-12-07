@@ -75,7 +75,7 @@ static inline const char* rata_audio_proc_name(int t) {
         "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain",
         "Overdrive", "Distortion", "Fuzz", "Delay", "Reverb", "Mic Placement", "Transient Shaper",
         "Waveform", "Spectrum", "Stereo", "Loudness", "Tonality",
-        "Gate", "Modulation", "Filter", "Noise Reduction", "Pitch Experimental", "Diagnosis", "Match"
+        "Gate", "Modulation", "Filter", "Noise Reduction", "Pitch", "Diagnosis", "Match"
     };
     return (t >= 0 && t < RATA_APROC_COUNT) ? names[t] : "Processor";
 }
@@ -198,11 +198,6 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->vib_trig_db     = -40.0f;
     nd->vib_wait_s      = 1.0f;
     nd->vib_mix         = 1.0f;
-    nd->pitch_on        = proc && pt == RATA_APROC_PITCH;
-    nd->pitch_st        = 0.0f;
-    nd->pitch_min_st    = -12.0f;
-    nd->pitch_max_st    = 12.0f;
-    nd->pitch_mix       = 1.0f;
     rata_eq_init_default(&nd->eq);
     nd->eq.enabled      = proc && pt == RATA_APROC_EQ;
     nd->comp_on         = proc && pt == RATA_APROC_COMPRESSOR;

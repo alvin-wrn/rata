@@ -1,4 +1,4 @@
-/* Pitch Experimental: each partial of the spectrum is moved to its new place.
+/* Pitch: each partial of the spectrum is moved to its new place.
  *
  * Three spectra follow the sound, with long frames for the low notes and short ones for the high
  * ones. Each frame ends at the newest sample and only a short piece at its end is ever heard: the
@@ -22,6 +22,14 @@
 #define GUARD  4                /* mirrored bins kept below 0 Hz */
 #define PERN   1024             /* transform that finds the period of the voice */
 #define ENV    1024             /* lines of the outline, up to half the sampling rate */
+
+/* By delay, in samples at 48 kHz: the piece of each frame that is heard (a power of two, at most
+   1024), from one frame to the next, and the fall of the analysis window. With a short piece a fall
+   of half of it loses about 3 dB of the low notes. */
+static const int kHeard[NSET] = { 64, 128, 256, 512, 1024 };
+static const int kHop[NSET]   = { 32, 32, 64, 128, 128 };
+static const int kFall[NSET]  = { 64, 128, 256, 256, 512 };
+
 typedef struct Peak {
     int   pk, start, end;
     float hz;                   /* cycles a sample */
@@ -141,9 +149,9 @@ RataPitchX* rata_pitchx_create(uint32_t sr)
     int mul = sr > 100000u ? 4 : sr > 50000u ? 2 : 1;
     p->mul  = mul;
     p->nmax = 4096 * mul;
-    p->set  = 1;
-    p->s    = 512 * mul;
-    p->hop  = 128 * mul;
+    p->set  = RATA_PITCHX_DEFAULT;
+    p->s    = kHeard[p->set] * mul;
+    p->hop  = kHop[p->set] * mul;
     const float split[NRES + 1] = { 0.0f, 520.0f, 2600.0f, 22050.0f };
     bool ok = tables(&p->per, PERN);
     for (int b = 0; b < NRES && ok; ++b) {
@@ -154,7 +162,7 @@ RataPitchX* rata_pitchx_create(uint32_t sr)
         r->gw = fa(h);
         for (int k = 0; k < NSET; ++k) {
             r->wa[k] = fa((size_t)n);
-            r->ws[k] = fa((size_t)(256 << k) * (size_t)mul);
+            r->ws[k] = fa((size_t)(kHeard[k] * mul));
             ok = ok && r->wa[k] && r->ws[k];
         }
         r->th = fa(h); r->dw = fa(h); r->pw = fa(h);
@@ -164,9 +172,9 @@ RataPitchX* rata_pitchx_create(uint32_t sr)
              r->gw && r->th && r->dw && r->pw && r->pkv;
         if (!ok) break;
         for (int k = 0; k < NSET; ++k) {
-            const int s = (256 << k) * mul, up = n - s / 2, hop = k == 0 ? s / 4 : 128 * mul;
-            for (int i = 0; i < n; ++i)      /* slow rise, quick fall within the last half of the heard piece */
-                r->wa[k][i] = (float)(i < up ? sin(1.5707963267948966 * (i + 0.5) / up) : cos(1.5707963267948966 * (i - up + 0.5) / (s / 2)));
+            const int s = kHeard[k] * mul, fall = kFall[k] * mul, up = n - fall, hop = kHop[k] * mul;
+            for (int i = 0; i < n; ++i)      /* slow rise, quick fall at the end */
+                r->wa[k][i] = (float)(i < up ? sin(1.5707963267948966 * (i + 0.5) / up) : cos(1.5707963267948966 * (i - up + 0.5) / fall));
             for (int i = 0; i < s; ++i) {
                 double h2 = 0.5 - 0.5 * cos(6.283185307179586 * (i + 0.5) / s);
                 r->ws[k][i] = (float)(h2 / r->wa[k][n - s + i] * (2.0 * hop / s) / n);
@@ -237,7 +245,7 @@ void rata_pitchx_reset(RataPitchX* p)
 uint32_t rata_pitchx_latency(int delay, uint32_t sr)
 {
     int mul = sr > 100000u ? 4 : sr > 50000u ? 2 : 1;
-    return (uint32_t)((256 << (delay < 0 ? 0 : delay >= NSET ? NSET - 1 : delay)) * mul);
+    return (uint32_t)(kHeard[delay < 0 ? 0 : delay >= NSET ? NSET - 1 : delay] * mul);
 }
 
 /* ---- One frame: spectrum and peaks of each resolution ---- */
@@ -494,11 +502,11 @@ void rata_pitchx_process(RataPitchX* p, const RataPitchXParams* q, float* lr, ui
     if (set != p->set) {
         rata_pitchx_reset(p);
         p->set = set;
-        p->s   = (256 << set) * p->mul;
-        p->hop = (set == 0 ? 64 : 128) * p->mul;
+        p->s   = kHeard[set] * p->mul;
+        p->hop = kHop[set] * p->mul;
     }
     float st = isfinite(q->semitones) ? q->semitones : 0.0f;
-    st = st < -36.0f ? -36.0f : st > 36.0f ? 36.0f : st;
+    st = st < -48.0f ? -48.0f : st > 48.0f ? 48.0f : st;
     const float ratio = powf(2.0f, st / 12.0f);
     while (frames > 0u) {
         /* Up to the next frame or the end of a ring */

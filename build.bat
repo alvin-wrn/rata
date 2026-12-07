@@ -51,7 +51,6 @@ echo [RATA] Building bin\rata.exe...
     src\audio\processors\rata_proc_loudness.c ^
     src\audio\processors\rata_proc_autotune.c ^
     src\audio\processors\rata_proc_vibrato.c ^
-    src\audio\processors\rata_proc_pitch.c ^
     src\audio\processors\rata_proc_pitchx.c ^
     src\audio\processors\rata_proc_eq.c ^
     src\audio\processors\rata_proc_equalizer.c ^

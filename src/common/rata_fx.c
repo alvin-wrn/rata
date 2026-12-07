@@ -374,13 +374,13 @@ static const RataFxParamDesc kDnsParams[] = {
 static const RataFxCurveDesc kDnsCurves[] = {
     { "weight", "Reduction by Frequency", RATA_FXC_EQ, -1, 0 },
 };
-/* ---- Pitch Experimental --------------------------------------------------------------------- */
-static const char* const kPtxDelay[] = { "Shortest (5 ms)", "Short (11 ms)", "Cleanest (21 ms)" };
+/* ---- Pitch ---------------------------------------------------------------------------------- */
+static const char* const kPtxDelay[] = { "1 ms", "3 ms", "5 ms", "11 ms", "21 ms" };
 static const RataFxParamDesc kPtxParams[] = {
-    NUM("shift", "Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -36.0f, 36.0f, -1, 0, NULL),
+    NUM("shift", "Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -48.0f, 48.0f, -1, 0, NULL),
     TOG("keep_formants", "Keep Formants", 0, -1, 0, "Voice"),
     NUM("formant", "Formant Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -24.0f, 24.0f, RATA_PTX_KEEP, 0, NULL),
-    CHO("delay", "Delay", kPtxDelay, 1, -1, 0, "Output"),
+    CHO("latency", "Delay", kPtxDelay, 2, -1, 0, "Output"),    /* "delay" in files: the three it had before (load_fx_key) */
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
 typedef char kChkPtx[(NCH(kPtxParams) == RATA_PTX_COUNT) ? 1 : -1];
@@ -644,7 +644,7 @@ static const RataFxDef kDefs[] = {
     { RATA_APROC_GAIN,       RATA_GAI_COUNT, kGaiParams,  0, NULL },
     { RATA_APROC_NORMALIZE,  RATA_NRM_COUNT, kNrmParams,  0, NULL },
     { RATA_APROC_DENOISE,    RATA_DNS_COUNT, kDnsParams,  RATA_DNS_C_COUNT, kDnsCurves },
-    { RATA_APROC_PITCHX,     RATA_PTX_COUNT, kPtxParams,  0, NULL },
+    { RATA_APROC_PITCH,      RATA_PTX_COUNT, kPtxParams,  0, NULL },
 };
 
 /* ---- Video: Color -------------------------------------------------------------------------

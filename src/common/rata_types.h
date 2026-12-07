@@ -100,7 +100,7 @@ typedef enum RataAudioProcType {
     RATA_APROC_TUNER      = 0,
     RATA_APROC_AUTOTUNE   = 1,
     RATA_APROC_VIBRATO    = 2,
-    RATA_APROC_PITCH      = 3,
+    RATA_APROC_PITCH_OLD  = 3,  /* the first Pitch: files that have it open as RATA_APROC_PITCH */
     RATA_APROC_EQ         = 4,
     RATA_APROC_COMPRESSOR = 5,
     RATA_APROC_LIMITER    = 6,
@@ -124,7 +124,7 @@ typedef enum RataAudioProcType {
     RATA_APROC_MODULATION = 22, /* Chorus, flanger, doubler, phaser, tremolo, auto-pan */
     RATA_APROC_FILTER     = 23, /* Resonant filter moved by an LFO and the playing (wah, wobble, bubble) */
     RATA_APROC_DENOISE    = 24, /* Noise reduction: spectral, hum removal */
-    RATA_APROC_PITCHX     = 25, /* Pitch Experimental: spectral shifter, formants */
+    RATA_APROC_PITCH      = 25, /* Spectral shifter, formants */
     RATA_APROC_DIAGNOSIS  = 26, /* Analyzer: what is wrong with the sound, and the chain that repairs it */
     RATA_APROC_MATCH      = 27, /* Analyzer: the chain that gives one sound the tone of another */
     RATA_APROC_COUNT      = 28
@@ -401,11 +401,6 @@ typedef struct RataNode {
     float           vib_trig_db;     /* -60.0f..0.0f dB (default -40.0f) */
     float           vib_wait_s;      /* 0.05f..5.0f s (default 1.0f) */
     float           vib_mix;         /* 0.0f..1.0f */
-    bool         pitch_on;
-    float        pitch_st;
-    float        pitch_min_st;
-    float        pitch_max_st;
-    float        pitch_mix;     /* 0.0f..1.0f */
     RataEqCurve  eq;            /* eq.enabled is the EQ bypass switch */
     bool         comp_on;
     float        comp_thresh_db;

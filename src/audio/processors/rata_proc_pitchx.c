@@ -1,4 +1,4 @@
-/* Pitch Experimental (table-driven): the node around rata_pitchx.c. The dry signal of Mix waits as
+/* Pitch (table-driven): the node around rata_pitchx.c. The dry signal of Mix waits as
    long as the shifted one, so both are heard together. */
 
 #include "rata_fx_family.h"

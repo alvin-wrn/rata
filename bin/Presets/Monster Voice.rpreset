@@ -18,18 +18,18 @@ fx_threshold=-46.0000,-90.0000,0.0000
 fx_range=40.0000,1.0000,90.0000
 [node 2]
 kind=7
-proc_type=3
+proc_type=25
 name=Low
 x=-98.0
 y=208.0
-pitch_st=-7
+fx_shift=-7.0000,-12.0000,12.0000
 [node 3]
 kind=7
-proc_type=3
+proc_type=25
 name=Sub
 x=98.0
 y=208.0
-pitch_st=-12
+fx_shift=-12.0000,-12.0000,12.0000
 [node 4]
 kind=7
 proc_type=10

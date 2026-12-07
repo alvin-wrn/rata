@@ -82,10 +82,6 @@ typedef struct RataProcState {
 
     float         on_fade;       /* 0 = the dry signal, 1 = processed (switching on / off) */
 
-    /* Pitch */
-    RataPitch*    pitch_l;
-    RataPitch*    pitch_r;
-
     /* Vibrato */
     RataPitch*    vib_pitch_l;
     RataPitch*    vib_pitch_r;
@@ -149,8 +145,6 @@ void  rata_proc_autotune_bypass(RataProcState* d);
 void  rata_proc_vibrato_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
 void  rata_proc_vibrato_bypass(RataProcState* d);
 
-void  rata_proc_pitch_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step);
-void  rata_proc_pitch_bypass(RataProcState* d);
 
 /* prepare() builds the tables of a sample rate (tens of ms, once): call it outside the audio
    thread. A bank starts zeroed; design() takes a new curve at any time and crossfades to it

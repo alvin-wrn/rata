@@ -59,7 +59,7 @@ static void impl_reset(RataFxDsp* f)
     case RATA_APROC_GAIN:       rata_gain_reset(f->impl);    break;
     case RATA_APROC_NORMALIZE:  rata_norm_reset(f->impl);    break;
     case RATA_APROC_DENOISE:    rata_dns_reset(f->impl);     break;
-    case RATA_APROC_PITCHX:     rata_ptx_reset(f->impl);     break;
+    case RATA_APROC_PITCH:      rata_ptx_reset(f->impl);     break;
     default: break;
     }
 }
@@ -90,7 +90,7 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
     case RATA_APROC_GAIN:       f->impl = rata_gain_create(sr);            break;
     case RATA_APROC_NORMALIZE:  f->impl = rata_norm_create(sr);            break;
     case RATA_APROC_DENOISE:    f->impl = rata_dns_create(sr);             break;
-    case RATA_APROC_PITCHX:     f->impl = rata_ptx_create(sr);             break;
+    case RATA_APROC_PITCH:      f->impl = rata_ptx_create(sr);             break;
     default: break;
     }
     if (!f->impl) { free(f); return NULL; }
@@ -127,7 +127,7 @@ void rata_fx_dsp_destroy(RataFxDsp* f)
     case RATA_APROC_GAIN:       rata_gain_destroy(f->impl);    break;
     case RATA_APROC_NORMALIZE:  rata_norm_destroy(f->impl);    break;
     case RATA_APROC_DENOISE:    rata_dns_destroy(f->impl);     break;
-    case RATA_APROC_PITCHX:     rata_ptx_destroy(f->impl);     break;
+    case RATA_APROC_PITCH:      rata_ptx_destroy(f->impl);     break;
     default: break;
     }
     free(f);
@@ -162,7 +162,7 @@ void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t s
     case RATA_APROC_GAIN:       rata_gain_process(f->impl, fx, lr, step);     break;
     case RATA_APROC_NORMALIZE:  rata_norm_process(f->impl, fx, lr, step);     break;
     case RATA_APROC_DENOISE:    rata_dns_process(f->impl, fx, lr, step);      break;
-    case RATA_APROC_PITCHX:     rata_ptx_process(f->impl, fx, lr, step);      break;
+    case RATA_APROC_PITCH:      rata_ptx_process(f->impl, fx, lr, step);      break;
     default: break;
     }
     f->cleared = false;
@@ -189,7 +189,7 @@ uint32_t rata_fx_dsp_latency(const RataFxDsp* f, const RataFxSettings* fx, uint3
     case RATA_APROC_GATE:       ms = fx->val[RATA_GTE_LOOKAHEAD]; break;
     case RATA_APROC_TRANSIENT:  ms = fx->val[RATA_TRS_LOOKAHEAD]; break;
     case RATA_APROC_DENOISE:    ms = fx->val[RATA_DNS_LOOKAHEAD]; break;
-    case RATA_APROC_PITCHX:     return rata_ptx_latency(fx, sr);
+    case RATA_APROC_PITCH:      return rata_ptx_latency(fx, sr);
     case RATA_APROC_OVERDRIVE:
     case RATA_APROC_DISTORTION:
     case RATA_APROC_FUZZ:       return rata_drive_latency(f->impl);

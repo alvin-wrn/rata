@@ -22,11 +22,11 @@ fx_release=110.0000,5.0000,2000.0000
 fx_makeup=5.0000,-12.0000,24.0000
 [node 2]
 kind=7
-proc_type=3
+proc_type=25
 name=Octave Up
 x=196.0
 y=208.0
-pitch_st=12
+fx_shift=12.0000,-12.0000,12.0000
 [node 3]
 kind=7
 proc_type=22

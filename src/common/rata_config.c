@@ -225,6 +225,10 @@ static bool load_fx_key(RataNode* nd, const char* k, const char* v) {
         return false;
     }
     if (strncmp(k, "fx_", 3) != 0) return false;
+    if (def->proc_type == RATA_APROC_PITCH && nd->kind == RATA_NODE_AUDIO_PROC && strcmp(k, "fx_delay") == 0) {
+        rata_fx_set_value(&nd->fx, def, RATA_PTX_DELAY, (float)(atoi(v) + 2));   /* 5, 11 and 21 ms, before 1 and 3 existed */
+        return true;
+    }
     for (int i = 0; i < def->n_params; ++i) {
         if (strcmp(k + 3, def->params[i].key) != 0) continue;
         const RataFxParamDesc* d = &def->params[i];
@@ -309,6 +313,21 @@ static void legacy_dynamics_to_fx(RataNode* nd) {
     }
 }
 
+/* The keys of the first Pitch. Its limits can be missing (presets): the value moves them. */
+static bool load_old_pitch_key(RataNode* nd, const char* k, const char* v) {
+    if (strncmp(k, "pitch_", 6) != 0) return false;
+    if (nd->kind != RATA_NODE_AUDIO_PROC || nd->proc_type != RATA_APROC_PITCH) return true;
+    const RataFxDef* def = rata_node_fx_def(nd);
+    float x = (float)atof(v);
+    if (!def || !isfinite(x)) return true;
+    if      (strcmp(k, "pitch_on") == 0)     nd->fx.on = parse_bool(v);
+    else if (strcmp(k, "pitch_st") == 0)     rata_fx_set_value(&nd->fx, def, RATA_PTX_SHIFT, x);
+    else if (strcmp(k, "pitch_min_st") == 0) rata_fx_set_bound(&nd->fx, def, RATA_PTX_SHIFT, 0, x);
+    else if (strcmp(k, "pitch_max_st") == 0) rata_fx_set_bound(&nd->fx, def, RATA_PTX_SHIFT, 1, x);
+    else if (strcmp(k, "pitch_mix") == 0)    rata_fx_set_value(&nd->fx, def, RATA_PTX_MIX, parse_mix_val(v) * 100.0f);
+    return true;
+}
+
 static void load_node_key_inner(RataNode* nd, const char* k, const char* v);
 
 static void load_node_key(RataNode* nd, const char* k, const char* v) {
@@ -327,9 +346,10 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
         nd->proc_type = atoi(v);
         int cnt = (nd->kind == RATA_NODE_VIDEO_PROC) ? RATA_VPROC_COUNT : RATA_APROC_COUNT;
         if (nd->proc_type < 0 || nd->proc_type >= cnt) nd->proc_type = 0;
+        if (nd->kind == RATA_NODE_AUDIO_PROC && nd->proc_type == RATA_APROC_PITCH_OLD) nd->proc_type = RATA_APROC_PITCH;
         rata_node_init_defaults(nd);
     }
-    else if (strcmp(k, "name") == 0)        snprintf(nd->name, sizeof(nd->name), "%s", v);
+    else if (strcmp(k, "name") == 0)        snprintf(nd->name, sizeof(nd->name), "%s", strcmp(v, "Pitch Experimental") == 0 ? "Pitch" : v);   /* its name before */
     else if (strcmp(k, "dev_id") == 0)      { utf8_to_wide(v, nd->dev_id, 256); rata_node_source_defaults(nd); }
     else if (strcmp(k, "bus_id") == 0)      nd->bus_id = (uint32_t)atoi(v);
     else if (strcmp(k, "layout_id") == 0)   nd->layout_id = (uint32_t)atoi(v);
@@ -374,11 +394,7 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "vib_wait") == 0)       nd->vib_wait_s = parse_clamped(v, 0.05f, 5.0f, 1.0f);
     else if (strcmp(k, "vib_mix") == 0)        nd->vib_mix = parse_mix_val(v);
     /* Pitch */
-    else if (strcmp(k, "pitch_on") == 0)       nd->pitch_on = parse_bool(v);
-    else if (strcmp(k, "pitch_st") == 0)       nd->pitch_st = (float)atof(v);
-    else if (strcmp(k, "pitch_min_st") == 0)   nd->pitch_min_st = (float)atof(v);
-    else if (strcmp(k, "pitch_max_st") == 0)   nd->pitch_max_st = (float)atof(v);
-    else if (strcmp(k, "pitch_mix") == 0)      nd->pitch_mix = parse_mix_val(v);
+    else if (load_old_pitch_key(nd, k, v)) {}
     /* EQ */
     else if (parse_curve_key(&nd->eq, "eq_", k, v, false)) {}
     else if (load_fx_key(nd, k, v)) {}
@@ -718,7 +734,7 @@ static void clean_curve(RataEqCurve* c) {
 }
 
 static void clean_node(RataNode* nd) {
-    float* fin[] = { &nd->x, &nd->y, &nd->w, &nd->h, &nd->pitch_st, &nd->pitch_min_st, &nd->pitch_max_st,
+    float* fin[] = { &nd->x, &nd->y, &nd->w, &nd->h,
                      &nd->norm_target_db, &nd->norm_min_db, &nd->norm_max_db, &nd->gain_db, &nd->gain_min_db, &nd->gain_max_db };
     for (size_t i = 0; i < sizeof(fin) / sizeof(fin[0]); ++i) if (!isfinite(*fin[i])) *fin[i] = 0.0f;
     if (nd->w < 80.0f) nd->w = 168.0f;
@@ -1077,10 +1093,6 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
             fprintf(f, "vib_on=%d\nvib_min=%.2f\nvib_max=%.2f\nvib_unit=%d\nvib_ms=%.1f\nvib_bpm=%.1f\nvib_trig_on=%d\nvib_trig=%.2f\nvib_wait=%.2f\nvib_mix=%.3f\n",
                     nd->vib_on ? 1 : 0, nd->vib_min_st, nd->vib_max_st, (int)nd->vib_rate_unit, nd->vib_rate_ms,
                     nd->vib_rate_bpm, nd->vib_trig_on ? 1 : 0, nd->vib_trig_db, nd->vib_wait_s, nd->vib_mix);
-            break;
-        case RATA_APROC_PITCH:
-            fprintf(f, "pitch_on=%d\npitch_st=%.2f\npitch_min_st=%.2f\npitch_max_st=%.2f\npitch_mix=%.3f\n",
-                    nd->pitch_on ? 1 : 0, nd->pitch_st, nd->pitch_min_st, nd->pitch_max_st, nd->pitch_mix);
             break;
         default:
             save_fx(f, nd);

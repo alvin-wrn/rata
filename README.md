@@ -167,21 +167,16 @@ RATA's ASIO driver allows compatible applications to exchange audio with the rou
 
 Pitch shifting remains an important part of RATA's identity.
 
-There are two different approaches available:
+It started because I wanted to play my guitar as if it were a bass without sacrificing the feeling of playing an instrument in real time.
 
-**Pitch**
+**Pitch** is a custom polyphonic, spectral pitch shifter:
 
-The original custom polyphonic pitch-shifting engine developed for LAD, with an emphasis on low latency and instrumental responsiveness.
+- Both channels share the same analysis and the same phases, so the stereo image stays as it was in the original signal.
+- Formants can stay in place or move on their own.
+- The delay can be chosen: 1, 3, 5 (default), 11, or 21 ms. A shorter delay responds faster; a longer one is cleaner, above all with low notes and sustained chords.
+- The dry signal of its Mix control waits as long as the shifted one, so both are heard together.
 
-It was originally developed because I wanted to play my guitar as if it were a bass without sacrificing the feeling of playing an instrument in real time.
-
-**Pitch Experimental**
-
-An alternative spectral pitch-shifting engine that explores different approaches to spectral reconstruction, stereo coherence, and formant preservation.
-
-The two implementations coexist because different algorithms can be more suitable for different signals and applications.
-
-A theoretically more elaborate algorithm isn't necessarily the most appropriate one for every situation.
+The original pitch-shifting engine, developed for LAD, still drives Auto-Tune and Vibrato.
 
 ### Musical transformations
 

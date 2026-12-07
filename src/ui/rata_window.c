@@ -93,9 +93,6 @@ typedef enum RataDspParamId {
     DSP_PARAM_NORM_VAL,
     DSP_PARAM_NORM_MIN,
     DSP_PARAM_NORM_MAX,
-    DSP_PARAM_PITCH_VAL,
-    DSP_PARAM_PITCH_MIN,
-    DSP_PARAM_PITCH_MAX,
     DSP_PARAM_AT_STRICT,
     DSP_PARAM_AT_TRIG,
     DSP_PARAM_AT_WAIT,
@@ -111,7 +108,6 @@ typedef enum RataDspParamId {
     DSP_PARAM_EQ_XMIN,
     DSP_PARAM_EQ_XMAX,
     DSP_PARAM_AT_MIX,
-    DSP_PARAM_PITCH_MIX,
     DSP_PARAM_EQ_MIX,
     DSP_PARAM_COMP_MIX,
     DSP_PARAM_LIM_MIX,
@@ -276,13 +272,6 @@ typedef struct RataInspHits {
     RECT               r_insp_vib_wait_val;
     RECT               r_insp_vib_mix_slider;
     RECT               r_insp_vib_mix_val;
-    RECT               r_insp_pitch_btn;
-    RECT               r_insp_pitch_val;
-    RECT               r_insp_pitch_min;
-    RECT               r_insp_pitch_max;
-    RECT               r_insp_pitch_slider;
-    RECT               r_insp_pitch_mix_slider;
-    RECT               r_insp_pitch_mix_val;
     RECT               r_insp_comp_btn;
     RECT               r_insp_comp_thresh_slider;
     RECT               r_insp_comp_thresh_val;
@@ -490,7 +479,7 @@ typedef struct RataWinState {
 
     /* Docked right sticky node DSP inspector (opened on double-click, closed on X) */
     int                insp_node_idx;
-    int                insp_drag_slider; /* 0=none, 1=vol, 2=norm, 3=pitch, 4=at_strict, 5=thresh, 6=ratio, 7=makeup, 8=lim_ceil, 9..14=dry/wet mix */
+    int                insp_drag_slider; /* 0=none, 1=vol, 2=norm, 4=at_strict, 5=thresh, 6=ratio, 7=makeup, 8=lim_ceil, 9..13=dry/wet mix */
     int                eq_drag_kind;     /* 0 = Corrective EQ, 1 = Tonal EQ */
     int                eq_drag_pt;       /* -1 or point index */
     /* Pointer the drags follow: the mouse, or a tenth of its movement with Shift */
@@ -611,17 +600,16 @@ static void release_mouse(RataWinState* ws) {
 static bool preset_commit_modal(RataWinState* ws);
 
 /* Dry/Wet controls of the Audio Processor types that have one (indices match DSP_PARAM_*_MIX) */
-#define RATA_INSP_MIX_N 6
+#define RATA_INSP_MIX_N 5
 
 static float* insp_mix_ptr(RataNode* nd, int idx) {
     if (!nd) return NULL;
     switch (idx) {
         case 0: return &nd->at_mix;
-        case 1: return &nd->pitch_mix;
-        case 2: return &nd->eq.mix;
-        case 3: return &nd->comp_mix;
-        case 4: return &nd->lim_mix;
-        case 5: return &nd->vib_mix;
+        case 1: return &nd->eq.mix;
+        case 2: return &nd->comp_mix;
+        case 3: return &nd->lim_mix;
+        case 4: return &nd->vib_mix;
         default: return NULL;
     }
 }
@@ -630,11 +618,10 @@ static void insp_mix_rects(const RataWinState* ws, int idx, RECT* out_sl, RECT* 
     RECT sl = {0}, vr = {0};
     switch (idx) {
         case 0: sl = ws->ih.r_insp_at_mix_slider;     vr = ws->ih.r_insp_at_mix_val;     break;
-        case 1: sl = ws->ih.r_insp_pitch_mix_slider;  vr = ws->ih.r_insp_pitch_mix_val;  break;
-        case 2: sl = ws->ih.eq_box.mix_slider;   vr = ws->ih.eq_box.mix_val;   break;
-        case 3: sl = ws->ih.r_insp_comp_mix_slider;   vr = ws->ih.r_insp_comp_mix_val;   break;
-        case 4: sl = ws->ih.r_insp_lim_mix_slider;    vr = ws->ih.r_insp_lim_mix_val;    break;
-        case 5: sl = ws->ih.r_insp_vib_mix_slider;    vr = ws->ih.r_insp_vib_mix_val;    break;
+        case 1: sl = ws->ih.eq_box.mix_slider;   vr = ws->ih.eq_box.mix_val;   break;
+        case 2: sl = ws->ih.r_insp_comp_mix_slider;   vr = ws->ih.r_insp_comp_mix_val;   break;
+        case 3: sl = ws->ih.r_insp_lim_mix_slider;    vr = ws->ih.r_insp_lim_mix_val;    break;
+        case 4: sl = ws->ih.r_insp_vib_mix_slider;    vr = ws->ih.r_insp_vib_mix_val;    break;
         default: break;
     }
     if (out_sl)  *out_sl  = sl;
@@ -643,7 +630,7 @@ static void insp_mix_rects(const RataWinState* ws, int idx, RECT* out_sl, RECT* 
 
 static const char* insp_mix_title(int idx) {
     static const char* kTitles[RATA_INSP_MIX_N] = {
-        "Auto-Tune Dry/Wet (%)", "Pitch Dry/Wet (%)", "EQ Dry/Wet (%)",
+        "Auto-Tune Dry/Wet (%)", "EQ Dry/Wet (%)",
         "Compressor Dry/Wet (%)", "Limiter Dry/Wet (%)", "Vibrato Dry/Wet (%)"
     };
     return (idx >= 0 && idx < RATA_INSP_MIX_N) ? kTitles[idx] : "Dry/Wet (%)";
@@ -2495,28 +2482,6 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     nd->norm_max_db = val;
                     if (nd->norm_target_db > val) nd->norm_target_db = val;
                     break;
-                case DSP_PARAM_PITCH_VAL:
-                    if (val < -48.0f) val = -48.0f;
-                    if (val >  48.0f) val =  48.0f;
-                    val = (float)round_half_up_val((double)val, 2);
-                    if (val < nd->pitch_min_st) nd->pitch_min_st = val;
-                    if (val > nd->pitch_max_st) nd->pitch_max_st = val;
-                    nd->pitch_st = val;
-                    break;
-                case DSP_PARAM_PITCH_MIN:
-                    if (val < -48.0f) val = -48.0f;
-                    if (val >  47.5f) val =  47.5f;
-                    if (val >= nd->pitch_max_st - 0.5f) val = nd->pitch_max_st - 0.5f;
-                    nd->pitch_min_st = val;
-                    if (nd->pitch_st < val) nd->pitch_st = val;
-                    break;
-                case DSP_PARAM_PITCH_MAX:
-                    if (val >  48.0f) val =  48.0f;
-                    if (val < -47.5f) val = -47.5f;
-                    if (val <= nd->pitch_min_st + 0.5f) val = nd->pitch_min_st + 0.5f;
-                    nd->pitch_max_st = val;
-                    if (nd->pitch_st > val) nd->pitch_st = val;
-                    break;
                 case DSP_PARAM_AT_STRICT:
                     if (val < 0.0f) val = 0.0f;
                     if (val > 100.0f) val = 100.0f;
@@ -2593,7 +2558,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     ec->x_max = val;
                     break;
                 }
-                case DSP_PARAM_AT_MIX:   case DSP_PARAM_PITCH_MIX: case DSP_PARAM_EQ_MIX:
+                case DSP_PARAM_AT_MIX:   case DSP_PARAM_EQ_MIX:
                 case DSP_PARAM_COMP_MIX: case DSP_PARAM_LIM_MIX:   case DSP_PARAM_VIB_MIX: {
                     int midx = ws->modal_param_id - DSP_PARAM_AT_MIX;
                     float* mp = insp_mix_ptr(nd, midx);
@@ -10066,38 +10031,6 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
     y += 22;
 
     }
-    if (pt == RATA_APROC_PITCH) {
-    /* 4) Pitch Shifter (LAD 112-band Quadrature SVF) */
-    ws->ih.r_insp_pitch_btn    = (RECT){ px + 12, y, px + 114, y + 22 };
-    ws->ih.r_insp_pitch_val    = (RECT){ px + pw - 88, y + 1, px + pw - 14, y + 21 };
-    ws->ih.r_insp_pitch_slider = (RECT){ px + 12, y + 26, px + pw - 14, y + 38 };
-    ws->ih.r_insp_pitch_min    = (RECT){ px + 12, y + 42, px + 68, y + 60 };
-    ws->ih.r_insp_pitch_max    = (RECT){ px + pw - 70, y + 42, px + pw - 14, y + 60 };
-
-    rata_fill_round_rect(s, ws->ih.r_insp_pitch_btn, 5.0f,
-                         nd->pitch_on ? th->accent : (PtInRect(&ws->ih.r_insp_pitch_btn, mpt) ? th->bg_hover : th->bg_chrome),
-                         nd->pitch_on ? th->accent_hi : th->border, nd->pitch_on ? 0.0f : 0.7f);
-    rata_fill_round_rect(s, ws->ih.r_insp_pitch_val, 4.0f, th->bg_chrome, PtInRect(&ws->ih.r_insp_pitch_val, mpt) ? th->accent : th->border, 0.8f);
-    rata_fill_round_rect(s, ws->ih.r_insp_pitch_min, 4.0f, th->bg_chrome, PtInRect(&ws->ih.r_insp_pitch_min, mpt) ? th->accent : th->border, 0.7f);
-    rata_fill_round_rect(s, ws->ih.r_insp_pitch_max, 4.0f, th->bg_chrome, PtInRect(&ws->ih.r_insp_pitch_max, mpt) ? th->accent : th->border, 0.7f);
-    draw_insp_slider(ws, th, ws->ih.r_insp_pitch_slider, nd->pitch_st, nd->pitch_min_st, nd->pitch_max_st,
-                     nd->pitch_on ? th->accent_hi : th->text_muted);
-
-    swprintf(vbuf, 32, L"%+.2f st", round_half_up_val((double)nd->pitch_st, 2));
-    swprintf(vmin, 24, L"%+.0f st", round_half_up_val((double)nd->pitch_min_st, 0));
-    swprintf(vmax, 24, L"%+.0f st", round_half_up_val((double)nd->pitch_max_st, 0));
-    GdiFlush();
-    rata_draw_text(s->hdc, ws->ih.r_insp_pitch_btn, L"Pitch",
-                   nd->pitch_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->ih.r_insp_pitch_val, vbuf, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->ih.r_insp_pitch_min, vmin, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
-    rata_draw_text(s->hdc, ws->ih.r_insp_pitch_max, vmax, th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
-
-    y = render_insp_mix_row(ws, th, px, pw, y + 66, nd->pitch_on, nd->pitch_mix, &ws->ih.r_insp_pitch_mix_slider, &ws->ih.r_insp_pitch_mix_val, mpt) + 21;
-    draw_insp_sep(s, th, px, pw, y);
-    y += 22;
-
-    }
     if (pt == RATA_APROC_EQ) {
     /* 4) Corrective EQ */
     y = render_eq_section(ws, th, px, pw, y, 0, L"EQ", &nd->eq) + 21;
@@ -12283,7 +12216,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     switch (ws->insp_drag_slider) {
                         case 1: tr = ws->ih.r_insp_gain_slider; break;
                         case 2: tr = ws->ih.r_insp_norm_slider; break;
-                        case 3: tr = ws->ih.r_insp_pitch_slider; break;
                         case 4: tr = ws->ih.r_insp_at_strict_slider; break;
                         case 5: tr = ws->ih.r_insp_comp_thresh_slider; break;
                         case 6: tr = ws->ih.r_insp_comp_ratio_slider; break;
@@ -12316,10 +12248,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 2:
                             nd->norm_target_db = nd->norm_min_db + t * (nd->norm_max_db - nd->norm_min_db);
                             if (nd->norm_target_db > 0.0f) nd->norm_target_db = 0.0f;
-                            break;
-                        case 3:
-                            nd->pitch_st = nd->pitch_min_st + t * (nd->pitch_max_st - nd->pitch_min_st);
-                            nd->pitch_st = (wp & MK_SHIFT) ? roundf(nd->pitch_st * 100.0f) / 100.0f : roundf(nd->pitch_st);
                             break;
                         case 4:
                             nd->at_strictness = t;
@@ -12832,15 +12760,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         nd->norm_target_db = -6.0f;
                         if (nd->norm_min_db > -6.0f) nd->norm_min_db = -6.0f;
                         if (nd->norm_max_db < -6.0f) nd->norm_max_db = -6.0f;
-                        rata_audio_sync(ws->audio);
-                        rata_config_save(ws->app);
-                        InvalidateRect(hwnd, NULL, FALSE);
-                        return 0;
-                    }
-                    if (PtInRect(&ws->ih.r_insp_pitch_slider, pt)) {
-                        nd->pitch_st = 0.0f;
-                        if (nd->pitch_min_st > 0.0f) nd->pitch_min_st = 0.0f;
-                        if (nd->pitch_max_st < 0.0f) nd->pitch_max_st = 0.0f;
                         rata_audio_sync(ws->audio);
                         rata_config_save(ws->app);
                         InvalidateRect(hwnd, NULL, FALSE);
@@ -13634,7 +13553,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                 }
 
-                /* Dry/Wet sliders and percentage boxes (0..6 = Auto-Tune, Pitch, Corr EQ, Comp, Tonal EQ, Limiter, Vibrato) */
+                /* Dry/Wet sliders and percentage boxes (0..4 = Auto-Tune, EQ, Compressor, Limiter, Vibrato) */
                 for (int m = 0; m < RATA_INSP_MIX_N; ++m) {
                     RECT msl, mval;
                     insp_mix_rects(ws, m, &msl, &mval);
@@ -13937,43 +13856,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
                     }
-                }
-
-                /* 4) Pitch */
-                if (PtInRect(&ws->ih.r_insp_pitch_btn, pt)) {
-                    nd->pitch_on = !nd->pitch_on;
-                    rata_audio_sync(ws->audio);
-                    rata_config_save(ws->app);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->ih.r_insp_pitch_val, pt)) {
-                    open_dsp_modal(ws, sni, DSP_PARAM_PITCH_VAL, "Pitch Shift (st)", nd->pitch_st, 2);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->ih.r_insp_pitch_min, pt)) {
-                    open_dsp_modal(ws, sni, DSP_PARAM_PITCH_MIN, "Pitch Min Bound (st)", nd->pitch_min_st, 0);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->ih.r_insp_pitch_max, pt)) {
-                    open_dsp_modal(ws, sni, DSP_PARAM_PITCH_MAX, "Pitch Max Bound (st)", nd->pitch_max_st, 0);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
-                }
-                if (PtInRect(&ws->ih.r_insp_pitch_slider, pt)) {
-                    int tw = ws->ih.r_insp_pitch_slider.right - ws->ih.r_insp_pitch_slider.left;
-                    float t = (tw > 1) ? ((float)(x - ws->ih.r_insp_pitch_slider.left) / (float)tw) : 0.0f;
-                    if (t < 0.0f) t = 0.0f;
-                    if (t > 1.0f) t = 1.0f;
-                    nd->pitch_st = nd->pitch_min_st + t * (nd->pitch_max_st - nd->pitch_min_st);
-                    nd->pitch_st = (wp & MK_SHIFT) ? roundf(nd->pitch_st * 100.0f) / 100.0f : roundf(nd->pitch_st);
-                    ws->insp_drag_slider = 3;
-                    SetCapture(hwnd);
-                    rata_audio_sync(ws->audio);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    return 0;
                 }
 
                 /* EQ */

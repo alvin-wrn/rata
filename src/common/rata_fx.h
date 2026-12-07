@@ -247,7 +247,7 @@ enum {
 enum { RATA_DNSP_FOLLOW = 0, RATA_DNSP_LEARN, RATA_DNSP_HOLD };
 enum { RATA_DNS_C_WEIGHT = 0, RATA_DNS_C_COUNT };
 
-/* Pitch Experimental: moves the partials of the spectrum; formants can stay or move on their own */
+/* Pitch: moves the partials of the spectrum; formants can stay or move on their own */
 enum { RATA_PTX_SHIFT = 0, RATA_PTX_KEEP, RATA_PTX_FORMANT, RATA_PTX_DELAY, RATA_PTX_MIX, RATA_PTX_COUNT };
 
 /* Gate: downward expander (threshold, ratio, knee, range) with a hysteresis that keeps it open,

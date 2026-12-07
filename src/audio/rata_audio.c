@@ -98,7 +98,7 @@ typedef struct NodeDsp {             /* heavy instances of one Audio Processor n
     uint32_t      uid, sr;
     int           type;
     RataAutotune* at;
-    RataPitch    *pitch_l, *pitch_r, *vib_l, *vib_r;
+    RataPitch    *vib_l, *vib_r;
     RataFxDsp*    fx;
     float*        tuner;
 } NodeDsp;
@@ -418,8 +418,6 @@ static void dsp_put(NodeDsp* d)
 {
     if (!d || --d->refs > 0) return;
     if (d->at)      rata_autotune_destroy(d->at);
-    if (d->pitch_l) rata_pitch_destroy(d->pitch_l);
-    if (d->pitch_r) rata_pitch_destroy(d->pitch_r);
     if (d->vib_l)   rata_pitch_destroy(d->vib_l);
     if (d->vib_r)   rata_pitch_destroy(d->vib_r);
     if (d->fx)      rata_fx_dsp_destroy(d->fx);
@@ -486,8 +484,7 @@ static NodeDsp* dsp_make(const RataNode* nd, uint32_t uid, uint32_t sr)
     d->type = nd->proc_type;
     switch (nd->proc_type) {
     case RATA_APROC_AUTOTUNE: d->at = rata_autotune_create(sr); break;
-    case RATA_APROC_VIBRATO:  d->vib_l   = rata_pitch_create(sr); d->vib_r   = rata_pitch_create(sr); break;
-    case RATA_APROC_PITCH:    d->pitch_l = rata_pitch_create(sr); d->pitch_r = rata_pitch_create(sr); break;
+    case RATA_APROC_VIBRATO:  d->vib_l = rata_pitch_create(sr); d->vib_r = rata_pitch_create(sr); break;
     case RATA_APROC_TUNER:    d->tuner = (float*)calloc(RATA_PROC_TUNER_RING, sizeof(float)); break;
     default:
         if (rata_fx_is_fx(nd->proc_type)) d->fx = rata_fx_dsp_create(nd->proc_type, sr, &nd->fx);
@@ -1343,7 +1340,7 @@ static DWORD WINAPI io_thread_proc(LPVOID param)
 static void clear_instances(RataProcState* d)
 {
     d->autotune = NULL;
-    d->pitch_l  = d->pitch_r = d->vib_pitch_l = d->vib_pitch_r = NULL;
+    d->vib_pitch_l = d->vib_pitch_r = NULL;
     d->fx         = NULL;
     d->tuner_ring = NULL;
 }
@@ -1398,8 +1395,6 @@ static void adopt_graph(RataAudioEngine* eng, Graph* g)
             clear_instances(d);
             if (n->dsp) {
                 d->autotune    = n->dsp->at;
-                d->pitch_l     = n->dsp->pitch_l;
-                d->pitch_r     = n->dsp->pitch_r;
                 d->vib_pitch_l = n->dsp->vib_l;
                 d->vib_pitch_r = n->dsp->vib_r;
                 d->fx          = n->dsp->fx;

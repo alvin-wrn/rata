@@ -101,7 +101,6 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     switch (type) {
     case RATA_APROC_AUTOTUNE: on = on && nd->at_on;    ready = d->autotune != NULL;    mix = nd->at_mix;    break;
     case RATA_APROC_VIBRATO:  on = on && nd->vib_on;   ready = d->vib_pitch_l != NULL; mix = nd->vib_mix;   break;
-    case RATA_APROC_PITCH:    on = on && nd->pitch_on; ready = d->pitch_l != NULL;     mix = nd->pitch_mix; break;
     default:
         if (!rata_fx_is_fx(type)) return;
         /* Table-driven processors: Mix, latency alignment and tails are handled inside */
@@ -117,7 +116,6 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
         switch (type) {
         case RATA_APROC_AUTOTUNE: rata_proc_autotune_bypass(d); break;
         case RATA_APROC_VIBRATO:  rata_proc_vibrato_bypass(d);  break;
-        case RATA_APROC_PITCH:    rata_proc_pitch_bypass(d);    break;
         default:                  if (fx) fx_idle(d);           break;
         }
         return;
@@ -129,7 +127,6 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     switch (type) {
     case RATA_APROC_AUTOTUNE: rata_proc_autotune_process(d, nd, lr, step, ctx);    break;
     case RATA_APROC_VIBRATO:  rata_proc_vibrato_process(d, nd, lr, step, ctx->sr); break;
-    case RATA_APROC_PITCH:    rata_proc_pitch_process(d, nd, lr, step);            break;
     default: {
         float in_db, gr_db;
         rata_fx_dsp_process(d->fx, nd, lr, step, ctx->sc);
