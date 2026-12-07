@@ -1,0 +1,208 @@
+rata_preset=1
+category=voice
+tags=microphone broadcast radio narration loudness
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=7
+proc_type=21
+name=Gate
+x=0.0
+y=104.0
+fx_threshold=-48.0000,-90.0000,0.0000
+fx_ratio=2.5000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_range=18.0000,1.0000,90.0000
+fx_hysteresis=5.0000,0.0000,24.0000
+fx_attack=2.0000,0.0500,100.0000
+fx_hold=160.0000,0.0000,500.0000
+fx_release=260.0000,5.0000,2000.0000
+fx_detect_low_cut=120.0000,10.0000,2000.0000
+[node 2]
+kind=7
+proc_type=4
+name=EQ
+x=0.0
+y=208.0
+eq_en=1
+eq_n=8
+eq_pt0=0.10034,-24.00
+eq_pt1=0.18136,-9.00
+eq_pt2=0.25938,2.00
+eq_pt3=0.40137,-3.50
+eq_pt4=0.56632,0.00
+eq_pt5=0.77407,3.00
+eq_pt6=0.84802,-1.00
+eq_pt7=0.92605,2.00
+[node 3]
+kind=7
+proc_type=5
+name=Leveler
+x=0.0
+y=312.0
+fx_threshold=-32.0000,-60.0000,0.0000
+fx_ratio=2.2000,1.0000,20.0000
+fx_knee=14.0000,0.0000,24.0000
+fx_attack=25.0000,0.1000,200.0000
+fx_release=320.0000,5.0000,2000.0000
+fx_detect=80.0000,0.0000,100.0000
+fx_rms_time=30.0000,1.0000,100.0000
+fx_makeup=5.0000,-12.0000,24.0000
+[node 4]
+kind=7
+proc_type=5
+name=Peaks
+x=0.0
+y=416.0
+fx_threshold=-18.0000,-60.0000,0.0000
+fx_ratio=4.0000,1.0000,20.0000
+fx_knee=6.0000,0.0000,24.0000
+fx_attack=3.0000,0.1000,200.0000
+fx_release=90.0000,5.0000,2000.0000
+fx_sc_low_cut=100.0000,20.0000,500.0000
+fx_makeup=3.0000,-12.0000,24.0000
+[node 5]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=520.0
+fx_input=5.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+fx_release=90.0000,1.0000,1000.0000
+[node 6]
+kind=7
+proc_type=19
+name=Loudness
+x=0.0
+y=624.0
+fx_target=-16.0000,-30.0000,-6.0000
+[node 7]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=728.0
+dev_id=ROLE:OUT
+muted=1
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[wire 10]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 11]
+src=5
+sp=1
+dst=6
+dp=1
+[wire 12]
+src=6
+sp=0
+dst=7
+dp=0
+[wire 13]
+src=6
+sp=1
+dst=7
+dp=1
+[note 0]
+kind=1
+node=3
+color=2
+title=What it does
+text=Slow and gentle: it rides the volume like a hand on a fader.
+[note 1]
+kind=1
+node=4
+color=2
+title=What it does
+text=Fast: it only catches the peaks the Leveler is too slow for.
+[note 2]
+kind=2
+node=3
+color=1
+key=# Timing
+title=Better left as it is
+text=Slow on purpose. Made fast, both compressors fight over the same peaks and the voice sounds squashed.
+[note 3]
+kind=2
+node=5
+color=3
+key=Input Gain
+title=Try changing it
+text=Move it until Integrated in Loudness reads about -16 LUFS.
+[note 4]
+kind=1
+node=6
+color=2
+title=What it does
+text=Only measures, it does not change the sound. Talk for a minute before trusting Integrated.
+[note 5]
+kind=1
+node=2
+color=2
+title=What it does
+text=Fuller around 120 Hz, less boxy at 320 Hz, clearer at 4 kHz, with a small dip at 7 kHz against harsh esses.
+[note 6]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=251
+title=Podcast Voice
+text=Close, full and steady: a slow leveler, then a fast one for the peaks.\n\nOpen Loudness while you talk and set Limiter › Input Gain until Integrated reads about -16 LUFS.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.

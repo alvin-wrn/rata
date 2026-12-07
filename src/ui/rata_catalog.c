@@ -2,11 +2,11 @@
 #include "common/rata_node.h"
 
 static const int kAudioProc[] = {
-    RATA_APROC_COMPRESSOR, RATA_APROC_LIMITER, RATA_APROC_TRANSIENT,
+    RATA_APROC_GATE, RATA_APROC_COMPRESSOR, RATA_APROC_LIMITER, RATA_APROC_TRANSIENT,
     RATA_APROC_NORMALIZE, RATA_APROC_GAIN,
-    RATA_APROC_EQ, RATA_APROC_MIC,
+    RATA_APROC_EQ, RATA_APROC_FILTER, RATA_APROC_MIC,
     RATA_APROC_OVERDRIVE, RATA_APROC_DISTORTION, RATA_APROC_FUZZ,
-    RATA_APROC_DELAY, RATA_APROC_REVERB,
+    RATA_APROC_MODULATION, RATA_APROC_DELAY, RATA_APROC_REVERB,
     RATA_APROC_AUTOTUNE, RATA_APROC_PITCH, RATA_APROC_VIBRATO
 };
 static const int kAudioAna[] = {
@@ -40,11 +40,12 @@ int rata_catalog_list(RataNodeKind kind, bool analyzers, int* out, int cap) {
 int rata_catalog_family_id(RataNodeKind kind, int t) {
     if (kind == RATA_NODE_AUDIO_PROC) {
         switch (t) {
+        case RATA_APROC_GATE:
         case RATA_APROC_COMPRESSOR: case RATA_APROC_LIMITER: case RATA_APROC_TRANSIENT: return 1;
         case RATA_APROC_NORMALIZE:  case RATA_APROC_GAIN:                               return 2;
-        case RATA_APROC_EQ:         case RATA_APROC_MIC:                                return 3;
+        case RATA_APROC_EQ:         case RATA_APROC_FILTER: case RATA_APROC_MIC:        return 3;
         case RATA_APROC_OVERDRIVE:  case RATA_APROC_DISTORTION: case RATA_APROC_FUZZ:   return 4;
-        case RATA_APROC_DELAY:      case RATA_APROC_REVERB:                             return 5;
+        case RATA_APROC_MODULATION: case RATA_APROC_DELAY: case RATA_APROC_REVERB:      return 5;
         case RATA_APROC_AUTOTUNE:   case RATA_APROC_PITCH: case RATA_APROC_VIBRATO:     return 6;
         case RATA_APROC_TUNER:                                                          return 11;
         default:                                                                        return 10;   /* scopes and meters */
@@ -62,9 +63,11 @@ int rata_catalog_family_id(RataNodeKind kind, int t) {
 const wchar_t* rata_catalog_family(RataNodeKind kind, int t) {
     if (kind == RATA_NODE_AUDIO_PROC) {
         switch (t) {
+        case RATA_APROC_GATE:
         case RATA_APROC_COMPRESSOR: case RATA_APROC_LIMITER: case RATA_APROC_TRANSIENT: return L"Dynamics";
         case RATA_APROC_NORMALIZE:  case RATA_APROC_GAIN:                               return L"Level";
-        case RATA_APROC_EQ:         case RATA_APROC_MIC:                                return L"Tone";
+        case RATA_APROC_EQ:         case RATA_APROC_FILTER: case RATA_APROC_MIC:        return L"Tone";
+        case RATA_APROC_MODULATION:                                                      return L"Motion";
         case RATA_APROC_OVERDRIVE:  case RATA_APROC_DISTORTION: case RATA_APROC_FUZZ:   return L"Drive";
         case RATA_APROC_DELAY:                                                           return L"Time";
         case RATA_APROC_REVERB:                                                          return L"Space";

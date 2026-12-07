@@ -3076,6 +3076,70 @@ static bool preset_resolve_device(const RataAppState* st, RataNode* nd, const ch
     }
 }
 
+/* The device of a node that only names what it is for (RATA_ROLE_*), found on this machine. A
+   node the preset left with its generic name takes the device's. Roles without a device stay as
+   they are and show as missing. */
+static void preset_role_set(RataNode* nd, const wchar_t* id, const char* dev_name) {
+    static const char* const kGeneric[] = { "Microphone", "Instrument", "Speakers / Headphones", "Screen", "Camera", "Second Camera" };
+    wcsncpy(nd->dev_id, id, 255);
+    nd->dev_id[255] = L'\0';
+    for (int i = 0; i < (int)(sizeof(kGeneric) / sizeof(kGeneric[0])); ++i) {
+        if (strcmp(nd->name, kGeneric[i]) == 0) { copy_trunc(nd->name, sizeof(nd->name), dev_name); return; }
+    }
+}
+
+static void preset_resolve_roles(RataAppState* st, RataPreset* p) {
+    bool video = false;
+    for (int i = 0; i < p->n_nodes; ++i) if (p->nodes[i].used && p->nodes[i].kind == RATA_NODE_SCREEN) video = true;
+    if (video) rata_devices_enum_screens(&st->devs);
+    const RataDeviceList* d = &st->devs;
+    int in = d->num_inputs ? 0 : -1, out = d->num_outputs ? 0 : -1, mon = -1, cam[2] = { -1, -1 };
+    for (int i = 0; i < (int)d->num_inputs; ++i)  if (d->inputs[i].is_default)  { in = i; break; }
+    for (int i = 0; i < (int)d->num_outputs; ++i) if (d->outputs[i].is_default) { out = i; break; }
+    for (int i = 0; i < (int)d->num_screens; ++i) {
+        const RataScreenTarget* s = &d->screens[i];
+        if (s->kind == RATA_SCR_MONITOR && (mon < 0 || (s->is_primary && !d->screens[mon].is_primary))) mon = i;
+        if (s->kind == RATA_SCR_CAMERA) {
+            if (cam[0] < 0) cam[0] = i;
+            else if (cam[1] < 0) cam[1] = i;
+        }
+    }
+    bool has_mic = false;
+    for (int i = 0; i < p->n_nodes; ++i) if (p->nodes[i].used && wcscmp(p->nodes[i].dev_id, RATA_ROLE_MIC) == 0) has_mic = true;
+    for (int i = 0; i < p->n_nodes; ++i) {
+        RataNode* nd = &p->nodes[i];
+        if (!nd->used) continue;
+        bool inst = wcscmp(nd->dev_id, RATA_ROLE_INST) == 0;
+        if (nd->kind == RATA_NODE_INPUT && in >= 0 && (inst || wcscmp(nd->dev_id, RATA_ROLE_MIC) == 0)) {
+            /* An instrument beside a microphone: the second input of the same interface, or
+               another device when that one has a single channel */
+            int k = in;
+            if (has_mic && inst) {
+                if (d->inputs[in].channels == 1 && d->num_inputs > 1) {
+                    k = (in == 0) ? 1 : 0;
+                } else if (d->inputs[in].channels != 1) {
+                    for (int w = 0; w < p->n_wires; ++w) if (p->wires[w].used && p->wires[w].src_node == i) p->wires[w].src_pin = 1;
+                }
+            }
+            preset_role_set(nd, d->inputs[k].id, d->inputs[k].name);
+        } else if (nd->kind == RATA_NODE_OUTPUT && out >= 0 && wcscmp(nd->dev_id, RATA_ROLE_OUT) == 0) {
+            preset_role_set(nd, d->outputs[out].id, d->outputs[out].name);
+        } else if (nd->kind == RATA_NODE_SCREEN) {
+            int k = (wcscmp(nd->dev_id, RATA_ROLE_SCREEN) == 0) ? mon : (wcscmp(nd->dev_id, RATA_ROLE_CAMERA) == 0) ? cam[0] :
+                    (wcscmp(nd->dev_id, RATA_ROLE_CAM2) == 0) ? cam[1] : -1;
+            if (k >= 0) preset_role_set(nd, d->screens[k].id, d->screens[k].name);
+        } else if (nd->kind == RATA_NODE_LAYOUT && p->new_layouts) {
+            /* Its own layout each time: one with the same name may be in use */
+            char base[48];
+            copy_trunc(base, sizeof(base), p->ref_name[i]);
+            for (int k = 2; k < 100; ++k) {
+                if (find_layout_by_name(st, p->ref_name[i]) < 0) break;
+                snprintf(p->ref_name[i], sizeof(p->ref_name[0]), "%.40s %d", base, k);
+            }
+        }
+    }
+}
+
 /* Places preset `idx` centered at screen (sx, sy) and selects what it added */
 static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
     RataAppState* st = ws->app;
@@ -3086,6 +3150,7 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
     snprintf(pname, sizeof(pname), "%s", pl[idx].name);
     RataPreset* p = rata_preset_load(pl[idx].path);
     if (!p) { set_toast(ws, L"This preset could not be read", 2200); return; }
+    preset_resolve_roles(st, p);
 
     int need = 0, room = 0;
     for (int i = 0; i < p->n_nodes; ++i) if (p->nodes[i].used) need++;
@@ -3141,7 +3206,7 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
     ws->replace_node = -1;
 
     static int map[RATA_MAX_NODES];
-    int missing = 0, streams = 0, dropped = 0;
+    int missing = 0, streams = 0, dropped = 0, muted_out = 0;
     for (int i = 0; i < RATA_MAX_NODES; ++i) map[i] = -1;
     /* The preset's variants get free variant slots; without one their nodes come in plain
        (the active position only) */
@@ -3230,7 +3295,9 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
             nd->str_cam_id  = (st->next_cam_id <= RATA_VCAM_MAX_ID) ? st->next_cam_id++ : 0;
             nd->str_cam_reg = RATA_VCAM_UNREGISTERED;
             nd->str_key[0]  = '\0';
-            streams++;
+            if (nd->str_vcam) streams++;
+        } else if (nd->kind == RATA_NODE_OUTPUT && nd->muted) {
+            muted_out++;
         }
         if (!preset_resolve_device(st, nd, p->dev_name[i])) missing++;
         if (nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_VIDEO_PROC || rata_node_is_encoder(nd->kind) ||
@@ -3352,10 +3419,12 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
         swprintf(msg, 200, L"“%ls” added · register the Stream camera from its node menu", wn);
     } else if (dropped > 0 || notes_lost > 0) {
         swprintf(msg, 200, L"“%ls” added · some items did not fit", wn);
+    } else if (muted_out > 0) {
+        swprintf(msg, 200, L"“%ls” added · its output is muted: put headphones on, then unmute it", wn);
     } else {
         swprintf(msg, 200, L"“%ls” added", wn);
     }
-    set_toast(ws, msg, missing > 0 ? 4200 : 2400);
+    set_toast(ws, msg, (missing > 0 || muted_out > 0) ? 4200 : 2400);
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -3432,9 +3501,7 @@ static void preset_delete(RataWinState* ws, int idx) {
 
 /* Default name of a new preset: the selected processor's name when one, else "Preset N" */
 static void preset_default_name(const RataWinState* ws, char* out, size_t cap) {
-    int np = 0;
-    rata_preset_list(&np);
-    for (int k = np + 1; k < np + 200; ++k) {
+    for (int k = 1; k <= RATA_MAX_PRESETS; ++k) {
         snprintf(out, cap, "Preset %d", k);
         wchar_t path[MAX_PATH];
         if (rata_preset_path_for(out, path, MAX_PATH) && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
@@ -3843,6 +3910,19 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_PRESET_DELETE:
             preset_delete(ws, target_idx);
             break;
+        case RATA_ACT_PRESET_CATEGORY: {
+            int np = 0;
+            const RataPresetInfo* pl = rata_preset_list(&np);
+            if (target_idx < 0 || target_idx >= np || pl[target_idx].cat == res.param) break;
+            bool ok = rata_preset_set_category(pl[target_idx].path, res.param);
+            rata_preset_refresh();
+            wchar_t wc[64], msg[128];
+            MultiByteToWideChar(CP_UTF8, 0, res.param >= 0 ? rata_preset_cat_name(res.param) : "Your presets", -1, wc, 64);
+            if (ok) swprintf(msg, 128, L"Preset moved to “%ls”", wc);
+            else    swprintf(msg, 128, L"The preset could not be moved");
+            set_toast(ws, msg, 2000);
+            break;
+        }
         case RATA_ACT_NOTE_ADD_MAP:
             note_add(ws, RATA_NOTE_MAP, -1, NULL, ws->ctx_menu_x, ws->ctx_menu_y);
             break;
@@ -6472,15 +6552,16 @@ static int render_fx_wheels(RataWinState* ws, const RataTheme* th, const RataFxS
     return y + ((count + 1) / 2) * cell_h;
 }
 
-/* ---- Compressor / Limiter transfer graph ----------------------------------------------------
+/* ---- Compressor / Limiter / Gate transfer graph ----------------------------------------------
    Input level across, output level up. Compressor: the corner is the threshold (drag it
    sideways), the segment above it sets the ratio (drag it up and down); makeup and mix move the
    whole curve. Limiter: the corner is where the input gain meets the ceiling (drag it anywhere:
-   across = how hard it is driven, up = the ceiling). The dot is the live detector level, the bar
+   across = how hard it is driven, up = the ceiling). Gate: the corner is the threshold, the
+   segment under it sets the ratio, a faint line marks where it closes again. The dot is the live detector level, the bar
    on the right the gain reduction. */
 static bool dyn_is_graph_node(const RataNode* nd) {
     return nd->kind == RATA_NODE_AUDIO_PROC &&
-           (nd->proc_type == RATA_APROC_COMPRESSOR || nd->proc_type == RATA_APROC_LIMITER);
+           (nd->proc_type == RATA_APROC_COMPRESSOR || nd->proc_type == RATA_APROC_LIMITER || nd->proc_type == RATA_APROC_GATE);
 }
 
 static void dyn_range(const RataNode* nd, float* lo, float* hi) {
@@ -6489,6 +6570,11 @@ static void dyn_range(const RataNode* nd, float* lo, float* hi) {
         float t = v[RATA_CMP_THRESH];
         *lo = -60.0f; *hi = 0.0f;
         if (t < -54.0f) *lo = 12.0f * floorf((t - 6.0f) / 12.0f);
+        if (t > -6.0f)  *hi = 12.0f * ceilf((t + 6.0f) / 12.0f);
+    } else if (nd->proc_type == RATA_APROC_GATE) {
+        float t = v[RATA_GTE_THRESH];
+        *lo = -96.0f; *hi = 0.0f;
+        if (t < -78.0f) *lo = 12.0f * floorf((t - 18.0f) / 12.0f);
         if (t > -6.0f)  *hi = 12.0f * ceilf((t + 6.0f) / 12.0f);
     } else {
         float kx = v[RATA_LIM_CEILING] - v[RATA_LIM_INPUT];
@@ -6507,12 +6593,23 @@ static float dyn_makeup(const float* v) {
 static float dyn_out_db(const RataNode* nd, float x) {
     const float* v = nd->fx.val;
     if (nd->proc_type == RATA_APROC_LIMITER) return rata_lim_curve(x + v[RATA_LIM_INPUT], v[RATA_LIM_CEILING], v[RATA_LIM_KNEE]);
-    float wet = x + rata_comp_curve_gr(x, v[RATA_CMP_THRESH], v[RATA_CMP_RATIO], v[RATA_CMP_KNEE], v[RATA_CMP_RANGE]) + dyn_makeup(v);
-    float m = v[RATA_CMP_MIX] * 0.01f;
+    bool gate = nd->proc_type == RATA_APROC_GATE;
+    float wet = gate ? x + rata_gate_curve_gr(x, v[RATA_GTE_THRESH], v[RATA_GTE_RATIO], v[RATA_GTE_KNEE], v[RATA_GTE_RANGE])
+                     : x + rata_comp_curve_gr(x, v[RATA_CMP_THRESH], v[RATA_CMP_RATIO], v[RATA_CMP_KNEE], v[RATA_CMP_RANGE]) + dyn_makeup(v);
+    float m = v[gate ? RATA_GTE_MIX : RATA_CMP_MIX] * 0.01f;
     if (m >= 0.999f) return wet;
     if (m < 0.0f) m = 0.0f;
     float lin = m * powf(10.0f, wet / 20.0f) + (1.0f - m) * powf(10.0f, x / 20.0f);
     return 20.0f * log10f(lin > 1e-9f ? lin : 1e-9f);
+}
+
+/* Gate: the grip on the segment under the threshold (its ratio) */
+static void dyn_gate_grip(const float* v, float lo, float* gx, float* gy) {
+    float drop = 0.5f * (v[RATA_GTE_THRESH] - lo);
+    if (drop > 0.8f * v[RATA_GTE_RANGE]) drop = 0.8f * v[RATA_GTE_RANGE];
+    float r = v[RATA_GTE_RATIO] > 1.0f ? v[RATA_GTE_RATIO] : 1.0f;
+    *gx = v[RATA_GTE_THRESH] - drop / r;
+    *gy = v[RATA_GTE_THRESH] - drop;
 }
 
 static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNode* nd, int px, int pw, int y,
@@ -6520,6 +6617,7 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
     RataSurface* s = &ws->surf;
     const float* v = nd->fx.val;
     bool cmp = nd->proc_type == RATA_APROC_COMPRESSOR;
+    bool gate = nd->proc_type == RATA_APROC_GATE;
     int idx = (int)(nd - ws->app->nodes);
     float lo, hi;
     dyn_range(nd, &lo, &hi);
@@ -6552,14 +6650,18 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
     rata_draw_line_aa(s, DYN_X(lo), DYN_Y(lo), DYN_X(hi), DYN_Y(hi), 1.0f, th->text_muted, 0.4f);
 
     /* knee band and corner */
-    float kx = cmp ? v[RATA_CMP_THRESH] : v[RATA_LIM_CEILING] - v[RATA_LIM_INPUT];
-    float kw = cmp ? v[RATA_CMP_KNEE] : v[RATA_LIM_KNEE];
+    float kx = cmp ? v[RATA_CMP_THRESH] : gate ? v[RATA_GTE_THRESH] : v[RATA_LIM_CEILING] - v[RATA_LIM_INPUT];
+    float kw = cmp ? v[RATA_CMP_KNEE] : gate ? v[RATA_GTE_KNEE] : v[RATA_LIM_KNEE];
     if (kw > 0.05f) {
         float a = fmaxf(lo, kx - 0.5f * kw), b = fminf(hi, kx + 0.5f * kw);
         if (b > a) rata_fill_rect(s, (RECT){ (int)DYN_X(a), pr.top + 1, (int)DYN_X(b) + 1, pr.bottom - 1 }, col, 0.10f);
     }
     if (kx > lo && kx < hi) rata_draw_line_aa(s, DYN_X(kx), (float)pr.top + 2.0f, DYN_X(kx), (float)pr.bottom - 2.0f, 1.0f, col, 0.35f);
-    if (!cmp) {
+    if (gate && v[RATA_GTE_HYST] > 0.05f && kx - v[RATA_GTE_HYST] > lo) {
+        float hx = DYN_X(kx - v[RATA_GTE_HYST]);
+        for (int dy = pr.top + 3; dy < pr.bottom - 4; dy += 8) rata_draw_line_aa(s, hx, (float)dy, hx, (float)dy + 4.0f, 1.0f, col, 0.45f);
+    }
+    if (!cmp && !gate) {
         float c = v[RATA_LIM_CEILING];
         if (c > lo && c < hi) rata_draw_line_aa(s, (float)pr.left + 2.0f, DYN_Y(c), (float)pr.right - 2.0f, DYN_Y(c), 1.0f, col, 0.35f);
     }
@@ -6579,13 +6681,14 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
     /* handles: the corner, and (compressor) a ratio grip on the upper segment */
     bool drag = ws->insp_drag_slider == 31;
     bool hov = PtInRect(&pr, mpt) || drag;
-    float cy_db = cmp ? v[RATA_CMP_THRESH] + dyn_makeup(v) : v[RATA_LIM_CEILING];
+    float cy_db = cmp ? v[RATA_CMP_THRESH] + dyn_makeup(v) : gate ? kx : v[RATA_LIM_CEILING];
     if (kx >= lo && kx <= hi && cy_db >= lo && cy_db <= hi) {
         rata_draw_circle_aa(s, DYN_X(kx), DYN_Y(cy_db), 8.0f, col, hov ? 0.35f : 0.2f);
         rata_draw_circle_aa(s, DYN_X(kx), DYN_Y(cy_db), 5.0f, hov ? th->text : col, 1.0f);
     }
-    if (cmp && kx < hi - 2.0f) {
+    if ((cmp && kx < hi - 2.0f) || gate) {
         float gx = kx + 0.6f * (hi - kx), gy = dyn_out_db(nd, gx);
+        if (gate) dyn_gate_grip(v, lo, &gx, &gy);
         if (gy >= lo && gy <= hi) {
             rata_draw_circle_aa(s, DYN_X(gx), DYN_Y(gy), 4.5f, th->bg_canvas, 1.0f);
             rata_draw_circle_aa(s, DYN_X(gx), DYN_Y(gy), 4.5f, col, 0.9f);
@@ -6599,10 +6702,10 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
     rata_audio_get_node_dynamics(ws->audio, idx, &comp_gr, &lim_gr);
     float gr = cmp ? comp_gr : lim_gr;
     if (nd->fx.on) {
-        float xin = cmp ? in_db : in_db - v[RATA_LIM_INPUT];
+        float xin = (cmp || gate) ? in_db : in_db - v[RATA_LIM_INPUT];
         if (xin > lo) {
             if (xin > hi) xin = hi;
-            float yo = dyn_out_db(nd, xin);
+            float yo = gate ? xin + gr : dyn_out_db(nd, xin);   /* an open gate leaves its curve */
             if (yo < lo) yo = lo;
             if (yo > hi) yo = hi;
             rata_draw_circle_aa(s, DYN_X(xin), DYN_Y(yo), 6.0f, th->text, 0.25f);
@@ -6612,8 +6715,8 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
         gr = 0.0f;
     }
     rata_fill_round_rect(s, mr, 3.0f, th->bg_canvas, th->border, 0.8f);
-    const float gr_full = 24.0f;
-    for (int t = 6; t < (int)gr_full; t += 6) {
+    const float gr_full = gate ? 60.0f : 24.0f;
+    for (int t = (int)gr_full / 4; t < (int)gr_full; t += (int)gr_full / 4) {
         int ty = mr.top + 1 + (int)((float)t / gr_full * (float)(side - 2));
         rata_fill_rect(s, (RECT){ mr.left + 1, ty, mr.right - 1, ty + 1 }, th->border, 0.6f);
     }
@@ -6627,6 +6730,8 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
     if (cmp) {
         if (v[RATA_CMP_RATIO] >= 99.5f) swprintf(rd, 96, L"Threshold %.1f dB  \u00B7  Ratio \u221E:1", (double)v[RATA_CMP_THRESH]);
         else swprintf(rd, 96, L"Threshold %.1f dB  \u00B7  Ratio %.2f:1", (double)v[RATA_CMP_THRESH], (double)v[RATA_CMP_RATIO]);
+    } else if (gate) {
+        swprintf(rd, 96, L"Opens %.1f dB  \u00B7  Closes %.1f dB", (double)v[RATA_GTE_THRESH], (double)(v[RATA_GTE_THRESH] - v[RATA_GTE_HYST]));
     } else {
         swprintf(rd, 96, L"Input %+.1f dB  \u00B7  Ceiling %.2f dB", (double)v[RATA_LIM_INPUT], (double)v[RATA_LIM_CEILING]);
     }
@@ -6636,6 +6741,7 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
     rata_draw_text(s->hdc, (RECT){ px + pw - 70, yt, px + pw - 14, yt + 18 }, gt, th->text_soft, ws->f_sm, DT_RIGHT | DT_VCENTER);
     rata_draw_text(s->hdc, (RECT){ px + 12, yt + 18, px + pw - 14, yt + 36 },
                    cmp ? L"Drag corner: threshold  \u00B7  above it: ratio  \u00B7  Dbl-click: default"
+                   : gate ? L"Drag corner: threshold  \u00B7  under it: ratio  \u00B7  Dbl-click: default"
                        : L"Drag corner: drive (across) and ceiling (up)  \u00B7  Dbl-click: default",
                    th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return yt + 44;
@@ -6673,6 +6779,25 @@ static void dyn_graph_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start)
             if (r < 1.0f) r = 1.0f;
             if (r > 100.0f) r = 100.0f;
             rata_fx_set_value(fx, def, RATA_CMP_RATIO, roundf(r * 100.0f) / 100.0f);
+        }
+    } else if (nd->proc_type == RATA_APROC_GATE) {
+        float t = fx->val[RATA_GTE_THRESH];
+        if (start) {
+            float gx, gy;
+            dyn_gate_grip(fx->val, g_dyn_lo, &gx, &gy);
+            float dc = (xd - t) * (xd - t) + (yd - t) * (yd - t);
+            float dg = (xd - gx) * (xd - gx) + (yd - gy) * (yd - gy);
+            g_dyn_mode = (yd < t && dg < dc) ? 1 : 0;
+        }
+        if (g_dyn_mode == 0) {
+            rata_fx_set_value(fx, def, RATA_GTE_THRESH, roundf(xd * 10.0f) / 10.0f);
+        } else {
+            float dx = t - xd, dy = t - yd;
+            if (dy < 0.5f) return;
+            float r = (dx <= 0.01f * dy) ? 100.0f : dy / dx;
+            if (r < 1.0f) r = 1.0f;
+            if (r > 100.0f) r = 100.0f;
+            rata_fx_set_value(fx, def, RATA_GTE_RATIO, roundf(r * 100.0f) / 100.0f);
         }
     } else {
         g_dyn_mode = 2;
@@ -7266,9 +7391,9 @@ static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) 
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
     if (dyn_is_graph_node(nd) && PtInRect(&ws->ih.fx_dyn, pt)) {
-        bool cmp = nd->proc_type == RATA_APROC_COMPRESSOR;
-        rata_fx_reset_value(&nd->fx, def, cmp ? RATA_CMP_THRESH : RATA_LIM_INPUT);
-        rata_fx_reset_value(&nd->fx, def, cmp ? RATA_CMP_RATIO : RATA_LIM_CEILING);
+        bool cmp = nd->proc_type == RATA_APROC_COMPRESSOR, gate = nd->proc_type == RATA_APROC_GATE;
+        rata_fx_reset_value(&nd->fx, def, cmp ? RATA_CMP_THRESH : gate ? RATA_GTE_THRESH : RATA_LIM_INPUT);
+        rata_fx_reset_value(&nd->fx, def, cmp ? RATA_CMP_RATIO : gate ? RATA_GTE_RATIO : RATA_LIM_CEILING);
         fx_after_edit(hwnd, ws, true);
         return true;
     }
@@ -9063,6 +9188,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)ws);
             ws->left_open          = true;
             rata_library_init(&ws->lib);
+            rata_preset_install();
             rata_preset_refresh();
             ws->notes_ui.open_node       = -1;
             ws->notes_ui.open_param_node = -1;

@@ -1,0 +1,189 @@
+rata_preset=1
+category=record
+tags=tutorial explain microphone desktop
+new_layouts=1
+[node 0]
+kind=5
+name=Screen
+x=0.0
+y=0.0
+dev_id=MON:ROLE
+[node 1]
+kind=0
+name=Microphone
+x=196.0
+y=0.0
+dev_id=ROLE:MIC
+[node 2]
+kind=1
+name=System Loopback
+x=392.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 3]
+kind=7
+proc_type=21
+name=Gate
+x=196.0
+y=104.0
+fx_threshold=-50.0000,-90.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_range=24.0000,1.0000,90.0000
+fx_hold=120.0000,0.0000,500.0000
+fx_release=220.0000,5.0000,2000.0000
+[node 4]
+kind=7
+proc_type=5
+name=Compressor
+x=196.0
+y=208.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_makeup=11.0000,-12.0000,24.0000
+[node 5]
+kind=7
+proc_type=8
+name=Computer Level
+x=392.0
+y=208.0
+gain_db=-8
+[node 6]
+kind=7
+proc_type=6
+name=Limiter
+x=294.0
+y=312.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 7]
+kind=10
+name=Video Encoder
+x=0.0
+y=416.0
+[node 8]
+kind=9
+name=Audio Encoder
+x=294.0
+y=416.0
+[node 9]
+kind=11
+name=File
+x=147.0
+y=520.0
+exp_mode=1
+exp_mix_name=Screen and Voice
+[wire 0]
+src=0
+sp=0
+dst=7
+dp=0
+[wire 1]
+src=7
+sp=0
+dst=9
+dp=0
+[wire 2]
+src=1
+sp=0
+dst=3
+dp=0
+[wire 3]
+src=1
+sp=0
+dst=3
+dp=1
+[wire 4]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 5]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 6]
+src=4
+sp=0
+dst=6
+dp=0
+[wire 7]
+src=4
+sp=1
+dst=6
+dp=1
+[wire 8]
+src=6
+sp=0
+dst=8
+dp=0
+[wire 9]
+src=6
+sp=1
+dst=8
+dp=1
+[wire 10]
+src=8
+sp=0
+dst=9
+dp=1
+[wire 11]
+src=8
+sp=1
+dst=9
+dp=2
+[wire 12]
+src=2
+sp=0
+dst=5
+dp=0
+[wire 13]
+src=2
+sp=1
+dst=5
+dp=1
+[wire 14]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 15]
+src=5
+sp=1
+dst=6
+dp=1
+[note 0]
+kind=1
+node=5
+color=3
+title=Try changing it
+text=The computer under your voice. Lower it if it distracts, raise it for music or games.
+[note 1]
+kind=2
+node=4
+color=3
+key=Makeup
+title=Try changing it
+text=The level of your voice.
+[note 2]
+kind=2
+node=3
+color=3
+key=Threshold
+title=Try changing it
+text=Raise it if your keyboard is heard between sentences, lower it if your words get cut.
+[note 3]
+kind=1
+node=6
+color=1
+title=Better left as it is
+text=Voice and computer add up here. It stops them from clipping together.
+[note 4]
+kind=0
+color=0
+x=612.0
+y=0
+w=270
+h=166
+title=Record Screen + Voice
+text=You talking over your screen, with the computer's sound underneath (Computer Level).\n\nUse headphones so the mic doesn't hear the speakers.

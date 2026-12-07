@@ -52,4 +52,24 @@ void  rata_lim_update(void* p, const RataFxSettings* fx, uint32_t sr);
 void  rata_lim_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
 void  rata_lim_reset(void* p);
 void  rata_lim_meters(const void* p, float* in_db, float* gr_db);
+
+void* rata_gate_create(uint32_t sr);
+void  rata_gate_destroy(void* p);
+void  rata_gate_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_gate_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_gate_reset(void* p);
+void  rata_gate_meters(const void* p, float* in_db, float* gr_db);
+
+void* rata_mod_create(uint32_t sr);
+void  rata_mod_destroy(void* p);
+void  rata_mod_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_mod_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_mod_reset(void* p);
+
+void* rata_filter_create(uint32_t sr);
+void  rata_filter_destroy(void* p);
+void  rata_filter_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_filter_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_filter_reset(void* p);
+
 #endif

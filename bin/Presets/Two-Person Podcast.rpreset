@@ -1,0 +1,397 @@
+rata_preset=1
+category=production
+tags=interview talk show multitrack two cameras
+new_layouts=1
+[node 0]
+kind=5
+name=Host Camera
+x=0.0
+y=0.0
+dev_id=CAM:ROLE
+[node 1]
+kind=5
+name=Guest Camera
+x=196.0
+y=0.0
+dev_id=CAM:ROLE2
+[node 2]
+kind=0
+name=Host Mic
+x=392.0
+y=0.0
+dev_id=ROLE:MIC
+[node 3]
+kind=0
+name=Guest Mic
+x=588.0
+y=0.0
+dev_id=ROLE:INST
+[node 4]
+kind=6
+name=Podcast
+x=98.0
+y=416.0
+ref_name=Podcast
+lay_fade_ms=300
+[node 5]
+kind=7
+proc_type=21
+name=Host Gate
+x=392.0
+y=104.0
+fx_threshold=-44.0000,-90.0000,0.0000
+fx_ratio=2.5000,1.0000,20.0000
+fx_range=16.0000,1.0000,90.0000
+fx_hold=180.0000,0.0000,500.0000
+fx_release=280.0000,5.0000,2000.0000
+fx_detect_low_cut=150.0000,10.0000,2000.0000
+[node 6]
+kind=7
+proc_type=21
+name=Guest Gate
+x=588.0
+y=104.0
+fx_threshold=-44.0000,-90.0000,0.0000
+fx_ratio=2.5000,1.0000,20.0000
+fx_range=16.0000,1.0000,90.0000
+fx_hold=180.0000,0.0000,500.0000
+fx_release=280.0000,5.0000,2000.0000
+fx_detect_low_cut=150.0000,10.0000,2000.0000
+[node 7]
+kind=7
+proc_type=4
+name=Host EQ
+x=392.0
+y=208.0
+eq_en=1
+eq_n=6
+eq_pt0=0.10034,-24.00
+eq_pt1=0.19134,-9.00
+eq_pt2=0.25938,1.00
+eq_pt3=0.40137,-3.00
+eq_pt4=0.77407,2.50
+eq_pt5=0.92605,2.00
+[node 8]
+kind=7
+proc_type=4
+name=Guest EQ
+x=588.0
+y=208.0
+eq_en=1
+eq_n=6
+eq_pt0=0.10034,-24.00
+eq_pt1=0.19134,-9.00
+eq_pt2=0.25938,1.00
+eq_pt3=0.40137,-3.00
+eq_pt4=0.77407,2.50
+eq_pt5=0.92605,2.00
+[node 9]
+kind=7
+proc_type=5
+name=Host Comp
+x=392.0
+y=312.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.5000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_attack=8.0000,0.1000,200.0000
+fx_release=160.0000,5.0000,2000.0000
+fx_makeup=7.0000,-12.0000,24.0000
+[node 10]
+kind=7
+proc_type=5
+name=Guest Comp
+x=588.0
+y=312.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.5000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_attack=8.0000,0.1000,200.0000
+fx_release=160.0000,5.0000,2000.0000
+fx_makeup=7.0000,-12.0000,24.0000
+[node 11]
+kind=7
+proc_type=6
+name=Mix
+x=490.0
+y=416.0
+fx_input=2.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 12]
+kind=7
+proc_type=19
+name=Loudness
+x=490.0
+y=520.0
+fx_target=-16.0000,-30.0000,-6.0000
+[node 13]
+kind=10
+name=Video Encoder
+x=98.0
+y=624.0
+scr_fps=30
+scr_bitrate=16000
+[node 14]
+kind=9
+name=Mix Audio
+x=294.0
+y=624.0
+[node 15]
+kind=9
+name=Host Track
+x=490.0
+y=624.0
+aenc_codec=3
+[node 16]
+kind=9
+name=Guest Track
+x=686.0
+y=624.0
+aenc_codec=3
+[node 17]
+kind=11
+name=File
+x=392.0
+y=748.8
+exp_file0_enc=13
+exp_file0_name=Podcast Video
+exp_file1_enc=14
+exp_file1_name=Podcast Audio
+exp_file2_enc=15
+exp_file2_name=Host
+exp_file3_enc=16
+exp_file3_name=Guest
+[wire 0]
+src=0
+sp=0
+dst=4
+dp=0
+vid_x=0
+vid_y=0
+vid_w=0.5
+vid_h=1
+vid_z=0
+vid_fit=1
+vid_hotkey=1648
+[wire 1]
+src=1
+sp=0
+dst=4
+dp=0
+vid_x=0.5
+vid_y=0
+vid_w=0.5
+vid_h=1
+vid_z=1
+vid_fit=1
+vid_hotkey=1649
+[wire 2]
+src=4
+sp=0
+dst=13
+dp=0
+[wire 3]
+src=13
+sp=0
+dst=17
+dp=0
+[wire 4]
+src=2
+sp=0
+dst=5
+dp=0
+[wire 5]
+src=2
+sp=0
+dst=5
+dp=1
+[wire 6]
+src=5
+sp=0
+dst=7
+dp=0
+[wire 7]
+src=5
+sp=1
+dst=7
+dp=1
+[wire 8]
+src=7
+sp=0
+dst=9
+dp=0
+[wire 9]
+src=7
+sp=1
+dst=9
+dp=1
+[wire 10]
+src=9
+sp=0
+dst=11
+dp=0
+[wire 11]
+src=9
+sp=1
+dst=11
+dp=1
+[wire 12]
+src=11
+sp=0
+dst=12
+dp=0
+[wire 13]
+src=11
+sp=1
+dst=12
+dp=1
+[wire 14]
+src=12
+sp=0
+dst=14
+dp=0
+[wire 15]
+src=12
+sp=1
+dst=14
+dp=1
+[wire 16]
+src=14
+sp=0
+dst=17
+dp=1
+[wire 17]
+src=14
+sp=1
+dst=17
+dp=2
+[wire 18]
+src=3
+sp=0
+dst=6
+dp=0
+[wire 19]
+src=3
+sp=0
+dst=6
+dp=1
+[wire 20]
+src=6
+sp=0
+dst=8
+dp=0
+[wire 21]
+src=6
+sp=1
+dst=8
+dp=1
+[wire 22]
+src=8
+sp=0
+dst=10
+dp=0
+[wire 23]
+src=8
+sp=1
+dst=10
+dp=1
+[wire 24]
+src=10
+sp=0
+dst=11
+dp=0
+[wire 25]
+src=10
+sp=1
+dst=11
+dp=1
+[wire 26]
+src=9
+sp=0
+dst=15
+dp=0
+[wire 27]
+src=9
+sp=1
+dst=15
+dp=1
+[wire 28]
+src=15
+sp=0
+dst=17
+dp=1
+[wire 29]
+src=15
+sp=1
+dst=17
+dp=2
+[wire 30]
+src=10
+sp=0
+dst=16
+dp=0
+[wire 31]
+src=10
+sp=1
+dst=16
+dp=1
+[wire 32]
+src=16
+sp=0
+dst=17
+dp=1
+[wire 33]
+src=16
+sp=1
+dst=17
+dp=2
+[note 0]
+kind=2
+node=5
+color=1
+key=Range (Max Reduction)
+title=Better left as it is
+text=Only 16 dB: the other person stays faintly present. Deeper, the room would switch on and off.
+[note 1]
+kind=2
+node=5
+color=3
+key=Threshold
+title=Try changing it
+text=Set it while the guest speaks and you are quiet: your gate should stay closed.
+[note 2]
+kind=2
+node=6
+color=3
+key=Threshold
+title=Try changing it
+text=Set it while the host speaks and the guest is quiet: this gate should stay closed.
+[note 3]
+kind=2
+node=9
+color=3
+key=Makeup
+title=Try changing it
+text=The level of the host. Match the two voices with this one and the guest's.
+[note 4]
+kind=2
+node=10
+color=3
+key=Makeup
+title=Try changing it
+text=The level of the guest.
+[note 5]
+kind=1
+node=17
+color=2
+title=What it does
+text=Video, the finished mix, and each person alone to edit separately.
+[note 6]
+kind=0
+color=0
+x=906.0
+y=0
+w=270
+h=234
+title=Two-Person Podcast
+text=Each person has a camera, a mic chain and their own track; gates keep each mic from hearing the other.\n\nCtrl+Shift+F1 and F2 show one person full screen. One interface? Host in input 1, guest in 2.\n\nAim for -16 LUFS Integrated in Loudness.

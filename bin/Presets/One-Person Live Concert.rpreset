@@ -1,0 +1,939 @@
+rata_preset=1
+category=production
+tags=performance variant scenes guitar voice stream record show
+new_layouts=1
+[node 0]
+kind=5
+name=Camera
+x=0.0
+y=0.0
+dev_id=CAM:ROLE
+[node 1]
+kind=5
+name=Visuals
+x=196.0
+y=0.0
+dev_id=MON:ROLE
+[node 2]
+kind=0
+name=Voice
+x=392.0
+y=0.0
+dev_id=ROLE:MIC
+[node 3]
+kind=0
+name=Guitar
+x=588.0
+y=0.0
+dev_id=ROLE:INST
+[node 4]
+kind=1
+name=Backing Track
+x=784.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 5]
+kind=8
+proc_type=2
+name=Stage Light
+x=0.0
+y=104.0
+fx_contrast=20.0000,-100.0000,100.0000
+fx_highlights=-15.0000,-100.0000,100.0000
+fx_temperature=-10.0000,-100.0000,100.0000
+fx_gain_r=0.0500,-1.0000,1.0000
+fx_vibrance=18.0000,-100.0000,100.0000
+[node 6]
+kind=8
+proc_type=5
+name=Stage Look
+x=0.0
+y=208.0
+fx_vignette=32.0000,-100.0000,100.0000
+fx_vignette_feather=80.0000,1.0000,100.0000
+fx_glow=35.0000,0.0000,200.0000
+fx_glow_threshold=62.0000,0.0000,100.0000
+fx_glow_radius=34.0000,1.0000,100.0000
+[node 7]
+kind=6
+name=Concert
+x=98.0
+y=520.0
+ref_name=Concert
+lay_fade_ms=600
+[node 8]
+kind=7
+proc_type=4
+name=Voice EQ
+x=392.0
+y=104.0
+eq_en=1
+eq_n=6
+eq_pt0=0.10034,-24.00
+eq_pt1=0.23299,-12.00
+eq_pt2=0.30103,0.00
+eq_pt3=0.41435,-2.00
+eq_pt4=0.78406,2.50
+eq_pt5=0.92605,3.00
+[node 9]
+kind=7
+proc_type=5
+name=Voice Comp
+x=392.0
+y=208.0
+fx_threshold=-26.0000,-60.0000,0.0000
+fx_ratio=4.0000,1.0000,20.0000
+fx_attack=4.0000,0.1000,200.0000
+fx_release=90.0000,5.0000,2000.0000
+fx_makeup=13.0000,-12.0000,24.0000
+[node 10]
+kind=7
+proc_type=12
+name=Voice Delay
+x=392.0
+y=312.0
+fx_sync=1.0000,0.0000,1.0000
+fx_bpm=120.0000,40.0000,240.0000
+fx_division=10.0000,0.0000,18.0000
+fx_mode=1.0000,0.0000,2.0000
+fx_feedback=24.0000,0.0000,100.0000
+fx_low_cut=300.0000,10.0000,2000.0000
+fx_high_cut=5000.0000,1000.0000,20000.0000
+fx_duck=9.0000,0.0000,24.0000
+fx_mix=14.0000,0.0000,100.0000
+[node 11]
+kind=7
+proc_type=21
+name=Guitar Gate
+x=588.0
+y=104.0
+fx_threshold=-56.0000,-90.0000,0.0000
+fx_ratio=6.0000,1.0000,20.0000
+fx_range=50.0000,1.0000,90.0000
+[node 12]
+kind=13
+name=Guitar Channel
+x=588.0
+y=208.0
+var_ref=1
+h=96
+[variant 0]
+id=1
+name=Guitar Channel
+pn0=Clean
+hk0=1650
+pn1=Crunch
+hk1=1651
+pn2=Solo
+hk2=1652
+n_pos=3
+active=0
+[node 13]
+kind=7
+proc_type=8
+name=Guitar Level
+x=588.0
+y=353.6
+gain_db=-2
+[node 14]
+kind=7
+proc_type=6
+name=Guitar Limiter
+x=588.0
+y=457.6
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 15]
+kind=7
+proc_type=8
+name=Backing Level
+x=784.0
+y=457.6
+gain_db=-5
+[node 16]
+kind=7
+proc_type=13
+name=Concert Hall
+x=392.0
+y=561.6
+fx_predelay=30.0000,0.0000,250.0000
+fx_size=38.0000,2.0000,60.0000
+fx_decay=2.6000,0.1000,20.0000
+fx_low_cut=220.0000,10.0000,1000.0000
+fx_high_cut=8000.0000,1000.0000,20000.0000
+fx_mix=100.0000,0.0000,100.0000
+fx_output=-13.0000,-24.0000,12.0000
+[node 17]
+kind=7
+proc_type=6
+name=Mix
+x=588.0
+y=665.6
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 18]
+kind=7
+proc_type=19
+name=Loudness
+x=588.0
+y=769.6
+[node 19]
+kind=7
+proc_type=6
+name=Headphone Mix
+x=784.0
+y=665.6
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 20]
+kind=3
+name=Headphones
+x=784.0
+y=769.6
+dev_id=ROLE:OUT
+muted=1
+[node 21]
+kind=10
+name=Stream Video
+x=0.0
+y=873.6
+scr_bitrate=6000
+[node 22]
+kind=10
+name=Recording Video
+x=196.0
+y=873.6
+scr_bitrate=24000
+[node 23]
+kind=9
+name=Mix Audio
+x=392.0
+y=873.6
+aenc_kbps=320
+[node 24]
+kind=9
+name=Voice Track
+x=588.0
+y=873.6
+aenc_codec=3
+[node 25]
+kind=9
+name=Guitar Track
+x=784.0
+y=873.6
+aenc_codec=3
+[node 26]
+kind=12
+name=Stream
+x=98.0
+y=998.4
+str_vcam=0
+str_rtmp=1
+str_service=1
+[node 27]
+kind=11
+name=File
+x=490.0
+y=998.4
+exp_file0_enc=22
+exp_file0_name=Concert Video
+exp_file1_enc=23
+exp_file1_name=Concert Mix
+exp_file2_enc=24
+exp_file2_name=Voice
+exp_file3_enc=25
+exp_file3_name=Guitar
+[node 28]
+kind=7
+proc_type=5
+name=Clean Comp
+x=588.0
+y=312.0
+variant=1
+vpos=0
+fx_threshold=-30.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_attack=6.0000,0.1000,200.0000
+fx_makeup=7.0000,-12.0000,24.0000
+[node 29]
+kind=7
+proc_type=22
+name=Clean Chorus
+x=588.0
+y=416.0
+variant=1
+vpos=0
+fx_voice_mix=40.0000,0.0000,100.0000
+fx_low_keep=120.0000,10.0000,1000.0000
+[node 30]
+kind=7
+proc_type=14
+name=Clean Cab
+x=588.0
+y=520.0
+variant=1
+vpos=0
+fx_position=18.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3800.0000,1500.0000,10000.0000
+fx_presence_gain=5.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=70.0000,15.0000,200.0000
+fx_hf_rolloff=6200.0000,4000.0000,20000.0000
+[pwire 0]
+variant=0
+pos=0
+inner=1
+side=0
+pin=1
+node=28
+node_pin=0
+[pwire 1]
+variant=0
+pos=0
+inner=1
+side=0
+pin=2
+node=28
+node_pin=1
+[wire 0]
+src=28
+sp=0
+dst=29
+dp=0
+variant=1
+vpos=0
+[wire 1]
+src=28
+sp=1
+dst=29
+dp=1
+variant=1
+vpos=0
+[wire 2]
+src=29
+sp=0
+dst=30
+dp=0
+variant=1
+vpos=0
+[wire 3]
+src=29
+sp=1
+dst=30
+dp=1
+variant=1
+vpos=0
+[pwire 2]
+variant=0
+pos=0
+inner=1
+side=1
+pin=1
+node=30
+node_pin=0
+[pwire 3]
+variant=0
+pos=0
+inner=1
+side=1
+pin=2
+node=30
+node_pin=1
+[node 31]
+kind=7
+proc_type=10
+name=Crunch Amp
+x=588.0
+y=312.0
+variant=1
+vpos=1
+parked=1
+fx_pre_low_cut=110.0000,10.0000,1000.0000
+fx_stages=1.0000,0.0000,3.0000
+fx_drive=27.0000,0.0000,60.0000
+fx_knee=40.0000,0.0000,100.0000
+fx_even=18.0000,0.0000,100.0000
+fx_sag=18.0000,0.0000,100.0000
+fx_power=1.0000,0.0000,1.0000
+fx_mid=3.0000,-15.0000,15.0000
+fx_treble=2.0000,-15.0000,15.0000
+fx_presence=3.0000,-12.0000,12.0000
+fx_post_high_cut=7500.0000,1000.0000,20000.0000
+[node 32]
+kind=7
+proc_type=14
+name=Crunch Cab
+x=588.0
+y=416.0
+variant=1
+vpos=1
+parked=1
+fx_position=18.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3800.0000,1500.0000,10000.0000
+fx_presence_gain=5.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=70.0000,15.0000,200.0000
+fx_hf_rolloff=6200.0000,4000.0000,20000.0000
+fx_output=-4.0000,-24.0000,12.0000
+[pwire 4]
+variant=0
+pos=1
+inner=1
+side=0
+pin=1
+node=31
+node_pin=0
+[pwire 5]
+variant=0
+pos=1
+inner=1
+side=0
+pin=2
+node=31
+node_pin=1
+[wire 4]
+src=31
+sp=0
+dst=32
+dp=0
+variant=1
+vpos=1
+parked=1
+[wire 5]
+src=31
+sp=1
+dst=32
+dp=1
+variant=1
+vpos=1
+parked=1
+[pwire 6]
+variant=0
+pos=1
+inner=1
+side=1
+pin=1
+node=32
+node_pin=0
+[pwire 7]
+variant=0
+pos=1
+inner=1
+side=1
+pin=2
+node=32
+node_pin=1
+[node 33]
+kind=7
+proc_type=10
+name=Solo Amp
+x=588.0
+y=312.0
+variant=1
+vpos=2
+parked=1
+fx_pre_low_cut=130.0000,10.0000,1000.0000
+fx_pre_mid_gain=4.0000,-12.0000,12.0000
+fx_stages=2.0000,0.0000,3.0000
+fx_drive=40.0000,0.0000,60.0000
+fx_knee=52.0000,0.0000,100.0000
+fx_mid=3.0000,-15.0000,15.0000
+fx_mid_freq=900.0000,200.0000,4000.0000
+fx_presence=2.0000,-12.0000,12.0000
+fx_post_high_cut=6500.0000,1000.0000,20000.0000
+fx_output=1.5000,-24.0000,12.0000
+[node 34]
+kind=7
+proc_type=14
+name=Solo Cab
+x=588.0
+y=416.0
+variant=1
+vpos=2
+parked=1
+fx_position=28.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3400.0000,1500.0000,10000.0000
+fx_presence_gain=4.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=75.0000,15.0000,200.0000
+fx_hf_rolloff=5600.0000,4000.0000,20000.0000
+fx_output=-3.0000,-24.0000,12.0000
+[node 35]
+kind=7
+proc_type=12
+name=Solo Delay
+x=588.0
+y=520.0
+variant=1
+vpos=2
+parked=1
+fx_sync=0.0000,0.0000,1.0000
+fx_time=430.0000,10.0000,2000.0000
+fx_feedback=34.0000,0.0000,100.0000
+fx_high_cut=4000.0000,1000.0000,20000.0000
+fx_mix=22.0000,0.0000,100.0000
+[pwire 8]
+variant=0
+pos=2
+inner=1
+side=0
+pin=1
+node=33
+node_pin=0
+[pwire 9]
+variant=0
+pos=2
+inner=1
+side=0
+pin=2
+node=33
+node_pin=1
+[wire 6]
+src=33
+sp=0
+dst=34
+dp=0
+variant=1
+vpos=2
+parked=1
+[wire 7]
+src=33
+sp=1
+dst=34
+dp=1
+variant=1
+vpos=2
+parked=1
+[wire 8]
+src=34
+sp=0
+dst=35
+dp=0
+variant=1
+vpos=2
+parked=1
+[wire 9]
+src=34
+sp=1
+dst=35
+dp=1
+variant=1
+vpos=2
+parked=1
+[pwire 10]
+variant=0
+pos=2
+inner=1
+side=1
+pin=1
+node=35
+node_pin=0
+[pwire 11]
+variant=0
+pos=2
+inner=1
+side=1
+pin=2
+node=35
+node_pin=1
+[wire 10]
+src=1
+sp=0
+dst=7
+dp=0
+vid_x=0
+vid_y=0
+vid_w=1
+vid_h=1
+vid_z=0
+vid_fit=1
+vid_hotkey=1648
+[wire 11]
+src=0
+sp=0
+dst=5
+dp=0
+[wire 12]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 13]
+src=6
+sp=0
+dst=7
+dp=0
+vid_x=0.12
+vid_y=0.12
+vid_w=0.76
+vid_h=0.76
+vid_z=1
+vid_fit=1
+vid_hotkey=1649
+[wire 14]
+src=7
+sp=0
+dst=21
+dp=0
+[wire 15]
+src=21
+sp=0
+dst=26
+dp=0
+[wire 16]
+src=7
+sp=0
+dst=22
+dp=0
+[wire 17]
+src=22
+sp=0
+dst=27
+dp=0
+[wire 18]
+src=2
+sp=0
+dst=8
+dp=0
+[wire 19]
+src=2
+sp=0
+dst=8
+dp=1
+[wire 20]
+src=8
+sp=0
+dst=9
+dp=0
+[wire 21]
+src=8
+sp=1
+dst=9
+dp=1
+[wire 22]
+src=9
+sp=0
+dst=10
+dp=0
+[wire 23]
+src=9
+sp=1
+dst=10
+dp=1
+[wire 24]
+src=10
+sp=0
+dst=17
+dp=0
+[wire 25]
+src=10
+sp=1
+dst=17
+dp=1
+[wire 26]
+src=3
+sp=0
+dst=11
+dp=0
+[wire 27]
+src=3
+sp=0
+dst=11
+dp=1
+[pwire 12]
+variant=0
+pos=0
+inner=0
+side=0
+pin=1
+node=11
+node_pin=0
+[pwire 13]
+variant=0
+pos=0
+inner=0
+side=0
+pin=2
+node=11
+node_pin=1
+[pwire 14]
+variant=0
+pos=0
+inner=0
+side=1
+pin=1
+node=13
+node_pin=0
+[pwire 15]
+variant=0
+pos=0
+inner=0
+side=1
+pin=2
+node=13
+node_pin=1
+[wire 28]
+src=13
+sp=0
+dst=14
+dp=0
+[wire 29]
+src=13
+sp=1
+dst=14
+dp=1
+[wire 30]
+src=14
+sp=0
+dst=17
+dp=0
+[wire 31]
+src=14
+sp=1
+dst=17
+dp=1
+[wire 32]
+src=4
+sp=0
+dst=15
+dp=0
+[wire 33]
+src=4
+sp=1
+dst=15
+dp=1
+[wire 34]
+src=15
+sp=0
+dst=17
+dp=0
+[wire 35]
+src=15
+sp=1
+dst=17
+dp=1
+[wire 36]
+src=10
+sp=0
+dst=16
+dp=0
+[wire 37]
+src=10
+sp=1
+dst=16
+dp=1
+[wire 38]
+src=14
+sp=0
+dst=16
+dp=0
+[wire 39]
+src=14
+sp=1
+dst=16
+dp=1
+[wire 40]
+src=16
+sp=0
+dst=17
+dp=0
+[wire 41]
+src=16
+sp=1
+dst=17
+dp=1
+[wire 42]
+src=17
+sp=0
+dst=18
+dp=0
+[wire 43]
+src=17
+sp=1
+dst=18
+dp=1
+[wire 44]
+src=18
+sp=0
+dst=23
+dp=0
+[wire 45]
+src=18
+sp=1
+dst=23
+dp=1
+[wire 46]
+src=23
+sp=0
+dst=26
+dp=1
+[wire 47]
+src=23
+sp=1
+dst=26
+dp=2
+[wire 48]
+src=23
+sp=0
+dst=27
+dp=1
+[wire 49]
+src=23
+sp=1
+dst=27
+dp=2
+[wire 50]
+src=10
+sp=0
+dst=24
+dp=0
+[wire 51]
+src=10
+sp=1
+dst=24
+dp=1
+[wire 52]
+src=24
+sp=0
+dst=27
+dp=1
+[wire 53]
+src=24
+sp=1
+dst=27
+dp=2
+[wire 54]
+src=14
+sp=0
+dst=25
+dp=0
+[wire 55]
+src=14
+sp=1
+dst=25
+dp=1
+[wire 56]
+src=25
+sp=0
+dst=27
+dp=1
+[wire 57]
+src=25
+sp=1
+dst=27
+dp=2
+[wire 58]
+src=10
+sp=0
+dst=19
+dp=0
+[wire 59]
+src=10
+sp=1
+dst=19
+dp=1
+[wire 60]
+src=19
+sp=0
+dst=20
+dp=0
+[wire 61]
+src=19
+sp=1
+dst=20
+dp=1
+[wire 62]
+src=14
+sp=0
+dst=19
+dp=0
+[wire 63]
+src=14
+sp=1
+dst=19
+dp=1
+[wire 64]
+src=16
+sp=0
+dst=19
+dp=0
+[wire 65]
+src=16
+sp=1
+dst=19
+dp=1
+[note 0]
+kind=1
+node=17
+color=2
+title=What it does
+text=What the audience hears and what the Concert Mix file holds.
+[note 1]
+kind=1
+node=19
+color=2
+title=What it does
+text=What you hear: voice, guitar and hall, without the backing track, which already plays on the computer.
+[note 2]
+kind=2
+node=16
+color=1
+key=Mix
+title=Better left as it is
+text=Keep it at 100: the dry sound already goes to the Mix by its own wires.
+[note 3]
+kind=2
+node=16
+color=3
+key=Output
+title=Try changing it
+text=The amount of hall for voice and guitar together.
+[note 4]
+kind=1
+node=15
+color=3
+title=Try changing it
+text=The backing track for the audience.
+[note 5]
+kind=2
+node=10
+color=3
+key=Tempo
+title=Try changing it
+text=The tempo of the song.
+[note 6]
+kind=2
+node=9
+color=3
+key=Makeup
+title=Try changing it
+text=The level of your voice.
+[note 7]
+kind=1
+node=12
+color=2
+title=What it does
+text=Three guitar channels. Clean, crunch and solo change at once, even in the middle of a song.
+[note 8]
+kind=0
+color=0
+x=1004.0
+y=0
+w=270
+h=336
+title=One-Person Live Concert
+text=Voice, a three-channel guitar and a backing track share one hall; the camera stands over your visuals. It streams and records four tracks at once.\n\nCtrl+Shift+F1 visuals, F2 camera, F3 clean, F4 crunch, F5 solo.\n\nThe output starts muted: headphones first. One interface? Mic in 1, guitar in 2.\n\nTo go live: double-click Stream, choose your service, paste your key and press Go Live.
+[node 36]
+kind=14
+name=Variant
+x=588.0
+y=208.0
+variant=1
+var_ref=1
+[node 37]
+kind=15
+name=Variant
+x=588.0
+y=624.0
+variant=1
+var_ref=1

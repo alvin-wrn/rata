@@ -1,0 +1,87 @@
+rata_preset=1
+category=looks
+tags=monochrome noir grain
+new_layouts=1
+[node 0]
+kind=5
+name=Camera
+x=0.0
+y=0.0
+dev_id=CAM:ROLE
+[node 1]
+kind=8
+proc_type=2
+name=Color
+x=0.0
+y=104.0
+fx_saturation=-100.0000,-100.0000,100.0000
+fx_contrast=30.0000,-100.0000,100.0000
+fx_shadows=-8.0000,-100.0000,100.0000
+fx_highlights=8.0000,-100.0000,100.0000
+[node 2]
+kind=8
+proc_type=5
+name=Stylize
+x=0.0
+y=208.0
+fx_vignette=35.0000,-100.0000,100.0000
+fx_vignette_feather=75.0000,1.0000,100.0000
+fx_grain=24.0000,0.0000,100.0000
+fx_grain_size=1.8000,1.0000,4.0000
+fx_grain_color=0.0000,0.0000,100.0000
+[node 3]
+kind=6
+name=Black & White Film
+x=0.0
+y=312.0
+ref_name=Black & White Film
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 2]
+src=2
+sp=0
+dst=3
+dp=0
+vid_x=0
+vid_y=0
+vid_w=1
+vid_h=1
+vid_fit=1
+[note 0]
+kind=2
+node=1
+color=3
+key=Contrast
+title=Try changing it
+text=Higher for noir, lower for a soft portrait.
+[note 1]
+kind=2
+node=1
+color=1
+key=Saturation
+title=Better left as it is
+text=-100 is what makes it black and white.
+[note 2]
+kind=2
+node=2
+color=3
+key=Grain
+title=Try changing it
+text=10 is modern film, 24 an old one, 40 a newspaper.
+[note 3]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=98
+title=Black & White Film
+text=High contrast and visible grain. One light from the side does the rest.

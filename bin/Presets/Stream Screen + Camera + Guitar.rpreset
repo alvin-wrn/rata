@@ -1,0 +1,360 @@
+rata_preset=1
+category=stream
+tags=twitch youtube music lesson instrument live
+new_layouts=1
+[node 0]
+kind=5
+name=Screen
+x=0.0
+y=0.0
+dev_id=MON:ROLE
+[node 1]
+kind=5
+name=Camera
+x=196.0
+y=0.0
+dev_id=CAM:ROLE
+[node 2]
+kind=0
+name=Microphone
+x=392.0
+y=0.0
+dev_id=ROLE:MIC
+[node 3]
+kind=0
+name=Instrument
+x=588.0
+y=0.0
+dev_id=ROLE:INST
+[node 4]
+kind=1
+name=System Loopback
+x=784.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 5]
+kind=6
+name=Guitar Stream
+x=98.0
+y=312.0
+ref_name=Guitar Stream
+lay_fade_ms=250
+[node 6]
+kind=7
+proc_type=21
+name=Voice Gate
+x=392.0
+y=104.0
+fx_threshold=-46.0000,-90.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_range=30.0000,1.0000,90.0000
+fx_hold=120.0000,0.0000,500.0000
+fx_release=220.0000,5.0000,2000.0000
+[node 7]
+kind=7
+proc_type=5
+name=Voice Comp
+x=392.0
+y=208.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_makeup=11.0000,-12.0000,24.0000
+[node 8]
+kind=7
+proc_type=10
+name=Amp
+x=588.0
+y=104.0
+fx_pre_low_cut=110.0000,10.0000,1000.0000
+fx_stages=1.0000,0.0000,3.0000
+fx_drive=26.0000,0.0000,60.0000
+fx_knee=40.0000,0.0000,100.0000
+fx_even=18.0000,0.0000,100.0000
+fx_sag=18.0000,0.0000,100.0000
+fx_power=1.0000,0.0000,1.0000
+fx_mid=3.0000,-15.0000,15.0000
+fx_treble=2.0000,-15.0000,15.0000
+fx_presence=3.0000,-12.0000,12.0000
+fx_post_high_cut=7500.0000,1000.0000,20000.0000
+[node 9]
+kind=7
+proc_type=14
+name=Mic Placement
+x=588.0
+y=208.0
+fx_position=18.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3800.0000,1500.0000,10000.0000
+fx_presence_gain=5.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=70.0000,15.0000,200.0000
+fx_hf_rolloff=6200.0000,4000.0000,20000.0000
+fx_output=-6.0000,-24.0000,12.0000
+[node 10]
+kind=7
+proc_type=13
+name=Reverb
+x=588.0
+y=312.0
+fx_size=14.0000,2.0000,60.0000
+fx_decay=1.3000,0.1000,20.0000
+fx_low_cut=180.0000,10.0000,1000.0000
+fx_mix=12.0000,0.0000,100.0000
+[node 11]
+kind=7
+proc_type=6
+name=Guitar Limiter
+x=686.0
+y=416.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 12]
+kind=7
+proc_type=8
+name=Backing Level
+x=784.0
+y=208.0
+gain_db=-8
+[node 13]
+kind=7
+proc_type=6
+name=Stream Mix
+x=490.0
+y=520.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 14]
+kind=3
+name=Headphones
+x=686.0
+y=624.0
+dev_id=ROLE:OUT
+[node 15]
+kind=10
+name=Video Encoder
+x=98.0
+y=624.0
+scr_bitrate=6000
+[node 16]
+kind=9
+name=Audio Encoder
+x=490.0
+y=624.0
+aenc_kbps=160
+[node 17]
+kind=12
+name=Stream
+x=294.0
+y=728.0
+str_vcam=0
+str_rtmp=1
+str_service=1
+[wire 0]
+src=0
+sp=0
+dst=5
+dp=0
+vid_x=0
+vid_y=0
+vid_w=1
+vid_h=1
+vid_z=0
+vid_hotkey=1648
+[wire 1]
+src=1
+sp=0
+dst=5
+dp=0
+vid_x=0.66
+vid_y=0.63
+vid_w=0.325
+vid_h=0.345
+vid_z=1
+vid_fit=1
+vid_hotkey=1649
+[wire 2]
+src=5
+sp=0
+dst=15
+dp=0
+[wire 3]
+src=15
+sp=0
+dst=17
+dp=0
+[wire 4]
+src=2
+sp=0
+dst=6
+dp=0
+[wire 5]
+src=2
+sp=0
+dst=6
+dp=1
+[wire 6]
+src=6
+sp=0
+dst=7
+dp=0
+[wire 7]
+src=6
+sp=1
+dst=7
+dp=1
+[wire 8]
+src=7
+sp=0
+dst=13
+dp=0
+[wire 9]
+src=7
+sp=1
+dst=13
+dp=1
+[wire 10]
+src=13
+sp=0
+dst=16
+dp=0
+[wire 11]
+src=13
+sp=1
+dst=16
+dp=1
+[wire 12]
+src=16
+sp=0
+dst=17
+dp=1
+[wire 13]
+src=16
+sp=1
+dst=17
+dp=2
+[wire 14]
+src=3
+sp=0
+dst=8
+dp=0
+[wire 15]
+src=3
+sp=0
+dst=8
+dp=1
+[wire 16]
+src=8
+sp=0
+dst=9
+dp=0
+[wire 17]
+src=8
+sp=1
+dst=9
+dp=1
+[wire 18]
+src=9
+sp=0
+dst=10
+dp=0
+[wire 19]
+src=9
+sp=1
+dst=10
+dp=1
+[wire 20]
+src=10
+sp=0
+dst=11
+dp=0
+[wire 21]
+src=10
+sp=1
+dst=11
+dp=1
+[wire 22]
+src=11
+sp=0
+dst=13
+dp=0
+[wire 23]
+src=11
+sp=1
+dst=13
+dp=1
+[wire 24]
+src=11
+sp=0
+dst=14
+dp=0
+[wire 25]
+src=11
+sp=1
+dst=14
+dp=1
+[wire 26]
+src=4
+sp=0
+dst=12
+dp=0
+[wire 27]
+src=4
+sp=1
+dst=12
+dp=1
+[wire 28]
+src=12
+sp=0
+dst=13
+dp=0
+[wire 29]
+src=12
+sp=1
+dst=13
+dp=1
+[note 0]
+kind=1
+node=13
+color=2
+title=What it does
+text=What the audience hears: voice, guitar and backing track together.
+[note 1]
+kind=1
+node=11
+color=2
+title=What it does
+text=What you hear: only the guitar, with its own limiter for your ears.
+[note 2]
+kind=2
+node=8
+color=3
+key=Drive
+title=Try changing it
+text=26 is a crunch. Lower it to about 12 for a nearly clean sound.
+[note 3]
+kind=1
+node=12
+color=3
+title=Try changing it
+text=The backing track in the stream.
+[note 4]
+kind=2
+node=6
+color=3
+key=Threshold
+title=Try changing it
+text=High, so your microphone does not pick up the strings. Lower it if your words get cut.
+[note 5]
+kind=1
+node=17
+color=1
+title=Better left as it is
+text=Your key is like a password. It is never saved with a preset.
+[note 6]
+kind=0
+color=0
+x=1004.0
+y=0
+w=270
+h=251
+title=Stream Screen + Camera + Guitar
+text=Tabs or a game on the screen, your hands on camera, voice, amp and backing track mixed.\n\nYou hear only the guitar; the audience hears it all. One interface? Mic in 1, guitar in 2.\n\nTo go live: double-click Stream, choose your service, paste your key and press Go Live.

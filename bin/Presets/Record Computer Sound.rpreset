@@ -1,0 +1,81 @@
+rata_preset=1
+category=studio
+tags=loopback system audio
+new_layouts=1
+[node 0]
+kind=1
+name=System Loopback
+x=0.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 1]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=104.0
+fx_ceiling=-1.0000,-24.0000,0.0000
+[node 2]
+kind=9
+name=Audio Encoder
+x=0.0
+y=208.0
+aenc_codec=2
+[node 3]
+kind=11
+name=File
+x=0.0
+y=312.0
+exp_file0_enc=2
+exp_file0_name=Computer Sound
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=1
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=1
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=2
+[note 0]
+kind=1
+node=0
+color=2
+title=What it does
+text=Hears everything the computer plays, except RATA itself.
+[note 1]
+kind=1
+node=1
+color=1
+title=Better left as it is
+text=Only there for safety: it leaves the sound alone unless it would clip.
+[note 2]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=166
+title=Record Computer Sound
+text=Everything the computer plays, in lossless FLAC.\n\nOnly one program: replace System Loopback with it (right-click › Replace › Apps).

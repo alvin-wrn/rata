@@ -1,0 +1,47 @@
+rata_preset=1
+category=record
+tags=desktop capture video silent mute
+new_layouts=1
+[node 0]
+kind=5
+name=Screen
+x=0.0
+y=0.0
+dev_id=MON:ROLE
+[node 1]
+kind=10
+name=Video Encoder
+x=0.0
+y=104.0
+[node 2]
+kind=11
+name=File
+x=0.0
+y=208.0
+exp_file0_enc=1
+exp_file0_name=Screen
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=1
+sp=0
+dst=2
+dp=0
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=Turns the picture into video. A higher bitrate looks better and weighs more.
+[note 1]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=132
+title=Record My Screen (No Audio)
+text=Just the picture. Double-click File and press Record.\n\nThe videos go to Videos\\RATA.

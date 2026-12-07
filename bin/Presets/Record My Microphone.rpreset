@@ -1,0 +1,131 @@
+rata_preset=1
+category=studio
+tags=voice audio memo wav
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=7
+proc_type=4
+name=EQ
+x=0.0
+y=104.0
+eq_en=1
+eq_n=4
+eq_pt0=0.10034,-24.00
+eq_pt1=0.19134,-10.00
+eq_pt2=0.24679,0.00
+eq_pt3=1.00000,0.00
+[node 2]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=208.0
+fx_threshold=-26.0000,-60.0000,0.0000
+fx_ratio=2.5000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_makeup=4.0000,-12.0000,24.0000
+[node 3]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=312.0
+fx_input=5.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 4]
+kind=9
+name=Audio Encoder
+x=0.0
+y=416.0
+aenc_codec=3
+[node 5]
+kind=11
+name=File
+x=0.0
+y=520.0
+exp_file0_enc=4
+exp_file0_name=Microphone
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=1
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=2
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=Only removes rumble. The rest of the voice is left alone to be shaped later.
+[note 1]
+kind=2
+node=3
+color=3
+key=Input Gain
+title=Try changing it
+text=The level of the recording.
+[note 2]
+kind=1
+node=4
+color=1
+title=Better left as it is
+text=WAV at 48 kHz: nothing is lost, the best choice if you will edit it.
+[note 3]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=149
+title=Record My Microphone
+text=Double-click File and press Record: a 24-bit WAV in Videos\\RATA.\n\nSmaller file: pick MP3 or AAC in the encoder.

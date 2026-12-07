@@ -1,0 +1,544 @@
+rata_preset=1
+category=studio
+tags=variant channel switch clean crunch lead live hotkey
+new_layouts=1
+[node 0]
+kind=0
+name=Instrument
+x=0.0
+y=0.0
+dev_id=ROLE:INST
+[node 1]
+kind=7
+proc_type=0
+name=Tuner
+x=0.0
+y=104.0
+[node 2]
+kind=7
+proc_type=21
+name=Gate
+x=0.0
+y=208.0
+fx_threshold=-58.0000,-90.0000,0.0000
+fx_ratio=4.0000,1.0000,20.0000
+fx_range=40.0000,1.0000,90.0000
+[node 3]
+kind=13
+name=Channel
+x=0.0
+y=312.0
+var_ref=1
+h=96
+[variant 0]
+id=1
+name=Channel
+pn0=Clean
+hk0=1648
+pn1=Crunch
+hk1=1649
+pn2=Lead
+hk2=1650
+n_pos=3
+active=0
+[node 4]
+kind=7
+proc_type=12
+name=Delay
+x=0.0
+y=447.2
+fx_sync=0.0000,0.0000,1.0000
+fx_time=360.0000,10.0000,2000.0000
+fx_feedback=24.0000,0.0000,100.0000
+fx_high_cut=4500.0000,1000.0000,20000.0000
+fx_mix=12.0000,0.0000,100.0000
+[node 5]
+kind=7
+proc_type=13
+name=Reverb
+x=0.0
+y=551.2
+fx_predelay=15.0000,0.0000,250.0000
+fx_size=18.0000,2.0000,60.0000
+fx_decay=1.6000,0.1000,20.0000
+fx_low_cut=180.0000,10.0000,1000.0000
+fx_mix=12.0000,0.0000,100.0000
+[node 6]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=655.2
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 7]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=759.2
+dev_id=ROLE:OUT
+[node 8]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=416.0
+variant=1
+vpos=0
+fx_threshold=-30.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_attack=6.0000,0.1000,200.0000
+fx_makeup=7.0000,-12.0000,24.0000
+[node 9]
+kind=7
+proc_type=22
+name=Chorus
+x=0.0
+y=520.0
+variant=1
+vpos=0
+fx_voice_mix=35.0000,0.0000,100.0000
+fx_low_keep=120.0000,10.0000,1000.0000
+[node 10]
+kind=7
+proc_type=14
+name=Mic Placement
+x=0.0
+y=624.0
+variant=1
+vpos=0
+fx_position=18.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3800.0000,1500.0000,10000.0000
+fx_presence_gain=5.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=70.0000,15.0000,200.0000
+fx_hf_rolloff=6200.0000,4000.0000,20000.0000
+[pwire 0]
+variant=0
+pos=0
+inner=1
+side=0
+pin=1
+node=8
+node_pin=0
+[pwire 1]
+variant=0
+pos=0
+inner=1
+side=0
+pin=2
+node=8
+node_pin=1
+[wire 0]
+src=8
+sp=0
+dst=9
+dp=0
+variant=1
+vpos=0
+[wire 1]
+src=8
+sp=1
+dst=9
+dp=1
+variant=1
+vpos=0
+[wire 2]
+src=9
+sp=0
+dst=10
+dp=0
+variant=1
+vpos=0
+[wire 3]
+src=9
+sp=1
+dst=10
+dp=1
+variant=1
+vpos=0
+[pwire 2]
+variant=0
+pos=0
+inner=1
+side=1
+pin=1
+node=10
+node_pin=0
+[pwire 3]
+variant=0
+pos=0
+inner=1
+side=1
+pin=2
+node=10
+node_pin=1
+[node 11]
+kind=7
+proc_type=10
+name=Crunch Amp
+x=0.0
+y=416.0
+variant=1
+vpos=1
+parked=1
+fx_pre_low_cut=110.0000,10.0000,1000.0000
+fx_stages=1.0000,0.0000,3.0000
+fx_drive=27.0000,0.0000,60.0000
+fx_knee=40.0000,0.0000,100.0000
+fx_even=18.0000,0.0000,100.0000
+fx_sag=18.0000,0.0000,100.0000
+fx_power=1.0000,0.0000,1.0000
+fx_mid=3.0000,-15.0000,15.0000
+fx_treble=2.0000,-15.0000,15.0000
+fx_presence=3.0000,-12.0000,12.0000
+fx_post_high_cut=7500.0000,1000.0000,20000.0000
+[node 12]
+kind=7
+proc_type=14
+name=Mic Placement
+x=0.0
+y=520.0
+variant=1
+vpos=1
+parked=1
+fx_position=18.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3800.0000,1500.0000,10000.0000
+fx_presence_gain=5.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=70.0000,15.0000,200.0000
+fx_hf_rolloff=6200.0000,4000.0000,20000.0000
+fx_output=-4.0000,-24.0000,12.0000
+[pwire 4]
+variant=0
+pos=1
+inner=1
+side=0
+pin=1
+node=11
+node_pin=0
+[pwire 5]
+variant=0
+pos=1
+inner=1
+side=0
+pin=2
+node=11
+node_pin=1
+[wire 4]
+src=11
+sp=0
+dst=12
+dp=0
+variant=1
+vpos=1
+parked=1
+[wire 5]
+src=11
+sp=1
+dst=12
+dp=1
+variant=1
+vpos=1
+parked=1
+[pwire 6]
+variant=0
+pos=1
+inner=1
+side=1
+pin=1
+node=12
+node_pin=0
+[pwire 7]
+variant=0
+pos=1
+inner=1
+side=1
+pin=2
+node=12
+node_pin=1
+[node 13]
+kind=7
+proc_type=9
+name=Lead Boost
+x=0.0
+y=416.0
+variant=1
+vpos=2
+parked=1
+fx_pre_low_cut=150.0000,10.0000,1000.0000
+fx_pre_mid_gain=6.0000,-12.0000,12.0000
+fx_drive=10.0000,0.0000,48.0000
+[node 14]
+kind=7
+proc_type=10
+name=Lead Amp
+x=0.0
+y=520.0
+variant=1
+vpos=2
+parked=1
+fx_stages=2.0000,0.0000,3.0000
+fx_drive=40.0000,0.0000,60.0000
+fx_knee=55.0000,0.0000,100.0000
+fx_mid=3.0000,-15.0000,15.0000
+fx_mid_freq=900.0000,200.0000,4000.0000
+fx_treble=1.0000,-15.0000,15.0000
+fx_presence=2.0000,-12.0000,12.0000
+fx_post_high_cut=6500.0000,1000.0000,20000.0000
+[node 15]
+kind=7
+proc_type=14
+name=Mic Placement
+x=0.0
+y=624.0
+variant=1
+vpos=2
+parked=1
+fx_position=28.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3400.0000,1500.0000,10000.0000
+fx_presence_gain=4.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=75.0000,15.0000,200.0000
+fx_hf_rolloff=5600.0000,4000.0000,20000.0000
+fx_output=-3.0000,-24.0000,12.0000
+[node 16]
+kind=7
+proc_type=12
+name=Lead Delay
+x=0.0
+y=728.0
+variant=1
+vpos=2
+parked=1
+fx_sync=0.0000,0.0000,1.0000
+fx_time=420.0000,10.0000,2000.0000
+fx_feedback=32.0000,0.0000,100.0000
+fx_high_cut=4000.0000,1000.0000,20000.0000
+fx_mix=20.0000,0.0000,100.0000
+[pwire 8]
+variant=0
+pos=2
+inner=1
+side=0
+pin=1
+node=13
+node_pin=0
+[pwire 9]
+variant=0
+pos=2
+inner=1
+side=0
+pin=2
+node=13
+node_pin=1
+[wire 6]
+src=13
+sp=0
+dst=14
+dp=0
+variant=1
+vpos=2
+parked=1
+[wire 7]
+src=13
+sp=1
+dst=14
+dp=1
+variant=1
+vpos=2
+parked=1
+[wire 8]
+src=14
+sp=0
+dst=15
+dp=0
+variant=1
+vpos=2
+parked=1
+[wire 9]
+src=14
+sp=1
+dst=15
+dp=1
+variant=1
+vpos=2
+parked=1
+[wire 10]
+src=15
+sp=0
+dst=16
+dp=0
+variant=1
+vpos=2
+parked=1
+[wire 11]
+src=15
+sp=1
+dst=16
+dp=1
+variant=1
+vpos=2
+parked=1
+[pwire 10]
+variant=0
+pos=2
+inner=1
+side=1
+pin=1
+node=16
+node_pin=0
+[pwire 11]
+variant=0
+pos=2
+inner=1
+side=1
+pin=2
+node=16
+node_pin=1
+[wire 12]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 13]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 14]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 15]
+src=1
+sp=1
+dst=2
+dp=1
+[pwire 12]
+variant=0
+pos=0
+inner=0
+side=0
+pin=1
+node=2
+node_pin=0
+[pwire 13]
+variant=0
+pos=0
+inner=0
+side=0
+pin=2
+node=2
+node_pin=1
+[pwire 14]
+variant=0
+pos=0
+inner=0
+side=1
+pin=1
+node=4
+node_pin=0
+[pwire 15]
+variant=0
+pos=0
+inner=0
+side=1
+pin=2
+node=4
+node_pin=1
+[wire 16]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 17]
+src=4
+sp=1
+dst=5
+dp=1
+[wire 18]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 19]
+src=5
+sp=1
+dst=6
+dp=1
+[wire 20]
+src=6
+sp=0
+dst=7
+dp=0
+[wire 21]
+src=6
+sp=1
+dst=7
+dp=1
+[note 0]
+kind=1
+node=3
+color=2
+title=What it does
+text=Only the chosen channel is processed. The delay and reverb after it are shared, so their tails do not change with the channel.
+[note 1]
+kind=2
+node=2
+color=3
+key=Threshold
+title=Try changing it
+text=One gate for the three channels. Set it with the Lead channel on, the noisiest.
+[note 2]
+kind=1
+node=8
+color=2
+title=What it does
+text=Instead of gain, this is what gives the clean channel its sustain.
+[note 3]
+kind=2
+node=11
+color=3
+key=Drive
+title=Try changing it
+text=The gain of the Crunch channel.
+[note 4]
+kind=1
+node=13
+color=2
+title=What it does
+text=Pushes the mids into the Lead amp, so the solo steps forward.
+[note 5]
+kind=2
+node=15
+color=1
+key=Output
+title=Better left as it is
+text=Trimmed so the three channels are about equally loud. Use it if you want the solo louder.
+[note 6]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=268
+title=Guitar Rig with 3 Channels
+text=Channel is a variant: Clean, Crunch and Lead with their own nodes inside.\n\nSwitch with Ctrl+Shift+F1, F2 and F3, even from another program, or by clicking its tabs. Double-click it to edit a channel.\n\nIt uses your default input, left channel. Plugged into input 2? Wire its R pin instead. Another device: right-click › Replace.
+[node 17]
+kind=14
+name=Variant
+x=0.0
+y=312.0
+variant=1
+var_ref=1
+[node 18]
+kind=15
+name=Variant
+x=0.0
+y=832.0
+variant=1
+var_ref=1

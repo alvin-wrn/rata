@@ -1,5 +1,5 @@
 /* Dispatcher of the table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic,
-   Transient Shaper). One heap instance per node, created outside the audio thread for the
+   Transient Shaper, Gate, Modulation, Filter). One heap instance per node, created outside the audio thread for the
    engine's sample rate; in the audio thread a change of the node's settings is detected with
    one memcmp per block and only then are coefficients recomputed. */
 
@@ -30,6 +30,9 @@ static void impl_update(RataFxDsp* f, const RataFxSettings* fx)
     case RATA_APROC_TRANSIENT: rata_transient_update(f->impl, fx, f->sr);      break;
     case RATA_APROC_COMPRESSOR: rata_comp_update(f->impl, fx, f->sr);         break;
     case RATA_APROC_LIMITER:   rata_lim_update(f->impl, fx, f->sr);            break;
+    case RATA_APROC_GATE:       rata_gate_update(f->impl, fx, f->sr);          break;
+    case RATA_APROC_MODULATION: rata_mod_update(f->impl, fx, f->sr);           break;
+    case RATA_APROC_FILTER:     rata_filter_update(f->impl, fx, f->sr);        break;
     default: break;
     }
 }
@@ -46,6 +49,9 @@ static void impl_reset(RataFxDsp* f)
     case RATA_APROC_TRANSIENT: rata_transient_reset(f->impl); break;
     case RATA_APROC_COMPRESSOR: rata_comp_reset(f->impl);    break;
     case RATA_APROC_LIMITER:   rata_lim_reset(f->impl);      break;
+    case RATA_APROC_GATE:       rata_gate_reset(f->impl);    break;
+    case RATA_APROC_MODULATION: rata_mod_reset(f->impl);     break;
+    case RATA_APROC_FILTER:     rata_filter_reset(f->impl);  break;
     default: break;
     }
 }
@@ -67,6 +73,9 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
     case RATA_APROC_TRANSIENT: f->impl = rata_transient_create(sr);        break;
     case RATA_APROC_COMPRESSOR: f->impl = rata_comp_create(sr);           break;
     case RATA_APROC_LIMITER:   f->impl = rata_lim_create(sr);              break;
+    case RATA_APROC_GATE:       f->impl = rata_gate_create(sr);            break;
+    case RATA_APROC_MODULATION: f->impl = rata_mod_create(sr);             break;
+    case RATA_APROC_FILTER:     f->impl = rata_filter_create(sr);          break;
     default: break;
     }
     if (!f->impl) { free(f); return NULL; }
@@ -96,6 +105,9 @@ void rata_fx_dsp_destroy(RataFxDsp* f)
     case RATA_APROC_TRANSIENT: rata_transient_destroy(f->impl); break;
     case RATA_APROC_COMPRESSOR: rata_comp_destroy(f->impl);    break;
     case RATA_APROC_LIMITER:   rata_lim_destroy(f->impl);      break;
+    case RATA_APROC_GATE:       rata_gate_destroy(f->impl);    break;
+    case RATA_APROC_MODULATION: rata_mod_destroy(f->impl);     break;
+    case RATA_APROC_FILTER:     rata_filter_destroy(f->impl);  break;
     default: break;
     }
     free(f);
@@ -123,6 +135,9 @@ void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t s
     case RATA_APROC_TRANSIENT: rata_transient_process(f->impl, fx, lr, step); break;
     case RATA_APROC_COMPRESSOR: rata_comp_process(f->impl, fx, lr, step);    break;
     case RATA_APROC_LIMITER:   rata_lim_process(f->impl, fx, lr, step);       break;
+    case RATA_APROC_GATE:       rata_gate_process(f->impl, fx, lr, step);     break;
+    case RATA_APROC_MODULATION: rata_mod_process(f->impl, fx, lr, step);      break;
+    case RATA_APROC_FILTER:     rata_filter_process(f->impl, fx, lr, step);   break;
     default: break;
     }
     f->cleared = false;
@@ -133,6 +148,7 @@ bool rata_fx_dsp_meters(const RataFxDsp* f, float* in_db, float* gr_db)
     if (!f) return false;
     if (f->type == RATA_APROC_COMPRESSOR) { rata_comp_meters(f->impl, in_db, gr_db); return true; }
     if (f->type == RATA_APROC_LIMITER)    { rata_lim_meters(f->impl, in_db, gr_db);  return true; }
+    if (f->type == RATA_APROC_GATE)       { rata_gate_meters(f->impl, in_db, gr_db); return true; }
     return false;
 }
 

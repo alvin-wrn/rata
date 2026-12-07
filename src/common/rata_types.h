@@ -120,7 +120,11 @@ typedef enum RataAudioProcType {
     RATA_APROC_STEREO     = 18, /* Goniometer, correlation, balance */
     RATA_APROC_LOUDNESS   = 19, /* Peak, RMS, LUFS momentary / short-term */
     RATA_APROC_TONALITY   = 20, /* Key / scale (chromagram): modes, harmonic minor, maqamat */
-    RATA_APROC_COUNT      = 21
+    /* Processors again (the numbers are saved in files: new types always go last) */
+    RATA_APROC_GATE       = 21, /* Noise gate / downward expander */
+    RATA_APROC_MODULATION = 22, /* Chorus, flanger, doubler, phaser, tremolo, auto-pan */
+    RATA_APROC_FILTER     = 23, /* Resonant filter moved by an LFO and the playing (wah, wobble, bubble) */
+    RATA_APROC_COUNT      = 24
 } RataAudioProcType;
 
 typedef enum RataVideoProcType {

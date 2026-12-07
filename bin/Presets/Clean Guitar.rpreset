@@ -1,0 +1,168 @@
+rata_preset=1
+category=guitar_clean
+tags=electric jazz pop amp
+new_layouts=1
+[node 0]
+kind=0
+name=Instrument
+x=0.0
+y=0.0
+dev_id=ROLE:INST
+[node 1]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=104.0
+fx_threshold=-30.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_attack=6.0000,0.1000,200.0000
+fx_release=160.0000,5.0000,2000.0000
+fx_makeup=6.0000,-12.0000,24.0000
+[node 2]
+kind=7
+proc_type=14
+name=Mic Placement
+x=0.0
+y=208.0
+fx_position=18.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3800.0000,1500.0000,10000.0000
+fx_presence_gain=5.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=70.0000,15.0000,200.0000
+fx_hf_rolloff=6200.0000,4000.0000,20000.0000
+[node 3]
+kind=7
+proc_type=4
+name=EQ
+x=0.0
+y=312.0
+eq_en=1
+eq_n=5
+eq_pt0=0.13265,-14.00
+eq_pt1=0.21774,0.00
+eq_pt2=0.41435,-2.00
+eq_pt3=0.69897,1.50
+eq_pt4=0.79931,1.00
+[node 4]
+kind=7
+proc_type=13
+name=Reverb
+x=0.0
+y=416.0
+fx_predelay=8.0000,0.0000,250.0000
+fx_size=12.0000,2.0000,60.0000
+fx_decay=1.2000,0.1000,20.0000
+fx_low_cut=180.0000,10.0000,1000.0000
+fx_high_cut=7000.0000,1000.0000,20000.0000
+fx_mix=14.0000,0.0000,100.0000
+[node 5]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=520.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 6]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=624.0
+dev_id=ROLE:OUT
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[wire 10]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 11]
+src=5
+sp=1
+dst=6
+dp=1
+[note 0]
+kind=1
+node=2
+color=2
+title=What it does
+text=Speaker and microphone. A guitar plugged straight in sounds thin and scratchy without it.
+[note 1]
+kind=2
+node=2
+color=3
+key=Position (Cap-Edge)  (X)
+title=Try changing it
+text=Towards the cap is brighter, towards the edge is darker. The quickest way to match it to your pickups.
+[note 2]
+kind=2
+node=4
+color=3
+key=Mix
+title=Try changing it
+text=0 for a dry, close sound.
+[note 3]
+kind=1
+node=1
+color=2
+title=What it does
+text=Holds the notes a little longer and brings quiet picking forward.
+[note 4]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=166
+title=Clean Guitar
+text=A clear amp in a small room.\n\nIt uses your default input, left channel. Plugged into input 2? Wire its R pin instead. Another device: right-click › Replace.

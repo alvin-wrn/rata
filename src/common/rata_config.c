@@ -1083,6 +1083,113 @@ void rata_preset_dir(wchar_t* out, size_t cap) {
     CreateDirectoryW(out, NULL);
 }
 
+static const struct { const char* key; const char* name; } kPresetCat[RATA_PCAT_COUNT] = {
+    { "voice",        "Voice" },
+    { "guitar_clean", "Guitar: clean & crunch" },
+    { "guitar_gain",  "Guitar: high gain & fuzz" },
+    { "bass",         "Bass" },
+    { "studio",       "Studio & creative" },
+    { "record",       "Record" },
+    { "looks",        "Camera & looks" },
+    { "stream",       "Stream" },
+    { "production",   "Full productions" }
+};
+
+const char* rata_preset_cat_name(int cat) { return (cat >= 0 && cat < RATA_PCAT_COUNT) ? kPresetCat[cat].name : ""; }
+
+bool rata_preset_cat_is_video(int cat) { return cat >= RATA_PCAT_RECORD; }
+
+/* One line before the first node: category and tags */
+static void preset_header_line(const char* line, int8_t* cat, char* tags, size_t cap) {
+    int n = (int)strcspn(line, "\r\n");
+    if (strncmp(line, "category=", 9) == 0) {
+        *cat = -1;
+        for (int c = 0; c < RATA_PCAT_COUNT; ++c) {
+            if ((int)strlen(kPresetCat[c].key) == n - 9 && strncmp(kPresetCat[c].key, line + 9, (size_t)(n - 9)) == 0) *cat = (int8_t)c;
+        }
+    } else if (strncmp(line, "tags=", 5) == 0) {
+        snprintf(tags, cap, "%.*s", n - 5, line + 5);
+    }
+}
+
+void rata_preset_install(void) {
+    wchar_t src[MAX_PATH], dir[MAX_PATH], pat[MAX_PATH + 16], log[MAX_PATH + 32];
+    DWORD n = GetModuleFileNameW(NULL, src, MAX_PATH);
+    wchar_t* cut = (n > 0 && n < MAX_PATH - 16) ? wcsrchr(src, L'\\') : NULL;
+    if (!cut) return;
+    wcscpy(cut, L"\\Presets");
+    rata_preset_dir(dir, MAX_PATH);
+    if (_wcsicmp(src, dir) == 0) return;
+    swprintf(pat, MAX_PATH + 16, L"%ls\\*.rpreset", src);
+    swprintf(log, MAX_PATH + 32, L"%ls\\installed.txt", dir);
+
+    /* The names copied before, one per line */
+    char* done = NULL;
+    size_t len = 0;
+    FILE* f = _wfopen(log, L"rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        done = (sz >= 0) ? (char*)malloc((size_t)sz + 2u) : NULL;
+        if (!done) { fclose(f); return; }
+        done[0] = '\n';
+        len = 1u + fread(done + 1, 1, (size_t)sz, f);
+        done[len] = '\0';
+        fclose(f);
+    }
+    f = NULL;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            char nm[MAX_PATH * 3], key[MAX_PATH * 3 + 4];
+            wide_to_utf8(fd.cFileName, nm, sizeof(nm));
+            snprintf(key, sizeof(key), "\n%s\n", nm);
+            if (done && strstr(done, key)) continue;
+            if (!f) f = _wfopen(log, L"ab");
+            if (!f) break;   /* without the list a deleted preset would come back */
+            wchar_t from[MAX_PATH * 2], to[MAX_PATH * 2];
+            swprintf(from, MAX_PATH * 2, L"%ls\\%ls", src, fd.cFileName);
+            swprintf(to, MAX_PATH * 2, L"%ls\\%ls", dir, fd.cFileName);
+            /* A preset of the user's with the same name stays */
+            if (CopyFileW(from, to, TRUE) || GetLastError() == ERROR_FILE_EXISTS) fprintf(f, "%s\n", nm);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (f) fclose(f);
+    free(done);
+}
+
+bool rata_preset_set_category(const wchar_t* path, int cat) {
+    wchar_t tmp[MAX_PATH + 8];
+    swprintf(tmp, MAX_PATH + 8, L"%ls.tmp", path);
+    FILE* in = _wfopen(path, L"rb");
+    if (!in) return false;
+    FILE* out = _wfopen(tmp, L"wb");
+    if (!out) { fclose(in); return false; }
+    char line[4096];
+    bool header = true, ok = false;
+    while (fgets(line, sizeof(line), in)) {
+        if (line[0] == '[') header = false;
+        if (header && strncmp(line, "category=", 9) == 0) continue;
+        fputs(line, out);
+        if (header && strncmp(line, "rata_preset=", 12) == 0) {
+            ok = true;
+            if (cat >= 0 && cat < RATA_PCAT_COUNT) fprintf(out, "category=%s\n", kPresetCat[cat].key);
+        }
+    }
+    if (ferror(in) || fflush(out) != 0 || ferror(out)) ok = false;
+    fclose(in);
+    fclose(out);
+    if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp);   /* our own temporary file */
+        return false;
+    }
+    return true;
+}
+
 bool rata_preset_path_for(const char* name, wchar_t* out, size_t cap) {
     wchar_t wn[96];
     utf8_to_wide(name, wn, 96);
@@ -1140,13 +1247,24 @@ bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool*
     }
     if (n_nodes == 0 && n_map == 0) return false;
 
+    /* An overwritten preset stays in its category and is found by the same words */
+    int8_t cat = -1;
+    char tags[112] = "";
+    FILE* f = _wfopen(path, L"rb");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f) && line[0] != '[') preset_header_line(line, &cat, tags, sizeof(tags));
+        fclose(f);
+    }
     /* Written next to the target first, then swapped in, so a failed write keeps the old file */
     wchar_t tmp[MAX_PATH + 8];
     swprintf(tmp, MAX_PATH + 8, L"%ls.tmp", path);
-    FILE* f = _wfopen(tmp, L"wb");
+    f = _wfopen(tmp, L"wb");
     if (!f) return false;
     NodeSaveCtx cx = { st, remap, ox, oy };
     fprintf(f, "rata_preset=1\n");
+    if (cat >= 0) fprintf(f, "category=%s\n", kPresetCat[cat].key);
+    if (tags[0])  fprintf(f, "tags=%s\n", tags);
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         if (remap[i] < 0) continue;
         RataNode nd = st->nodes[i];
@@ -1281,6 +1399,8 @@ RataPreset* rata_preset_load(const wchar_t* path) {
             load_pwire_key(&p->pwires[cur_pw], k, v);
         } else if (strcmp(k, "rata_preset") == 0) {
             is_preset = true;
+        } else if (strcmp(k, "new_layouts") == 0) {
+            p->new_layouts = parse_bool(v);
         }
     }
     fclose(f);
@@ -1307,12 +1427,15 @@ static void scan_preset_info(RataPresetInfo* pi) {
     FILE* f = _wfopen(pi->path, L"rb");
     if (!f) return;
     char line[512];
-    bool in_node = false;
+    bool in_node = false, header = true;
     while (fgets(line, sizeof(line), f)) {
         if (line[0] == '[') {
+            header = false;
             in_node = strncmp(line, "[node ", 6) == 0;
             if (in_node) pi->n_nodes++;
             else if (strncmp(line, "[note ", 6) == 0) pi->n_notes++;
+        } else if (header) {
+            preset_header_line(line, &pi->cat, pi->tags, sizeof(pi->tags));
         } else if (in_node && strncmp(line, "kind=", 5) == 0) {
             int k = atoi(line + 5);
             if (k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT || k == RATA_NODE_VIDEO_PROC || k == RATA_NODE_VIDEO_ENC) pi->media |= 2u;
@@ -1335,6 +1458,7 @@ void rata_preset_refresh(void) {
         if (g_n_presets >= RATA_MAX_PRESETS) break;
         RataPresetInfo* pi = &g_presets[g_n_presets];
         memset(pi, 0, sizeof(*pi));
+        pi->cat = -1;
         swprintf(pi->path, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
         wchar_t nm[MAX_PATH];
         wcsncpy(nm, fd.cFileName, MAX_PATH - 1);

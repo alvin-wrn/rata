@@ -1,0 +1,151 @@
+rata_preset=1
+category=bass
+tags=clean bass modern round
+new_layouts=1
+[node 0]
+kind=0
+name=Bass
+x=0.0
+y=0.0
+dev_id=ROLE:INST
+[node 1]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=104.0
+fx_threshold=-32.0000,-60.0000,0.0000
+fx_ratio=4.5000,1.0000,20.0000
+fx_knee=6.0000,0.0000,24.0000
+fx_attack=10.0000,0.1000,200.0000
+fx_release=110.0000,5.0000,2000.0000
+fx_sc_low_cut=40.0000,20.0000,500.0000
+fx_makeup=6.0000,-12.0000,24.0000
+[node 2]
+kind=7
+proc_type=9
+name=Warmth
+x=0.0
+y=208.0
+fx_split=160.0000,10.0000,1000.0000
+fx_pre_low_cut=40.0000,10.0000,1000.0000
+fx_pre_mid_gain=0.0000,-12.0000,12.0000
+fx_drive=10.0000,0.0000,48.0000
+fx_knee=20.0000,0.0000,100.0000
+fx_even=40.0000,0.0000,100.0000
+fx_mix=60.0000,0.0000,100.0000
+[node 3]
+kind=7
+proc_type=4
+name=EQ
+x=0.0
+y=312.0
+eq_en=1
+eq_n=8
+eq_pt0=0.05870,-18.00
+eq_pt1=0.11739,0.00
+eq_pt2=0.20069,3.00
+eq_pt3=0.36564,-3.50
+eq_pt4=0.53402,1.50
+eq_pt5=0.65141,2.00
+eq_pt6=0.79931,-2.00
+eq_pt7=0.89966,-8.00
+[node 4]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=416.0
+fx_input=7.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 5]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=520.0
+dev_id=ROLE:OUT
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=Works hard, so every note is at the same level. This is most of the sound.
+[note 1]
+kind=1
+node=2
+color=2
+title=What it does
+text=Adds harmonics above 160 Hz, so the bass is heard on speakers that cannot play lows.
+[note 2]
+kind=2
+node=2
+color=3
+key=Mix
+title=Try changing it
+text=More for a bass that has to cut through, less for a round one.
+[note 3]
+kind=2
+node=2
+color=1
+key=Band Split
+title=Better left as it is
+text=Everything below this stays clean. Move it down and the lows lose their weight.
+[note 4]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=200
+title=Pop Bass
+text=Every note at the same level, a round bottom and enough mids for a phone speaker.\n\nIt uses your default input, left channel. Plugged into input 2? Wire its R pin instead. Another device: right-click › Replace.

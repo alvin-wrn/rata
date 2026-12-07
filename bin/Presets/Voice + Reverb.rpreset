@@ -1,0 +1,158 @@
+rata_preset=1
+category=voice
+tags=microphone sing room hall
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=7
+proc_type=4
+name=EQ
+x=0.0
+y=104.0
+eq_en=1
+eq_n=6
+eq_pt0=0.10034,-24.00
+eq_pt1=0.20069,-10.00
+eq_pt2=0.25938,0.00
+eq_pt3=0.39203,-2.00
+eq_pt4=0.74768,2.00
+eq_pt5=0.89966,2.00
+[node 2]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=208.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_attack=8.0000,0.1000,200.0000
+fx_release=140.0000,5.0000,2000.0000
+fx_sc_low_cut=100.0000,20.0000,500.0000
+fx_makeup=5.0000,-12.0000,24.0000
+[node 3]
+kind=7
+proc_type=13
+name=Reverb
+x=0.0
+y=312.0
+fx_predelay=28.0000,0.0000,250.0000
+fx_size=20.0000,2.0000,60.0000
+fx_decay=2.1000,0.1000,20.0000
+fx_treble_mult=0.5500,0.0500,1.5000
+fx_low_cut=220.0000,10.0000,1000.0000
+fx_high_cut=9000.0000,1000.0000,20000.0000
+fx_mix=24.0000,0.0000,100.0000
+[node 4]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=416.0
+fx_input=8.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 5]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=520.0
+dev_id=ROLE:OUT
+muted=1
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[note 0]
+kind=2
+node=3
+color=3
+key=Mix
+title=Try changing it
+text=How far away you stand. 10 is a hint of room, 40 is the back of the hall.
+[note 1]
+kind=2
+node=3
+color=3
+key=Decay
+title=Try changing it
+text=Shorter for fast songs or speech, longer for slow ones.
+[note 2]
+kind=2
+node=3
+color=1
+key=Pre-Delay
+title=Better left as it is
+text=The short silence before the hall answers. It keeps the words clear even with a lot of reverb.
+[note 3]
+kind=2
+node=3
+color=1
+key=Low Cut
+title=Better left as it is
+text=Keeps the low end of the voice out of the hall. Lower, it turns muddy.
+[note 4]
+kind=1
+node=2
+color=2
+title=What it does
+text=Evens the voice first, so the hall gets a steady signal.
+[note 5]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=200
+title=Voice + Reverb
+text=Your voice in a warm hall.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.\n\nReverb › Mix is how far you stand, Decay how long the room rings.

@@ -1,0 +1,101 @@
+rata_preset=1
+category=looks
+tags=film movie teal orange cinematic
+new_layouts=1
+[node 0]
+kind=5
+name=Camera
+x=0.0
+y=0.0
+dev_id=CAM:ROLE
+[node 1]
+kind=8
+proc_type=2
+name=Color
+x=0.0
+y=104.0
+fx_contrast=16.0000,-100.0000,100.0000
+fx_shadows=-6.0000,-100.0000,100.0000
+fx_highlights=-20.0000,-100.0000,100.0000
+fx_black_out=0.0200,0.0000,0.5000
+fx_temperature=8.0000,-100.0000,100.0000
+fx_lift_b=0.0400,-1.0000,1.0000
+fx_lift_r=-0.0200,-1.0000,1.0000
+fx_gain_r=0.0400,-1.0000,1.0000
+fx_gain_b=-0.0500,-1.0000,1.0000
+fx_saturation=-8.0000,-100.0000,100.0000
+fx_vibrance=12.0000,-100.0000,100.0000
+[node 2]
+kind=8
+proc_type=5
+name=Stylize
+x=0.0
+y=208.0
+fx_vignette=28.0000,-100.0000,100.0000
+fx_vignette_feather=80.0000,1.0000,100.0000
+fx_glow=22.0000,0.0000,200.0000
+fx_glow_threshold=72.0000,0.0000,100.0000
+fx_glow_radius=26.0000,1.0000,100.0000
+fx_grain=9.0000,0.0000,100.0000
+[node 3]
+kind=6
+name=Warm Cinema
+x=0.0
+y=312.0
+ref_name=Warm Cinema
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 2]
+src=2
+sp=0
+dst=3
+dp=0
+vid_x=0
+vid_y=0
+vid_w=1
+vid_h=1
+vid_fit=1
+[note 0]
+kind=1
+node=1
+color=1
+title=Better left as it is
+text=Blue in the shadows and warmth in the lights: that contrast is the whole look.
+[note 1]
+kind=2
+node=1
+color=3
+key=Exposure
+title=Try changing it
+text=The only one to set for your light.
+[note 2]
+kind=2
+node=2
+color=3
+key=Glow
+title=Try changing it
+text=The softness around lamps and windows.
+[note 3]
+kind=2
+node=2
+color=2
+key=Grain
+title=What it does
+text=Very fine. It also hides the bands in smooth walls.
+[note 4]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=149
+title=Warm Cinema
+text=Cool shadows, warm skin, a soft glow and fine grain.\n\nColor and Stylize › Mix make the whole look lighter.

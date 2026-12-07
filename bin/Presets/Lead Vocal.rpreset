@@ -1,0 +1,218 @@
+rata_preset=1
+category=voice
+tags=microphone sing singer plate delay
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=7
+proc_type=4
+name=EQ
+x=0.0
+y=104.0
+eq_en=1
+eq_n=7
+eq_pt0=0.10034,-24.00
+eq_pt1=0.21774,-12.00
+eq_pt2=0.28170,0.00
+eq_pt3=0.41435,-2.50
+eq_pt4=0.59272,0.00
+eq_pt5=0.78406,2.50
+eq_pt6=0.92605,3.50
+[node 2]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=208.0
+fx_threshold=-26.0000,-60.0000,0.0000
+fx_ratio=4.0000,1.0000,20.0000
+fx_knee=6.0000,0.0000,24.0000
+fx_attack=4.0000,0.1000,200.0000
+fx_release=90.0000,5.0000,2000.0000
+fx_sc_low_cut=120.0000,20.0000,500.0000
+fx_makeup=6.0000,-12.0000,24.0000
+[node 3]
+kind=7
+proc_type=22
+name=Doubler
+x=0.0
+y=312.0
+fx_rate=0.3500,0.0500,12.0000
+fx_shape=5.0000,0.0000,7.0000
+fx_voices=2.0000,0.0000,8.0000
+fx_delay=18.0000,0.2000,50.0000
+fx_depth=1.2000,0.0000,10.0000
+fx_voice_pan=90.0000,0.0000,100.0000
+fx_voice_mix=18.0000,0.0000,100.0000
+[node 4]
+kind=7
+proc_type=12
+name=Delay
+x=0.0
+y=416.0
+fx_sync=1.0000,0.0000,1.0000
+fx_bpm=120.0000,40.0000,240.0000
+fx_division=10.0000,0.0000,18.0000
+fx_mode=1.0000,0.0000,2.0000
+fx_feedback=24.0000,0.0000,100.0000
+fx_low_cut=300.0000,10.0000,2000.0000
+fx_high_cut=5000.0000,1000.0000,20000.0000
+fx_duck=9.0000,0.0000,24.0000
+fx_mix=16.0000,0.0000,100.0000
+[node 5]
+kind=7
+proc_type=13
+name=Plate
+x=0.0
+y=520.0
+fx_predelay=35.0000,0.0000,250.0000
+fx_size=9.0000,2.0000,60.0000
+fx_spread=2.0000,1.2000,8.0000
+fx_density=90.0000,0.0000,100.0000
+fx_early=-24.0000,-60.0000,6.0000
+fx_diffusion=95.0000,0.0000,100.0000
+fx_decay=1.8000,0.1000,20.0000
+fx_bass_mult=0.8000,0.2500,4.0000
+fx_treble_mult=0.8000,0.0500,1.5000
+fx_low_cut=250.0000,10.0000,1000.0000
+fx_high_cut=11000.0000,1000.0000,20000.0000
+fx_mix=20.0000,0.0000,100.0000
+[node 6]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=624.0
+fx_input=8.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 7]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=728.0
+dev_id=ROLE:OUT
+muted=1
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[wire 10]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 11]
+src=5
+sp=1
+dst=6
+dp=1
+[wire 12]
+src=6
+sp=0
+dst=7
+dp=0
+[wire 13]
+src=6
+sp=1
+dst=7
+dp=1
+[note 0]
+kind=1
+node=3
+color=2
+title=What it does
+text=A second and third take of you, a little late and off pitch, to the sides.
+[note 1]
+kind=2
+node=3
+color=3
+key=Voices Mix
+title=Try changing it
+text=More for a chorus, 0 for an intimate verse.
+[note 2]
+kind=2
+node=4
+color=1
+key=Ducking
+title=Better left as it is
+text=The repeats wait for the gaps between phrases. Lower it and they step on the words.
+[note 3]
+kind=2
+node=4
+color=3
+key=Tempo
+title=Try changing it
+text=Type the tempo of your song: the repeats fall on the beat.
+[note 4]
+kind=1
+node=5
+color=2
+title=What it does
+text=Bright and dense, with no audible room. It adds length, not distance.
+[note 5]
+kind=2
+node=2
+color=1
+key=# Timing
+title=Better left as it is
+text=Fast enough to hold the loud notes, slow enough to let the consonants through.
+[note 6]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=217
+title=Lead Vocal
+text=Compressed up front, doubled wide, with a ducked delay and a plate behind.\n\nType the song's BPM in Delay.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.

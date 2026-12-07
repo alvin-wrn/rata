@@ -1,0 +1,161 @@
+rata_preset=1
+category=voice
+tags=microphone speech call meeting noise
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=7
+proc_type=21
+name=Gate
+x=0.0
+y=104.0
+fx_threshold=-50.0000,-90.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_knee=8.0000,0.0000,24.0000
+fx_range=24.0000,1.0000,90.0000
+fx_hysteresis=5.0000,0.0000,24.0000
+fx_attack=2.0000,0.0500,100.0000
+fx_hold=120.0000,0.0000,500.0000
+fx_release=220.0000,5.0000,2000.0000
+fx_detect_low_cut=120.0000,10.0000,2000.0000
+[node 2]
+kind=7
+proc_type=4
+name=EQ
+x=0.0
+y=208.0
+eq_en=1
+eq_n=8
+eq_pt0=0.10034,-24.00
+eq_pt1=0.19134,-12.00
+eq_pt2=0.24679,0.00
+eq_pt3=0.37131,-2.50
+eq_pt4=0.55107,0.00
+eq_pt5=0.74768,2.50
+eq_pt6=0.88440,2.00
+eq_pt7=0.96770,1.00
+[node 3]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=312.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_attack=8.0000,0.1000,200.0000
+fx_release=140.0000,5.0000,2000.0000
+fx_sc_low_cut=100.0000,20.0000,500.0000
+fx_makeup=6.0000,-12.0000,24.0000
+[node 4]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=416.0
+fx_input=6.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 5]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=520.0
+dev_id=ROLE:OUT
+muted=1
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=Turns the room down while you are quiet, by 24 dB at most: the noise fades instead of being cut off.
+[note 1]
+kind=2
+node=1
+color=3
+key=Threshold
+title=Try changing it
+text=The one setting that depends on your room. Stay quiet, look at the level on the graph and leave the threshold a little above it.
+[note 2]
+kind=2
+node=1
+color=1
+key=Hysteresis (Stays Open)
+title=Better left as it is
+text=The gap between opening and closing. Without it the gate flutters at the end of words.
+[note 3]
+kind=1
+node=2
+color=2
+title=What it does
+text=Removes rumble, thins the boxy area around 260 Hz and lifts the consonants around 3.5 kHz.
+[note 4]
+kind=2
+node=4
+color=3
+key=Input Gain
+title=Try changing it
+text=Too quiet or too loud overall? Change it only here.
+[note 5]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=234
+title=Clean Mic
+text=Room noise down, rumble out, an even level.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.\n\nGate closes on quiet words: lower its Threshold. Noise still passes: raise it.

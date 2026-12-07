@@ -1,0 +1,90 @@
+rata_preset=1
+category=record
+tags=desktop capture video sound
+new_layouts=1
+[node 0]
+kind=5
+name=Screen
+x=0.0
+y=0.0
+dev_id=MON:ROLE
+[node 1]
+kind=1
+name=System Loopback
+x=196.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 2]
+kind=10
+name=Video Encoder
+x=0.0
+y=104.0
+[node 3]
+kind=9
+name=Audio Encoder
+x=196.0
+y=104.0
+[node 4]
+kind=11
+name=File
+x=98.0
+y=208.0
+exp_mode=1
+exp_mix_name=Screen
+[wire 0]
+src=0
+sp=0
+dst=2
+dp=0
+[wire 1]
+src=2
+sp=0
+dst=4
+dp=0
+[wire 2]
+src=1
+sp=0
+dst=3
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=3
+dp=1
+[wire 4]
+src=3
+sp=0
+dst=4
+dp=1
+[wire 5]
+src=3
+sp=1
+dst=4
+dp=2
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=The sound of the computer, without your microphone.
+[note 1]
+kind=1
+node=2
+color=2
+title=What it does
+text=Turns the picture into video. A higher bitrate looks better and weighs more.
+[note 2]
+kind=1
+node=4
+color=2
+title=What it does
+text=One MP4 with picture and sound.
+[note 3]
+kind=0
+color=0
+x=416.0
+y=0
+w=270
+h=200
+title=Record My Screen
+text=The screen and the computer's sound in one MP4.\n\nDouble-click File and press Record. The videos go to Videos\\RATA.\n\nOnly one window: replace Screen with it.

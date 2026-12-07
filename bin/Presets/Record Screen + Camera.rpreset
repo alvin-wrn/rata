@@ -1,0 +1,194 @@
+rata_preset=1
+category=record
+tags=picture in picture pip facecam webcam
+new_layouts=1
+[node 0]
+kind=5
+name=Screen
+x=0.0
+y=0.0
+dev_id=MON:ROLE
+[node 1]
+kind=5
+name=Camera
+x=196.0
+y=0.0
+dev_id=CAM:ROLE
+[node 2]
+kind=0
+name=Microphone
+x=392.0
+y=0.0
+dev_id=ROLE:MIC
+[node 3]
+kind=1
+name=System Loopback
+x=588.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 4]
+kind=6
+name=Screen + Camera
+x=98.0
+y=208.0
+ref_name=Screen + Camera
+[node 5]
+kind=7
+proc_type=5
+name=Compressor
+x=392.0
+y=104.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_makeup=11.0000,-12.0000,24.0000
+[node 6]
+kind=7
+proc_type=8
+name=Computer Level
+x=588.0
+y=104.0
+gain_db=-8
+[node 7]
+kind=7
+proc_type=6
+name=Limiter
+x=490.0
+y=208.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 8]
+kind=10
+name=Video Encoder
+x=98.0
+y=312.0
+[node 9]
+kind=9
+name=Audio Encoder
+x=490.0
+y=312.0
+[node 10]
+kind=11
+name=File
+x=294.0
+y=416.0
+exp_mode=1
+exp_mix_name=Screen and Camera
+[wire 0]
+src=0
+sp=0
+dst=4
+dp=0
+vid_x=0
+vid_y=0
+vid_w=1
+vid_h=1
+vid_z=0
+[wire 1]
+src=1
+sp=0
+dst=4
+dp=0
+vid_x=0.75
+vid_y=0.72
+vid_w=0.235
+vid_h=0.255
+vid_z=1
+vid_fit=1
+[wire 2]
+src=4
+sp=0
+dst=8
+dp=0
+[wire 3]
+src=8
+sp=0
+dst=10
+dp=0
+[wire 4]
+src=2
+sp=0
+dst=5
+dp=0
+[wire 5]
+src=2
+sp=0
+dst=5
+dp=1
+[wire 6]
+src=5
+sp=0
+dst=7
+dp=0
+[wire 7]
+src=5
+sp=1
+dst=7
+dp=1
+[wire 8]
+src=7
+sp=0
+dst=9
+dp=0
+[wire 9]
+src=7
+sp=1
+dst=9
+dp=1
+[wire 10]
+src=9
+sp=0
+dst=10
+dp=1
+[wire 11]
+src=9
+sp=1
+dst=10
+dp=2
+[wire 12]
+src=3
+sp=0
+dst=6
+dp=0
+[wire 13]
+src=3
+sp=1
+dst=6
+dp=1
+[wire 14]
+src=6
+sp=0
+dst=7
+dp=0
+[wire 15]
+src=6
+sp=1
+dst=7
+dp=1
+[note 0]
+kind=1
+node=4
+color=2
+title=What it does
+text=The scene. What you see in its preview is what gets recorded.
+[note 1]
+kind=1
+node=6
+color=3
+title=Try changing it
+text=The computer under your voice.
+[note 2]
+kind=2
+node=5
+color=3
+key=Makeup
+title=Try changing it
+text=The level of your voice.
+[note 3]
+kind=0
+color=0
+x=808.0
+y=0
+w=270
+h=149
+title=Record Screen + Camera
+text=Your camera in the corner of the screen.\n\nDouble-click the layout to move and resize the camera in its preview.

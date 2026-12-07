@@ -1,0 +1,304 @@
+rata_preset=1
+category=studio
+tags=parallel split bass low high blend
+new_layouts=1
+[node 0]
+kind=0
+name=Bass
+x=196.0
+y=0.0
+dev_id=ROLE:INST
+[node 1]
+kind=7
+proc_type=5
+name=Compressor
+x=196.0
+y=104.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_attack=15.0000,0.1000,200.0000
+fx_release=140.0000,5.0000,2000.0000
+fx_makeup=4.0000,-12.0000,24.0000
+[node 2]
+kind=7
+proc_type=4
+name=Lows Only
+x=0.0
+y=208.0
+eq_en=1
+eq_n=6
+eq_pt0=0.00000,-6.00
+eq_pt1=0.10034,0.00
+eq_pt2=0.28170,0.00
+eq_pt3=0.37131,-12.00
+eq_pt4=0.49237,-24.00
+eq_pt5=1.00000,-24.00
+[node 3]
+kind=7
+proc_type=5
+name=Low Clamp
+x=0.0
+y=312.0
+fx_threshold=-30.0000,-60.0000,0.0000
+fx_ratio=8.0000,1.0000,20.0000
+fx_attack=8.0000,0.1000,200.0000
+fx_release=120.0000,5.0000,2000.0000
+fx_makeup=5.0000,-12.0000,24.0000
+[node 4]
+kind=7
+proc_type=4
+name=Highs Only
+x=392.0
+y=208.0
+eq_en=1
+eq_n=6
+eq_pt0=0.00000,-24.00
+eq_pt1=0.25938,-24.00
+eq_pt2=0.37131,-8.00
+eq_pt3=0.44074,0.00
+eq_pt4=0.86735,0.00
+eq_pt5=1.00000,-6.00
+[node 5]
+kind=7
+proc_type=10
+name=High Amp
+x=392.0
+y=312.0
+fx_drive=32.0000,0.0000,60.0000
+fx_knee=65.0000,0.0000,100.0000
+fx_mid=2.0000,-15.0000,15.0000
+fx_treble=3.0000,-15.0000,15.0000
+fx_post_high_cut=7000.0000,1000.0000,20000.0000
+[node 6]
+kind=7
+proc_type=14
+name=Mic Placement
+x=392.0
+y=416.0
+fx_position=28.0000,0.0000,100.0000
+fx_distance=2.0000,0.5000,100.0000
+fx_presence_freq=3400.0000,1500.0000,10000.0000
+fx_presence_gain=4.0000,-6.0000,9.0000
+fx_presence_q=0.9000,0.3000,4.0000
+fx_lf_rolloff=75.0000,15.0000,200.0000
+fx_hf_rolloff=5600.0000,4000.0000,20000.0000
+[node 7]
+kind=7
+proc_type=22
+name=High Chorus
+x=392.0
+y=520.0
+fx_rate=0.5000,0.0500,12.0000
+fx_voices=2.0000,0.0000,8.0000
+fx_voice_pan=90.0000,0.0000,100.0000
+fx_voice_mix=35.0000,0.0000,100.0000
+[node 8]
+kind=7
+proc_type=8
+name=Low Level
+x=0.0
+y=624.0
+gain_db=0
+[node 9]
+kind=7
+proc_type=8
+name=High Level
+x=392.0
+y=624.0
+gain_db=-4
+[node 10]
+kind=7
+proc_type=6
+name=Limiter
+x=196.0
+y=728.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 11]
+kind=7
+proc_type=17
+name=Spectrum
+x=196.0
+y=832.0
+[node 12]
+kind=3
+name=Speakers / Headphones
+x=196.0
+y=936.0
+dev_id=ROLE:OUT
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=8
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=8
+dp=1
+[wire 8]
+src=8
+sp=0
+dst=10
+dp=0
+[wire 9]
+src=8
+sp=1
+dst=10
+dp=1
+[wire 10]
+src=10
+sp=0
+dst=11
+dp=0
+[wire 11]
+src=10
+sp=1
+dst=11
+dp=1
+[wire 12]
+src=11
+sp=0
+dst=12
+dp=0
+[wire 13]
+src=11
+sp=1
+dst=12
+dp=1
+[wire 14]
+src=1
+sp=0
+dst=4
+dp=0
+[wire 15]
+src=1
+sp=1
+dst=4
+dp=1
+[wire 16]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 17]
+src=4
+sp=1
+dst=5
+dp=1
+[wire 18]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 19]
+src=5
+sp=1
+dst=6
+dp=1
+[wire 20]
+src=6
+sp=0
+dst=7
+dp=0
+[wire 21]
+src=6
+sp=1
+dst=7
+dp=1
+[wire 22]
+src=7
+sp=0
+dst=9
+dp=0
+[wire 23]
+src=7
+sp=1
+dst=9
+dp=1
+[wire 24]
+src=9
+sp=0
+dst=10
+dp=0
+[wire 25]
+src=9
+sp=1
+dst=10
+dp=1
+[note 0]
+kind=1
+node=2
+color=2
+title=What it does
+text=The low half. It never touches the distortion.
+[note 1]
+kind=2
+node=3
+color=1
+key=Ratio
+title=Better left as it is
+text=Nearly a limiter: the lows stay nailed down while the highs go wild.
+[note 2]
+kind=1
+node=4
+color=2
+title=What it does
+text=The high half. The two EQs cross around 300 Hz.
+[note 3]
+kind=1
+node=4
+color=1
+title=Better left as it is
+text=If you move one EQ, move the other: together they make one whole bass.
+[note 4]
+kind=2
+node=5
+color=3
+key=Drive
+title=Try changing it
+text=Be brave. The lows are safe on the other side.
+[note 5]
+kind=1
+node=9
+color=3
+title=Try changing it
+text=The blend, with Low Level on the other side.
+[note 6]
+kind=0
+color=0
+x=612.0
+y=0
+w=270
+h=251
+title=Bi-Amp Bass Rig
+text=Two rigs from one bass: clamped clean lows on the left, distorted wide highs on the right.\n\nBlend them with Low Level and High Level.\n\nIt uses your default input, left channel. Plugged into input 2? Wire its R pin instead. Another device: right-click › Replace.

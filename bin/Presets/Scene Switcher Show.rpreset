@@ -1,0 +1,423 @@
+rata_preset=1
+category=production
+tags=variant scenes live broadcast intro talk hotkey
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=392.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=1
+name=System Loopback
+x=588.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 2]
+kind=13
+name=Scenes
+x=0.0
+y=104.0
+var_ref=1
+h=96
+[variant 0]
+id=1
+name=Scenes
+pn0=Talk
+hk0=1648
+pn1=Screen
+hk1=1649
+pn2=Side by Side
+hk2=1650
+n_pos=3
+active=0
+[node 3]
+kind=7
+proc_type=21
+name=Gate
+x=392.0
+y=104.0
+fx_threshold=-50.0000,-90.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_range=24.0000,1.0000,90.0000
+fx_hold=120.0000,0.0000,500.0000
+fx_release=220.0000,5.0000,2000.0000
+[node 4]
+kind=7
+proc_type=5
+name=Compressor
+x=392.0
+y=208.0
+fx_threshold=-28.0000,-60.0000,0.0000
+fx_ratio=3.0000,1.0000,20.0000
+fx_knee=10.0000,0.0000,24.0000
+fx_makeup=11.0000,-12.0000,24.0000
+[node 5]
+kind=7
+proc_type=8
+name=Computer Level
+x=588.0
+y=208.0
+gain_db=-8
+[node 6]
+kind=7
+proc_type=6
+name=Limiter
+x=490.0
+y=312.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 7]
+kind=10
+name=Video Encoder
+x=0.0
+y=416.0
+scr_bitrate=6000
+[node 8]
+kind=9
+name=Audio Encoder
+x=490.0
+y=416.0
+aenc_kbps=160
+[node 9]
+kind=12
+name=Stream
+x=137.2
+y=520.0
+str_vcam=0
+str_rtmp=1
+str_service=1
+[node 10]
+kind=11
+name=File
+x=352.8
+y=520.0
+exp_mode=1
+exp_mix_name=Show
+[node 11]
+kind=5
+name=Camera
+x=0.0
+y=208.0
+dev_id=CAM:ROLE
+variant=1
+vpos=0
+[node 12]
+kind=8
+proc_type=2
+name=Talk Color
+x=0.0
+y=312.0
+variant=1
+vpos=0
+fx_contrast=10.0000,-100.0000,100.0000
+fx_highlights=-12.0000,-100.0000,100.0000
+fx_vibrance=12.0000,-100.0000,100.0000
+[node 13]
+kind=8
+proc_type=5
+name=Talk Look
+x=0.0
+y=416.0
+variant=1
+vpos=0
+fx_vignette=22.0000,-100.0000,100.0000
+fx_vignette_feather=80.0000,1.0000,100.0000
+fx_glow=12.0000,0.0000,200.0000
+[wire 0]
+src=11
+sp=0
+dst=12
+dp=0
+variant=1
+vpos=0
+[wire 1]
+src=12
+sp=0
+dst=13
+dp=0
+variant=1
+vpos=0
+[pwire 0]
+variant=0
+pos=0
+inner=1
+side=1
+pin=0
+node=13
+node_pin=0
+[node 14]
+kind=5
+name=Screen
+x=0.0
+y=208.0
+dev_id=MON:ROLE
+variant=1
+vpos=1
+parked=1
+[node 15]
+kind=5
+name=Camera
+x=196.0
+y=208.0
+dev_id=CAM:ROLE
+variant=1
+vpos=1
+parked=1
+[node 16]
+kind=6
+name=Show Screen
+x=98.0
+y=312.0
+ref_name=Show Screen
+variant=1
+vpos=1
+parked=1
+[wire 2]
+src=14
+sp=0
+dst=16
+dp=0
+variant=1
+vpos=1
+parked=1
+vid_x=0
+vid_y=0
+vid_w=1
+vid_h=1
+vid_z=0
+[wire 3]
+src=15
+sp=0
+dst=16
+dp=0
+variant=1
+vpos=1
+parked=1
+vid_x=0.8
+vid_y=0.77
+vid_w=0.185
+vid_h=0.205
+vid_z=1
+vid_fit=1
+[pwire 1]
+variant=0
+pos=1
+inner=1
+side=1
+pin=0
+node=16
+node_pin=0
+[node 17]
+kind=5
+name=Screen
+x=0.0
+y=208.0
+dev_id=MON:ROLE
+variant=1
+vpos=2
+parked=1
+[node 18]
+kind=5
+name=Camera
+x=196.0
+y=208.0
+dev_id=CAM:ROLE
+variant=1
+vpos=2
+parked=1
+[node 19]
+kind=6
+name=Show Side by Side
+x=98.0
+y=312.0
+ref_name=Show Side by Side
+variant=1
+vpos=2
+parked=1
+[wire 4]
+src=17
+sp=0
+dst=19
+dp=0
+variant=1
+vpos=2
+parked=1
+vid_x=0.02
+vid_y=0.16
+vid_w=0.62
+vid_h=0.68
+vid_z=0
+[wire 5]
+src=18
+sp=0
+dst=19
+dp=0
+variant=1
+vpos=2
+parked=1
+vid_x=0.66
+vid_y=0.16
+vid_w=0.32
+vid_h=0.68
+vid_z=1
+vid_fit=1
+[pwire 2]
+variant=0
+pos=2
+inner=1
+side=1
+pin=0
+node=19
+node_pin=0
+[pwire 3]
+variant=0
+pos=0
+inner=0
+side=1
+pin=0
+node=7
+node_pin=0
+[wire 6]
+src=7
+sp=0
+dst=9
+dp=0
+[wire 7]
+src=7
+sp=0
+dst=10
+dp=0
+[wire 8]
+src=0
+sp=0
+dst=3
+dp=0
+[wire 9]
+src=0
+sp=0
+dst=3
+dp=1
+[wire 10]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 11]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 12]
+src=4
+sp=0
+dst=6
+dp=0
+[wire 13]
+src=4
+sp=1
+dst=6
+dp=1
+[wire 14]
+src=6
+sp=0
+dst=8
+dp=0
+[wire 15]
+src=6
+sp=1
+dst=8
+dp=1
+[wire 16]
+src=8
+sp=0
+dst=9
+dp=1
+[wire 17]
+src=8
+sp=1
+dst=9
+dp=2
+[wire 18]
+src=8
+sp=0
+dst=10
+dp=1
+[wire 19]
+src=8
+sp=1
+dst=10
+dp=2
+[wire 20]
+src=1
+sp=0
+dst=5
+dp=0
+[wire 21]
+src=1
+sp=1
+dst=5
+dp=1
+[wire 22]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 23]
+src=5
+sp=1
+dst=6
+dp=1
+[note 0]
+kind=1
+node=2
+color=2
+title=What it does
+text=Three complete scenes. Only the shown one works, the others wait without using the computer.
+[note 1]
+kind=1
+node=13
+color=2
+title=What it does
+text=The look of this scene only. The other two stay neutral.
+[note 2]
+kind=1
+node=16
+color=3
+title=Try changing it
+text=Move and resize the camera here. It does not affect the other scenes.
+[note 3]
+kind=1
+node=5
+color=3
+title=Try changing it
+text=The computer under your voice, the same in the three scenes.
+[note 4]
+kind=1
+node=7
+color=1
+title=Better left as it is
+text=Feeds the stream and the file at once. If you change it, both change.
+[note 5]
+kind=0
+color=0
+x=808.0
+y=0
+w=270
+h=251
+title=Scene Switcher Show
+text=Scenes is a variant. Ctrl+Shift+F1 you talking, F2 the screen with you in the corner, F3 side by side.\n\nDouble-click it to change a scene. The same picture goes to the stream and to a file.\n\nTo go live: double-click Stream, choose your service, paste your key and press Go Live.
+[node 20]
+kind=14
+name=Variant
+x=0.0
+y=104.0
+variant=1
+var_ref=1
+[node 21]
+kind=15
+name=Variant
+x=0.0
+y=520.0
+variant=1
+var_ref=1

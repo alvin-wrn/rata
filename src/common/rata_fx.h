@@ -191,8 +191,47 @@ enum {
 };
 #define RATA_DYN_MAX_LOOKAHEAD_MS 20.0f
 
+/* Gate: downward expander (threshold, ratio, knee, range) with a hysteresis that keeps it open,
+   attack / hold / release, filtered detector, lookahead. A high ratio is a gate, a low one a
+   gentle expander. */
+enum {
+    RATA_GTE_THRESH = 0, RATA_GTE_RATIO, RATA_GTE_KNEE, RATA_GTE_RANGE, RATA_GTE_HYST,
+    RATA_GTE_ATTACK, RATA_GTE_HOLD, RATA_GTE_RELEASE,
+    RATA_GTE_DET_LOWCUT, RATA_GTE_DET_HICUT, RATA_GTE_LINK, RATA_GTE_LOOKAHEAD,
+    RATA_GTE_MIX, RATA_GTE_COUNT
+};
+
+/* Modulation oscillator shapes (Modulation and Filter) */
+enum { RATA_LFO_SINE = 0, RATA_LFO_TRIANGLE, RATA_LFO_RAMP_UP, RATA_LFO_RAMP_DOWN, RATA_LFO_SQUARE,
+       RATA_LFO_RANDOM, RATA_LFO_HOLD, RATA_LFO_DRAWN, RATA_LFO_SHAPE_COUNT };
+
+/* Modulation: one oscillator moves three things that can be combined: delayed voices (chorus,
+   flanger, doubler, vibrato), an all-pass chain (phaser) and the level (tremolo, harmonic
+   tremolo, auto-pan) */
+enum {
+    RATA_MOD_SYNC = 0, RATA_MOD_RATE, RATA_MOD_BPM, RATA_MOD_DIV, RATA_MOD_SHAPE, RATA_MOD_PHASE, RATA_MOD_DRIFT,
+    RATA_MOD_VOICES, RATA_MOD_DELAY, RATA_MOD_DEPTH, RATA_MOD_SPREAD, RATA_MOD_VPAN, RATA_MOD_FEEDBACK, RATA_MOD_VMIX,
+    RATA_MOD_STAGES, RATA_MOD_PH_FREQ, RATA_MOD_PH_SWEEP, RATA_MOD_PH_FB, RATA_MOD_PH_MIX,
+    RATA_MOD_TREM, RATA_MOD_HARM, RATA_MOD_HARM_FREQ, RATA_MOD_PAN,
+    RATA_MOD_LOW_KEEP, RATA_MOD_HICUT, RATA_MOD_WIDTH, RATA_MOD_OUTPUT, RATA_MOD_MIX, RATA_MOD_COUNT
+};
+enum { RATA_MOD_C_WAVE = 0, RATA_MOD_C_COUNT };
+#define RATA_MOD_MAX_VOICES 8
+
+/* Filter: resonant filter (low-pass to band-pass to high-pass) whose cutoff follows an
+   oscillator and the level of the playing */
+enum {
+    RATA_FLT_CUTOFF = 0, RATA_FLT_RES, RATA_FLT_MORPH, RATA_FLT_SLOPE, RATA_FLT_DRIVE,
+    RATA_FLT_SYNC, RATA_FLT_RATE, RATA_FLT_BPM, RATA_FLT_DIV, RATA_FLT_SHAPE, RATA_FLT_LFO, RATA_FLT_PHASE, RATA_FLT_RETRIG,
+    RATA_FLT_ENV, RATA_FLT_ENV_THRESH, RATA_FLT_ENV_SPAN, RATA_FLT_ENV_ATT, RATA_FLT_ENV_REL,
+    RATA_FLT_GLIDE, RATA_FLT_LOW_KEEP, RATA_FLT_OUTPUT, RATA_FLT_MIX, RATA_FLT_COUNT
+};
+enum { RATA_FLT_C_WAVE = 0, RATA_FLT_C_COUNT };
+
 /* Gain reduction (dB, <= 0) of the compressor's static curve for a detector level in dB */
 float rata_comp_curve_gr(float in_db, float thresh, float ratio, float knee, float range);
+/* Gain (dB, <= 0) of the gate's static curve for a detector level in dB, with the gate closed */
+float rata_gate_curve_gr(float in_db, float thresh, float ratio, float knee, float range);
 /* Auto makeup of a compressor setting (dB) */
 float rata_comp_auto_makeup(float thresh, float ratio, float knee, float range);
 /* Limiter static curve: output level (dB) of an input level (dB, after input gain); never

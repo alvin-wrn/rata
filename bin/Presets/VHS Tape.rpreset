@@ -1,0 +1,114 @@
+rata_preset=1
+category=looks
+tags=retro 80s 90s glitch scanlines lofi
+new_layouts=1
+[node 0]
+kind=5
+name=Camera
+x=0.0
+y=0.0
+dev_id=CAM:ROLE
+[node 1]
+kind=8
+proc_type=3
+name=Soft Picture
+x=0.0
+y=104.0
+fx_blur=1.6000,0.0000,50.0000
+fx_blur_aspect=-70.0000,-100.0000,100.0000
+fx_sharpen=60.0000,0.0000,200.0000
+fx_sharpen_radius=2.5000,0.3000,5.0000
+[node 2]
+kind=8
+proc_type=2
+name=Color
+x=0.0
+y=208.0
+fx_contrast=-10.0000,-100.0000,100.0000
+fx_black_out=0.0500,0.0000,0.5000
+fx_saturation=25.0000,-100.0000,100.0000
+fx_temperature=-8.0000,-100.0000,100.0000
+fx_tint=10.0000,-100.0000,100.0000
+[node 3]
+kind=8
+proc_type=5
+name=Stylize
+x=0.0
+y=312.0
+fx_aberration=3.0000,-10.0000,10.0000
+fx_grain=22.0000,0.0000,100.0000
+fx_grain_size=2.0000,1.0000,4.0000
+fx_grain_color=70.0000,0.0000,100.0000
+fx_scanlines=22.0000,0.0000,100.0000
+fx_scan_spacing=4.0000,2.0000,20.0000
+fx_vignette=18.0000,-100.0000,100.0000
+[node 4]
+kind=6
+name=VHS Tape
+x=0.0
+y=416.0
+ref_name=VHS Tape
+scr_res=2
+scr_w=960
+scr_h=720
+scr_aspect=3
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 2]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 3]
+src=3
+sp=0
+dst=4
+dp=0
+vid_x=0
+vid_y=0
+vid_w=1
+vid_h=1
+vid_fit=1
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=Blurs sideways only, as tape did, then oversharpens the edges.
+[note 1]
+kind=2
+node=3
+color=3
+key=Scanlines
+title=Try changing it
+text=The lines of the old television.
+[note 2]
+kind=2
+node=3
+color=3
+key=Chromatic Aberration
+title=Try changing it
+text=How far the colors come apart.
+[note 3]
+kind=1
+node=4
+color=1
+title=Better left as it is
+text=4:3 and low resolution: half of the effect is in the frame.
+[note 4]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=98
+title=VHS Tape
+text=Smeared color, lines and noise in a 4:3 frame.

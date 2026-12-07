@@ -95,12 +95,30 @@ static void add_insert_item(MenuItem* out, int* cnt, const RataMenuState* m) {
     if (sub < 0) out[*cnt - 1].disabled = true;
 }
 
+/* The presets of a category (-1: the user's own) */
+static void add_presets(MenuItem* out, int* cnt, int cat, RataMenuAction act) {
+    int np = 0;
+    const RataPresetInfo* pl = rata_preset_list(&np);
+    for (int i = 0; i < np && *cnt < MAX_DYN_ITEMS; ++i) {
+        if (pl[i].cat != cat) continue;
+        wchar_t wname[96];
+        utf8_to_wide(pl[i].name, wname, 96);
+        add_item(out, cnt, wname, RATA_ICON_PRESET, true, -1, act, i);
+    }
+}
+
 static void build_group(int grp, const RataMenuState* m, const RataAppState* st, MenuItem* out, int* out_cnt, int* out_w) {
     *out_cnt = 0;
     *out_w   = 160;
     /* The open variant's inside holds sources, processors and layouts only */
     bool in_variant = st && st->map_scope;
 
+    if (grp >= RATA_GRP_PRESET_CAT && grp < RATA_GRP_PRESET_CAT_UPD + RATA_PCAT_COUNT) {
+        bool upd = grp >= RATA_GRP_PRESET_CAT_UPD;
+        *out_w = 250;
+        add_presets(out, out_cnt, grp - (upd ? RATA_GRP_PRESET_CAT_UPD : RATA_GRP_PRESET_CAT), upd ? RATA_ACT_PRESET_UPDATE : RATA_ACT_PRESET_APPLY);
+        return;
+    }
     switch (grp) {
         case RATA_GRP_ROOT:
             *out_w = 172;
@@ -124,13 +142,23 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_ADD_PRESET:
         case RATA_GRP_PRESET_UPDATE: {
             *out_w = 220;
-            int np = 0;
+            bool upd = (grp == RATA_GRP_PRESET_UPDATE);
+            add_presets(out, out_cnt, -1, upd ? RATA_ACT_PRESET_UPDATE : RATA_ACT_PRESET_APPLY);
+            /* Then the categories that hold any (audio, then video) */
+            while (*out_cnt > MAX_DYN_ITEMS - RATA_PCAT_COUNT - 2) (*out_cnt)--;
+            int np = 0, last = -1;
             const RataPresetInfo* pl = rata_preset_list(&np);
-            RataMenuAction act = (grp == RATA_GRP_ADD_PRESET) ? RATA_ACT_PRESET_APPLY : RATA_ACT_PRESET_UPDATE;
-            for (int i = 0; i < np && *out_cnt < MAX_DYN_ITEMS; ++i) {
-                wchar_t wname[96];
-                utf8_to_wide(pl[i].name, wname, 96);
-                add_item(out, out_cnt, wname, RATA_ICON_PRESET, true, -1, act, i);
+            for (int c = 0; c < RATA_PCAT_COUNT; ++c) {
+                bool any = false;
+                for (int i = 0; i < np && !any; ++i) any = (pl[i].cat == c);
+                if (!any) continue;
+                bool vid = rata_preset_cat_is_video(c);
+                if (last < 0 || rata_preset_cat_is_video(last) != vid) add_sep(out, out_cnt);
+                last = c;
+                wchar_t wcat[64];
+                utf8_to_wide(rata_preset_cat_name(c), wcat, 64);
+                add_item(out, out_cnt, wcat, vid ? RATA_ICON_VIDEO : RATA_ICON_AUDIO, true,
+                         (upd ? RATA_GRP_PRESET_CAT_UPD : RATA_GRP_PRESET_CAT) + c, RATA_ACT_NONE, 0);
             }
             if (*out_cnt == 0) {
                 add_item(out, out_cnt, L"(No presets yet)", 0, false, -1, RATA_ACT_NONE, 0);
@@ -148,9 +176,25 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_PRESET_CTX:
             *out_w = 150;
             add_item(out, out_cnt, L"Rename...", RATA_ICON_EDIT,  true, -1, RATA_ACT_PRESET_RENAME, 0);
+            add_item(out, out_cnt, L"Category",  RATA_ICON_LAYERS, true, RATA_GRP_PRESET_MOVE, RATA_ACT_NONE, 0);
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Delete",    RATA_ICON_TRASH, true, -1, RATA_ACT_PRESET_DELETE, 0);
             break;
+
+        case RATA_GRP_PRESET_MOVE: {
+            *out_w = 220;
+            int np = 0;
+            const RataPresetInfo* pl = rata_preset_list(&np);
+            int cur = (m && m->target_idx >= 0 && m->target_idx < np) ? pl[m->target_idx].cat : -2;
+            add_item(out, out_cnt, L"Your presets", RATA_ICON_CHECK, cur == -1, -1, RATA_ACT_PRESET_CATEGORY, -1);
+            for (int c = 0; c < RATA_PCAT_COUNT; ++c) {
+                if (c == 0 || rata_preset_cat_is_video(c) != rata_preset_cat_is_video(c - 1)) add_sep(out, out_cnt);
+                wchar_t wcat[64];
+                utf8_to_wide(rata_preset_cat_name(c), wcat, 64);
+                add_item(out, out_cnt, wcat, RATA_ICON_CHECK, c == cur, -1, RATA_ACT_PRESET_CATEGORY, c);
+            }
+            break;
+        }
 
         case RATA_GRP_NOTE_CTX:
             *out_w = 140;

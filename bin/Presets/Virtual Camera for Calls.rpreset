@@ -1,0 +1,90 @@
+rata_preset=1
+category=looks
+tags=zoom meet teams discord webcam
+new_layouts=1
+[node 0]
+kind=5
+name=Camera
+x=0.0
+y=0.0
+dev_id=CAM:ROLE
+[node 1]
+kind=8
+proc_type=3
+name=Detail
+x=0.0
+y=104.0
+fx_denoise=40.0000,0.0000,100.0000
+fx_denoise_threshold=9.0000,1.0000,50.0000
+fx_sharpen=30.0000,0.0000,200.0000
+[node 2]
+kind=8
+proc_type=2
+name=Color
+x=0.0
+y=208.0
+fx_exposure=0.1500,-4.0000,4.0000
+fx_shadows=15.0000,-100.0000,100.0000
+fx_highlights=-12.0000,-100.0000,100.0000
+fx_vibrance=12.0000,-100.0000,100.0000
+[node 3]
+kind=10
+name=Video Encoder
+x=0.0
+y=312.0
+scr_fps=30
+[node 4]
+kind=12
+name=RATA Camera
+x=0.0
+y=416.0
+str_vcam=1
+str_rtmp=0
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 2]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 3]
+src=3
+sp=0
+dst=4
+dp=0
+[note 0]
+kind=2
+node=2
+color=3
+key=Exposure
+title=Try changing it
+text=Set it for the light of your room.
+[note 1]
+kind=1
+node=1
+color=2
+title=What it does
+text=Cleans the noise before the call compresses it, so you look sharper on the other side.
+[note 2]
+kind=1
+node=3
+color=1
+title=Better left as it is
+text=30 frames: the programs for calls do not use more.
+[note 3]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=200
+title=Virtual Camera for Calls
+text=Your improved camera, as a camera other programs can choose.\n\nFirst time only: right-click Stream › Register Camera (Windows asks for permission). Then double-click it, press Go Live and pick it in Zoom, Meet or Discord.

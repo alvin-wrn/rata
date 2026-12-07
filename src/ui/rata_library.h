@@ -4,8 +4,8 @@
 /* Library: everything that can be put on the map, in the order a signal flows through it.
    Sources (audio inputs, apps, loopbacks, monitors, cameras, app windows), Process (audio
    and video processors), Mix (buses, layouts), Output (encoders, exports, speakers) and
-   Presets. A search field filters across all of them. Every entry is the Add action that
-   makes its node, so the library, the Add menu and drag-and-drop all add nodes the same way. */
+   Presets (the user's own, then the others by category). A search field filters across all of
+   them. Every entry is the Add action that makes its node, so the library, the Add menu and drag-and-drop all add nodes the same way. */
 
 #include "common/rata_types.h"
 #include "ui/rata_draw.h"
@@ -37,6 +37,7 @@ typedef struct RataLibItem {
     COLORREF       col;
     char           name[96];     /* UTF-8 */
     wchar_t        meta[40];     /* right-hand detail */
+    const char*    tags;         /* extra search words (lower case), NULL none */
     wchar_t        dev_id[256];  /* device entries: found again by id when dropped */
     int            on_map;       /* nodes of it on the map */
     uint8_t        ctx;          /* RataLibCtx */
@@ -45,8 +46,8 @@ typedef struct RataLibItem {
     bool           action_row;   /* "New bus...", "New layout..." */
 } RataLibItem;
 
-#define RATA_LIB_MAX_ITEMS 192
-#define RATA_LIB_MAX_ROWS  220
+#define RATA_LIB_MAX_ITEMS 320
+#define RATA_LIB_MAX_ROWS  360
 
 typedef struct RataLibRow {
     RECT    r;

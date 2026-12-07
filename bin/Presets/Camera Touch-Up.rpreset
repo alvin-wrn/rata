@@ -1,0 +1,108 @@
+rata_preset=1
+category=looks
+tags=webcam light denoise sharpen skin
+new_layouts=1
+[node 0]
+kind=5
+name=Camera
+x=0.0
+y=0.0
+dev_id=CAM:ROLE
+[node 1]
+kind=8
+proc_type=3
+name=Detail
+x=0.0
+y=104.0
+fx_denoise=45.0000,0.0000,100.0000
+fx_denoise_radius=2.0000,1.0000,4.0000
+fx_denoise_threshold=9.0000,1.0000,50.0000
+fx_clarity=12.0000,-100.0000,100.0000
+fx_sharpen=35.0000,0.0000,200.0000
+[node 2]
+kind=8
+proc_type=2
+name=Color
+x=0.0
+y=208.0
+fx_exposure=0.2000,-4.0000,4.0000
+fx_shadows=18.0000,-100.0000,100.0000
+fx_highlights=-15.0000,-100.0000,100.0000
+fx_contrast=8.0000,-100.0000,100.0000
+fx_temperature=6.0000,-100.0000,100.0000
+fx_vibrance=14.0000,-100.0000,100.0000
+[node 3]
+kind=8
+proc_type=7
+name=Histogram
+x=0.0
+y=312.0
+[node 4]
+kind=6
+name=Camera Touch-Up
+x=0.0
+y=416.0
+ref_name=Camera Touch-Up
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 2]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 3]
+src=3
+sp=0
+dst=4
+dp=0
+[note 0]
+kind=2
+node=1
+color=3
+key=Denoise
+title=Try changing it
+text=Webcams are noisy with little light. More smooths the skin too: stop before it looks like plastic.
+[note 1]
+kind=2
+node=1
+color=1
+key=Edge Threshold
+title=Better left as it is
+text=Keeps the edges sharp while the rest is cleaned.
+[note 2]
+kind=2
+node=2
+color=3
+key=Exposure
+title=Try changing it
+text=Set the light here first, then the rest.
+[note 3]
+kind=2
+node=2
+color=3
+key=Temperature  (X)
+title=Try changing it
+text=Right is warmer. Correct it until white looks white.
+[note 4]
+kind=1
+node=3
+color=2
+title=What it does
+text=Only measures. If the graph piles up against the right side, the picture is overexposed.
+[note 5]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=166
+title=Camera Touch-Up
+text=Less noise, softer light and a little color for a plain webcam.\n\nDouble-click the layout to see it. Wire it to a Video Encoder to record or stream.

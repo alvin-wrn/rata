@@ -187,7 +187,7 @@ You can also download the entire repository:
 
 [Download RATA as ZIP](https://github.com/alvin-wrn/rata/archive/refs/heads/main.zip)
 
-Keep the distributed files together, as the application may require its accompanying ASIO driver binaries.
+Keep the distributed files together, as the application may require its accompanying ASIO driver binaries and takes its starting presets from the `Presets` folder.
 
 ## Building from source
 

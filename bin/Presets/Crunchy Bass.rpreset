@@ -1,0 +1,155 @@
+rata_preset=1
+category=bass
+tags=rock overdrive grit
+new_layouts=1
+[node 0]
+kind=0
+name=Bass
+x=0.0
+y=0.0
+dev_id=ROLE:INST
+[node 1]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=104.0
+fx_threshold=-30.0000,-60.0000,0.0000
+fx_ratio=4.0000,1.0000,20.0000
+fx_knee=6.0000,0.0000,24.0000
+fx_attack=12.0000,0.1000,200.0000
+fx_release=110.0000,5.0000,2000.0000
+fx_sc_low_cut=40.0000,20.0000,500.0000
+fx_makeup=5.0000,-12.0000,24.0000
+[node 2]
+kind=7
+proc_type=9
+name=Crunch
+x=0.0
+y=208.0
+fx_split=180.0000,10.0000,1000.0000
+fx_pre_low_cut=90.0000,10.0000,1000.0000
+fx_pre_mid_freq=900.0000,200.0000,4000.0000
+fx_pre_mid_gain=4.0000,-12.0000,12.0000
+fx_drive=28.0000,0.0000,48.0000
+fx_knee=40.0000,0.0000,100.0000
+fx_even=25.0000,0.0000,100.0000
+fx_sag=15.0000,0.0000,100.0000
+fx_bass=0.0000,-15.0000,15.0000
+fx_mid=2.0000,-15.0000,15.0000
+fx_mid_freq=800.0000,200.0000,4000.0000
+fx_treble=2.0000,-15.0000,15.0000
+fx_post_high_cut=6000.0000,1000.0000,20000.0000
+[node 3]
+kind=7
+proc_type=14
+name=Mic Placement
+x=0.0
+y=312.0
+fx_speaker=15.0000,6.0000,18.0000
+fx_position=45.0000,0.0000,100.0000
+fx_distance=6.0000,0.5000,100.0000
+fx_presence_freq=2600.0000,1500.0000,10000.0000
+fx_presence_gain=2.0000,-6.0000,9.0000
+fx_lf_rolloff=28.0000,15.0000,200.0000
+fx_hf_rolloff=6000.0000,4000.0000,20000.0000
+fx_output=-4.0000,-24.0000,12.0000
+[node 4]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=416.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 5]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=520.0
+dev_id=ROLE:OUT
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[note 0]
+kind=2
+node=2
+color=3
+key=Drive
+title=Try changing it
+text=From a little hair at 20 to full rock at 35.
+[note 1]
+kind=2
+node=2
+color=1
+key=Band Split
+title=Better left as it is
+text=The line between clean and dirty. Much lower and the distortion eats the low end.
+[note 2]
+kind=2
+node=2
+color=3
+key=Clean Low Level
+title=Try changing it
+text=The clean bottom. Raise it if the bass gets lost with the drums.
+[note 3]
+kind=1
+node=3
+color=2
+title=What it does
+text=A large speaker: it rounds the grit off.
+[note 4]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=200
+title=Crunchy Bass
+text=Only what is above 180 Hz (Band Split) distorts: grit on top, a clean bottom.\n\nIt uses your default input, left channel. Plugged into input 2? Wire its R pin instead. Another device: right-click › Replace.

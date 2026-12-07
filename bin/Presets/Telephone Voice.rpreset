@@ -1,0 +1,129 @@
+rata_preset=1
+category=voice
+tags=radio lofi megaphone walkie
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=7
+proc_type=4
+name=Band
+x=0.0
+y=104.0
+eq_en=1
+eq_n=7
+eq_pt0=0.00000,-24.00
+eq_pt1=0.33333,-24.00
+eq_pt2=0.44074,0.00
+eq_pt3=0.65141,5.00
+eq_pt4=0.72536,0.00
+eq_pt5=0.79931,-24.00
+eq_pt6=1.00000,-24.00
+[node 2]
+kind=7
+proc_type=9
+name=Small Speaker
+x=0.0
+y=208.0
+fx_pre_low_cut=350.0000,10.0000,1000.0000
+fx_pre_high_cut=4000.0000,1000.0000,20000.0000
+fx_drive=20.0000,0.0000,48.0000
+fx_knee=80.0000,0.0000,100.0000
+fx_crossover=12.0000,0.0000,100.0000
+fx_post_low_cut=350.0000,10.0000,1000.0000
+fx_post_high_cut=3600.0000,1000.0000,20000.0000
+[node 3]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=312.0
+fx_input=18.0000,0.0000,24.0000
+fx_ceiling=-2.0000,-24.0000,0.0000
+[node 4]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=416.0
+dev_id=ROLE:OUT
+muted=1
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=The telephone itself: nothing below 300 Hz, nothing above 4 kHz.
+[note 1]
+kind=2
+node=2
+color=3
+key=Drive
+title=Try changing it
+text=20 is a telephone, 35 a megaphone, more is a broken radio.
+[note 2]
+kind=2
+node=2
+color=1
+key=Crossover
+title=Better left as it is
+text=The small fault around silence that makes it sound electronic instead of warm.
+[note 3]
+kind=2
+node=3
+color=1
+key=Input Gain
+title=Better left as it is
+text=High because the narrow band throws away most of the level.
+[note 4]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=183
+title=Telephone Voice
+text=A narrow band and a tiny speaker breaking up. More Drive makes it a megaphone.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.

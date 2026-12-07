@@ -1,0 +1,115 @@
+rata_preset=1
+category=studio
+tags=spectrum loudness key scale meter mastering
+new_layouts=1
+[node 0]
+kind=1
+name=System Loopback
+x=0.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 1]
+kind=7
+proc_type=17
+name=Spectrum
+x=0.0
+y=104.0
+[node 2]
+kind=7
+proc_type=19
+name=Loudness
+x=0.0
+y=208.0
+[node 3]
+kind=7
+proc_type=18
+name=Stereo
+x=0.0
+y=312.0
+[node 4]
+kind=7
+proc_type=20
+name=Tonality
+x=0.0
+y=416.0
+fx_mode=1.0000,0.0000,1.0000
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=1
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=How loud each frequency is, from lows on the left to highs on the right.
+[note 1]
+kind=1
+node=2
+color=2
+title=What it does
+text=How loud it really sounds. Let the whole song play to read Integrated.
+[note 2]
+kind=1
+node=3
+color=2
+title=What it does
+text=Width, and whether it survives being played in mono.
+[note 3]
+kind=1
+node=4
+color=2
+title=What it does
+text=The key and scale of the song. It gets surer the longer it listens.
+[note 4]
+kind=2
+node=2
+color=3
+key=Target Loudness
+title=Try changing it
+text=Streaming services usually play music at around -14 LUFS.
+[note 5]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=166
+title=Analyze What's Playing
+text=Play any song and double-click each node: its spectrum, loudness, stereo image and key.\n\nNothing is sent anywhere, it only listens.

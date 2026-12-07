@@ -127,6 +127,7 @@ typedef enum RataMenuAction {
     RATA_ACT_PRESET_APPLY,      /* param: preset index, placed at the menu position */
     RATA_ACT_PRESET_RENAME,     /* target_idx: preset index */
     RATA_ACT_PRESET_DELETE,     /* target_idx: preset index */
+    RATA_ACT_PRESET_CATEGORY,   /* target_idx: preset index, param: RataPresetCat, -1 none */
     RATA_ACT_NOTE_ADD_MAP,      /* sticky note at the menu position */
     RATA_ACT_NOTE_ADD_NODE,     /* target_idx: node */
     RATA_ACT_NOTE_ADD_PARAM,    /* on the setting the menu was opened on */
@@ -214,8 +215,9 @@ typedef enum RataMenuGroup {
     RATA_GRP_FX_CHOICE,       /* choices of parameter fx_param of the target node */
     RATA_GRP_PRESET,          /* selection > Preset: New..., Update > */
     RATA_GRP_PRESET_UPDATE,   /* the presets the selection can overwrite */
-    RATA_GRP_ADD_PRESET,      /* Add > Preset > the presets */
-    RATA_GRP_PRESET_CTX,      /* a preset in the library: Rename..., Delete */
+    RATA_GRP_ADD_PRESET,      /* Add > Preset > the user's presets, then the categories */
+    RATA_GRP_PRESET_CTX,      /* a preset in the library: Rename..., Category >, Delete */
+    RATA_GRP_PRESET_MOVE,     /* the categories a preset can go to */
     RATA_GRP_NOTE_CTX,        /* a map note: Edit, Color >, Delete */
     RATA_GRP_NOTE_COLOR,
     RATA_GRP_PARAM_CTX,       /* a setting label of the inspector: Add Note */
@@ -228,7 +230,9 @@ typedef enum RataMenuGroup {
     RATA_GRP_ADD_AUDIO_ANA,   /* Add > Audio > Analyzer */
     RATA_GRP_ADD_VIDEO_ANA,   /* Add > Video > Analyzer */
     RATA_GRP_INSERT_AUDIO_ANA,/* Insert > Analyzer (audio) */
-    RATA_GRP_INSERT_VIDEO_ANA /* Insert > Analyzer (video) */
+    RATA_GRP_INSERT_VIDEO_ANA,/* Insert > Analyzer (video) */
+    RATA_GRP_PRESET_CAT,      /* + RataPresetCat: the presets of a category, to add */
+    RATA_GRP_PRESET_CAT_UPD = RATA_GRP_PRESET_CAT + 16   /* + RataPresetCat: the same, to overwrite. Keep last. */
 } RataMenuGroup;
 
 typedef struct RataMenuResult {

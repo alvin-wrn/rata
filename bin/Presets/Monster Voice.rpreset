@@ -1,0 +1,189 @@
+rata_preset=1
+category=voice
+tags=deep pitch demon creature
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=7
+proc_type=21
+name=Gate
+x=0.0
+y=104.0
+fx_threshold=-46.0000,-90.0000,0.0000
+fx_range=40.0000,1.0000,90.0000
+[node 2]
+kind=7
+proc_type=3
+name=Low
+x=-98.0
+y=208.0
+pitch_st=-7
+[node 3]
+kind=7
+proc_type=3
+name=Sub
+x=98.0
+y=208.0
+pitch_st=-12
+[node 4]
+kind=7
+proc_type=10
+name=Growl
+x=98.0
+y=312.0
+fx_drive=24.0000,0.0000,60.0000
+fx_pre_low_cut=60.0000,10.0000,1000.0000
+fx_post_high_cut=3500.0000,1000.0000,20000.0000
+fx_output=-4.0000,-24.0000,12.0000
+[node 5]
+kind=7
+proc_type=13
+name=Reverb
+x=0.0
+y=416.0
+fx_predelay=10.0000,0.0000,250.0000
+fx_size=34.0000,2.0000,60.0000
+fx_decay=2.8000,0.1000,20.0000
+fx_treble_mult=0.4000,0.0500,1.5000
+fx_mix=22.0000,0.0000,100.0000
+[node 6]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=520.0
+fx_input=6.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 7]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=624.0
+dev_id=ROLE:OUT
+muted=1
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=5
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=5
+dp=1
+[wire 6]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 7]
+src=5
+sp=1
+dst=6
+dp=1
+[wire 8]
+src=6
+sp=0
+dst=7
+dp=0
+[wire 9]
+src=6
+sp=1
+dst=7
+dp=1
+[wire 10]
+src=1
+sp=0
+dst=3
+dp=0
+[wire 11]
+src=1
+sp=1
+dst=3
+dp=1
+[wire 12]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 13]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 14]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 15]
+src=4
+sp=1
+dst=5
+dp=1
+[note 0]
+kind=1
+node=2
+color=2
+title=What it does
+text=The voice you understand: seven semitones down.
+[note 1]
+kind=1
+node=3
+color=2
+title=What it does
+text=The size of the creature: an octave down, on its own path to the Growl.
+[note 2]
+kind=2
+node=4
+color=3
+key=Drive
+title=Try changing it
+text=Less for a giant, more for a demon.
+[note 3]
+kind=2
+node=5
+color=3
+key=Size
+title=Try changing it
+text=The size of the cave.
+[note 4]
+kind=1
+node=1
+color=1
+title=Better left as it is
+text=Without it, the pitched-down copies also pitch the noise of your room.
+[note 5]
+kind=0
+color=0
+x=318.0
+y=0
+w=270
+h=217
+title=Monster Voice
+text=Two pitched-down copies, one of them growling, in a cave.\n\nMove Pitch in both nodes to choose the creature.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.

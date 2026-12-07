@@ -1,0 +1,189 @@
+rata_preset=1
+category=bass
+tags=double octave wide stereo
+new_layouts=1
+[node 0]
+kind=0
+name=Bass
+x=0.0
+y=0.0
+dev_id=ROLE:INST
+[node 1]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=104.0
+fx_threshold=-30.0000,-60.0000,0.0000
+fx_ratio=4.0000,1.0000,20.0000
+fx_knee=6.0000,0.0000,24.0000
+fx_attack=10.0000,0.1000,200.0000
+fx_release=110.0000,5.0000,2000.0000
+fx_makeup=5.0000,-12.0000,24.0000
+[node 2]
+kind=7
+proc_type=3
+name=Octave Up
+x=196.0
+y=208.0
+pitch_st=12
+[node 3]
+kind=7
+proc_type=22
+name=Double
+x=196.0
+y=312.0
+fx_voices=2.0000,0.0000,8.0000
+fx_voice_mix=100.0000,0.0000,100.0000
+fx_rate=0.3000,0.0500,12.0000
+fx_shape=5.0000,0.0000,7.0000
+fx_delay=16.0000,0.2000,50.0000
+fx_depth=1.6000,0.0000,10.0000
+fx_voice_pan=100.0000,0.0000,100.0000
+[node 4]
+kind=7
+proc_type=4
+name=Double EQ
+x=196.0
+y=416.0
+eq_en=1
+eq_n=5
+eq_pt0=0.15904,-24.00
+eq_pt1=0.33333,-18.00
+eq_pt2=0.43368,0.00
+eq_pt3=0.69897,0.00
+eq_pt4=0.84802,-10.00
+[node 5]
+kind=7
+proc_type=8
+name=Double Level
+x=196.0
+y=520.0
+gain_db=-8
+[node 6]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=624.0
+fx_input=4.0000,0.0000,24.0000
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 7]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=728.0
+dev_id=ROLE:OUT
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=6
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=6
+dp=1
+[wire 4]
+src=6
+sp=0
+dst=7
+dp=0
+[wire 5]
+src=6
+sp=1
+dst=7
+dp=1
+[wire 6]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 7]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 8]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 9]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 10]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 11]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 12]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 13]
+src=4
+sp=1
+dst=5
+dp=1
+[wire 14]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 15]
+src=5
+sp=1
+dst=6
+dp=1
+[note 0]
+kind=1
+node=2
+color=2
+title=What it does
+text=The second player: the same line, an octave up.
+[note 1]
+kind=1
+node=3
+color=2
+title=What it does
+text=Late and slightly off pitch, so it sounds like another person and not like an effect.
+[note 2]
+kind=1
+node=4
+color=1
+title=Better left as it is
+text=Takes the lows out of the double. With them, the two players would fight for the same space.
+[note 3]
+kind=1
+node=5
+color=3
+title=Try changing it
+text=The level of the second player. At -8 dB it is felt more than heard.
+[note 4]
+kind=0
+color=0
+x=416.0
+y=0
+w=270
+h=251
+title=Doubled Bass
+text=Your bass in the middle and a second player an octave up, spread to the sides.\n\nDouble Level sets how much of the second one you hear.\n\nIt uses your default input, left channel. Plugged into input 2? Wire its R pin instead. Another device: right-click › Replace.

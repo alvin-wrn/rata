@@ -277,6 +277,99 @@ static const RataFxParamDesc kLimParams[] = {
 };
 typedef char kChk7[(NCH(kLimParams) == RATA_LIM_COUNT) ? 1 : -1];
 
+/* ---- Gate ----------------------------------------------------------------------------------
+   The transfer graph of the inspector edits threshold and ratio directly. */
+static const RataFxParamDesc kGteParams[] = {
+    NUM("threshold", "Threshold", "dB", 2, 0, -48.0f, -90.0f, 0.0f, -120.0f, 12.0f, -1, 0, "Curve"),
+    NUM("ratio", "Ratio (Expander-Gate)", ":1", 2, 1, 10.0f, 1.0f, 20.0f, 1.0f, 100.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "knee", "Knee", "dB", 1, 0, 3.0f, 0.0f, 24.0f, 0.0f, 48.0f, -1, 0, NULL),
+    NUM("range", "Range (Max Reduction)", "dB", 1, 0, 60.0f, 1.0f, 90.0f, 0.5f, 120.0f, -1, 0, NULL),
+    NUM("hysteresis", "Hysteresis (Stays Open)", "dB", 1, 0, 4.0f, 0.0f, 24.0f, 0.0f, 48.0f, -1, 0, NULL),
+    NUM("attack", "Attack", "ms", 2, 1, 1.0f, 0.05f, 100.0f, 0.01f, 1000.0f, -1, 0, "Timing"),
+    NUM("hold", "Hold", "ms", 0, 0, 40.0f, 0.0f, 500.0f, 0.0f, 5000.0f, -1, 0, NULL),
+    NUM("release", "Release", "ms", 0, 1, 120.0f, 5.0f, 2000.0f, 1.0f, 10000.0f, -1, 0, NULL),
+    NUM("detect_low_cut", "Detect Low Cut", "Hz", 0, 1, 10.0f, 10.0f, 2000.0f, 10.0f, 10000.0f, -1, 0, "Detector"),
+    NUM("detect_high_cut", "Detect High Cut", "Hz", 0, 1, 20000.0f, 200.0f, 20000.0f, 50.0f, 22000.0f, -1, 0, NULL),
+    NUM("link", "Stereo Link", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("lookahead", "Lookahead", "ms", 2, 0, 0.0f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Output"),
+};
+
+/* ---- Modulation ----------------------------------------------------------------------------
+   Chorus, flanger, doubler, vibrato, phaser, tremolo, harmonic tremolo and auto-pan are settings
+   of one engine, and can sound together. */
+static const char* const kRateBase[] = { "Hertz", "Tempo (BPM)" };
+static const char* const kLfoShape[] = { "Sine", "Triangle", "Ramp Up", "Ramp Down", "Square", "Random (Smooth)", "Sample & Hold", "Drawn" };
+static const char* const kPhStages[] = { "Off", "2", "4", "6", "8", "10", "12" };
+#define VDRAWN (1u << RATA_LFO_DRAWN)
+static const RataFxParamDesc kModParams[] = {
+    CHO("sync", "Rate Base", kRateBase, 0, -1, 0, "Movement"),
+    NUM("rate", "Rate", "Hz", 2, 1, 0.8f, 0.05f, 12.0f, 0.01f, 40.0f, RATA_MOD_SYNC, 1u << 0, NULL),
+    NUM("bpm", "Tempo", "BPM", 2, 0, 120.0f, 40.0f, 240.0f, 10.0f, 999.0f, RATA_MOD_SYNC, 1u << 1, NULL),
+    CHO("division", "Cycle Length", rata_fx_div_names, 4, RATA_MOD_SYNC, 1u << 1, NULL),
+    CHO("shape", "Shape", kLfoShape, 0, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "phase", "Stereo Phase", "\xC2\xB0", 0, 0, 90.0f, 0.0f, 180.0f, 0.0f, 180.0f, -1, 0, NULL),
+    NUM("drift", "Drift (Random)", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("voices", "Voices", "", 0, 0, 2.0f, 0.0f, 8.0f, 0.0f, (float)RATA_MOD_MAX_VOICES, -1, 0, "Delayed Voices"),
+    NUM("delay", "Delay", "ms", 2, 1, 9.0f, 0.2f, 50.0f, 0.05f, 100.0f, RATA_MOD_VOICES, 0, NULL),
+    NUM("depth", "Depth", "ms", 2, 0, 2.0f, 0.0f, 10.0f, 0.0f, 50.0f, RATA_MOD_VOICES, 0, NULL),
+    NUM("voice_spread", "Delay Spread", "%", 0, 0, 20.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_MOD_VOICES, 0, NULL),
+    NUM("voice_pan", "Voice Panning", "%", 0, 0, 50.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_MOD_VOICES, 0, NULL),
+    NUM("feedback", "Feedback", "%", 1, 0, 0.0f, -95.0f, 95.0f, -98.0f, 98.0f, RATA_MOD_VOICES, 0, NULL),
+    NUM("voice_mix", "Voices Mix", "%", 0, 0, 50.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_MOD_VOICES, 0, NULL),
+    CHO("stages", "All-Pass Stages", kPhStages, 0, -1, 0, "Phaser"),
+    NUM("phaser_freq", "Center", "Hz", 0, 1, 700.0f, 100.0f, 5000.0f, 20.0f, 15000.0f, RATA_MOD_STAGES, 0x7Eu, NULL),
+    NUM("phaser_sweep", "Sweep", "oct", 2, 0, 1.5f, 0.0f, 4.0f, 0.0f, 6.0f, RATA_MOD_STAGES, 0x7Eu, NULL),
+    NUM("phaser_feedback", "Feedback", "%", 1, 0, 30.0f, -95.0f, 95.0f, -98.0f, 98.0f, RATA_MOD_STAGES, 0x7Eu, NULL),
+    NUM("phaser_mix", "Phaser Mix", "%", 0, 0, 50.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_MOD_STAGES, 0x7Eu, NULL),
+    NUM("tremolo", "Tremolo", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Level"),
+    NUM("harmonic", "Harmonic (Lows vs Highs)", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_MOD_TREM, 0, NULL),
+    NUM("harmonic_freq", "Harmonic Split", "Hz", 0, 1, 700.0f, 100.0f, 4000.0f, 50.0f, 12000.0f, RATA_MOD_HARM, 0, NULL),
+    NUM("pan", "Auto-Pan", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("low_keep", "Keep Lows Below", "Hz", 0, 1, 10.0f, 10.0f, 1000.0f, 10.0f, 4000.0f, -1, 0, "Output"),
+    NUM("high_cut", "Voices High Cut", "Hz", 0, 1, 20000.0f, 1000.0f, 20000.0f, 200.0f, 22000.0f, RATA_MOD_VOICES, 0, NULL),
+    NUM("width", "Width", "%", 0, 0, 100.0f, 0.0f, 200.0f, 0.0f, 200.0f, -1, 0, NULL),
+    NUM("output", "Output", "dB", 2, 0, 0.0f, -24.0f, 12.0f, -60.0f, 24.0f, -1, 0, NULL),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+};
+static const RataFxCurveDesc kModCurves[] = {
+    { "lfo_wave", "Movement Shape", RATA_FXC_WAVE, RATA_MOD_SHAPE, VDRAWN },
+};
+
+/* ---- Filter --------------------------------------------------------------------------------
+   A resonant filter that moves: by hand (wah), with an oscillator (wobble), with the playing
+   (auto-wah, envelope filter) or with each note's start (bubble). */
+static const char* const kFltSlope[] = { "12 dB/oct", "24 dB/oct" };
+static const RataFxParamDesc kFltParams[] = {
+    NUMW(RATA_FXW_PAD, "cutoff", "Cutoff", "Hz", 0, 1, 800.0f, 40.0f, 12000.0f, 20.0f, 20000.0f, -1, 0, "Filter"),
+    NUMW(RATA_FXW_PAD_Y, "resonance", "Resonance", "%", 1, 0, 50.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "type", "Low - Band - High Pass", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    CHO("slope", "Slope", kFltSlope, 0, -1, 0, NULL),
+    NUM("drive", "Drive", "dB", 2, 0, 0.0f, 0.0f, 24.0f, 0.0f, 48.0f, -1, 0, NULL),
+    CHO("sync", "Rate Base", kRateBase, 0, -1, 0, "Movement"),
+    NUM("rate", "Rate", "Hz", 2, 1, 2.0f, 0.05f, 20.0f, 0.01f, 60.0f, RATA_FLT_SYNC, 1u << 0, NULL),
+    NUM("bpm", "Tempo", "BPM", 2, 0, 120.0f, 40.0f, 240.0f, 10.0f, 999.0f, RATA_FLT_SYNC, 1u << 1, NULL),
+    CHO("division", "Cycle Length", rata_fx_div_names, 10, RATA_FLT_SYNC, 1u << 1, NULL),
+    CHO("shape", "Shape", kLfoShape, 0, -1, 0, NULL),
+    NUM("lfo_depth", "Movement Depth", "oct", 2, 0, 0.0f, -4.0f, 4.0f, -8.0f, 8.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "phase", "Stereo Phase", "\xC2\xB0", 0, 0, 0.0f, 0.0f, 180.0f, 0.0f, 180.0f, -1, 0, NULL),
+    TOG("retrigger", "Restart on Each Note", 0, -1, 0, NULL),
+    NUM("env_depth", "Follow Playing", "oct", 2, 0, 0.0f, -4.0f, 4.0f, -8.0f, 8.0f, -1, 0, "Envelope"),
+    NUM("env_threshold", "Starts At", "dB", 1, 0, -40.0f, -70.0f, 0.0f, -96.0f, 0.0f, -1, 0, NULL),
+    NUM("env_span", "Full After", "dB", 1, 0, 30.0f, 3.0f, 48.0f, 1.0f, 96.0f, -1, 0, NULL),
+    NUM("env_attack", "Rise", "ms", 2, 1, 5.0f, 0.1f, 200.0f, 0.05f, 2000.0f, -1, 0, NULL),
+    NUM("env_release", "Fall", "ms", 0, 1, 150.0f, 5.0f, 2000.0f, 1.0f, 10000.0f, -1, 0, NULL),
+    NUM("glide", "Glide", "ms", 1, 0, 2.0f, 0.0f, 200.0f, 0.0f, 2000.0f, -1, 0, "Output"),
+    NUM("low_keep", "Keep Lows Below", "Hz", 0, 1, 10.0f, 10.0f, 1000.0f, 10.0f, 4000.0f, -1, 0, NULL),
+    NUM("output", "Output", "dB", 2, 0, 0.0f, -24.0f, 12.0f, -60.0f, 24.0f, -1, 0, NULL),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+};
+static const RataFxCurveDesc kFltCurves[] = {
+    { "lfo_wave", "Movement Shape", RATA_FXC_WAVE, RATA_FLT_SHAPE, VDRAWN },
+};
+typedef char kChk8[(NCH(kGteParams) == RATA_GTE_COUNT && NCH(kModParams) == RATA_MOD_COUNT && NCH(kModCurves) == RATA_MOD_C_COUNT &&
+                    NCH(kFltParams) == RATA_FLT_COUNT && NCH(kFltCurves) == RATA_FLT_C_COUNT && NCH(kLfoShape) == RATA_LFO_SHAPE_COUNT) ? 1 : -1];
+
 float rata_comp_curve_gr(float x, float t, float r, float w, float range)
 {
     if (r < 1.0f) r = 1.0f;
@@ -287,6 +380,18 @@ float rata_comp_curve_gr(float x, float t, float r, float w, float range)
     else                                   y = t + d / r;
     float gr = y - x;
     if (gr > 0.0f) gr = 0.0f;
+    if (range > 0.0f && gr < -range) gr = -range;
+    return gr;
+}
+
+/* Mirror image of the compressor around the threshold: levels under it fall with the ratio */
+float rata_gate_curve_gr(float x, float t, float r, float w, float range)
+{
+    if (r < 1.0f) r = 1.0f;
+    float d = t - x, gr;                        /* dB under the threshold */
+    if (w > 0.01f && 2.0f * fabsf(d) <= w) gr = -(r - 1.0f) * (d + 0.5f * w) * (d + 0.5f * w) / (2.0f * w);
+    else if (d <= 0.0f)                    gr = 0.0f;
+    else                                   gr = -(r - 1.0f) * d;
     if (range > 0.0f && gr < -range) gr = -range;
     return gr;
 }
@@ -379,6 +484,9 @@ static const RataFxDef kDefs[] = {
     { RATA_APROC_TRANSIENT,  RATA_TRS_COUNT, kTrsParams,  RATA_TRS_C_COUNT, NULL },
     { RATA_APROC_COMPRESSOR, RATA_CMP_COUNT, kCmpParams,  0, NULL },
     { RATA_APROC_LIMITER,    RATA_LIM_COUNT, kLimParams,  0, NULL },
+    { RATA_APROC_GATE,       RATA_GTE_COUNT, kGteParams,  0, NULL },
+    { RATA_APROC_MODULATION, RATA_MOD_COUNT, kModParams,  RATA_MOD_C_COUNT, kModCurves },
+    { RATA_APROC_FILTER,     RATA_FLT_COUNT, kFltParams,  RATA_FLT_C_COUNT, kFltCurves },
 };
 
 /* ---- Video: Color -------------------------------------------------------------------------

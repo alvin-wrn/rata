@@ -13,10 +13,12 @@ enum {
     G_BUSES, G_LAYOUTS,
     G_ENCODERS, G_EXPORTS, G_OUTPUTS,
     G_PRESETS,
-    G_COUNT
+    G_PRESET_CAT,                           /* + RataPresetCat */
+    G_COUNT = G_PRESET_CAT + RATA_PCAT_COUNT
 };
+typedef char kChkGroups[(G_COUNT <= 32) ? 1 : -1];   /* one bit each in collapsed */
 
-static const int kGroupSection[G_COUNT] = {
+static const int kGroupSection[G_PRESET_CAT] = {
     RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES,
     RATA_LIB_PROCESS, RATA_LIB_PROCESS, RATA_LIB_PROCESS, RATA_LIB_PROCESS,
     RATA_LIB_MIX, RATA_LIB_MIX,
@@ -24,19 +26,26 @@ static const int kGroupSection[G_COUNT] = {
     RATA_LIB_PRESETS
 };
 
-static const wchar_t* const kGroupTitle[G_COUNT] = {
+static const wchar_t* const kGroupTitle[G_PRESET_CAT] = {
     L"Audio inputs", L"Apps", L"Loopbacks", L"Monitors", L"Cameras", L"App windows",
     L"Audio processors", L"Audio analyzers", L"Video processors", L"Video analyzers",
     L"App buses", L"Layouts",
     L"Encoders", L"Exports", L"Speakers & outputs",
-    L"Presets"
+    L"Your presets"
 };
 
-static const wchar_t* const kGroupEmpty[G_COUNT] = {
+static const wchar_t* const kGroupEmpty[G_PRESET_CAT] = {
     L"No input devices found", L"No app is playing audio", L"", L"No monitors found", L"No cameras found",
     L"No open windows", L"", L"", L"", L"", L"", L"", L"", L"", L"No output devices found",
-    L"No presets yet. Select nodes on the map, right-click › Preset › New…"
+    L"Nothing saved yet. Select nodes on the map, right-click › Preset › New…"
 };
+
+static int group_section(int g) { return (g >= G_PRESET_CAT) ? RATA_LIB_PRESETS : kGroupSection[g]; }
+
+static void group_title(int g, wchar_t* out, int cap) {
+    if (g >= G_PRESET_CAT) MultiByteToWideChar(CP_UTF8, 0, rata_preset_cat_name(g - G_PRESET_CAT), -1, out, cap);
+    else                swprintf(out, (size_t)cap, L"%ls", kGroupTitle[g]);
+}
 
 static const wchar_t* const kSecName[RATA_LIB_SECTION_COUNT] = { L"Sources", L"Process", L"Mix", L"Output", L"Presets" };
 static const RataIconId kSecIcon[RATA_LIB_SECTION_COUNT] = {
@@ -67,6 +76,7 @@ void rata_library_init(RataLibrary* lib) {
     lib->open     = true;
     lib->section  = RATA_LIB_SOURCES;
     lib->ctx_item = -1;
+    for (int g = G_PRESET_CAT; g < G_COUNT; ++g) lib->collapsed |= 1u << g;   /* the categories read as an index */
     rata_te_bind(&lib->search_te, lib->search, 64, false);
 }
 
@@ -216,12 +226,20 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
     }
     int np = 0;
     const RataPresetInfo* pl = rata_preset_list(&np);
+    static const RataIconId kCatIcon[RATA_PCAT_COUNT] = {
+        RATA_ICON_MIC, RATA_ICON_AUDIO, RATA_ICON_AUDIO, RATA_ICON_AUDIO, RATA_ICON_SLIDERS,
+        RATA_ICON_SCREEN, RATA_ICON_CAMERA, RATA_ICON_STREAM, RATA_ICON_LAYOUT
+    };
     for (int i = 0; i < np; ++i) {
-        it = new_item(lib, G_PRESETS, RATA_ACT_PRESET_APPLY, i, RATA_NODE_KIND_COUNT, RATA_ICON_PRESET, th->accent_hi, pl[i].name);
+        int cat = pl[i].cat;
+        it = new_item(lib, cat >= 0 ? G_PRESET_CAT + cat : G_PRESETS, RATA_ACT_PRESET_APPLY, i, RATA_NODE_KIND_COUNT,
+                      cat >= 0 ? kCatIcon[cat] : RATA_ICON_PRESET, th->accent_hi, pl[i].name);
         if (!it) break;
-        if (pl[i].n_notes > 0) swprintf(it->meta, 40, L"%d node%ls · %d note%ls", pl[i].n_nodes, pl[i].n_nodes == 1 ? L"" : L"s",
-                                        pl[i].n_notes, pl[i].n_notes == 1 ? L"" : L"s");
-        else                   swprintf(it->meta, 40, L"%d node%ls", pl[i].n_nodes, pl[i].n_nodes == 1 ? L"" : L"s");
+        if (cat >= 0)                swprintf(it->meta, 40, L"%d", pl[i].n_nodes);   /* long names: the count alone */
+        else if (pl[i].n_notes > 0)  swprintf(it->meta, 40, L"%d node%ls · %d note%ls", pl[i].n_nodes, pl[i].n_nodes == 1 ? L"" : L"s",
+                                              pl[i].n_notes, pl[i].n_notes == 1 ? L"" : L"s");
+        else                         swprintf(it->meta, 40, L"%d node%ls", pl[i].n_nodes, pl[i].n_nodes == 1 ? L"" : L"s");
+        if (pl[i].tags[0]) it->tags = pl[i].tags;
         it->ctx     = RATA_LIB_CTX_PRESET;
         it->ctx_idx = (int16_t)i;
     }
@@ -239,9 +257,17 @@ static bool item_matches(const RataLibItem* it, const wchar_t* needle) {
     MultiByteToWideChar(CP_UTF8, 0, it->name, -1, w, 128);
     lower_into(w, lw, 128);
     if (wcsstr(lw, needle)) return true;
-    lower_into(it->meta, lw, 128);
-    if (wcsstr(lw, needle)) return true;
-    lower_into(kGroupTitle[it->group], lt, 64);
+    if (it->tags) {
+        wchar_t wt[160];
+        wt[0] = L'\0';
+        MultiByteToWideChar(CP_UTF8, 0, it->tags, -1, wt, 160);
+        if (wcsstr(wt, needle)) return true;
+    } else {
+        lower_into(it->meta, lw, 128);
+        if (wcsstr(lw, needle)) return true;
+    }
+    group_title(it->group, w, 64);
+    lower_into(w, lt, 64);
     return wcsstr(lt, needle) != NULL;
 }
 
@@ -362,7 +388,7 @@ void rata_library_render(RataLibrary* lib, RataSurface* s, RECT rect, const Rata
     int right = px + pw - 12;
 
     for (int g = 0; g < G_COUNT; ++g) {
-        if (!searching && kGroupSection[g] != lib->section) continue;
+        if (!searching && group_section(g) != lib->section) continue;
         int n_in = 0;
         for (int i = 0; i < lib->n_items; ++i) {
             if (lib->items[i].group == g && item_matches(&lib->items[i], needle)) n_in++;
@@ -370,14 +396,26 @@ void rata_library_render(RataLibrary* lib, RataSurface* s, RECT rect, const Rata
         if (searching && n_in == 0) continue;
         bool collapsed = !searching && (lib->collapsed & (1u << g));
 
+        /* Preset categories: audio and video apart */
+        if (!searching && g >= G_PRESET_CAT && (g == G_PRESET_CAT || rata_preset_cat_is_video(g - G_PRESET_CAT) != rata_preset_cat_is_video(g - G_PRESET_CAT - 1))) {
+            const wchar_t* sect = rata_preset_cat_is_video(g - G_PRESET_CAT) ? L"Video" : L"Audio";
+            RECT dr = { px + 12, y + 4, right, y + 26 };
+            int dw = text_w(s->hdc, f->bold, sect);
+            GdiFlush();
+            rata_draw_text(s->hdc, dr, sect, th->text, f->bold, DT_LEFT | DT_VCENTER);
+            rata_fill_rect(s, (RECT){ dr.left + dw + 10, (dr.top + dr.bottom) / 2, dr.right - 4, (dr.top + dr.bottom) / 2 + 1 }, th->border, 0.9f);
+            y += 30;
+        }
+
         /* Group header */
         RECT hr = { px + 6, y, right, y + 26 };
         bool hh = PtInRect(&hr, mouse) && PtInRect(&lib->r_list, mouse);
         rata_draw_svg_icon(s, collapsed ? RATA_ICON_CHEVRON_RIGHT : RATA_ICON_CHEVRON_DOWN,
                            (RECT){ hr.left + 2, hr.top, hr.left + 18, hr.bottom }, 12.0f, hh ? th->text : th->text_muted, 1.0f);
-        wchar_t up[64];
+        wchar_t up[64], gt[64];
         int k = 0;
-        for (const wchar_t* c = kGroupTitle[g]; *c && k < 63; ++c) up[k++] = (wchar_t)towupper(*c);
+        group_title(g, gt, 64);
+        for (const wchar_t* c = gt; *c && k < 63; ++c) up[k++] = (wchar_t)towupper(*c);
         up[k] = L'\0';
         int real = 0;
         for (int i = 0; i < lib->n_items; ++i) {

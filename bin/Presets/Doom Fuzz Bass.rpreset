@@ -1,0 +1,156 @@
+rata_preset=1
+category=bass
+tags=stoner sludge fuzz monolord
+new_layouts=1
+[node 0]
+kind=0
+name=Bass
+x=0.0
+y=0.0
+dev_id=ROLE:INST
+[node 1]
+kind=7
+proc_type=21
+name=Gate
+x=0.0
+y=104.0
+fx_threshold=-62.0000,-90.0000,0.0000
+fx_ratio=4.0000,1.0000,20.0000
+fx_range=30.0000,1.0000,90.0000
+fx_hold=100.0000,0.0000,500.0000
+fx_release=200.0000,5.0000,2000.0000
+[node 2]
+kind=7
+proc_type=11
+name=Fuzz
+x=0.0
+y=208.0
+fx_split=95.0000,10.0000,1000.0000
+fx_low_level=1.0000,-24.0000,12.0000
+fx_pre_low_cut=60.0000,10.0000,1000.0000
+fx_stages=1.0000,0.0000,3.0000
+fx_drive=46.0000,0.0000,72.0000
+fx_knee=60.0000,0.0000,100.0000
+fx_bias=8.0000,-100.0000,100.0000
+fx_crossover=0.0000,0.0000,100.0000
+fx_sag=35.0000,0.0000,100.0000
+fx_bass=4.0000,-15.0000,15.0000
+fx_bass_freq=80.0000,30.0000,500.0000
+fx_mid=-3.0000,-15.0000,15.0000
+fx_mid_freq=600.0000,200.0000,4000.0000
+fx_treble=2.0000,-15.0000,15.0000
+fx_post_high_cut=4500.0000,1000.0000,20000.0000
+[node 3]
+kind=7
+proc_type=14
+name=Mic Placement
+x=0.0
+y=312.0
+fx_speaker=15.0000,6.0000,18.0000
+fx_position=45.0000,0.0000,100.0000
+fx_distance=6.0000,0.5000,100.0000
+fx_presence_freq=2600.0000,1500.0000,10000.0000
+fx_presence_gain=2.0000,-6.0000,9.0000
+fx_lf_rolloff=28.0000,15.0000,200.0000
+fx_hf_rolloff=6000.0000,4000.0000,20000.0000
+fx_output=-7.0000,-24.0000,12.0000
+[node 4]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=416.0
+fx_ceiling=-1.5000,-24.0000,0.0000
+[node 5]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=520.0
+dev_id=ROLE:OUT
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[note 0]
+kind=2
+node=2
+color=3
+key=Drive
+title=Try changing it
+text=Raise it until the fuzz fills the space the guitar leaves.
+[note 1]
+kind=2
+node=2
+color=1
+key=Band Split
+title=Better left as it is
+text=Below this, nothing is distorted. It is what still shakes the floor.
+[note 2]
+kind=2
+node=2
+color=3
+key=Clean Low Level
+title=Try changing it
+text=More floor, or more fuzz.
+[note 3]
+kind=2
+node=2
+color=1
+key=Sag
+title=Better left as it is
+text=The slow breathing after each hit.
+[note 4]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=183
+title=Doom Fuzz Bass
+text=Everything above 95 Hz is fuzz, the rest shakes the floor.\n\nIt uses your default input, left channel. Plugged into input 2? Wire its R pin instead. Another device: right-click › Replace.
