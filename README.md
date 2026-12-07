@@ -68,12 +68,15 @@ The audio side of the project currently explores:
 - Custom ASIO buses.
 - Independent channel routing and connection muting.
 - Real-time polyphonic pitch shifting.
+- A second, experimental pitch shifter with voice (formant) preservation.
 - Automatic pitch correction.
 - MIDI-driven pitch transformations.
 - Musical control through MIDI devices, MIDI files, and computer keyboards.
 - Modulation, equalization, and dynamics processing.
 - Instrument processing and sound design.
 - Parallel processing and independent Dry/Wet controls.
+- Sidechain inputs, so one signal can control another.
+- Automatic delay compensation between parallel paths.
 
 Rather than imposing a predefined effects chain, RATA allows audio processors to be connected according to the user's needs.
 
@@ -119,6 +122,7 @@ RATA now explores:
 
 - Desktop and window capture.
 - Camera capture.
+- Images, colors, and text as sources.
 - Independent video processing nodes.
 - Multi-source visual composition.
 - Custom layouts and aspect ratios.
@@ -151,6 +155,8 @@ RATA includes dedicated analytical instruments that can be connected to differen
 | Stereo | Stereo imaging, phase correlation, and balance. |
 | Loudness | LUFS, peak levels, True Peak, LRA, and PLR measurements. |
 | Tonality | Musical note, scale, and tonal structure estimation, including experimental microtonal analysis. |
+| Diagnosis | Detection of common sound problems, with a proposed processing chain to repair them. |
+| Match | Comparison of two sounds, with a proposed processing chain to bring one closer to the other. |
 
 ### Video analysis
 
