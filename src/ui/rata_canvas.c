@@ -1,4 +1,5 @@
 #include "ui/rata_canvas.h"
+#include "ui/rata_analyzer.h"
 #include "ui/rata_catalog.h"
 #include "ui/rata_svg_icons.h"
 #include "common/rata_graph.h"
@@ -239,7 +240,7 @@ bool rata_canvas_get_pin_pos(const RataAppState* st, RECT vp, int node_idx, bool
     } else if (cnt > 1) {
         frac = (pin_idx == 0) ? 0.34f : 0.66f;
     }
-    float wx = nd->x + frac * nd->w;
+    float wx = nd->x + rata_pin_offset(nd, frac);
     float wy = is_in ? nd->y : (nd->y + nd->h);
     rata_canvas_world_to_screen(&st->cfg, vp, wx, wy, out_sx, out_sy);
     return true;
@@ -831,11 +832,71 @@ void rata_canvas_free_fonts(void) {
     }
 }
 
+#define AN_ZOOM_MIN 0.30f       /* from further away an analyzer is its name */
+
+static void an_origin(const RataAppState* st, RECT vp, int node, float* x, float* y) {
+    rata_canvas_world_to_screen(&st->cfg, vp, st->nodes[node].x, st->nodes[node].y, x, y);
+    *x = floorf(*x + 0.5f);          /* as rata_view_begin does */
+    *y = floorf(*y + 0.5f);
+}
+
+POINT rata_canvas_an_point(const RataAppState* st, RECT vp, int node, int sx, int sy) {
+    float ox, oy, z = st->cfg.zoom;
+    an_origin(st, vp, node, &ox, &oy);
+    return (POINT){ (LONG)floorf(((float)sx + 0.5f - ox) / z), (LONG)floorf(((float)sy + 0.5f - oy) / z) };
+}
+
+bool rata_canvas_an_visible(const RataAppState* st, RECT vp, int node) {
+    const RataNode* nd = &st->nodes[node];
+    if (!rata_canvas_node_shown(st, node) || !rata_node_is_analyzer(nd) || st->cfg.zoom < AN_ZOOM_MIN) return false;
+    float x0, y0, x1, y1;
+    rata_canvas_world_to_screen(&st->cfg, vp, nd->x, nd->y, &x0, &y0);
+    rata_canvas_world_to_screen(&st->cfg, vp, nd->x + nd->w, nd->y + nd->h, &x1, &y1);
+    return x1 > (float)vp.left && x0 < (float)vp.right && y1 > (float)vp.top && y0 < (float)vp.bottom;
+}
+
+/* The inside of an analyzer: its name and, below, what it sees */
+static void render_analyzer(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th, const RataCanvasOverlay* ov,
+                            int node, RataIconId ic, COLORREF col, bool rests, HFONT f_bold, HFONT f_sm) {
+    const RataNode* nd = &st->nodes[node];
+    float ox, oy, z = st->cfg.zoom;
+    int   w = (int)nd->w, h = (int)nd->h;
+    an_origin(st, vp, node, &ox, &oy);
+    RECT ir = { (int)(ox + 10.0f * z), (int)(oy + 8.0f * z), (int)(ox + 30.0f * z), (int)(oy + 28.0f * z) };
+    rata_draw_svg_icon(s, ic, ir, 18.0f * z, col, 1.0f);
+    rata_view_begin(s, ox, oy, z);
+    rata_surface_set_clip(s, (RECT){ 0, 0, w, h });
+    GdiFlush();
+    int x1 = w - 12;
+    const wchar_t* tag = nd->muted ? L"MUTE" : rests ? L"BYPASS" : rata_analyzer_frozen() ? L"FROZEN" : NULL;
+    if (tag) {
+        RECT br = { x1 - 54, 10, x1, 27 };
+        COLORREF tc = nd->muted ? th->danger : rests ? RGB(217, 119, 6) : RGB(2, 132, 199);
+        rata_fill_round_rect(s, br, 4.0f, tc, tc, 0.0f);
+        rata_draw_text(s->hdc, br, tag, RGB(255, 255, 255), f_sm, DT_CENTER | DT_VCENTER);
+        x1 = br.left - 8;
+    }
+    /* its type too, when it has another name */
+    const char* type = nd->kind == RATA_NODE_AUDIO_PROC ? rata_audio_proc_name(nd->proc_type) : rata_video_proc_name(nd->proc_type);
+    if (type && strncmp(nd->name, type, strlen(type)) != 0) {
+        rata_draw_text_utf8(s->hdc, (RECT){ x1 - 110, 8, x1, 29 }, type, th->text_muted, f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+        x1 -= 116;
+    }
+    rata_draw_text_utf8(s->hdc, (RECT){ 36, 8, x1, 29 }, nd->name, nd->muted || rests ? th->text_muted : th->text, f_bold,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    GdiFlush();
+    POINT m = { -10000, -10000 };
+    if (ov->hov_an == node) m = rata_canvas_an_point(st, vp, node, ov->mouse_x, ov->mouse_y);
+    rata_analyzer_draw(s, th, f_sm, ov->f_big, ov->audio, nd, node, (RECT){ 0, RATA_ROOM_HEAD, w, h }, m);
+    rata_view_end(s);
+}
+
 static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th,
                          const RataCanvasOverlay* ov, HFONT f_bold, HFONT f_sm) {
     const RataViewConfig* cfg = &st->cfg;
     bool is_dark = (cfg->theme == RATA_THEME_DARK);
     float z = cfg->zoom;
+    HFONT v_bold = f_bold, v_sm = f_sm;
     f_bold = card_font(true,  14.0f * z, f_bold);
     f_sm   = card_font(false, 13.0f * z, f_sm);
     float bz = z > 1.0f ? z : 1.0f;   /* tags grow with their text */
@@ -862,7 +923,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
 
         rata_draw_soft_shadow(s, rc, rad, 11.0f * z + 3.0f, 3.0f * z, is_dark ? 0.38f : 0.14f);
         rata_fill_round_rect(s, rc, rad,
-                             sel ? th->accent_soft : th->bg_surface,
+                             sel && !rata_node_is_analyzer(nd) ? th->accent_soft : th->bg_surface,
                              missing ? th->danger : (nd->muted ? (sel ? th->danger : th->border_strong) : (sel ? th->accent : th->border_strong)),
                              (sel || missing) ? 0.95f : (nd->muted ? 0.65f : 0.85f));
 
@@ -940,7 +1001,9 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
 
         int cw = rc.right - rc.left;
         int ch = rc.bottom - rc.top;
-        if (z < 0.55f) {
+        if (ov && ov->f_big && z >= AN_ZOOM_MIN && rata_node_is_analyzer(nd)) {
+            render_analyzer(s, vp, st, th, ov, i, ic, kind_col, bypassed, v_bold, v_sm);
+        } else if (z < 0.55f) {
             /* Seen from far: the name alone, over the whole card */
             wchar_t wn[64];
             MultiByteToWideChar(CP_UTF8, 0, nd->name, -1, wn, 64);

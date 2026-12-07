@@ -1,6 +1,7 @@
 #include "common/rata_arrange.h"
 #include "common/rata_graph.h"
 #include "common/rata_node.h"
+#include "common/rata_room.h"
 #include "common/rata_variant.h"
 
 #include <math.h>
@@ -133,7 +134,7 @@ static double pin_x(const RataAppState* st, int node, bool is_in, int pin) {
     } else if (cnt > 1) {
         f = pin == 0 ? 0.34 : 0.66;
     }
-    return f * (double)nd->w;
+    return (double)rata_pin_offset(nd, (float)f);
 }
 
 typedef struct Link { int sn, sp, dn, dp; } Link;

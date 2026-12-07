@@ -1,5 +1,6 @@
 #include "ui/rata_diagnosis.h"
 #include "ui/rata_advice_draw.h"
+#include "ui/rata_analyzer.h"
 #include "audio/rata_audio.h"
 #include "audio/rata_saturation.h"
 #include "common/rata_fx.h"
@@ -22,19 +23,22 @@ typedef struct Find {
     wchar_t text[220];
 } Find;
 
-static struct {
-    int          node;
+typedef struct DiagState {
     uint32_t     sr, pos;
     RataSat*     sat;
     RataHeard*   ear;
     RataRepair*  rep;
-    bool         applied, accepted, off;
-    int          wake;
+    bool         applied, accepted, off, wake;
+    RataGoal     goal;
     RataFeat     feat;
     ULONGLONG    feat_ms;
     RataSatView  v;
     RECT         b_main, b_drop;
-} D = { .node = -1, .wake = -1 };
+} DiagState;
+
+static DiagState* g_d[RATA_MAX_NODES];     /* one for each Diagnosis on the map */
+static DiagState* g_cur;                   /* the one being drawn or clicked */
+#define D (*g_cur)
 
 static const COLORREF kBad = RGB(240, 86, 86);
 static const RataAppState* g_st;
@@ -42,27 +46,45 @@ static float g_in[CHUNK * 2u], g_ref[CHUNK * 2u];
 
 void rata_diagnosis_map(const RataAppState* st) { g_st = st; }
 
-void rata_diagnosis_close(void)
+static void start_over(DiagState* d)
 {
-    if (D.node < 0) return;
-    rata_repair_free(D.rep);
-    rata_sat_destroy(D.sat);
-    rata_heard_destroy(D.ear);
-    memset(&D, 0, sizeof(D));
-    D.node = D.wake = -1;
+    rata_repair_free(d->rep);
+    rata_sat_destroy(d->sat);
+    rata_heard_destroy(d->ear);
+    memset(d, 0, sizeof(*d));
 }
 
-bool rata_diagnosis_busy(void) { return D.rep && !rata_repair_result(D.rep); }
+static bool use(int node)
+{
+    if (!g_d[node]) g_d[node] = (DiagState*)calloc(1, sizeof(DiagState));
+    g_cur = g_d[node];
+    return g_cur != NULL;
+}
+
+void rata_diagnosis_close(int node)
+{
+    if (node < 0 || node >= RATA_MAX_NODES || !g_d[node]) return;
+    start_over(g_d[node]);
+    free(g_d[node]);
+    g_d[node] = NULL;
+}
 
 const RataRepairResult* rata_diagnosis_accepted(int* node)
 {
-    if (!D.accepted) return NULL;
-    D.accepted = false;
-    *node = D.node;
-    return rata_repair_result(D.rep);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!g_d[i] || !g_d[i]->accepted) continue;
+        g_d[i]->accepted = false;
+        *node = i;
+        return rata_repair_result(g_d[i]->rep);
+    }
+    return NULL;
 }
 
-int rata_diagnosis_woken(void) { int n = D.wake; D.wake = -1; return n; }
+int rata_diagnosis_woken(void)
+{
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (g_d[i] && g_d[i]->wake) { g_d[i]->wake = false; return i; }
+    return -1;
+}
 
 /* ---- The map around the node ---- */
 
@@ -267,7 +289,7 @@ static int draw_balance(RataSurface* s, const RataTheme* th, HFONT f, const Rata
     rata_fill_round_rect(s, r, 4.0f, th->bg_canvas, th->border, 0.8f);
     const float cy = 0.5f * (float)(r.top + r.bottom), k = 0.5f * (float)(r.bottom - r.top - 6) / 15.0f, w = (float)(r.right - r.left - 2) / (float)RATA_HEARD_BANDS;
     rata_fill_rect(s, (RECT){ r.left + 1, (int)(cy - 5.0f * k), r.right - 1, (int)(cy + 5.0f * k) }, kOk, 0.08f);
-    rata_fill_rect(s, (RECT){ r.left + 1, (int)cy, r.right - 1, (int)cy + 1 }, th->text_muted, 0.5f);
+    rata_draw_rule(s, (RECT){ r.left + 1, (int)cy, r.right - 1, (int)cy + 1 }, th->text_muted, 0.5f);
     float xy[2 * RATA_HEARD_BANDS];
     for (int i = 0; i < RATA_HEARD_BANDS; ++i) {
         float v = clampf(a->dev[i], -15.0f, 15.0f), bx = (float)r.left + 1.0f + w * (float)i;
@@ -311,7 +333,7 @@ static int draw_history(RataSurface* s, const RataTheme* th, HFONT f, const Rata
         if (q->clip > 0.0f || q->click > 0.0f) rata_fill_rect(s, (RECT){ a, r.bottom - 10, b, r.bottom - 6 }, kBad, 0.95f);
         if (q->travel_db > p[RATA_ADG_TRAVEL]) rata_fill_rect(s, (RECT){ a, r.bottom - 5, b, r.bottom - 2 }, RGB(178, 120, 255), 0.9f);
     }
-    rata_fill_rect(s, (RECT){ r.left + 1, cy, r.right - 1, cy + 1 }, kWarn, 0.6f);
+    rata_draw_rule(s, (RECT){ r.left + 1, cy, r.right - 1, cy + 1 }, kWarn, 0.6f);
     return r.bottom + 10;
 }
 
@@ -361,18 +383,27 @@ static int line2(RataSurface* s, const RataTheme* th, HFONT f, int x0, int x1, i
     return y + 17;
 }
 
-static int draw_repair(RataSurface* s, const RataTheme* th, HFONT f, const RataRepairResult* o, int x0, int x1, int y)
+int rata_advice_steps(RataSurface* s, const RataTheme* th, HFONT f, const RataRepairStep* step, int n, int x0, int x1, int y, int bottom)
 {
-    wchar_t a[96], b[96], t[200];
-    for (int i = 0; i < o->n; ++i) {
-        MultiByteToWideChar(CP_UTF8, 0, rata_audio_proc_name(o->step[i].type), -1, a, 96);
-        MultiByteToWideChar(CP_UTF8, 0, o->step[i].why, -1, b, 96);
-        swprintf(t, 200, L"%d  %ls", i + 1, a);
-        text(s, (RECT){ x0, y, x1, y + 17 }, t, th->accent_hi, f, DT_LEFT | DT_VCENTER);
-        y = para(s, x0 + 16, x1, y + 17, b, th->text_soft, f) + 5;
+    wchar_t    title[RATA_REPAIR_STEPS + 2][100], why[RATA_REPAIR_STEPS + 2][96], a[80];
+    AdviceItem it[RATA_REPAIR_STEPS + 2];
+    if (n > RATA_REPAIR_STEPS + 2) n = RATA_REPAIR_STEPS + 2;
+    for (int i = 0; i < n; ++i) {
+        MultiByteToWideChar(CP_UTF8, 0, rata_audio_proc_name(step[i].type), -1, a, 80);
+        a[79] = 0;
+        MultiByteToWideChar(CP_UTF8, 0, step[i].why, -1, why[i], 96);
+        why[i][95] = 0;
+        swprintf(title[i], 100, L"%d  %ls", i + 1, a);
+        it[i] = (AdviceItem){ title[i], why[i], 0, th->accent_hi, false };
     }
+    return advice_list(s, th, f, it, n, x0, x1, y, bottom);
+}
+
+static int draw_change(RataSurface* s, const RataTheme* th, HFONT f, const RataRepairResult* o, int x0, int x1, int y)
+{
+    wchar_t a[96], b[96];
     const RataFeat *p = &o->before, *q = &o->after;
-    y = line2(s, th, f, x0, x1, y + 2, L"", L"before", L"after");
+    y = line2(s, th, f, x0, x1, y, L"", L"before", L"after");
     swprintf(a, 96, L"%.1f", (double)p->lufs); swprintf(b, 96, L"%.1f LUFS", (double)q->lufs);
     y = line2(s, th, f, x0, x1, y, L"Loudness", a, b);
     swprintf(a, 96, L"%.1f", (double)p->spread); swprintf(b, 96, L"%.1f LU", (double)q->spread);
@@ -394,20 +425,20 @@ static int draw_repair(RataSurface* s, const RataTheme* th, HFONT f, const RataR
 static void hear(struct RataAudioEngine* audio, const RataNode* nd, int idx)
 {
     uint32_t sr = rata_audio_get_sr(audio);
-    if (D.node != idx || D.sr != sr) {
-        rata_diagnosis_close();
-        D.node = idx; D.sr = sr;
+    if (D.sr != sr) {
+        start_over(g_cur);
+        D.sr  = sr;
         D.sat = rata_sat_create(sr);
         D.ear = rata_heard_create(sr);
-        D.pos = rata_audio_tap_read(audio, NULL, 0, NULL);
+        D.pos = rata_analyzer_now(idx);
     }
     if (!D.sat || !D.ear) return;
     const RataSatParams sp = { nd->fx.val[RATA_ADG_CEILING], nd->fx.val[RATA_ADG_SPEAKER], nd->fx.val[RATA_ADG_TRAVEL] };
     for (;;) {
-        uint32_t lost = 0, n = rata_audio_tap_read_from(audio, g_in, &D.pos, CHUNK, NULL, &lost);
+        bool     ref = false;
+        uint32_t lost = 0, n = rata_analyzer_next(audio, idx, &D.pos, CHUNK, g_in, g_ref, &ref, &lost);
         if (!n) break;
         if (lost) rata_sat_reset(D.sat);          /* the window was not drawn for seconds: no false gaps or clicks */
-        bool ref = rata_audio_tap_ref(audio, g_ref, D.pos - n, n);
         rata_sat_push(D.sat, &sp, g_in, ref ? g_ref : NULL, n);
         rata_heard_push(D.ear, g_in, n);
     }
@@ -415,6 +446,8 @@ static void hear(struct RataAudioEngine* audio, const RataNode* nd, int idx)
     ULONGLONG now = GetTickCount64();
     if (now - D.feat_ms > 250u) { D.feat_ms = now; rata_heard_feat(D.ear, (int)nd->fx.val[RATA_ADG_CONTENT], &D.feat); }
 }
+
+#define COL_GAP 22
 
 static RataGoal goal_of(const RataNode* nd)
 {
@@ -427,32 +460,33 @@ static RataGoal goal_of(const RataNode* nd)
     return g;
 }
 
-static RataGoal g_goal;
-
-int rata_diagnosis_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big, struct RataAudioEngine* audio,
-                          const RataNode* nd, int idx, int px, int pw, int y, POINT mpt)
+void rata_diagnosis_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big, struct RataAudioEngine* audio,
+                           const RataNode* nd, int idx, RECT box, POINT mpt)
 {
-    const int x0 = px + 12, x1 = px + pw - 14;
+    if (!use(idx)) return;
+    /* Left: what it says and does. Right: what it sees */
+    const int x0 = box.left + 14, x1 = (box.left + box.right - COL_GAP) / 2, r0 = x1 + COL_GAP, r1 = box.right - 14;
+    const int by = box.bottom - 38;                     /* the buttons */
+    int       y  = box.top, yr = box.top + 4;
     SetRectEmpty(&D.b_main); SetRectEmpty(&D.b_drop);
     if (nd->bypass) {
-        /* It rests; the repair that was accepted stays in view while it is this one */
-        if (D.node >= 0 && D.node != idx) rata_diagnosis_close();
-        if (D.node < 0) D.node = idx;
+        /* It rests; the repair that was accepted stays in view */
         D.off = true;
-        const RataRepairResult* o = rata_repair_result(D.rep);
+        const RataRepairResult* o = D.applied ? rata_repair_result(D.rep) : NULL;
         text(s, (RECT){ x0, y, x1, y + 34 }, L"Resting", th->text_muted, f_big, DT_LEFT | DT_VCENTER);
-        y = para(s, x0, x1, y + 38, o && D.applied ? L"The repair is after this node; Undo takes it back. Let it listen to judge the sound that arrives here again."
-                                                   : L"It does not listen. Let it listen to judge the sound that arrives here.", th->text_soft, f_sm) + 8;
-        D.b_main = (RECT){ x0, y, x1, y + 26 };
+        y = para(s, x0, x1, y + 38, o ? L"The repair is after this node; Undo takes it back. Let it listen to judge the sound that arrives here again."
+                                      : L"It does not listen. Let it listen to judge the sound that arrives here.", th->text_soft, f_sm) + 8;
+        D.b_main = (RECT){ x0, by, x1, by + 26 };
         button(s, th, f_sm, D.b_main, L"Listen again", true, mpt);
-        y += 38;
-        if (!o || !D.applied) return y;
-        y = draw_repair(s, th, f_sm, o, x0, x1, y);
-        return draw_balance(s, th, f_sm, &o->before, &o->after, x0, x1, y) + 4;
+        if (!o) return;
+        rata_advice_steps(s, th, f_sm, o->step, o->n, x0, x1, y, by - 8);
+        yr = draw_balance(s, th, f_sm, &o->before, &o->after, r0, r1, yr);
+        draw_change(s, th, f_sm, o, r0, r1, yr);
+        return;
     }
-    if (D.off) rata_diagnosis_close();                  /* turned on again: from the beginning */
+    if (D.off) start_over(g_cur);                       /* turned on again: from the beginning */
     hear(audio, nd, idx);
-    g_goal = goal_of(nd);
+    D.goal = goal_of(nd);
     static Find f[MAX_FIND];
     const int   n = find_all(f, nd, idx);
     const bool  some = D.feat.lufs > -100.0f, known = some && D.feat.active_s >= LEARN_S;
@@ -471,71 +505,72 @@ int rata_diagnosis_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT
     text(s, (RECT){ x0, y, x1, y + 18 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     y += 24;
 
-    for (int i = 0; i < n; ++i) {
-        COLORREF c = f[i].sev > 0.6f ? kBad : f[i].sev > 0.3f ? kWarn : kBlue;
-        rata_draw_circle_aa(s, (float)x0 + 4.0f, (float)y + 8.5f, 4.0f, c, 1.0f);
-        text(s, (RECT){ x0 + 16, y, x1, y + 17 }, f[i].title, th->text, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-        y = para(s, x0 + 16, x1, y + 17, f[i].text, th->text_soft, f_sm) + 7;
+    const wchar_t* ref = D.v.ref == RATA_SAT_REF_SEARCH ? L"Reference: looking for the same sound in what arrives…"
+                       : D.v.ref == RATA_SAT_REF_LEARN  ? L"Reference: learning the path…"
+                       : D.v.ref == RATA_SAT_REF_OTHER  ? L"Reference: it is not the sound that arrives here. Wire to the ring what goes into the path (or what the speaker plays)." : NULL;
+    const RataRepairResult* o = rata_repair_result(D.rep);
+    const bool buttons = D.rep || (known && fix);
+    int        bottom = buttons ? by - 8 : box.bottom - 8;
+    int        steps  = o && o->n ? o->n * 18 + 8 : o ? 40 : 0;      /* what the repair needs at least */
+
+    AdviceItem it[MAX_FIND];
+    for (int i = 0; i < n; ++i) it[i] = (AdviceItem){ f[i].title, f[i].text, f[i].sev > 0.6f ? kBad : f[i].sev > 0.3f ? kWarn : kBlue, th->text, true };
+    if (ref) {
+        GdiFlush();
+        int h = rata_measure_text_wrap(s->hdc, ref, f_sm, x1 - x0);
+        bottom -= h + 6;
+        para(s, x0, x1, bottom + 2, ref, D.v.ref == RATA_SAT_REF_OTHER ? kWarn : th->text_muted, f_sm);
     }
-    switch (D.v.ref) {
-    case RATA_SAT_REF_SEARCH: y = para(s, x0, x1, y, L"Reference: looking for the same sound in what arrives…", th->text_muted, f_sm) + 6; break;
-    case RATA_SAT_REF_LEARN:  y = para(s, x0, x1, y, L"Reference: learning the path…", th->text_muted, f_sm) + 6; break;
-    case RATA_SAT_REF_OTHER:  y = para(s, x0, x1, y, L"Reference: it is not the sound that arrives here. Wire to the ring what goes into the path (or what the speaker plays).", kWarn, f_sm) + 6; break;
-    default: break;
-    }
+    y = advice_list(s, th, f_sm, it, n, x0, x1, y, bottom - steps) + 4;
 
     /* The repair */
-    const RataRepairResult* o = rata_repair_result(D.rep);
     if (D.rep && !o) {
-        RECT r = { x0, y, x1, y + 26 };
+        RECT r = { x0, by, x1, by + 26 };
         rata_fill_round_rect(s, r, 5.0f, th->bg_chrome, th->border, 0.7f);
         int w = (int)((float)(r.right - r.left) * rata_repair_progress(D.rep));
         if (w > 8) rata_fill_round_rect(s, (RECT){ r.left, r.top, r.left + w, r.bottom }, 5.0f, th->accent_soft, th->border, 0.0f);
         text(s, r, L"Trying processors on what was just heard…", th->text_soft, f_sm, DT_CENTER | DT_VCENTER);
-        y += 36;
     } else if (o && o->n) {
-        y = draw_repair(s, th, f_sm, o, x0, x1, y);
-        {
-            rata_diagnosis_offer(idx, o->step, o->n, t, 160);
-            D.b_main = (RECT){ x0, y, x0 + (x1 - x0) * 68 / 100, y + 26 };
-            D.b_drop = (RECT){ D.b_main.right + 8, y, x1, y + 26 };
-            button(s, th, f_sm, D.b_main, t, true, mpt);
-            button(s, th, f_sm, D.b_drop, L"Discard", false, mpt);
-        }
-        y += 36;
+        rata_advice_steps(s, th, f_sm, o->step, o->n, x0, x1, y, bottom);
+        rata_diagnosis_offer(idx, o->step, o->n, t, 160);
+        D.b_main = (RECT){ x0, by, x0 + (x1 - x0) * 68 / 100, by + 26 };
+        D.b_drop = (RECT){ D.b_main.right + 8, by, x1, by + 26 };
+        button(s, th, f_sm, D.b_main, t, true, mpt);
+        button(s, th, f_sm, D.b_drop, L"Discard", false, mpt);
     } else if (o) {
-        y = para(s, x0, x1, y, L"No processor makes this better: what is listed is repaired at its source.", th->text_soft, f_sm) + 6;
-        D.b_drop = (RECT){ x0, y, x1, y + 26 };
+        para(s, x0, x1, y, L"No processor makes this better: what is listed is repaired at its source.", th->text_soft, f_sm);
+        D.b_drop = (RECT){ x0, by, x1, by + 26 };
         button(s, th, f_sm, D.b_drop, L"Close", false, mpt);
-        y += 36;
     } else if (known && fix) {
-        D.b_main = (RECT){ x0, y, x1, y + 26 };
+        D.b_main = (RECT){ x0, by, x1, by + 26 };
         button(s, th, f_sm, D.b_main, L"Find a repair", true, mpt);
-        y += 36;
     }
 
-    if (known) y = draw_balance(s, th, f_sm, o && o->n ? &o->before : &D.feat, o && o->n ? &o->after : NULL, x0, x1, y);
-    y = draw_history(s, th, f_sm, &D.v, nd->fx.val, x0, x1, y);
-    if (D.v.ref == RATA_SAT_REF_OK) y = draw_added(s, th, f_sm, &D.v, x0, x1, y);
-    else if (D.v.ref == RATA_SAT_REF_NONE)
-        y = para(s, x0, x1, y, L"To measure a path or a speaker, wire what goes into it to the ring: the sound before the chain, or the music while a microphone listens to the speaker.", th->text_muted, f_sm) + 8;
-    return y + 4;
+    /* Right */
+    if (known) yr = draw_balance(s, th, f_sm, o && o->n ? &o->before : &D.feat, o && o->n ? &o->after : NULL, r0, r1, yr);
+    if (o && o->n) yr = draw_change(s, th, f_sm, o, r0, r1, yr);
+    if (!(o && o->n && D.v.ref == RATA_SAT_REF_OK)) yr = draw_history(s, th, f_sm, &D.v, nd->fx.val, r0, r1, yr);
+    if (D.v.ref == RATA_SAT_REF_OK) draw_added(s, th, f_sm, &D.v, r0, r1, yr);
+    else if (D.v.ref == RATA_SAT_REF_NONE && !(o && o->n))
+        para(s, r0, r1, yr, L"To measure a path or a speaker, wire what goes into it to the ring: the sound before the chain, or the music while a microphone listens to the speaker.", th->text_muted, f_sm);
 }
 
-bool rata_diagnosis_click(POINT pt)
+bool rata_diagnosis_over(int node, POINT pt) { return node >= 0 && node < RATA_MAX_NODES && g_d[node] && (PtInRect(&g_d[node]->b_drop, pt) || PtInRect(&g_d[node]->b_main, pt)); }
+
+bool rata_diagnosis_click(int node, POINT pt)
 {
-    if (D.node < 0) return false;
+    if (!rata_diagnosis_over(node, pt)) return false;
+    g_cur = g_d[node];
     if (PtInRect(&D.b_drop, pt)) {
         rata_repair_free(D.rep);
         D.rep = NULL; D.applied = false;
         return true;
     }
-    if (!PtInRect(&D.b_main, pt)) return false;
-    if (D.off) { D.wake = D.node; return true; }
+    if (D.off) { D.wake = true; return true; }
     if (!D.rep) {
         uint32_t n = 0;
         float* lr = rata_heard_copy(D.ear, 12.0f, &n);
-        if (lr) D.rep = rata_repair_start(lr, n, D.sr, &g_goal);
+        if (lr) D.rep = rata_repair_start(lr, n, D.sr, &D.goal);
         D.applied = false;
     } else if (rata_repair_result(D.rep)) {
         D.accepted = D.applied = true;

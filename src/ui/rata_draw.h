@@ -63,6 +63,20 @@ void rata_draw_mask(RataSurface* s, uint64_t key, const float* cov, int w, int h
 void rata_draw_picture(RataSurface* s, RECT vp, const uint32_t* px, int w, int h, uint32_t version,
                        float ox, float oy, float step, float opacity);
 
+/* Between begin and end everything above and below is in units of z pixels with (0, 0) at (ox, oy): the same drawing at
+   another zoom, texts with a font of that size, pictures resampled. Lines never get thinner than a pixel. Clips stay
+   within the one there was. Not for icons, masks or rata_draw_picture. */
+void rata_view_begin(RataSurface* s, float ox, float oy, float z);
+void rata_view_end(RataSurface* s);
+/* A thin line as a rectangle, never less than a pixel (rata_fill_rect may drop a column of one unit: there are others by it) */
+void rata_draw_rule(RataSurface* s, RECT r, COLORREF col, float alpha);
+/* Pixels of the screen per unit: how fine a picture is worth making */
+float rata_view_scale(void);
+/* A w x h block of opaque pixels over r, resampled when r is another size on the screen */
+void rata_draw_block(RataSurface* s, RECT r, const uint32_t* px, int w, int h);
+/* One 0xAARRGGBB pixel (straight alpha) for each unit of r, rows packed */
+void rata_draw_dots(RataSurface* s, RECT r, const uint32_t* argb);
+
 void rata_blend_px(RataSurface* s, int x, int y, COLORREF col, float alpha);
 void rata_fill_rect(RataSurface* s, RECT r, COLORREF col, float alpha);
 void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, COLORREF border, float border_alpha);

@@ -36,6 +36,11 @@ typedef struct RataCanvasOverlay {
     int         hov_tab_node;   /* Variant node whose position tab hov_tab is under the mouse, -1 none */
     int         hov_tab;
 
+    /* Analyzers: what they see, in the node */
+    struct RataAudioEngine* audio;
+    HFONT       f_big;          /* their large readings; NULL: they are drawn as cards */
+    int         hov_an;         /* the analyzer under the mouse, -1 none */
+
     struct RataNotesUi* notes; /* Optional: map notes, node note tabs and their unfolded lists */
 
     const uint32_t* bg_px;     /* Optional pre-scaled BGRA pixels (size bg_w * bg_h covering vp) */
@@ -66,6 +71,10 @@ void rata_canvas_node_pin_counts(const RataAppState* st, int node_idx, int* out_
 bool rata_canvas_get_pin_pos(const RataAppState* st, RECT vp, int node_idx, bool is_in, int pin_idx, float* out_sx, float* out_sy);
 bool rata_canvas_hit_pin(const RataAppState* st, RECT vp, int sx, int sy, int* out_node, bool* out_is_in, int* out_pin);
 int  rata_canvas_hit_node(const RataAppState* st, RECT vp, int sx, int sy);
+/* Analyzer node: the point of the screen in the units of what it shows, with (0, 0) at its corner */
+POINT rata_canvas_an_point(const RataAppState* st, RECT vp, int node_idx, int sx, int sy);
+/* Some of the node is within the viewport (the map shown) and drawn large enough to be read */
+bool rata_canvas_an_visible(const RataAppState* st, RECT vp, int node_idx);
 int  rata_canvas_hit_wire(const RataAppState* st, RECT vp, int sx, int sy);
 bool rata_canvas_node_hits_rect(const RataAppState* st, RECT vp, int node_idx, RECT r);
 bool rata_canvas_wire_hits_rect(const RataAppState* st, RECT vp, int wire_idx, RECT r);

@@ -1,5 +1,6 @@
 #include "ui/rata_match_view.h"
 #include "ui/rata_advice_draw.h"
+#include "ui/rata_analyzer.h"
 #include "ui/rata_diagnosis.h"
 #include "audio/rata_audio.h"
 #include "common/rata_fx.h"
@@ -22,41 +23,56 @@ typedef struct Side {
     float    level;                 /* now, dB */
 } Side;
 
-static struct {
-    int          node;
+typedef struct MatchState {
     uint32_t     sr, pos;
     Side         side[2];           /* 0 the main inputs, 1 the ring */
     int          base;              /* which of them is the base */
     unsigned     parts;
     RataMatch*   m;
-    bool         off, applied, accepted;
-    int          wake;
+    bool         off, applied, accepted, wake;
     RECT         b_main, b_drop, b_again[2];
-} M = { .node = -1, .wake = -1 };
+} MatchState;
+
+static MatchState* g_m[RATA_MAX_NODES];    /* one for each Match on the map */
+static MatchState* g_cur;                  /* the one being drawn or clicked */
+#define M (*g_cur)
 
 static const RataAppState* g_st;
 static float g_in[CHUNK * 2u], g_ref[CHUNK * 2u];
 
 void rata_match_view_map(const RataAppState* st) { g_st = st; }
 
-void rata_match_view_close(void)
+static void start_over(MatchState* m)
 {
-    if (M.node < 0) return;
-    rata_match_free(M.m);
-    free(M.side[0].lr); free(M.side[1].lr);
-    memset(&M, 0, sizeof(M));
-    M.node = M.wake = -1;
+    rata_match_free(m->m);
+    free(m->side[0].lr); free(m->side[1].lr);
+    memset(m, 0, sizeof(*m));
+}
+
+void rata_match_view_close(int node)
+{
+    if (node < 0 || node >= RATA_MAX_NODES || !g_m[node]) return;
+    start_over(g_m[node]);
+    free(g_m[node]);
+    g_m[node] = NULL;
 }
 
 const RataMatchResult* rata_match_view_accepted(int* node)
 {
-    if (!M.accepted) return NULL;
-    M.accepted = false;
-    *node = M.node;
-    return rata_match_result(M.m);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!g_m[i] || !g_m[i]->accepted) continue;
+        g_m[i]->accepted = false;
+        *node = i;
+        return rata_match_result(g_m[i]->m);
+    }
+    return NULL;
 }
 
-int rata_match_view_woken(void) { int n = M.wake; M.wake = -1; return n; }
+int rata_match_view_woken(void)
+{
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (g_m[i] && g_m[i]->wake) { g_m[i]->wake = false; return i; }
+    return -1;
+}
 
 static void forget(int side) { M.side[side].n = M.side[side].quiet = 0; }
 
@@ -78,9 +94,9 @@ static void remember(Side* s, const float* lr, uint32_t n)
 static void hear(struct RataAudioEngine* audio, const RataNode* nd, int idx)
 {
     uint32_t sr = rata_audio_get_sr(audio);
-    if (M.node != idx || M.sr != sr) {
-        rata_match_view_close();
-        M.node = idx; M.sr = sr;
+    if (M.sr != sr) {
+        start_over(g_cur);
+        M.sr = sr;
         M.base = nd->fx.val[RATA_AMT_BASE] > 0.5f;
         for (int i = 0; i < 2; ++i) {
             M.side[i].cap = (uint32_t)(RATA_MATCH_SECONDS * (float)sr);
@@ -88,13 +104,12 @@ static void hear(struct RataAudioEngine* audio, const RataNode* nd, int idx)
             if (!M.side[i].lr) M.side[i].cap = 0;
             M.side[i].level = -140.0f;
         }
-        M.pos = rata_audio_tap_read(audio, NULL, 0, NULL);
+        M.pos = rata_analyzer_now(idx);
     }
     for (;;) {
-        uint32_t lost = 0, n = rata_audio_tap_read_from(audio, g_in, &M.pos, CHUNK, NULL, &lost);
+        bool     ref;                                /* without one, silence */
+        uint32_t n = rata_analyzer_next(audio, idx, &M.pos, CHUNK, g_in, g_ref, &ref, NULL);
         if (!n) break;
-        bool ref = rata_audio_tap_ref(audio, g_ref, M.pos - n, n);
-        if (!ref) memset(g_ref, 0, n * 2u * sizeof(float));
         remember(&M.side[0], g_in, n);
         remember(&M.side[1], g_ref, n);
     }
@@ -211,19 +226,6 @@ static int draw_balance(RataSurface* s, const RataTheme* th, HFONT f, const Rata
     return r.bottom + 22;
 }
 
-static int draw_steps(RataSurface* s, const RataTheme* th, HFONT f, const RataMatchResult* o, int x0, int x1, int y)
-{
-    wchar_t a[96], b[96], t[160];
-    for (int i = 0; i < o->n; ++i) {
-        MultiByteToWideChar(CP_UTF8, 0, rata_audio_proc_name(o->step[i].type), -1, a, 96);
-        MultiByteToWideChar(CP_UTF8, 0, o->step[i].why, -1, b, 96);
-        swprintf(t, 160, L"%d  %ls", i + 1, a);
-        text(s, (RECT){ x0, y, x1, y + 17 }, t, th->accent_hi, f, DT_LEFT | DT_VCENTER);
-        y = para(s, x0 + 16, x1, y + 17, b, th->text_soft, f) + 5;
-    }
-    return y + 2;
-}
-
 static unsigned parts_of(const RataNode* nd)
 {
     const float* v = nd->fx.val;
@@ -232,17 +234,21 @@ static unsigned parts_of(const RataNode* nd)
            (v[RATA_AMT_LEVEL] > 0.5f ? RATA_MATCH_DO_LEVEL : 0u);
 }
 
-int rata_match_view_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big, struct RataAudioEngine* audio,
-                           const RataNode* nd, int idx, int px, int pw, int y, POINT mpt)
+#define COL_GAP 22
+
+void rata_match_view_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT f_big, struct RataAudioEngine* audio,
+                            const RataNode* nd, int idx, RECT box, POINT mpt)
 {
-    const int x0 = px + 12, x1 = px + pw - 14;
-    if (nd->bypass) {
-        /* it rests; what it found stays in view while it is this one */
-        if (M.node >= 0 && M.node != idx) rata_match_view_close();
-        if (M.node < 0) { M.node = idx; M.sr = 0; }
-        M.off = true;
-    } else {
-        if (M.off || M.node != idx) rata_match_view_close();            /* turned on again: from the beginning */
+    if (!g_m[idx]) g_m[idx] = (MatchState*)calloc(1, sizeof(MatchState));
+    g_cur = g_m[idx];
+    if (!g_cur) return;
+    /* Left: what it hears and proposes. Right: how alike they are */
+    const int x0 = box.left + 14, x1 = (box.left + box.right - COL_GAP) / 2, r0 = x1 + COL_GAP, r1 = box.right - 14;
+    const int by = box.bottom - 38;                     /* the buttons */
+    int       y  = box.top, yr = box.top + 4;
+    if (nd->bypass) M.off = true;                       /* it rests; what it found stays in view */
+    else {
+        if (M.off) start_over(g_cur);                   /* turned on again: from the beginning */
         hear(audio, nd, idx);
     }
     SetRectEmpty(&M.b_main); SetRectEmpty(&M.b_drop); SetRectEmpty(&M.b_again[0]); SetRectEmpty(&M.b_again[1]);
@@ -266,71 +272,71 @@ int rata_match_view_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     if (nd->bypass) {
         y = para(s, x0, x1, y, o && M.applied ? L"The chain is after this node; Undo takes it back. To compare again, with other sounds or settings, let it listen."
                                               : L"It does nothing to the sound and does not listen. Let it listen to compare the two inputs again.", th->text_soft, f_sm) + 8;
-        M.b_main = (RECT){ x0, y, x1, y + 26 };
+        M.b_main = (RECT){ x0, by, x1, by + 26 };
         button(s, th, f_sm, M.b_main, L"Listen again", true, mpt);
-        y += 38;
-        if (!o) return y;
-        y = draw_steps(s, th, f_sm, o, x0, x1, y);
-        y = draw_like(s, th, f_sm, o, x0, x1, y);
-        return draw_balance(s, th, f_sm, o, x0, x1, y) + 4;
+        if (!o) return;
+        rata_advice_steps(s, th, f_sm, o->step, o->n, x0, x1, y, by - 8);
+        yr = draw_like(s, th, f_sm, o, r0, r1, yr);
+        draw_balance(s, th, f_sm, o, r0, r1, yr);
+        return;
     }
 
     y = draw_side(s, th, f_sm, L"Base", base, idx, !o, x0, x1, y, mpt);
-    y = draw_side(s, th, f_sm, L"Target", 1 - base, idx, !o, x0, x1, y, mpt);
-    y += 4;
+    y = draw_side(s, th, f_sm, L"Target", 1 - base, idx, !o, x0, x1, y, mpt) + 4;
 
     if (M.m && !o) {
-        RECT r = { x0, y, x1, y + 26 };
+        RECT r = { x0, by, x1, by + 26 };
         rata_fill_round_rect(s, r, 5.0f, th->bg_chrome, th->border, 0.7f);
         int w = (int)((float)(r.right - r.left) * rata_match_progress(M.m));
         if (w > 8) rata_fill_round_rect(s, (RECT){ r.left, r.top, r.left + w, r.bottom }, 5.0f, th->accent_soft, th->border, 0.0f);
         text(s, r, L"Trying chains on the base…", th->text_soft, f_sm, DT_CENTER | DT_VCENTER);
-        return y + 40;
     }
-    if (!M.m) {
-        if (wired && enough) {
-            M.b_main = (RECT){ x0, y, x1, y + 26 };
+    if (!o) {
+        if (!M.m && wired && enough) {
+            M.b_main = (RECT){ x0, by, x1, by + 26 };
             button(s, th, f_sm, M.b_main, L"Compare with what there is", true, mpt);
-            y += 36;
         }
-        y = para(s, x0, x1, y, L"They do not have to sound at the same time, nor play the same notes. The closer the way of playing, the closer the result; "
-                               L"the target best alone, without the rest of the song. It starts by itself when both are full.", th->text_muted, f_sm) + 8;
-        return y;
+        para(s, r0, r1, yr, L"They do not have to sound at the same time, nor play the same notes. The closer the way of playing, the closer the result; "
+                            L"the target best alone, without the rest of the song. It starts by itself when both are full.", th->text_muted, f_sm);
+        return;
     }
+    M.b_drop = (RECT){ x0, by, x1, by + 26 };
     if (!o->ok) {
-        y = para(s, x0, x1, y, L"There was too little sound in one of them.", th->text_soft, f_sm) + 8;
-        M.b_drop = (RECT){ x0, y, x1, y + 26 };
+        para(s, x0, x1, y, L"There was too little sound in one of them.", th->text_soft, f_sm);
         button(s, th, f_sm, M.b_drop, L"Listen again", false, mpt);
-        return y + 38;
+        return;
     }
     if (o->n) {
-        y = draw_steps(s, th, f_sm, o, x0, x1, y);
+        rata_advice_steps(s, th, f_sm, o->step, o->n, x0, x1, y, by - 8);
         rata_diagnosis_offer(idx, o->step, o->n, t, 200);
-        M.b_main = (RECT){ x0, y, x0 + (x1 - x0) * 62 / 100, y + 26 };
-        M.b_drop = (RECT){ M.b_main.right + 8, y, x1, y + 26 };
+        M.b_main = (RECT){ x0, by, x0 + (x1 - x0) * 62 / 100, by + 26 };
+        M.b_drop.left = M.b_main.right + 8;
         button(s, th, f_sm, M.b_main, t, true, mpt);
-    } else {
-        y = para(s, x0, x1, y, L"Nothing has to be added: what is different between them is less than between two takes of the same sound.", th->text_soft, f_sm) + 8;
-        M.b_drop = (RECT){ x0, y, x1, y + 26 };
-    }
+    } else para(s, x0, x1, y, L"Nothing has to be added: what is different between them is less than between two takes of the same sound.", th->text_soft, f_sm);
     button(s, th, f_sm, M.b_drop, L"Listen again", false, mpt);
-    y += 38;
+
+    yr = draw_like(s, th, f_sm, o, r0, r1, yr);
+    yr = draw_balance(s, th, f_sm, o, r0, r1, yr);
     if (o->note[0]) {
         MultiByteToWideChar(CP_UTF8, 0, o->note, -1, t, 200);
         t[199] = 0;
-        y = para(s, x0, x1, y, t, kWarn, f_sm) + 8;
+        para(s, r0, r1, yr, t, kWarn, f_sm);
     }
-    y = draw_like(s, th, f_sm, o, x0, x1, y);
-    return draw_balance(s, th, f_sm, o, x0, x1, y) + 4;
 }
 
-bool rata_match_view_click(POINT pt)
+bool rata_match_view_over(int node, POINT pt)
 {
-    if (M.node < 0) return false;
+    const MatchState* m = node >= 0 && node < RATA_MAX_NODES ? g_m[node] : NULL;
+    return m && (PtInRect(&m->b_again[0], pt) || PtInRect(&m->b_again[1], pt) || PtInRect(&m->b_drop, pt) || PtInRect(&m->b_main, pt));
+}
+
+bool rata_match_view_click(int node, POINT pt)
+{
+    if (!rata_match_view_over(node, pt)) return false;
+    g_cur = g_m[node];
     for (int i = 0; i < 2; ++i) if (PtInRect(&M.b_again[i], pt)) { drop_result(); forget(i); return true; }
     if (PtInRect(&M.b_drop, pt)) { drop_result(); forget(0); forget(1); return true; }
-    if (!PtInRect(&M.b_main, pt)) return false;
-    if (M.off) M.wake = M.node;
+    if (M.off) M.wake = true;
     else if (!M.m) start();
     else if (rata_match_result(M.m)) M.accepted = M.applied = true;
     return true;

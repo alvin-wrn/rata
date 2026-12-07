@@ -329,6 +329,20 @@ Being able to understand what you're transforming is even better.
 
 RATA includes dedicated analytical instruments that can be connected to different points in the graph without intentionally altering the signal being examined.
 
+### The measurements live in the map
+
+An analyzer shows everything it measures directly in its node.
+
+The inspector keeps only its settings, so several analyzers can be read at the same time without opening or scrolling anything.
+
+![An original sound and two pitch-shifted versions of it, each with its own Spectrum and Stereo analyzers, frozen at the same instant](assets/analyzers.webp)
+
+*The same sound, untouched and through two different Pitch processors, frozen at the same instant.*
+
+Audio analyzers that listen to the same source measure the same stretch of it. When one branch arrives later than another because of its processors, the others wait for it, so the comparison stays fair. This only affects what the analyzers show. The audio itself is not delayed.
+
+The **Analyzers: Live / Frozen** button in the title bar, or the Space key, freezes every analyzer at once.
+
 ### Audio analysis
 
 | Analyzer | Purpose |
@@ -433,9 +447,9 @@ The intention is not to hide the correction behind a mysterious button.
 
 The resulting processors remain part of the workspace, where they can be inspected, adjusted, replaced, or removed.
 
-![Diagnosis analyzer listening to the system audio, with one problem found](assets/diagnosis.webp)
+![Diagnosis analyzer in the map, with two problems found and a proposed repair](assets/diagnosis.webp)
 
-*Diagnosis listening to the computer's audio next to the "Analyze What's Playing" preset. It found noise in the pauses and offers to look for a repair.*
+*Diagnosis listening to a test signal. It found two problems and proposes a repair, with the result before and after. Nothing is added to the map until you accept it.*
 
 ### Match
 

@@ -548,6 +548,10 @@ typedef struct RataWinState {
 
     /* Hitboxes */
     RECT               r_tb_library;
+    RECT               r_tb_freeze;    /* with analyzers on the map */
+    int                hov_an;         /* the analyzer under the mouse, -1 none */
+    bool               an_live, an_pics;   /* audio analyzers on the screen: painted all the time; video: per picture */
+    bool               an_settle;      /* just frozen: those out of view too go to the instant */
     RECT               r_tb_min;
     RECT               r_tb_max;
     RECT               r_tb_close;
@@ -5515,6 +5519,17 @@ static int measure_text_w(HDC hdc, HFONT f, const wchar_t* s) {
     return (int)sz.cx;
 }
 
+static bool map_has_analyzers(const RataAppState* st) {
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (st->nodes[i].used && rata_node_is_analyzer(&st->nodes[i])) return true;
+    return false;
+}
+
+static void toggle_freeze(HWND hwnd, RataWinState* ws) {
+    rata_analyzer_freeze(!rata_analyzer_frozen());
+    ws->an_settle = rata_analyzer_frozen();
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     RataSurface* s = &ws->surf;
     POINT mpt = { ws->mouse_x, ws->mouse_y };
@@ -5535,6 +5550,14 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     if (h_lib || ws->left_open) {
         rata_fill_round_rect(s, ws->r_tb_library, 5.0f, th->accent_soft, th->accent, h_lib ? 0.45f : 0.20f);
     }
+
+    /* Freeze: every analyzer at the same instant */
+    const wchar_t* ftxt = rata_analyzer_frozen() ? L"Analyzers: Frozen" : L"Analyzers: Live";
+    bool any = map_has_analyzers(ws->app);
+    SetRectEmpty(&ws->r_tb_freeze);
+    if (any) ws->r_tb_freeze = (RECT){ ws->r_tb_library.right + 8, 5, ws->r_tb_library.right + 24 + measure_text_w(s->hdc, ws->f_sm, ftxt), RATA_TB_H - 6 };
+    bool h_fr = PtInRect(&ws->r_tb_freeze, mpt);
+    if (any && (h_fr || rata_analyzer_frozen())) rata_fill_round_rect(s, ws->r_tb_freeze, 5.0f, th->accent_soft, th->accent, h_fr ? 0.45f : 0.20f);
 
     /* Right: Min / Max / Close */
     int bw = 38;
@@ -5560,6 +5583,7 @@ static void render_titlebar(RataWinState* ws, HWND hwnd, const RataTheme* th) {
     GdiFlush();
     rata_draw_text(s->hdc, (RECT){ 40, 0, 90, RATA_TB_H }, L"RATA", th->text, ws->f_title, DT_LEFT | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_tb_library, ltxt, (h_lib || ws->left_open) ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    if (any) rata_draw_text(s->hdc, ws->r_tb_freeze, ftxt, (h_fr || rata_analyzer_frozen()) ? th->accent_hi : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
     GdiFlush();
 }
 
@@ -8690,7 +8714,7 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
     if (nd->kind == RATA_NODE_SCREEN) {
         SetRectEmpty(&ws->ih.fx_on);      /* a source has no bypass */
     } else if (rata_node_is_analyzer(nd)) {
-        /* passive: nothing to switch off; the display is the point of the node */
+        /* passive: nothing to switch off; what it sees is in the node, on the map */
         SetRectEmpty(&ws->ih.fx_on);
         GdiFlush();
         rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 22 },
@@ -8698,7 +8722,6 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
                                                         : L"Analyzer  \u00B7  the signal passes unchanged",
                        th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         y += 28;
-        y = rata_analyzer_render(s, th, ws->f_sm, ws->f_title, ws->audio, nd, (int)(nd - ws->app->nodes), px, pw, y, mpt);
     } else {
         ws->ih.fx_on = (RECT){ px + 12, y, px + 176, y + 22 };
         fx_draw_btn(ws, th, ws->ih.fx_on, wtxt(nd->kind == RATA_NODE_VIDEO_PROC ? rata_video_proc_name(nd->proc_type)
@@ -9275,24 +9298,28 @@ static int fx_curve_hit(const RataEqCurve* ec, RECT pr, POINT pt) {
     return hit;
 }
 
+/* Left button on an analyzer of the map; true when there was something to click there */
+static bool analyzer_lbutton(HWND hwnd, RataWinState* ws, RECT vp, int node, int x, int y) {
+    if (!rata_canvas_an_visible(ws->app, vp, node) ||
+        !rata_analyzer_click(ws->audio, node, rata_canvas_an_point(ws->app, vp, node, x, y))) return false;
+    int at = -1;
+    const RataRepairResult* fix = rata_diagnosis_accepted(&at);
+    if (fix) apply_chain(hwnd, ws, at, fix->step, fix->n);
+    const RataMatchResult* alike = rata_match_view_accepted(&at);
+    if (alike) apply_chain(hwnd, ws, at, alike->step, alike->n);
+    int wake = rata_diagnosis_woken();
+    if (wake < 0) wake = rata_match_view_woken();
+    if (wake >= 0 && wake < RATA_MAX_NODES) { ws->app->nodes[wake].bypass = false; fx_after_edit(hwnd, ws, true); }
+    InvalidateRect(hwnd, NULL, FALSE);
+    return true;
+}
+
 /* Left button inside the inspector of a table-driven processor; true when handled */
 static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, POINT pt) {
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
     RataFxSettings* fx = &nd->fx;
     vdrag_begin(ws, (float)pt.x, (float)pt.y);
-    if (rata_node_is_analyzer(nd) && rata_analyzer_click(pt)) {
-        int at = -1;
-        const RataRepairResult* fix = rata_diagnosis_accepted(&at);
-        if (fix) apply_chain(hwnd, ws, at, fix->step, fix->n);
-        const RataMatchResult* alike = rata_match_view_accepted(&at);
-        if (alike) apply_chain(hwnd, ws, at, alike->step, alike->n);
-        int wake = rata_diagnosis_woken();
-        if (wake < 0) wake = rata_match_view_woken();
-        if (wake >= 0 && wake < RATA_MAX_NODES) { ws->app->nodes[wake].bypass = false; fx_after_edit(hwnd, ws, true); }
-        InvalidateRect(hwnd, NULL, FALSE);
-        return true;
-    }
     if (PtInRect(&ws->ih.fx_on, pt)) {
         fx->on = !fx->on;
         fx_after_edit(hwnd, ws, true);
@@ -9704,41 +9731,13 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
     if (pt == RATA_APROC_TUNER) {
     /* Chromatic Tuner (first raw unprocessed input signal) */
     ws->ih.r_insp_tuner_btn = (RECT){ px + 12, y, px + 114, y + 24 };
-    RECT tr_box = { px + 120, y - 1, px + pw - 14, y + 27 };
     rata_fill_round_rect(s, ws->ih.r_insp_tuner_btn, 5.0f,
                          nd->tuner_on ? th->accent : (PtInRect(&ws->ih.r_insp_tuner_btn, mpt) ? th->bg_hover : th->bg_chrome),
                          nd->tuner_on ? th->accent_hi : th->border, nd->tuner_on ? 0.0f : 0.7f);
-    rata_fill_round_rect(s, tr_box, 5.0f, th->bg_chrome, th->border, 0.7f);
 
-    if (nd->tuner_on) {
-        int midi = -1; float cents = 0.0f, hz = 0.0f;
-        static const char* kNotes[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
-        if (rata_audio_get_node_tuner(ws->audio, idx, &midi, &cents, &hz) && midi >= 0) {
-            int note = ((midi % 12) + 12) % 12;
-            int oct  = (midi / 12) - 1;
-            bool in_tune = fabsf(cents) <= 5.0f;
-            COLORREF tc = in_tune ? RGB(74, 222, 128) : th->text;
-            char tstr[40];
-            snprintf(tstr, sizeof(tstr), "%s%d  %+dc (%.1f Hz)", kNotes[note], oct, (int)roundf(cents), hz);
-
-            int bx = tr_box.left + 8, bw_t = (tr_box.right - tr_box.left) - 16;
-            rata_fill_rect(s, (RECT){ bx, tr_box.bottom - 7, bx + bw_t, tr_box.bottom - 4 }, th->border_strong, 0.8f);
-            int cx_t = bx + bw_t / 2 + (int)((cents / 50.0f) * (float)(bw_t / 2));
-            if (cx_t < bx) cx_t = bx;
-            if (cx_t > bx + bw_t - 4) cx_t = bx + bw_t - 4;
-            rata_fill_rect(s, (RECT){ cx_t, tr_box.bottom - 8, cx_t + 4, tr_box.bottom - 3 }, in_tune ? RGB(74, 222, 128) : th->accent_hi, 1.0f);
-
-            GdiFlush();
-            rata_draw_text_utf8(s->hdc, (RECT){ tr_box.left + 4, tr_box.top + 1, tr_box.right - 4, tr_box.bottom - 9 },
-                                tstr, tc, ws->f_sm, DT_CENTER | DT_VCENTER);
-        } else {
-            GdiFlush();
-            rata_draw_text(s->hdc, tr_box, L"Listening...", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
-        }
-    } else {
-        GdiFlush();
-        rata_draw_text(s->hdc, tr_box, L"Raw pitch monitor off", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
-    }
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 122, y, px + pw - 14, y + 24 }, nd->tuner_on ? L"Listening to the raw input" : L"Off",
+                   th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
     rata_draw_text(s->hdc, ws->ih.r_insp_tuner_btn, L"Tuner",
                    nd->tuner_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
 
@@ -10689,6 +10688,34 @@ static void repaint_insp(HWND hwnd, RataWinState* ws) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+/* The analyzers in view, on the map shown and on the main one behind an open variant, go to the present */
+static void analyzers_frame(RataWinState* ws, RECT base, RECT vp, const RataTheme* th) {
+    RataAppState* st = ws->app;
+    bool shown[RATA_MAX_NODES];
+    ws->an_live = ws->an_pics = false;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) shown[i] = rata_canvas_an_visible(st, vp, i);
+    if (st->map_scope) {
+        float z = st->cfg.zoom, px = st->cfg.pan_x, py = st->cfg.pan_y;
+        st->cfg.zoom = st->main_zoom; st->cfg.pan_x = st->main_pan_x; st->cfg.pan_y = st->main_pan_y;
+        rata_canvas_set_scope(0);
+        for (int i = 0; i < RATA_MAX_NODES; ++i) shown[i] |= rata_canvas_an_visible(st, base, i);
+        rata_canvas_set_scope(st->map_scope);
+        st->cfg.zoom = z; st->cfg.pan_x = px; st->cfg.pan_y = py;
+    }
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (shown[i]) *(st->nodes[i].kind == RATA_NODE_VIDEO_PROC ? &ws->an_pics : &ws->an_live) = true;
+    rata_analyzer_frame(st, ws->audio, shown);
+    if (!ws->an_settle) return;
+    ws->an_settle = false;
+    RataSurface* s = &ws->surf;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used || shown[i] || nd->kind != RATA_NODE_AUDIO_PROC || !rata_node_is_analyzer(nd)) continue;
+        rata_surface_set_clip(s, (RECT){ 0, 0, 0, 0 });
+        rata_analyzer_draw(s, th, ws->f_sm, ws->f_title, ws->audio, nd, i, (RECT){ 0, RATA_ROOM_HEAD, (int)nd->w, (int)nd->h }, (POINT){ -10000, -10000 });
+        rata_surface_clear_clip(s);
+    }
+}
+
 /* The whole window on ws->surf, or only the inspector (insp_only, when nothing else can have changed:
    then it returns true). from_timer: the library may be taken from its copy. */
 static bool draw_frame(HWND hwnd, RataWinState* ws, bool insp_only, bool from_timer) {
@@ -10724,9 +10751,14 @@ static bool draw_frame(HWND hwnd, RataWinState* ws, bool insp_only, bool from_ti
     ov.hov_pwire      = ws->hov_pwire;
     ov.hov_tab_node   = ws->hov_tab_node;
     ov.hov_tab        = ws->hov_tab;
+    ov.audio          = ws->audio;
+    ov.f_big          = ws->f_title;
+    ov.hov_an         = ws->dragging_nodes || ws->wiring || ws->menu.open ? -1 : ws->hov_an;
     RataCanvasOverlay ov_main;   /* the main map behind an open variant: no selection, no hover */
     memset(&ov_main, 0, sizeof(ov_main));
-    ov_main.hov_wire = ov_main.hov_pin_node = ov_main.hov_pwire = ov_main.hov_tab_node = -1;
+    ov_main.hov_wire = ov_main.hov_pin_node = ov_main.hov_pwire = ov_main.hov_tab_node = ov_main.hov_an = -1;
+    ov_main.audio = ov.audio;
+    ov_main.f_big = ov.f_big;
         ov_main.sel_pwires = NULL;
     if (ws->bg_src_px) {
         int vw = base.right - base.left, vh = base.bottom - base.top;
@@ -10739,6 +10771,7 @@ static bool draw_frame(HWND hwnd, RataWinState* ws, bool insp_only, bool from_ti
         ov_main.bg_px = ov.bg_px; ov_main.bg_w = ov.bg_w; ov_main.bg_h = ov.bg_h; ov_main.bg_ver = ov.bg_ver;
         if (st->map_scope) ov.bg_px = NULL;   /* the picture covers the whole map area */
     }
+    analyzers_frame(ws, base, vp, &th);
 
     RataNotesUi* nu = &ws->notes_ui;
     rata_notes_begin_frame(nu);
@@ -10806,7 +10839,6 @@ static bool draw_frame(HWND hwnd, RataWinState* ws, bool insp_only, bool from_ti
     }
     ws->underlay = false;
     render_node_inspector(ws, &th);
-    rata_analyzer_frame_end(ws->underlay ? NULL : ws->audio);   /* the spectrum behind a curve keeps the tap */
     rata_text_hook     = NULL;
     rata_text_hook_ctx = NULL;
     nu->anchor_clip = ws->r_insp_content;
@@ -10900,6 +10932,9 @@ static bool shot_map(RataWinState* ws, RataSurface* s) {
         RataCanvasOverlay ov;
         memset(&ov, 0, sizeof(ov));
         ov.hov_wire = ov.hov_pin_node = ov.hov_pwire = ov.hov_tab_node = -1;
+        ov.hov_an   = -1;
+        ov.audio    = ws->audio;
+        ov.f_big    = ws->f_title;
         ov.mouse_x  = ov.mouse_y = -10000;
         ov.notes    = nu;
         if (ws->bg_src_px && !st->map_scope) {          /* a variant's inside has no picture behind, as on the screen */
@@ -11092,6 +11127,7 @@ static void undo_step(HWND hwnd, RataWinState* ws, bool redo) { undo_step_ex(hwn
 static bool project_open_file(HWND hwnd, RataWinState* ws, const wchar_t* path) {
     RataAppState* in = (RataAppState*)calloc(1, sizeof(RataAppState));   /* several hundred KB */
     bool ok = in && rata_config_open(in, path);
+    if (ok) rata_make_room(in);
     if (!ok) {
         set_toast(ws, L"That file is not a project RATA can open", 3000);
     } else {
@@ -11099,6 +11135,7 @@ static bool project_open_file(HWND hwnd, RataWinState* ws, const wchar_t* path) 
         ok = undo_step_ex(hwnd, ws, false, in);
         if (ok) {
             clear_selection(ws);
+            rata_analyzer_freeze(false);
             ws->insp_node_idx = -1;
             rata_screen_preview_sync(-1, NULL);
             map_fit(hwnd, ws, false);
@@ -11872,6 +11909,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->replace_node       = -1;
             ws->hov_wire      = -1;
             ws->hov_pin_node  = -1;
+            ws->hov_an        = -1;
             ws->eq_drag_pt         = -1;
             ws->lay_drag_wire      = -1;
             ws->hk_cap_wire        = -1;
@@ -11897,6 +11935,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ws->app->cfg.bg_image_path[0]) {
                 load_bg_image_file(ws, ws->app->cfg.bg_image_path);
             }
+            if (rata_make_room(ws->app)) rata_config_save(ws->app);   /* saved when the analyzers were cards */
             rata_undo_init(&ws->undo, ws->app);
             rata_diagnosis_map(ws->app);
     rata_match_view_map(ws->app);
@@ -12018,6 +12057,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ScreenToClient(hwnd, &cpt);
             if (cpt.y >= 0 && cpt.y < RATA_TB_H) {
                 if (!PtInRect(&ws->r_tb_library, cpt) &&
+                    !PtInRect(&ws->r_tb_freeze,  cpt) &&
                     !PtInRect(&ws->r_tb_min,     cpt) &&
                     !PtInRect(&ws->r_tb_max,     cpt) &&
                     !PtInRect(&ws->r_tb_close,   cpt)) {
@@ -12051,6 +12091,15 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 hotkeys_sync(hwnd, ws);
                 vhotkeys_sync(hwnd, ws);
                 bool redraw = rata_canvas_tick_anim(&ws->app->cfg, &ws->anim);
+                if (!undo_busy(hwnd, ws) && rata_make_room(ws->app)) {   /* an analyzer was added or shows more: part of that step */
+                    rata_config_save(ws->app);
+                    redraw = true;
+                }
+                if ((ws->an_live || ws->an_pics) && !rata_analyzer_frozen() && GetTickCount() - ws->last_anim_paint >= 30u &&
+                    ((ws->an_pics && rata_screen_analysis_new()) || ws->an_live)) {
+                    ws->last_anim_paint = GetTickCount();
+                    redraw = true;
+                }
                 if (ws->devs_pending && !ws->menu.open) {
                     if (take_device_list(ws, ws->devs_pending)) { rata_audio_sync(ws->audio); redraw = true; }
                     free(ws->devs_pending);
@@ -12069,9 +12118,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     redraw = true;
                 }
                 int sni = get_active_insp_node(ws);
-                if (sni >= 0 && (ws->app->nodes[sni].tuner_on || ws->underlay ||
+                if (sni >= 0 && (ws->underlay ||
                                  rata_node_is_wasapi(ws->app->nodes[sni].kind) || ws->app->nodes[sni].kind == RATA_NODE_BUS ||
-                                 (ws->app->nodes[sni].kind == RATA_NODE_AUDIO_PROC && rata_node_is_analyzer(&ws->app->nodes[sni])) ||
                                  (dyn_is_graph_node(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on) ||
                                  (ws->app->nodes[sni].at_on && ws->app->nodes[sni].at_mode >= RATA_AT_MIDI_FILE))) {
                     redraw_insp = true;
@@ -12589,8 +12637,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             RECT vp = get_canvas_vp(ws);
-            int o_pin = ws->hov_pin_node, o_wire = ws->hov_wire, o_pw = ws->hov_pwire, o_tab = ws->hov_tab_node, o_zone = ws->hov_zone;
+            int o_pin = ws->hov_pin_node, o_wire = ws->hov_wire, o_pw = ws->hov_pwire, o_tab = ws->hov_tab_node, o_zone = ws->hov_zone, o_an = ws->hov_an;
             ws->hov_zone = 0;
+            ws->hov_an   = -1;
             if (ws->modal_mode == MODAL_NONE && PtInRect(&vp, (POINT){ x, y }) &&
                 !PtInRect(&ws->r_bus_panel, (POINT){ x, y }) &&
                 !PtInRect(&ws->r_insp_panel, (POINT){ x, y })) {
@@ -12606,6 +12655,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 ws->hov_pwire = (ws->wiring || ws->hov_pin_node >= 0 || ws->hov_wire >= 0) ? -1 : rata_canvas_hit_pwire(ws->app, vp, x, y);
                 if (ws->wiring || !rata_canvas_hit_var_tab(ws->app, vp, x, y, &ws->hov_tab_node, &ws->hov_tab)) ws->hov_tab_node = -1;
+                int an = rata_canvas_hit_node(ws->app, vp, x, y);
+                if (an >= 0 && ws->hov_pin_node < 0 && rata_canvas_an_visible(ws->app, vp, an)) ws->hov_an = an;
             } else {
                 ws->hov_pin_node = -1;
                 ws->hov_wire     = -1;
@@ -12621,11 +12672,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, mp)) {
                     ws->hov_zone = PtInRect(&ws->r_insp_content, mp) ? 2 : 0;
                 } else if (PtInRect(&vp, mp) && !(ws->left_open && PtInRect(&ws->r_bus_panel, mp)) && y < ws->h - RATA_SB_H && y >= RATA_TB_H) {
-                    bool hov = ws->hov_pin_node >= 0 || ws->hov_wire >= 0 || ws->hov_pwire >= 0 || ws->hov_tab_node >= 0 || rata_notes_hit(&ws->notes_ui, mp, 0);
+                    bool hov = ws->hov_pin_node >= 0 || ws->hov_wire >= 0 || ws->hov_pwire >= 0 || ws->hov_tab_node >= 0 || ws->hov_an >= 0 || rata_notes_hit(&ws->notes_ui, mp, 0);
                     ws->hov_zone = hov ? 0 : 1;
                 }
             }
-            bool calm = o_pin < 0 && o_wire < 0 && o_pw < 0 && o_tab < 0 && ws->hov_zone == o_zone;
+            bool calm = o_an < 0 && o_pin < 0 && o_wire < 0 && o_pw < 0 && o_tab < 0 && ws->hov_zone == o_zone;
             if (calm && ws->hov_zone == 1) {
                 RECT sb = { 0, ws->h - RATA_SB_H, ws->w, ws->h };
                 if (ws->anim_was) ws->paint_anim = true;   /* a meter waiting to be painted stays just that */
@@ -12941,6 +12992,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (PtInRect(&ws->r_tb_close, pt)) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
             if (PtInRect(&ws->r_tb_min,   pt)) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
             if (PtInRect(&ws->r_tb_max,   pt)) { ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
+            if (PtInRect(&ws->r_tb_freeze, pt)) { toggle_freeze(hwnd, ws); return 0; }
             if (PtInRect(&ws->r_tb_library, pt)) {
                 ws->left_open = !ws->left_open;
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -14161,6 +14213,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 /* 3) Node hit -> select & drag node(s) */
                 int hit_n = rata_canvas_hit_node(ws->app, vp, x, y);
                 if (hit_n >= 0) {
+                    if (!shift && analyzer_lbutton(hwnd, ws, vp, hit_n, x, y)) return 0;
                     if (shift) {
                         ws->sel_nodes[hit_n] = !ws->sel_nodes[hit_n];
                     } else if (!ws->sel_nodes[hit_n]) {
@@ -15033,6 +15086,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         delete_selection(ws);
                         variant_resync(hwnd, ws, NULL);
                     }
+                    return 0;
+                }
+                if (wp == VK_SPACE && GetCapture() != hwnd && !ws->menu.open && map_has_analyzers(ws->app)) {
+                    if (!(lp & (1 << 30))) toggle_freeze(hwnd, ws);
                     return 0;
                 }
                 if (wp == 'M') {

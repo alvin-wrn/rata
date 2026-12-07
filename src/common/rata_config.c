@@ -1,4 +1,5 @@
 #include "common/rata_config.h"
+#include "common/rata_room.h"
 #include "common/rata_preset.h"
 #include "common/rata_graph.h"
 #include "common/rata_variant.h"
@@ -1740,6 +1741,17 @@ RataPreset* rata_preset_load(const wchar_t* path) {
         RataNote* n = &p->notes[i];
         if (n->used && n->kind != RATA_NOTE_MAP &&
             (n->node < 0 || n->node >= p->n_nodes || !p->nodes[n->node].used)) n->used = false;
+    }
+    RataAppState* st = (RataAppState*)calloc(1, sizeof(RataAppState));   /* saved when its analyzers were cards: room for them */
+    if (st) {
+        memcpy(st->nodes, p->nodes, sizeof(st->nodes));
+        memcpy(st->wires, p->wires, sizeof(st->wires));
+        memcpy(st->notes, p->notes, sizeof(st->notes));
+        if (rata_make_room(st)) {
+            memcpy(p->nodes, st->nodes, sizeof(p->nodes));
+            memcpy(p->notes, st->notes, sizeof(p->notes));
+        }
+        free(st);
     }
     return p;
 }

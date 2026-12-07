@@ -233,8 +233,162 @@ bool rata_surface_restore(RataSurface* s, int slot) {
     return true;
 }
 
+
+/* ---- Drawing at another scale ------------------------------------------------------------- */
+
+static struct { bool on; float z; int ox, oy; bool had_clip; RECT outer; } V;
+
+static struct { LOGFONTW of; HFONT font; } g_vfont[400];       /* never deleted: the GPU keeps letters by font */
+static int g_vfont_n;
+
+static inline float vx(float x) { return (float)V.ox + x * V.z; }
+static inline float vy(float y) { return (float)V.oy + y * V.z; }
+static inline int   vxi(int x) { return V.ox + (int)floorf((float)x * V.z + 0.5f); }
+static inline int   vyi(int y) { return V.oy + (int)floorf((float)y * V.z + 0.5f); }
+static inline RECT  vrect(RECT r) { return (RECT){ vxi(r.left), vyi(r.top), vxi(r.right), vyi(r.bottom) }; }
+static inline float vthick(float t) { t *= V.z; return t < 0.9f ? 0.9f : t; }
+
+static HFONT vfont(HFONT font, int* px) {
+    LOGFONTW lf;
+    if (!GetObjectW(font, sizeof(lf), &lf)) { *px = 99; return font; }
+    int h = (int)lf.lfHeight, a = (int)floorf((float)(h < 0 ? -h : h) * V.z + 0.5f);
+    *px = a;
+    if (V.z == 1.0f || a < 1) return font;
+    lf.lfHeight = h < 0 ? -a : a;
+    if (lf.lfWidth) lf.lfWidth = (LONG)floorf((float)lf.lfWidth * V.z + 0.5f);
+    for (int i = 0; i < g_vfont_n; ++i) if (memcmp(&g_vfont[i].of, &lf, sizeof(lf)) == 0) return g_vfont[i].font;
+    if (g_vfont_n == (int)(sizeof(g_vfont) / sizeof(g_vfont[0]))) return font;
+    HFONT f = CreateFontIndirectW(&lf);
+    if (!f) return font;
+    g_vfont[g_vfont_n].of = lf;
+    g_vfont[g_vfont_n++].font = f;
+    return f;
+}
+
+#define VIEW_TEXT_MIN 4          /* letters lower than this many pixels say nothing */
+
+void rata_view_begin(RataSurface* s, float ox, float oy, float z) {
+    V.z  = z;
+    V.ox = (int)floorf(ox + 0.5f);
+    V.oy = (int)floorf(oy + 0.5f);
+    V.had_clip = s->has_clip;
+    V.outer    = s->has_clip ? s->clip : (RECT){ 0, 0, s->w, s->h };
+    V.on = true;
+}
+
+void rata_view_end(RataSurface* s) {
+    if (!V.on) return;
+    V.on = false;
+    if (V.had_clip) rata_surface_set_clip(s, V.outer);
+    else            rata_surface_clear_clip(s);
+}
+
+float rata_view_scale(void) { return V.on ? V.z : 1.0f; }
+
+void rata_draw_rule(RataSurface* s, RECT r, COLORREF col, float alpha) {
+    if (!V.on) { rata_fill_rect(s, r, col, alpha); return; }
+    int w = (int)floorf((float)(r.right - r.left) * V.z + 0.5f), h = (int)floorf((float)(r.bottom - r.top) * V.z + 0.5f);
+    RECT d = vrect(r);
+    if (r.right - r.left < 3) d.right  = d.left + (w < 1 ? 1 : w);
+    if (r.bottom - r.top < 3) d.bottom = d.top + (h < 1 ? 1 : h);
+    V.on = false;
+    rata_fill_rect(s, d, col, alpha);
+    V.on = true;
+}
+
+/* ---- Pictures at another scale: a triangle as wide as a source or a target pixel, the wider of both ---- */
+
+typedef struct { int first, n; float w[40]; } ScaleTaps;
+
+static int scale_axis(ScaleTaps* t, int src, int dst) {
+    float step = (float)src / (float)dst, rad = step > 1.0f ? step : 1.0f;
+    int   most = 0;
+    if (rad > 18.0f) rad = 18.0f;
+    for (int i = 0; i < dst; ++i) {
+        float c = ((float)i + 0.5f) * step, sum = 0.0f;
+        int   a = (int)ceilf(c - rad - 0.5f), b = (int)floorf(c + rad - 0.5f);
+        if (a < 0) a = 0;
+        if (b > src - 1) b = src - 1;
+        if (b - a > 39) b = a + 39;
+        t[i].first = a;
+        t[i].n     = b - a + 1;
+        for (int k = a; k <= b; ++k) {
+            float v = 1.0f - fabsf((float)k + 0.5f - c) / rad;
+            t[i].w[k - a] = v < 0.0f ? 0.0f : v;
+            sum += t[i].w[k - a];
+        }
+        if (sum <= 0.0f) { t[i].n = 1; t[i].first = a > src - 1 ? src - 1 : a; t[i].w[0] = 1.0f; sum = 1.0f; }
+        for (int k = 0; k < t[i].n; ++k) t[i].w[k] /= sum;
+        if (t[i].n > most) most = t[i].n;
+    }
+    return most;
+}
+
+/* BGRA, straight alpha when alpha is set (else it is taken as opaque) */
+static bool scale_block(const uint32_t* src, int sw, int sh, uint32_t* dst, int dw, int dh, int stride, bool alpha) {
+    static float* buf;
+    static size_t cap;
+    size_t need = ((size_t)dw * (size_t)sh + (size_t)sw + (size_t)dw) * 4u * sizeof(float) + (size_t)(dw + dh) * sizeof(ScaleTaps);
+    if (need > cap) {
+        free(buf);
+        buf = (float*)malloc(need);
+        cap = buf ? need : 0;
+        if (!buf) return false;
+    }
+    float*     mid = buf;
+    float*     line = mid + (size_t)dw * (size_t)sh * 4u;
+    float*     sum = line + (size_t)sw * 4u;
+    ScaleTaps* tx = (ScaleTaps*)(void*)(sum + (size_t)dw * 4u);
+    ScaleTaps* ty = tx + dw;
+    scale_axis(tx, sw, dw);
+    scale_axis(ty, sh, dh);
+    for (int y = 0; y < sh; ++y) {
+        const uint32_t* p = src + (size_t)y * (size_t)sw;
+        for (int x = 0; x < sw; ++x) {
+            float a = alpha ? (float)(p[x] >> 24) : 255.0f, k = a / 255.0f;
+            line[4 * x]     = (float)(p[x] & 255u) * k;
+            line[4 * x + 1] = (float)((p[x] >> 8) & 255u) * k;
+            line[4 * x + 2] = (float)((p[x] >> 16) & 255u) * k;
+            line[4 * x + 3] = a;
+        }
+        float* o = mid + (size_t)y * (size_t)dw * 4u;
+        for (int x = 0; x < dw; ++x, o += 4) {
+            const float* q = line + 4 * tx[x].first;
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            for (int k = 0; k < tx[x].n; ++k, q += 4) {
+                float w = tx[x].w[k];
+                c0 += q[0] * w; c1 += q[1] * w; c2 += q[2] * w; c3 += q[3] * w;
+            }
+            o[0] = c0; o[1] = c1; o[2] = c2; o[3] = c3;
+        }
+    }
+    for (int y = 0; y < dh; ++y) {
+        memset(sum, 0, (size_t)dw * 4u * sizeof(float));
+        for (int k = 0; k < ty[y].n; ++k) {
+            const float* q = mid + (size_t)(ty[y].first + k) * (size_t)dw * 4u;
+            float w = ty[y].w[k];
+            for (int i = 0; i < dw * 4; ++i) sum[i] += q[i] * w;
+        }
+        uint32_t* d = dst + (size_t)y * (size_t)stride;
+        for (int x = 0; x < dw; ++x) {
+            const float* q = sum + 4 * x;
+            float k = q[3] > 0.01f ? 255.0f / q[3] : 0.0f;
+            uint32_t b = (uint32_t)(q[0] * k + 0.5f), g = (uint32_t)(q[1] * k + 0.5f), r = (uint32_t)(q[2] * k + 0.5f), a = (uint32_t)(q[3] + 0.5f);
+            d[x] = (a > 255u ? 255u : a) << 24 | (r > 255u ? 255u : r) << 16 | (g > 255u ? 255u : g) << 8 | (b > 255u ? 255u : b);
+        }
+    }
+    return true;
+}
+
+static uint32_t* g_vblock;       /* a block at the drawing's own scale */
+static int       g_vblock_cap;
+
 void rata_surface_set_clip(RataSurface* s, RECT r) {
     if (!s) return;
+    if (V.on) {
+        r = vrect(r);
+        if (!IntersectRect(&r, &r, &V.outer)) r = (RECT){ V.outer.left, V.outer.top, V.outer.left, V.outer.top };
+    }
     if (r.left   < 0)    r.left   = 0;
     if (r.top    < 0)    r.top    = 0;
     if (r.right  > s->w) r.right  = s->w;
@@ -253,6 +407,12 @@ void rata_surface_set_clip(RataSurface* s, RECT r) {
 
 void rata_surface_clear_clip(RataSurface* s) {
     if (!s) return;
+    if (V.on) {
+        V.on = false;
+        rata_surface_set_clip(s, V.outer);
+        V.on = true;
+        return;
+    }
     s->has_clip = false;
     if (s->gdi_clip_save != 0 && s->hdc) {
         RestoreDC(s->hdc, s->gdi_clip_save);
@@ -296,6 +456,7 @@ static inline uint32_t blend_rgb(uint32_t dst, uint32_t src_rgb, int a255) {
 
 void rata_blend_px(RataSurface* s, int x, int y, COLORREF col, float alpha) {
     if (!s || !s->px) return;
+    if (V.on) { rata_fill_rect(s, (RECT){ x, y, x + 1, y + 1 }, col, alpha); return; }
     int cx0, cy0, cx1, cy1;
     get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
     if (x < cx0 || y < cy0 || x >= cx1 || y >= cy1) return;
@@ -307,8 +468,62 @@ void rata_blend_px(RataSurface* s, int x, int y, COLORREF col, float alpha) {
     s->px[y * s->w + x] = blend_rgb(s->px[y * s->w + x], rata_col_to_bgra(col), a);
 }
 
+void rata_draw_dots(RataSurface* s, RECT r, const uint32_t* argb) {
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (!s || !s->px || w <= 0 || h <= 0) return;
+    RECT d = r;
+    if (V.on) {
+        d = vrect(r);
+        int dw = d.right - d.left, dh = d.bottom - d.top;
+        if (dw <= 0 || dh <= 0) return;
+        if (dw != w || dh != h) {
+            static uint32_t* out;
+            static int       cap;
+            if (dw * dh > cap) {
+                free(out);
+                out = (uint32_t*)malloc((size_t)dw * (size_t)dh * 4u);
+                cap = out ? dw * dh : 0;
+            }
+            if (!out || !scale_block(argb, w, h, out, dw, dh, dw, true)) return;
+            argb = out;
+            w = dw;
+        }
+    }
+    RECT c = clip_rect(s), e;
+    if (!IntersectRect(&e, &c, &d)) return;
+    for (int y = e.top; y < e.bottom; ++y) {
+        const uint32_t* p = argb + (size_t)(y - d.top) * (size_t)w - d.left;
+        if (s->gpu || s->scale > 1) {
+            for (int x = e.left; x < e.right; ++x) {
+                uint32_t v = p[x];
+                if (!(v >> 24)) continue;
+                if (s->gpu) rata_uigpu_px(s->gpu, c, x, y, RGB((v >> 16) & 255u, (v >> 8) & 255u, v & 255u), (int)(v >> 24));
+                else {
+                    bool on = V.on;
+                    V.on = false;
+                    rata_fill_rect(s, (RECT){ x, y, x + 1, y + 1 }, RGB((v >> 16) & 255u, (v >> 8) & 255u, v & 255u), (float)(v >> 24) / 255.0f);
+                    V.on = on;
+                }
+            }
+        } else {
+            uint32_t* row = s->px + (size_t)y * (size_t)s->w;
+            for (int x = e.left; x < e.right; ++x) row[x] = blend_rgb(row[x], p[x] & 0xFFFFFFu, (int)(p[x] >> 24));
+        }
+    }
+}
+
 void rata_fill_rect(RataSurface* s, RECT r, COLORREF col, float alpha) {
     if (!s || !s->px || alpha <= 0.0f) return;
+    if (V.on) {
+        if (r.right <= r.left || r.bottom <= r.top) return;
+        RECT d = vrect(r);                       /* neighbours stay neighbours: a thin one may vanish, unless it would be missed */
+        if (d.bottom <= d.top) d.bottom = d.top + 1;
+        if (d.right <= d.left && r.right - r.left >= 2) d.right = d.left + 1;
+        V.on = false;
+        rata_fill_rect(s, d, col, alpha);
+        V.on = true;
+        return;
+    }
     int cx0, cy0, cx1, cy1;
     get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
     int x0 = (r.left < cx0) ? cx0 : r.left;
@@ -351,6 +566,15 @@ static inline void inner_span(float cx, float half, int x0, int x1, int* m0, int
 
 void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, COLORREF border, float border_alpha) {
     if (!s || !s->px) return;
+    if (V.on) {
+        RECT d = vrect(r);
+        if (d.right <= d.left) d.right = d.left + 1;
+        if (d.bottom <= d.top) d.bottom = d.top + 1;
+        V.on = false;
+        rata_fill_round_rect(s, d, radius * V.z, fill, border, border_alpha);
+        V.on = true;
+        return;
+    }
     int w = r.right - r.left;
     int h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
@@ -429,6 +653,12 @@ void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, C
 
 void rata_draw_soft_shadow(RataSurface* s, RECT r, float radius, float spread, float offset_y, float max_alpha) {
     if (!s || !s->px || spread <= 0.5f || max_alpha <= 0.0f) return;
+    if (V.on) {
+        V.on = false;
+        rata_draw_soft_shadow(s, vrect(r), radius * V.z, spread * V.z, offset_y * V.z, max_alpha);
+        V.on = true;
+        return;
+    }
     float w = (float)(r.right - r.left);
     float h = (float)(r.bottom - r.top);
     if (w <= 0.0f || h <= 0.0f) return;
@@ -501,6 +731,12 @@ void rata_draw_soft_shadow(RataSurface* s, RECT r, float radius, float spread, f
 
 void rata_draw_circle_aa(RataSurface* s, float cx, float cy, float radius, COLORREF col, float alpha) {
     if (!s || !s->px || radius <= 0.0f || alpha <= 0.0f) return;
+    if (V.on) {
+        V.on = false;
+        rata_draw_circle_aa(s, vx(cx), vy(cy), fmaxf(radius * V.z, 0.6f), col, alpha);
+        V.on = true;
+        return;
+    }
     if (s->gpu) { rata_uigpu_circle(s->gpu, clip_rect(s), cx, cy, radius, col, alpha); return; }
     if (s->scale > 1) {
         RataSurface f;
@@ -537,6 +773,12 @@ void rata_draw_circle_aa(RataSurface* s, float cx, float cy, float radius, COLOR
 
 void rata_draw_line_aa(RataSurface* s, float x0, float y0, float x1, float y1, float thickness, COLORREF col, float alpha) {
     if (!s || !s->px || alpha <= 0.0f || thickness <= 0.0f) return;
+    if (V.on) {
+        V.on = false;
+        rata_draw_line_aa(s, vx(x0), vy(y0), vx(x1), vy(y1), vthick(thickness), col, alpha);
+        V.on = true;
+        return;
+    }
     if (s->gpu) {
         float xy[4] = { x0, y0, x1, y1 };
         rata_uigpu_stroke(s->gpu, clip_rect(s), xy, 2, thickness, col, alpha);
@@ -606,6 +848,21 @@ void rata_draw_line_aa(RataSurface* s, float x0, float y0, float x1, float y1, f
 void rata_draw_polyline(RataSurface* s, const float* xy, int n, float thickness, COLORREF col, float alpha) {
     if (!s || !s->px || !xy || n < 1 || alpha <= 0.0f || thickness <= 0.0f) return;
     if (alpha > 1.0f) alpha = 1.0f;
+    if (V.on) {
+        static float* q;
+        static int    cap;
+        if (n > cap) {
+            free(q);
+            q   = (float*)malloc((size_t)n * 2u * sizeof(float));
+            cap = q ? n : 0;
+            if (!q) return;
+        }
+        for (int i = 0; i < n; ++i) { q[2 * i] = vx(xy[2 * i]); q[2 * i + 1] = vy(xy[2 * i + 1]); }
+        V.on = false;
+        rata_draw_polyline(s, q, n, vthick(thickness), col, alpha);
+        V.on = true;
+        return;
+    }
     if (s->gpu) { rata_uigpu_stroke(s->gpu, clip_rect(s), xy, n, thickness, col, alpha); return; }
     if (s->scale > 1) {
         RataSurface f;
@@ -713,6 +970,14 @@ uint32_t* rata_surface_pixels(RataSurface* s, RECT r, int* stride) {
     int w = r.right - r.left, h = r.bottom - r.top;
     if (!s || !s->px || w <= 0 || h <= 0) return NULL;
     *stride = w;
+    if (V.on) {
+        if (w * h > g_vblock_cap) {
+            free(g_vblock);
+            g_vblock = (uint32_t*)malloc((size_t)w * (size_t)h * 4u);
+            g_vblock_cap = g_vblock ? w * h : 0;
+        }
+        return g_vblock;
+    }
     if (s->gpu) return rata_uigpu_pixels(s->gpu, r);
     if (w * h > g_block_cap) {
         free(g_block);
@@ -722,7 +987,28 @@ uint32_t* rata_surface_pixels(RataSurface* s, RECT r, int* stride) {
     return g_block;
 }
 
+void rata_draw_block(RataSurface* s, RECT r, const uint32_t* px, int w, int h) {
+    bool on = V.on;
+    int  stride;
+    RECT d = on ? vrect(r) : r, c = clip_rect(s), e;
+    if (!px || w <= 0 || h <= 0 || !IntersectRect(&e, &c, &d)) return;
+    V.on = false;
+    uint32_t* p = rata_surface_pixels(s, d, &stride);
+    if (p) {
+        int  dw = d.right - d.left, dh = d.bottom - d.top;
+        bool ok = true;
+        if (dw == w && dh == h) for (int y = 0; y < h; ++y) memcpy(p + (size_t)y * (size_t)stride, px + (size_t)y * (size_t)w, (size_t)w * 4u);
+        else ok = scale_block(px, w, h, p, dw, dh, stride, false);
+        if (ok) rata_surface_pixels_draw(s, d);
+    }
+    V.on = on;
+}
+
 void rata_surface_pixels_draw(RataSurface* s, RECT r) {
+    if (V.on) {
+        rata_draw_block(s, r, g_vblock, r.right - r.left, r.bottom - r.top);
+        return;
+    }
     RECT c = clip_rect(s), d;
     if (s->gpu) { rata_uigpu_pixels_draw(s->gpu, c, r); return; }
     if (!g_block || !IntersectRect(&d, &c, &r)) return;
@@ -852,6 +1138,23 @@ void rata_text_out(HDC hdc, int x, int y, const RECT* clip, const wchar_t* txt, 
 
 void rata_draw_text(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font, UINT fmt) {
     if (!hdc || !txt) return;
+    if (V.on) {
+        int px;
+        font = vfont(font, &px);
+        if (px < VIEW_TEXT_MIN) return;
+        RECT d = vrect(r);
+        if (V.z != 1.0f) {                       /* letters are not exactly as wide as asked: room for that, not "..." */
+            int more = (d.right - d.left) / 16 + 2;
+            if (fmt & DT_CENTER)     { d.left -= more; d.right += more; }
+            else if (fmt & DT_RIGHT) d.left -= more;
+            else                     d.right += more;
+            if (fmt & DT_VCENTER)    { d.top -= 2; d.bottom += 2; }
+        }
+        V.on = false;
+        rata_draw_text(hdc, d, txt, col, font, fmt);
+        V.on = true;
+        return;
+    }
     if (rata_text_hook) rata_text_hook(rata_text_hook_ctx, hdc, r, txt, col, font, fmt);
     if (g_rec && g_rec->hdc == hdc) {
         rata_uigpu_text(g_rec->gpu, clip_rect(g_rec), r, txt, col, font, fmt | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -875,6 +1178,17 @@ void rata_draw_text_utf8(HDC hdc, RECT r, const char* txt, COLORREF col, HFONT f
 /* Word-wrapped text, clipped to r; a line that does not fit fully is not drawn */
 void rata_draw_text_wrap(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font) {
     if (!hdc || !txt || r.right <= r.left || r.bottom <= r.top) return;
+    if (V.on) {
+        int px;
+        font = vfont(font, &px);
+        if (px < VIEW_TEXT_MIN) return;
+        RECT d = vrect(r);
+        if (V.z != 1.0f) d.bottom += 2;
+        V.on = false;
+        rata_draw_text_wrap(hdc, d, txt, col, font);
+        V.on = true;
+        return;
+    }
     if (g_rec && g_rec->hdc == hdc) {
         rata_uigpu_text(g_rec->gpu, clip_rect(g_rec), r, txt, col, font, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
         return;
@@ -890,11 +1204,19 @@ void rata_draw_text_wrap(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFON
 /* Height the wrapped text takes at the given width */
 int rata_measure_text_wrap(HDC hdc, const wchar_t* txt, HFONT font, int width) {
     if (!hdc || !txt || width <= 0) return 0;
+    float z = 1.0f;
+    if (V.on && V.z != 1.0f) {
+        int px;
+        font  = vfont(font, &px);
+        z     = V.z;
+        width = (int)floorf((float)width * z + 0.5f);
+        if (px < VIEW_TEXT_MIN || width < 1) return 0;
+    }
     RECT r = { 0, 0, width, 0 };
     HGDIOBJ of = SelectObject(hdc, font);
     DrawTextW(hdc, txt[0] ? txt : L" ", -1, &r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT);
     SelectObject(hdc, of);
-    return (int)(r.bottom - r.top);
+    return (int)ceilf((float)(r.bottom - r.top) / z);
 }
 
 /* Optional observer of every text drawn (the inspector uses it to find setting labels) */

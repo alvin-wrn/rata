@@ -151,13 +151,15 @@ bool rata_screen_preview_copy(uint32_t* dst, uint32_t cap_w, uint32_t cap_h, uin
 #define RATA_SCREEN_PREVIEW_MAX_H 180u
 uint32_t rata_screen_preview_seq(void);
 
-/* Analysis frame for the video analyzers: the inspected picture at output resolution, up to
- * 1920x1080 on the long x short side. Rendered only while requested: call
- * rata_screen_analysis_request on every paint that shows a video analyzer (a request lasts
- * 600 ms). The copy fails until the first full-size frame is ready (or after the inspected node
- * changes). *io_seq names the frame dst already holds: the same frame is not copied again. */
+/* Pictures for the video analyzers: what each node shows, at output resolution up to 1920x1080 on the long x short
+ * side. All of them come from the same capture of every source, so they are of the same moment. UI thread, once per paint:
+ * want says which nodes need theirs (they are drawn until 600 ms after the last call; not calling it keeps the pictures
+ * there are), latch makes the newest ones current, get gives a node's: BGRA, rows packed, alpha undefined, NULL while there
+ * is none. The pointer is good until the next latch or want; *seq is another number when the picture is another one. */
 #define RATA_SCREEN_ANALYSIS_MAX_PX (1920u * 1080u)
-void     rata_screen_analysis_request(void);
-bool     rata_screen_analysis_copy(uint32_t* dst, size_t cap_px, uint32_t* io_seq, uint32_t* out_w, uint32_t* out_h);
+void            rata_screen_analysis_want(const RataAppState* st, const int* nodes, int n);
+bool            rata_screen_analysis_new(void);    /* latch would bring one; also keeps them coming without a want */
+void            rata_screen_analysis_latch(void);
+const uint32_t* rata_screen_analysis_get(int node_idx, uint32_t* seq, uint32_t* w, uint32_t* h);
 
 #endif

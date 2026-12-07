@@ -36,6 +36,7 @@ echo [RATA] Building bin\rata.exe...
     src\common\rata_graph.c ^
     src\common\rata_variant.c ^
     src\common\rata_arrange.c ^
+    src\common\rata_room.c ^
     src\common\rata_asio_reg.c ^
     src\audio\rata_devices.c ^
     src\audio\rata_pitch.c ^

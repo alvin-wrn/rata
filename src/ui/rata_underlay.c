@@ -58,8 +58,8 @@ static void fft(float* re, float* im) {
 bool rata_underlay_spectrum(struct RataAudioEngine* audio, int node, const float* hz, float* db, int n) {
     if (!audio || node < 0 || n < 2 || n > RATA_UNDERLAY_MAX) return false;
     if (!g_ready) prepare();
-    rata_audio_tap_set(audio, node);
-    uint32_t sr = 48000u, end = rata_audio_tap_read(audio, NULL, 0, &sr);
+    rata_audio_tap_ask(audio, node, false);
+    uint32_t sr = rata_audio_get_sr(audio), end = rata_audio_tap_clock(audio);
     DWORD now = GetTickCount();
     /* Another node, or not drawn for a while: the ring still holds older sound */
     if (node != g_node || n != g_n || (uint32_t)(now - g_ms) > 500u) {
@@ -76,7 +76,7 @@ bool rata_underlay_spectrum(struct RataAudioEngine* audio, int node, const float
     bool fresh = end != g_end;
     g_end = end;
     if (fresh) {
-        rata_audio_tap_read(audio, g_in, UL_N, &sr);
+        rata_audio_tap_copy(audio, node, false, g_in, end - UL_N, UL_N);
         for (int i = 0; i < UL_N; ++i) {
             g_re[i] = g_in[2 * i] * g_win[i];
             g_im[i] = g_in[2 * i + 1] * g_win[i];

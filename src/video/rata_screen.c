@@ -74,7 +74,7 @@ static void cam_dbg_log(const char* fmt, ...) {
 #define SCR_PV_MAX_H    180u
 #define SCR_ANA_MAX_W   1920u   /* analysis frame, long side x short side */
 #define SCR_ANA_MAX_H   1080u
-#define SCR_ANA_LEASE   600u    /* ms an analysis request keeps the full-size render on */
+#define SCR_ANA_LEASE   600u    /* ms the analysis pictures are drawn after the last request */
 
 static const GUID kMF_VidNV12  = { 0x3231564E, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID kMF_VidYUY2  = { 0x32595559, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
@@ -222,6 +222,12 @@ typedef struct RataScreenCap {
     bool                    drawn;          /* source was captured in the last composite */
     const AsyncSrc*         copied_src;     /* worker whose frame c->dib holds... */
     LONG                    copied_seq;     /* ...and which of its frames (a->frames) */
+
+    /* Several pictures built from this capture in one round (pass, 0 = not used) show the same one of it */
+    uint32_t                pass, pass_got;
+    bool                    pass_ok;
+    struct RataScreenCap*   pass_owner;
+    int                     pass_v[6];
 } RataScreenCap;
 
 typedef struct RataScreenPreview {
@@ -240,15 +246,6 @@ typedef struct RataScreenPreview {
     uint32_t         pw;
     uint32_t         ph;
     bool             valid;
-
-    /* Analysis frame: the same picture at output resolution (capped at SCR_ANA_MAX), drawn
-       only while a video analyzer asks for it (rata_screen_analysis_request) */
-    volatile LONG    ana_req_ms;    /* GetTickCount of the last request, 0 = never */
-    volatile LONG    ana_seq;
-    uint32_t*        ana_px;        /* rows packed at ana_w; allocated on first use */
-    uint32_t         ana_w;
-    uint32_t         ana_h;
-    bool             ana_valid;
 } RataScreenPreview;
 
 static RataScreenPreview g_pv;
@@ -3593,7 +3590,19 @@ static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const Rata
 
     RataScreenCap* owner = cap;
     int sx = 0, sy = 0, sw = 0, sh = 0, ox = 0, oy = 0;
-    bool got = capture_layer_source(cap, l, fmc, rata_gpu_device(gpu), &owner, &sx, &sy, &sw, &sh, &ox, &oy);
+    bool got;
+    if (cap->pass && cap->pass_got == cap->pass) {
+        got   = cap->pass_ok;
+        owner = cap->pass_owner;
+        sx = cap->pass_v[0]; sy = cap->pass_v[1]; sw = cap->pass_v[2]; sh = cap->pass_v[3]; ox = cap->pass_v[4]; oy = cap->pass_v[5];
+    } else {
+        got = capture_layer_source(cap, l, fmc, rata_gpu_device(gpu), &owner, &sx, &sy, &sw, &sh, &ox, &oy);
+        int v[6] = { sx, sy, sw, sh, ox, oy };
+        memcpy(cap->pass_v, v, sizeof(v));
+        cap->pass_ok    = got;
+        cap->pass_owner = owner;
+        cap->pass_got   = cap->pass;
+    }
     DibSurf* src = &owner->dib;
     void* tex = owner->tex;                              /* the picture is on the GPU already */
     bool  wgc = owner->wgc_seq != 0;
@@ -3735,8 +3744,9 @@ static void caps_follow(RataScreenCap* caps, const RataLayoutLayer* layers, int 
     }
 }
 
+/* Layer k is captured with cap_at[k], which has the upload texture slot[k] of gpu to itself */
 static void render_composite_layers(DibSurf* dst, RataGpu* gpu, const RataLayoutLayer* layers, int n,
-                                    RataScreenCap* caps, bool deep) {
+                                    RataScreenCap* const* cap_at, const int* slot, FrameMonCache* fmc, bool deep) {
     /* A base view whose box is the whole frame repaints every pixel of it (a Fit view
      * clears its own letterbox bars, a failed capture fills its box black), so the 8 MB
      * clear is only needed when the base leaves part of the frame uncovered. */
@@ -3756,20 +3766,18 @@ static void render_composite_layers(DibSurf* dst, RataGpu* gpu, const RataLayout
     } else if (!full_opaque_base) {
         memset(dst->px, 0, (size_t)dst->w * (size_t)dst->h * 4u);
     }
-    FrameMonCache fmc;
-    fmc.count = 0;
-    caps_follow(caps, layers, n);
-    for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) caps[k].drawn = false;
+    for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) cap_at[k]->drawn = false;
     for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) {
-        draw_layer_into_dst(dst, gpu, k, &layers[k], &caps[k], &fmc);
+        draw_layer_into_dst(dst, gpu, slot[k], &layers[k], cap_at[k], fmc);
     }
 }
 
 /* Renders a whole job: views, then the processors after the root over the root's area.
    With gpu the frame is built on the GPU (dst only gives the size) and read back by the
    caller; without it, into dst on the CPU. */
-static void render_job(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, RataScreenCap* caps) {
-    render_composite_layers(dst, gpu, job->layers, job->num_layers, caps, job->n_post > 0);
+static void render_job_from(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, RataScreenCap* const* cap_at, const int* slot,
+                            FrameMonCache* fmc) {
+    render_composite_layers(dst, gpu, job->layers, job->num_layers, cap_at, slot, fmc, job->n_post > 0);
     if (job->n_post > 0) {
         int px = (int)llround((double)job->post_x * (double)dst->w);
         int py = (int)llround((double)job->post_y * (double)dst->h);
@@ -3778,6 +3786,17 @@ static void render_job(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, Rata
         if (gpu) rata_gpu_apply_fx(gpu, px, py, pw, ph, job->post, job->n_post);
         else     cpu_apply_fx(dst, px, py, pw, ph, job->post, job->n_post);
     }
+}
+
+/* The same with one capture per view, which follows its source when the list of views changes */
+static void render_job(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, RataScreenCap* caps) {
+    RataScreenCap* at[RATA_MAX_LAYOUT_LAYERS];
+    int            slot[RATA_MAX_LAYOUT_LAYERS];
+    FrameMonCache  fmc;
+    fmc.count = 0;
+    caps_follow(caps, job->layers, job->num_layers);
+    for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) { at[k] = &caps[k]; slot[k] = k; }
+    render_job_from(dst, gpu, job, at, slot, &fmc);
 }
 
 /* Transition of a Layout (fullscreen switch, Variant change): the outgoing frame is kept when
@@ -3917,25 +3936,6 @@ static void publish_preview_from_bgra(const uint8_t* src_px, int sw, int sh) {
         InterlockedIncrement(&g_pv.seq);
     }
     LeaveCriticalSection(&g_pv.lock);
-}
-
-static void publish_analysis_from_bgra(const uint8_t* src_px, int sw, int sh) {
-    if (!src_px || sw < 2 || sh < 2 || (uint32_t)sw * (uint32_t)sh > SCR_ANA_MAX_W * SCR_ANA_MAX_H) return;
-    EnterCriticalSection(&g_pv.lock);
-    if (!g_pv.ana_px) g_pv.ana_px = (uint32_t*)malloc((size_t)SCR_ANA_MAX_W * SCR_ANA_MAX_H * sizeof(uint32_t));
-    if (g_pv.ana_px) {
-        memcpy(g_pv.ana_px, src_px, (size_t)sw * (size_t)sh * 4u);
-        g_pv.ana_w     = (uint32_t)sw;
-        g_pv.ana_h     = (uint32_t)sh;
-        g_pv.ana_valid = true;
-        InterlockedIncrement(&g_pv.ana_seq);
-    }
-    LeaveCriticalSection(&g_pv.lock);
-}
-
-static bool analysis_wanted(void) {
-    DWORD rq = (DWORD)InterlockedCompareExchange(&g_pv.ana_req_ms, 0, 0);
-    return rq != 0u && (DWORD)(GetTickCount() - rq) < SCR_ANA_LEASE;
 }
 
 static inline uint8_t clamp_u8_i(int v) {
@@ -4647,9 +4647,6 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
     LONG  meters_node   = -1;
     FadeState pv_fade;
     memset(&pv_fade, 0, sizeof(pv_fade));
-    RataGpu*  pv_gpu = NULL;        /* analysis frames; the small preview is cheaper on the CPU */
-    uint32_t  pv_gw = 0, pv_gh = 0;
-    ULONGLONG pv_gpu_retry = 0;
 
     while (!InterlockedCompareExchange(&g_pv.stop_req, 0, 0)) {
         LONG tidx = InterlockedCompareExchange(&g_pv.target_node, 0, 0);
@@ -4680,8 +4677,6 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
                 }
             }
             meters_node = -1;
-            rata_gpu_destroy(pv_gpu);
-            pv_gpu = NULL;
             WaitForSingleObject(g_pv.wake_ev, 140);
             continue;
         }
@@ -4710,48 +4705,15 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
             }
         }
 
-        /* A video analyzer on screen wants the picture at output resolution (up to
-           1920x1080): render that and derive the preview from it; otherwise 320x180 */
-        bool ana = analysis_wanted();
         uint32_t pw = 0, ph = 0;
-        if (ana) {
-            uint32_t bw = ow >= oh ? SCR_ANA_MAX_W : SCR_ANA_MAX_H;
-            uint32_t bh = ow >= oh ? SCR_ANA_MAX_H : SCR_ANA_MAX_W;
-            if (ow >= 2u && ow < bw) bw = ow;
-            if (oh >= 2u && oh < bh) bh = oh;
-            compute_pv_fit_size(ow, oh, bw, bh, &pw, &ph);
-            pw = pw > 2u ? pw & ~1u : 2u;
-            ph = ph > 2u ? ph & ~1u : 2u;
-            if (pv_gpu && (pv_gw != pw || pv_gh != ph || !rata_gpu_ok(pv_gpu))) {
-                if (!rata_gpu_ok(pv_gpu)) pv_gpu_retry = GetTickCount64() + 5000u;
-                rata_gpu_destroy(pv_gpu);
-                pv_gpu = NULL;
-            }
-            if (!pv_gpu && GetTickCount64() >= pv_gpu_retry) {
-                pv_gpu = rata_gpu_create((int)pw, (int)ph);
-                pv_gw  = pw;
-                pv_gh  = ph;
-                if (!pv_gpu) pv_gpu_retry = GetTickCount64() + 30000u;
-            }
-        } else {
-            rata_gpu_destroy(pv_gpu);
-            pv_gpu = NULL;
-            compute_pv_fit_size(ow, oh, SCR_PV_MAX_W, SCR_PV_MAX_H, &pw, &ph);
-            if (g_pv.ana_valid) {
-                EnterCriticalSection(&g_pv.lock);
-                g_pv.ana_valid = false;
-                LeaveCriticalSection(&g_pv.lock);
-            }
-        }
+        compute_pv_fit_size(ow, oh, SCR_PV_MAX_W, SCR_PV_MAX_H, &pw, &ph);
         dib_ensure(&pv_surf, (int)pw, (int)ph);
 
         if (pv_surf.px && caps) {
-            fade_begin(&pv_fade, job, &pv_surf, pv_gpu, true);
-            render_job(&pv_surf, pv_gpu, job, caps);
-            fade_apply(&pv_fade, &pv_surf, pv_gpu);
-            if (pv_gpu && !rata_gpu_read_bgra(pv_gpu, pv_surf.px)) render_job(&pv_surf, NULL, job, caps);
+            fade_begin(&pv_fade, job, &pv_surf, NULL, true);
+            render_job(&pv_surf, NULL, job, caps);
+            fade_apply(&pv_fade, &pv_surf, NULL);
             publish_preview_from_bgra(pv_surf.px, (int)pw, (int)ph);
-            if (ana) publish_analysis_from_bgra(pv_surf.px, (int)pw, (int)ph);
             if (meters) {
                 if (tidx != meters_node) {
                     memset(meters, 0, RATA_MAX_LAYOUT_LAYERS * sizeof(ViewFpsMeter));
@@ -4761,10 +4723,9 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
             }
         }
 
-        WaitForSingleObject(g_pv.wake_ev, (has_cam || pv_gpu) ? 33u : 90u);
+        WaitForSingleObject(g_pv.wake_ev, has_cam ? 33u : 90u);
     }
 
-    rata_gpu_destroy(pv_gpu);
     dib_free(&pv_surf);
     fx_thread_cleanup();
     fade_free(&pv_fade);
@@ -4778,8 +4739,372 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
     return 0;
 }
 
+static bool is_video_node(RataNodeKind k) {
+    return k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT || k == RATA_NODE_VIDEO_PROC || k == RATA_NODE_VIDEO_ENC;
+}
+
+/* ---- Analysis pictures -------------------------------------------------------------------- */
+
+/* What a node shows, at the size it is measured. Three pictures go round: the thread draws one, one is the newest
+ * finished, one belongs to the UI until its next rata_screen_analysis_latch */
+typedef struct AnaJob {
+    bool         dead;             /* nobody asks for it: the thread frees it */
+    uint32_t     gen;              /* bumped when job changes */
+    RataVideoJob job;
+    uint32_t     ow, oh;
+    uint32_t*    px[3];
+    uint32_t     w[3], h[3];
+    uint32_t     seq[3];
+    int          back, ready, ui;
+    bool         fresh;            /* ready is newer than ui */
+    /* Only the thread touches these */
+    uint32_t     my_gen;
+    RataVideoJob my;
+    FadeState    fade;
+    bool         done;             /* back was drawn in this round */
+} AnaJob;
+
+/* The pictures of one size, built on one device from one set of captures */
+typedef struct AnaSet {
+    uint32_t       w, h;
+    ULONGLONG      used_ms, gpu_retry;
+    RataGpu*       gpu;
+    RataScreenCap* caps;                                 /* RATA_MAX_LAYOUT_LAYERS of them */
+    bool           cursor[RATA_MAX_LAYOUT_LAYERS];
+    bool           taken[RATA_MAX_LAYOUT_LAYERS];        /* in this round */
+    ULONGLONG      cap_ms[RATA_MAX_LAYOUT_LAYERS];       /* last used */
+    FrameMonCache  fmc;
+} AnaSet;
+
+#define ANA_SETS    6
+#define ANA_KEEP_MS 6000u          /* captures stay open this long after the last picture */
+
+static struct {
+    CRITICAL_SECTION lock;
+    HANDLE           wake, thread;
+    volatile LONG    stop, asked_ms, asked;              /* asked: how many nodes want theirs */
+    AnaJob*          jobs[RATA_MAX_NODES];
+    AnaJob*          of[RATA_MAX_NODES];                 /* which one a node shows */
+    uint32_t         seq;
+} g_ana;
+
+static void ana_job_free(AnaJob* a) {
+    if (!a) return;
+    for (int i = 0; i < 3; i++) free(a->px[i]);
+    fade_free(&a->fade);
+    free(a);
+}
+
+static void ana_set_free(AnaSet* s) {
+    rata_gpu_destroy(s->gpu);
+    if (s->caps) for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) cap_free(&s->caps[k]);
+    free(s->caps);
+    memset(s, 0, sizeof(*s));
+}
+
+/* One capture for every distinct source of the round, so all the pictures show the same moment of it */
+static bool ana_pick_caps(AnaSet* s, const RataVideoJob* job, RataScreenCap** at, int* slot) {
+    ULONGLONG now = GetTickCount64();
+    for (int k = 0; k < job->num_layers; k++) {
+        const RataLayoutLayer* l = &job->layers[k];
+        int got = -1;
+        for (int i = 0; i < RATA_MAX_LAYOUT_LAYERS && got < 0; i++) {
+            if (cap_shows(&s->caps[i], l) && s->cursor[i] == l->cursor) got = i;
+        }
+        for (int i = 0; i < RATA_MAX_LAYOUT_LAYERS && got < 0; i++) {   /* a text or color being edited keeps its worker */
+            if (!s->taken[i] && rata_screen_is_drawn(l->dev_id) && wcsncmp(s->caps[i].cur_dev_id, l->dev_id, 4) == 0) got = i;
+        }
+        for (int i = 0; i < RATA_MAX_LAYOUT_LAYERS && got < 0; i++) if (!s->caps[i].cur_dev_id[0] && !s->taken[i]) got = i;
+        if (got < 0) {
+            for (int i = 0; i < RATA_MAX_LAYOUT_LAYERS; i++) {
+                if (!s->taken[i] && (got < 0 || s->cap_ms[i] < s->cap_ms[got])) got = i;
+            }
+        }
+        if (got < 0) return false;
+        s->taken[got]  = true;
+        s->cursor[got] = l->cursor;
+        s->cap_ms[got] = now;
+        at[k]   = &s->caps[got];
+        slot[k] = got;
+    }
+    return true;
+}
+
+static void ana_render(AnaSet* s, AnaJob* a, uint32_t w, uint32_t h, uint32_t pass) {
+    size_t n = (size_t)w * h * 4u;
+    int    b = a->back;
+    if (!a->px[b] || a->w[b] != w || a->h[b] != h) {
+        free(a->px[b]);
+        a->px[b] = (uint32_t*)malloc(n);
+        a->w[b]  = w;
+        a->h[b]  = h;
+        if (!a->px[b]) return;
+    }
+    RataScreenCap* at[RATA_MAX_LAYOUT_LAYERS];
+    int            slot[RATA_MAX_LAYOUT_LAYERS];
+    if (!ana_pick_caps(s, &a->my, at, slot)) return;
+    for (int k = 0; k < a->my.num_layers; k++) at[k]->pass = pass;
+
+    DibSurf dst, last;
+    memset(&dst, 0, sizeof(dst));
+    memset(&last, 0, sizeof(last));
+    dst.px = (uint8_t*)a->px[b];
+    dst.w  = (int)w;
+    dst.h  = (int)h;
+    /* The picture before this one, for the transition of a Layout: the thread wrote it and the UI only reads it */
+    int p = a->fresh ? a->ready : a->ui;
+    if (a->px[p] && a->w[p] == w && a->h[p] == h) { last = dst; last.px = (uint8_t*)a->px[p]; }
+    fade_begin(&a->fade, &a->my, &last, NULL, last.px != NULL);
+
+    bool ok = false;
+    if (s->gpu) {
+        render_job_from(&dst, s->gpu, &a->my, at, slot, &s->fmc);
+        ok = rata_gpu_read_bgra(s->gpu, dst.px);
+        if (!ok) {
+            rata_gpu_destroy(s->gpu);
+            s->gpu       = NULL;
+            s->gpu_retry = GetTickCount64() + 5000u;
+            s->fmc.count = 0;
+            for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) s->caps[k].pass_got = 0;   /* their pictures were on that device */
+        }
+    }
+    if (!ok) render_job_from(&dst, NULL, &a->my, at, slot, &s->fmc);
+    fade_apply(&a->fade, &dst, NULL);
+    a->done = !last.px || !a->seq[p] || memcmp(a->px[b], a->px[p], n) != 0;   /* the same again is not measured again */
+}
+
+static DWORD WINAPI screen_analysis_thread(LPVOID param) {
+    (void)param;
+    enable_thread_per_monitor_dpi();
+    HRESULT  hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    AnaSet*  sets = (AnaSet*)calloc(ANA_SETS, sizeof(AnaSet));
+    uint32_t pass = 0;
+    while (sets && !InterlockedCompareExchange(&g_ana.stop, 0, 0)) {
+        ULONGLONG t0 = GetTickCount64();
+        AnaJob*   run[RATA_MAX_NODES];
+        int       n = 0;
+        bool      wanted = (DWORD)(GetTickCount() - (DWORD)InterlockedCompareExchange(&g_ana.asked_ms, 0, 0)) < SCR_ANA_LEASE;
+        EnterCriticalSection(&g_ana.lock);
+        for (int i = 0; i < RATA_MAX_NODES; i++) {
+            AnaJob* a = g_ana.jobs[i];
+            if (!a) continue;
+            if (a->dead) {
+                ana_job_free(a);
+                g_ana.jobs[i] = NULL;
+                continue;
+            }
+            if (a->my_gen != a->gen) {
+                memcpy(&a->my, &a->job, sizeof(a->my));
+                a->my_gen = a->gen;
+            }
+            if (wanted) run[n++] = a;
+        }
+        LeaveCriticalSection(&g_ana.lock);
+
+        if (++pass == 0) pass = 1;
+        for (int i = 0; i < ANA_SETS; i++) {
+            memset(sets[i].taken, 0, sizeof(sets[i].taken));
+            sets[i].fmc.count = 0;
+        }
+        for (int j = 0; j < n; j++) {
+            AnaJob*  a = run[j];
+            uint32_t ow = a->ow, oh = a->oh, w = 0, h = 0;
+            const RataLayoutLayer* l0 = &a->my.layers[0];
+            a->done = false;
+            if (a->my.num_layers == 1 && l0->x <= 0.001f && l0->w >= 0.999f && wcsncmp(l0->dev_id, L"CAM:", 4) == 0) {
+                uint32_t cw = 0, ch = 0;
+                if (cam_cache_get_dims(l0->dev_id, &cw, &ch) && cw && ch) { ow = cw; oh = ch; }
+            }
+            uint32_t bw = ow >= oh ? SCR_ANA_MAX_W : SCR_ANA_MAX_H, bh = ow >= oh ? SCR_ANA_MAX_H : SCR_ANA_MAX_W;
+            if (ow >= 2u && ow < bw) bw = ow;
+            if (oh >= 2u && oh < bh) bh = oh;
+            compute_pv_fit_size(ow, oh, bw, bh, &w, &h);
+            w = w > 2u ? w & ~1u : 2u;
+            h = h > 2u ? h & ~1u : 2u;
+
+            AnaSet* s = NULL;
+            for (int i = 0; i < ANA_SETS && !s; i++) if (sets[i].caps && sets[i].w == w && sets[i].h == h) s = &sets[i];
+            for (int i = 0; i < ANA_SETS && !s; i++) {
+                if (sets[i].caps) continue;
+                s = &sets[i];
+                s->caps = (RataScreenCap*)calloc(RATA_MAX_LAYOUT_LAYERS, sizeof(RataScreenCap));
+                if (!s->caps) { s = NULL; break; }
+                for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) s->caps[k].use_async_win = true;
+                s->w = w;
+                s->h = h;
+            }
+            if (!s) continue;
+            s->used_ms = t0;
+            if (s->gpu && !rata_gpu_ok(s->gpu)) {
+                rata_gpu_destroy(s->gpu);
+                s->gpu       = NULL;
+                s->gpu_retry = t0 + 5000u;
+            }
+            if (!s->gpu && t0 >= s->gpu_retry) {
+                s->gpu = rata_gpu_create((int)w, (int)h);
+                if (!s->gpu) s->gpu_retry = t0 + 30000u;
+            }
+            ana_render(s, a, w, h, pass);
+        }
+
+        if (n > 0) {   /* all at once: they are of the same moment */
+            EnterCriticalSection(&g_ana.lock);
+            uint32_t seq = ++g_ana.seq;
+            for (int j = 0; j < n; j++) {
+                AnaJob* a = run[j];
+                if (!a->done) continue;
+                int t = a->ready;
+                a->ready = a->back;
+                a->back  = t;
+                a->seq[a->ready] = seq;
+                a->fresh = true;
+            }
+            LeaveCriticalSection(&g_ana.lock);
+        }
+
+        ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < ANA_SETS; i++) {
+            AnaSet* s = &sets[i];
+            if (!s->caps) continue;
+            if (now - s->used_ms > ANA_KEEP_MS) { ana_set_free(s); continue; }
+            for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) {
+                if (!s->caps[k].cur_dev_id[0] || now - s->cap_ms[k] <= ANA_KEEP_MS) continue;
+                cap_free(&s->caps[k]);
+                memset(&s->caps[k], 0, sizeof(s->caps[k]));
+                s->caps[k].use_async_win = true;
+            }
+        }
+        DWORD spent = (DWORD)(now - t0);
+        DWORD every = InterlockedCompareExchange(&g_ana.asked, 0, 0) > 1 ? 50u : 33u;    /* several to measure: 20 pictures a second */
+        WaitForSingleObject(g_ana.wake, n == 0 ? 140u : (spent + 5u >= every ? 5u : every - spent));
+    }
+    if (sets) for (int i = 0; i < ANA_SETS; i++) if (sets[i].caps) ana_set_free(&sets[i]);
+    free(sets);
+    fx_thread_cleanup();
+    if (SUCCEEDED(hr_com)) CoUninitialize();
+    return 0;
+}
+
+static void node_frame_size(const RataAppState* st, int node_idx, uint32_t* ow, uint32_t* oh, RataScreenFit* fit);
+
+void rata_screen_analysis_want(const RataAppState* st, const int* nodes, int n) {
+    if (!g_scr_inited) return;
+    if (n <= 0 && !g_ana.thread) return;
+    AnaJob* of[RATA_MAX_NODES];
+    memset(of, 0, sizeof(of));
+    bool wake = false;
+    RataVideoJob* job = n > 0 ? (RataVideoJob*)malloc(sizeof(RataVideoJob)) : NULL;
+    if (n > 0 && !job) return;
+    DWORD t = GetTickCount();
+    InterlockedExchange(&g_ana.asked, n);
+    if (n > 0 && (DWORD)(t - (DWORD)InterlockedExchange(&g_ana.asked_ms, (LONG)t)) >= SCR_ANA_LEASE) wake = true;
+    for (int i = 0; i < n; i++) {
+        int x = nodes[i];
+        uint32_t ow, oh;
+        RataScreenFit fit;
+        if (x < 0 || x >= RATA_MAX_NODES || !st->nodes[x].used || !is_video_node(st->nodes[x].kind)) continue;
+        node_frame_size(st, x, &ow, &oh, &fit);
+        memset(job, 0, sizeof(*job));
+        if (!rata_screen_build_job(st, x, ow, oh, fit, job)) continue;
+        EnterCriticalSection(&g_ana.lock);
+        AnaJob* a = NULL;
+        for (int k = 0; k < RATA_MAX_NODES && !a; k++) {   /* nodes that show the same share it */
+            AnaJob* j = g_ana.jobs[k];
+            if (j && !j->dead && j->ow == ow && j->oh == oh && memcmp(&j->job, job, sizeof(*job)) == 0) a = j;
+        }
+        if (!a && g_ana.of[x] && !g_ana.of[x]->dead) {     /* the one it had, unless another node shows it as it was */
+            a = g_ana.of[x];
+            for (int k = 0; k < RATA_MAX_NODES && a; k++) if (k != x && (g_ana.of[k] == a || of[k] == a)) a = NULL;
+            if (a) {
+                memcpy(&a->job, job, sizeof(*job));
+                a->ow = ow;
+                a->oh = oh;
+                a->gen++;
+            }
+        }
+        if (!a) {
+            int at = -1;
+            for (int k = 0; k < RATA_MAX_NODES && at < 0; k++) if (!g_ana.jobs[k]) at = k;
+            a = at >= 0 ? (AnaJob*)calloc(1, sizeof(AnaJob)) : NULL;
+            if (a) {
+                memcpy(&a->job, job, sizeof(*job));
+                a->ow = ow;
+                a->oh = oh;
+                a->gen   = 1;
+                a->ready = 1;
+                a->ui    = 2;
+                g_ana.jobs[at] = a;
+                wake = true;
+            }
+        }
+        LeaveCriticalSection(&g_ana.lock);
+        of[x] = a;
+    }
+    EnterCriticalSection(&g_ana.lock);
+    for (int k = 0; k < RATA_MAX_NODES; k++) {
+        AnaJob* j = g_ana.jobs[k];
+        bool    used = false;
+        for (int x = 0; x < RATA_MAX_NODES && j && !used; x++) used = of[x] == j;
+        if (j && !used) j->dead = true;
+    }
+    memcpy(g_ana.of, of, sizeof(of));
+    LeaveCriticalSection(&g_ana.lock);
+    free(job);
+    if (!g_ana.thread && n > 0) g_ana.thread = CreateThread(NULL, 0, screen_analysis_thread, NULL, 0, NULL);
+    else if (wake) SetEvent(g_ana.wake);
+}
+
+bool rata_screen_analysis_new(void) {
+    bool fresh = false;
+    if (!g_scr_inited || !g_ana.thread) return false;
+    InterlockedExchange(&g_ana.asked_ms, (LONG)GetTickCount());
+    EnterCriticalSection(&g_ana.lock);
+    for (int k = 0; k < RATA_MAX_NODES && !fresh; k++) fresh = g_ana.jobs[k] && g_ana.jobs[k]->fresh;
+    LeaveCriticalSection(&g_ana.lock);
+    return fresh;
+}
+
+void rata_screen_analysis_latch(void) {
+    if (!g_scr_inited || !g_ana.thread) return;
+    EnterCriticalSection(&g_ana.lock);
+    for (int k = 0; k < RATA_MAX_NODES; k++) {
+        AnaJob* a = g_ana.jobs[k];
+        if (!a || !a->fresh) continue;
+        int t = a->ui;
+        a->ui    = a->ready;
+        a->ready = t;
+        a->fresh = false;
+    }
+    LeaveCriticalSection(&g_ana.lock);
+}
+
+const uint32_t* rata_screen_analysis_get(int node_idx, uint32_t* seq, uint32_t* w, uint32_t* h) {
+    AnaJob* a = g_scr_inited && node_idx >= 0 && node_idx < RATA_MAX_NODES ? g_ana.of[node_idx] : NULL;
+    if (!a || !a->px[a->ui] || !a->seq[a->ui]) return NULL;
+    *seq = a->seq[a->ui];
+    *w   = a->w[a->ui];
+    *h   = a->h[a->ui];
+    return a->px[a->ui];
+}
+
+static void ana_shutdown(void) {
+    InterlockedExchange(&g_ana.stop, 1);
+    SetEvent(g_ana.wake);
+    bool done = !g_ana.thread || WaitForSingleObject(g_ana.thread, 5000) == WAIT_OBJECT_0;
+    if (g_ana.thread) CloseHandle(g_ana.thread);
+    g_ana.thread = NULL;
+    memset(g_ana.of, 0, sizeof(g_ana.of));
+    if (!done) return;                     /* it may still touch the rest; the process is ending */
+    for (int k = 0; k < RATA_MAX_NODES; k++) { ana_job_free(g_ana.jobs[k]); g_ana.jobs[k] = NULL; }
+    CloseHandle(g_ana.wake);
+    DeleteCriticalSection(&g_ana.lock);
+}
+
 void rata_screen_init_all(void) {
     if (g_scr_inited) return;
+    memset(&g_ana, 0, sizeof(g_ana));
+    InitializeCriticalSection(&g_ana.lock);
+    g_ana.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     memset(&g_pv, 0, sizeof(g_pv));
     InitializeCriticalSection(&g_pv.lock);
     g_pv.target_node = -1;
@@ -4805,9 +5130,9 @@ void rata_screen_shutdown_all(void) {
     if (pv_done) {
         if (g_pv.wake_ev)     { CloseHandle(g_pv.wake_ev); g_pv.wake_ev = NULL; }
         if (g_pv.px)          { free(g_pv.px); g_pv.px = NULL; }
-        if (g_pv.ana_px)      { free(g_pv.ana_px); g_pv.ana_px = NULL; }
         DeleteCriticalSection(&g_pv.lock);
     }
+    ana_shutdown();
     cam_shutdown_all();
 
     g_scr_inited = false;
@@ -4900,8 +5225,19 @@ int rata_screen_get_view_fps(int node_idx, uint32_t* out_cur, uint32_t* out_peak
     return n;
 }
 
-static bool is_video_node(RataNodeKind k) {
-    return k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT || k == RATA_NODE_VIDEO_PROC || k == RATA_NODE_VIDEO_ENC;
+/* Size a node is looked at: the encoder's output, else the root's own (Layout canvas or Screen native size) */
+static void node_frame_size(const RataAppState* st, int node_idx, uint32_t* ow, uint32_t* oh, RataScreenFit* fit) {
+    const RataNode* nd = &st->nodes[node_idx];
+    *ow  = 1920u;
+    *oh  = 1080u;
+    *fit = RATA_SCR_FIT;
+    if (nd->kind == RATA_NODE_VIDEO_ENC) {
+        rata_screen_resolve_dims(nd, ow, oh);
+        *fit = nd->scr_fit;
+    } else {
+        int root = rata_graph_video_upstream(st, node_idx, NULL, 0, NULL);
+        if (root >= 0) rata_screen_resolve_dims(&st->nodes[root], ow, oh);
+    }
 }
 
 void rata_screen_preview_sync(int node_idx, const RataAppState* st) {
@@ -4913,24 +5249,14 @@ void rata_screen_preview_sync(int node_idx, const RataAppState* st) {
             EnterCriticalSection(&g_pv.lock);
             g_pv.job.num_layers = 0;
             g_pv.valid = false;
-            g_pv.ana_valid = false;
             LeaveCriticalSection(&g_pv.lock);
         }
         return;
     }
 
-    /* Preview frame size: the encoder's output, else the root's own size
-       (Layout canvas or Screen native size) */
-    const RataNode* nd = &st->nodes[node_idx];
-    uint32_t ow = 1920u, oh = 1080u;
-    RataScreenFit fit = RATA_SCR_FIT;
-    if (nd->kind == RATA_NODE_VIDEO_ENC) {
-        rata_screen_resolve_dims(nd, &ow, &oh);
-        fit = nd->scr_fit;
-    } else {
-        int root = rata_graph_video_upstream(st, node_idx, NULL, 0, NULL);
-        if (root >= 0) rata_screen_resolve_dims(&st->nodes[root], &ow, &oh);
-    }
+    uint32_t      ow, oh;
+    RataScreenFit fit;
+    node_frame_size(st, node_idx, &ow, &oh, &fit);
 
     RataVideoJob* job = (RataVideoJob*)malloc(sizeof(RataVideoJob));
     if (!job) return;
@@ -4940,7 +5266,7 @@ void rata_screen_preview_sync(int node_idx, const RataAppState* st) {
     EnterCriticalSection(&g_pv.lock);
     if (g_pv.target_node != node_idx || g_pv.out_w != ow || g_pv.out_h != oh ||
         memcmp(&g_pv.job, job, sizeof(*job)) != 0) {
-        if (g_pv.target_node != node_idx) g_pv.valid = g_pv.ana_valid = false;
+        if (g_pv.target_node != node_idx) g_pv.valid = false;
         memcpy(&g_pv.job, job, sizeof(*job));
         g_pv.out_w = ow;
         g_pv.out_h = oh;
@@ -5018,29 +5344,4 @@ bool rata_screen_preview_copy(uint32_t* dst, uint32_t cap_w, uint32_t cap_h, uin
 
 uint32_t rata_screen_preview_seq(void) {
     return g_scr_inited ? (uint32_t)InterlockedCompareExchange(&g_pv.seq, 0, 0) : 0u;
-}
-
-void rata_screen_analysis_request(void) {
-    if (!g_scr_inited) return;
-    DWORD now = GetTickCount();
-    if (now == 0u) now = 1u;
-    bool was = analysis_wanted();
-    InterlockedExchange(&g_pv.ana_req_ms, (LONG)now);
-    if (!was && g_pv.wake_ev) SetEvent(g_pv.wake_ev);   /* switch to full size right away */
-}
-
-bool rata_screen_analysis_copy(uint32_t* dst, size_t cap_px, uint32_t* io_seq, uint32_t* out_w, uint32_t* out_h) {
-    if (!g_scr_inited || !dst || !io_seq) return false;
-    EnterCriticalSection(&g_pv.lock);
-    bool ok = g_pv.ana_valid && g_pv.ana_px && g_pv.valid &&
-              (size_t)g_pv.ana_w * (size_t)g_pv.ana_h <= cap_px;
-    if (ok) {
-        uint32_t seq = (uint32_t)g_pv.ana_seq;
-        if (seq != *io_seq) memcpy(dst, g_pv.ana_px, (size_t)g_pv.ana_w * (size_t)g_pv.ana_h * sizeof(uint32_t));
-        *io_seq = seq;
-        if (out_w) *out_w = g_pv.ana_w;
-        if (out_h) *out_h = g_pv.ana_h;
-    }
-    LeaveCriticalSection(&g_pv.lock);
-    return ok;
 }

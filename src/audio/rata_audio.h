@@ -76,20 +76,20 @@ typedef struct RataAudioEngineInfo {
 } RataAudioEngineInfo;
 void rata_audio_engine_info(RataAudioEngine* eng, RataAudioEngineInfo* out);
 
-/* Analyzer tap: what reaches node_idx (an analyzer on screen) is kept in a ring of the last
-   RATA_AUDIO_TAP_FRAMES stereo frames; -1 stops it. One node at a time. */
+/* Analyzer taps: the last RATA_AUDIO_TAP_FRAMES stereo frames that reached each node that is looked at.
+   All of them count with one clock: a position is the same moment of the engine in every tap. What a tap
+   holds at a position happened `age` frames before (latency of the source and of the processors on the
+   way), so the same sound is found at position + age in each of them. UI thread only. */
 #define RATA_AUDIO_TAP_FRAMES 262144u   /* power of two: ~5.4 s at 48 kHz */
-void     rata_audio_tap_set(RataAudioEngine* eng, int node_idx);
-/* Copies the newest `frames` frames (interleaved L R) into dst (may be NULL) and returns the
-   tap's write position: frames counted since it started (wraps). out_sr: the engine rate. */
-uint32_t rata_audio_tap_read(RataAudioEngine* eng, float* dst, uint32_t frames, uint32_t* out_sr);
-/* What reached the Sidechain pin of the same node in the same frames; false: nothing is wired there */
-bool     rata_audio_tap_ref(RataAudioEngine* eng, float* dst, uint32_t pos, uint32_t frames);
-/* Reads the tap in order from *pos (a write position from an earlier call), at most
-   max_frames, and advances *pos past what was read. When *pos fell behind the ring, the frames
-   that were overwritten are skipped and counted in *out_lost. Returns the frames read. */
-uint32_t rata_audio_tap_read_from(RataAudioEngine* eng, float* dst, uint32_t* pos, uint32_t max_frames,
-                                  uint32_t* out_sr, uint32_t* out_lost);
+/* Opens the tap of a node, or keeps it open; ref: what reaches its Sidechain pin too. A new one is silent before now. */
+bool     rata_audio_tap_ask(RataAudioEngine* eng, int node_idx, bool ref);
+/* Once per paint: closes the taps nobody has asked for in 3 seconds */
+void     rata_audio_tap_tidy(RataAudioEngine* eng);
+/* The position after the newest complete frame (wraps) */
+uint32_t rata_audio_tap_clock(RataAudioEngine* eng);
+uint32_t rata_audio_tap_age(RataAudioEngine* eng, int node_idx);
+/* Copies `frames` frames (interleaved L R) from pos on. False (and silence): no tap, or nothing is wired to that pin. */
+bool     rata_audio_tap_copy(RataAudioEngine* eng, int node_idx, bool ref, float* dst, uint32_t pos, uint32_t frames);
 /* The Loudness node's meter (filled by the audio thread; read only), NULL if none */
 struct RataLoudMeter;
 const struct RataLoudMeter* rata_audio_node_loudness(RataAudioEngine* eng, int node_idx);
