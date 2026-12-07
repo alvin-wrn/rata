@@ -239,17 +239,13 @@ static float seg_dist(float px, float py, float x0, float y0, float x1, float y1
     return sqrtf(dx * dx + dy * dy);
 }
 
-static void render_geom_stroke(RataSurface* s, const SvgGeom* g, RECT bounds, float stroke_px, COLORREF col, float alpha) {
-    if (!s || !s->px || g->num_subs <= 0 || alpha <= 0.0f) return;
-    int x0 = (bounds.left < 0) ? 0 : bounds.left;
-    int y0 = (bounds.top  < 0) ? 0 : bounds.top;
-    int x1 = (bounds.right  > s->w) ? s->w : bounds.right;
-    int y1 = (bounds.bottom > s->h) ? s->h : bounds.bottom;
+/* Coverage of each pixel of bounds, row by row */
+static void geom_stroke(const SvgGeom* g, RECT bounds, float stroke_px, float* out) {
     float hw = 0.5f * stroke_px;
 
-    for (int y = y0; y < y1; ++y) {
+    for (int y = bounds.top; y < bounds.bottom; ++y) {
         float py = (float)y + 0.5f;
-        for (int x = x0; x < x1; ++x) {
+        for (int x = bounds.left; x < bounds.right; ++x) {
             float px = (float)x + 0.5f;
             float min_d = 1e9f;
             for (int si = 0; si < g->num_subs; ++si) {
@@ -273,10 +269,7 @@ static void render_geom_stroke(RataSurface* s, const SvgGeom* g, RECT bounds, fl
                 }
             }
             float cov = 0.5f + hw - min_d;
-            if (cov > 0.0f) {
-                if (cov > 1.0f) cov = 1.0f;
-                rata_blend_px(s, x, y, col, cov * alpha);
-            }
+            *out++ = cov <= 0.0f ? 0.0f : (cov > 1.0f ? 1.0f : cov);
         }
     }
 }
@@ -298,25 +291,17 @@ static bool point_in_geom(const SvgGeom* g, float px, float py) {
     return inside;
 }
 
-static void render_geom_fill(RataSurface* s, const SvgGeom* g, RECT bounds, COLORREF col, float alpha) {
-    if (!s || !s->px || g->num_subs <= 0 || alpha <= 0.0f) return;
-    int x0 = (bounds.left < 0) ? 0 : bounds.left;
-    int y0 = (bounds.top  < 0) ? 0 : bounds.top;
-    int x1 = (bounds.right  > s->w) ? s->w : bounds.right;
-    int y1 = (bounds.bottom > s->h) ? s->h : bounds.bottom;
-
+static void geom_fill(const SvgGeom* g, RECT bounds, float* out) {
     static const float kOff[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
+    for (int y = bounds.top; y < bounds.bottom; ++y) {
+        for (int x = bounds.left; x < bounds.right; ++x) {
             int hits = 0;
             for (int sy = 0; sy < 4; ++sy) {
                 for (int sx = 0; sx < 4; ++sx) {
                     if (point_in_geom(g, (float)x + kOff[sx], (float)y + kOff[sy])) hits++;
                 }
             }
-            if (hits > 0) {
-                rata_blend_px(s, x, y, col, ((float)hits / 16.0f) * alpha);
-            }
+            *out++ = (float)hits / 16.0f;
         }
     }
 }
@@ -422,6 +407,10 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
     { "M12 21 V13 M8 3 V9 A4 4 0 0 0 16 9 V3", 1.75f, false },
     /* RATA_ICON_AN_TONALITY: sharp sign (musical key) */
     { "M9.5 4 V20 M14.5 4 V20 M6.5 9.2 L17.5 7 M6.5 16.2 L17.5 14", 1.75f, false },
+    /* RATA_ICON_AN_DIAGNOSIS: stethoscope */
+    { "M5 3 H4 V8.5 A4.5 4.5 0 0 0 13 8.5 V3 H12 M8.5 13 V15.5 A5 5 0 0 0 18.5 15.5 V12.5 M16.3 10.3 A2.2 2.2 0 1 1 20.7 10.3 A2.2 2.2 0 1 1 16.3 10.3 Z", 1.75f, false },
+    /* RATA_ICON_AN_MATCH: two waves, one under the other, becoming the same */
+    { "M3 8 C5 3 7 3 9 8 C11 13 13 13 15 8 L17 8 H21 M3 17 C5 12 7 12 9 17 C11 22 13 22 15 17 L17 17 H21 M19 10.5 V14.5", 1.75f, false },
     /* RATA_ICON_AN_HISTOGRAM: bars over a baseline */
     { "M3 20 H21 M5 20 V16 M8 20 V11 M11 20 V6 M14 20 V9 M17 20 V14 M20 20 V17", 1.75f, false },
     /* RATA_ICON_AN_SCOPE: waveform monitor, a trace in a frame */
@@ -435,16 +424,12 @@ static const SvgIconDef kIcons[RATA_ICON_COUNT] = {
 };
 
 void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, COLORREF col, float alpha) {
-    if (!s || !s->px || id < 0 || id >= RATA_ICON_COUNT || size_px <= 0.0f) return;
+    if (!s || !s->px || id < 0 || id >= RATA_ICON_COUNT || size_px <= 0.0f || size_px > 400.0f || alpha <= 0.0f) return;
     float cx = 0.5f * (float)(dst.left + dst.right);
     float cy = 0.5f * (float)(dst.top  + dst.bottom);
     float ox = cx - 0.5f * size_px;
     float oy = cy - 0.5f * size_px;
     float scale = size_px / 24.0f;
-
-    SvgGeom g;
-    parse_svg_path(&g, kIcons[id].path_d, ox, oy, scale);
-
     float stroke_px = kIcons[id].stroke_w * scale;
     if (stroke_px < 1.15f) stroke_px = 1.15f;
 
@@ -454,9 +439,18 @@ void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, 
         (int)ceilf(ox + size_px + stroke_px + 2.0f),
         (int)ceilf(oy + size_px + stroke_px + 2.0f)
     };
-    if (kIcons[id].filled) {
-        render_geom_fill(s, &g, bounds, col, alpha);
-    } else {
-        render_geom_stroke(s, &g, bounds, stroke_px, col, alpha);
-    }
+
+    /* Each icon is measured once for its size and its place within the pixel, then only blended */
+    uint64_t key = ((uint64_t)(id + 1) << 48) | ((uint64_t)(size_px * 4096.0f + 0.5f) << 24) |
+                   ((uint64_t)((ox - floorf(ox)) * 4095.0f + 0.5f) << 12) | (uint64_t)((oy - floorf(oy)) * 4095.0f + 0.5f);
+    if (rata_draw_kept_mask(s, key, bounds.left, bounds.top, col, alpha)) return;
+    int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
+    float* cov = (float*)malloc((size_t)w * (size_t)h * sizeof(float));
+    if (!cov) return;
+    SvgGeom g;
+    parse_svg_path(&g, kIcons[id].path_d, ox, oy, scale);
+    if (kIcons[id].filled) geom_fill(&g, bounds, cov);
+    else                   geom_stroke(&g, bounds, stroke_px, cov);
+    rata_draw_mask(s, key, cov, w, h, bounds.left, bounds.top, col, alpha);
+    free(cov);
 }

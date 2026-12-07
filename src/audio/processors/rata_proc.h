@@ -12,13 +12,20 @@
 #include "../rata_midi.h"
 
 #define RATA_PROC_MAX_STEP   1024u
-#define RATA_PROC_TUNER_RING 8192u
-#define RATA_PROC_TUNER_MASK (RATA_PROC_TUNER_RING - 1u)
+#define RATA_PROC_TUNER_RING 49152u    /* floats of working memory the engine allocates (zeroed) for a Tuner */
 
-typedef struct RataEqBiquad {
-    float b0, b1, b2, a1, a2;
-    float z1[2], z2[2];
-} RataEqBiquad;
+/* Filter that follows a drawn frequency curve (rata_proc_eq.c) */
+#define RATA_EQ_RES 64                     /* resonators in parallel, multiple of 16 */
+#define RATA_EQ_K   256                    /* frequencies a target is given at */
+typedef struct RataEqBank {
+    bool        active;                    /* false: costs nothing, the signal passes */
+    bool        have_curve;
+    uint32_t    sr, ramp, ramp_len;        /* samples left of the crossfade between weights */
+    float       pr[RATA_EQ_RES], pi[RATA_EQ_RES];
+    float       w0[2 * RATA_EQ_RES + 1], w1[2 * RATA_EQ_RES + 1];   /* from / to; the last is the direct path */
+    float       re[2][RATA_EQ_RES], im[2][RATA_EQ_RES];
+    RataEqCurve curve;
+} RataEqBank;
 
 /* Loudness analyzer (ITU-R BS.1770): metered in the audio thread for every Loudness node, so
    nothing is missed while the inspector is closed, the window is minimized or the UI is busy.
@@ -57,16 +64,16 @@ typedef struct RataLoudMeter {
     float         max_tp;              /* linear, since the start */
     /* Short-term values above -70 LUFS, 0.1 LU bins: Loudness Range (EBU Tech 3342) */
     uint32_t      st_ig[RATA_LOUD_BINS];
+    /* Unweighted mean square of each block, and the highest momentary / short-term since the start */
+    double        bsq[2];
+    float         msq[2][RATA_LOUD_HIST];
+    float         max_mom, max_sht;    /* LUFS, -200: none yet */
 } RataLoudMeter;
 
 /* Runtime state of one Audio Processor node. Heavy instances (pitch shifters, auto-tune,
    tuner ring) are created outside the audio thread and handed over by the engine. */
 typedef struct RataProcState {
     bool          inited;
-
-    /* EQ */
-    bool          eq_active;
-    RataEqBiquad  bq[RATA_EQ_BANDS];
 
     /* Compressor / Limiter (gain reduction is read by the UI) */
     float         comp_env;
@@ -75,10 +82,7 @@ typedef struct RataProcState {
     float         lim_gr_db;
     float         dyn_in_db;     /* Compressor / Limiter detector level of the last block */
 
-    /* Gain / Normalize */
-    float         cur_gain;
-    float         norm_env;
-    float         norm_gain;
+    float         on_fade;       /* 0 = the dry signal, 1 = processed (switching on / off) */
 
     /* Pitch */
     RataPitch*    pitch_l;
@@ -102,8 +106,6 @@ typedef struct RataProcState {
 
     /* Tuner */
     float*        tuner_ring;
-    int           tuner_rpos;
-    int           tuner_hop;
     float         smooth_hz;
     float         hist_hz[3];
     int           hist_idx;
@@ -121,12 +123,16 @@ typedef struct RataProcState {
 typedef struct RataProcCtx {
     uint32_t sr;                 /* Engine sample rate */
     uint32_t ext_notes[4];       /* Auto-Tune MIDI In / Keyboard held notes (128-bit mask) */
+    const float* sc;             /* Compressor / Gate: what the Sidechain pin (dst_pin 2) receives, stereo; NULL = not wired */
     float*   dry_tmp;            /* Scratch of RATA_PROC_MAX_STEP * 2 floats for Dry/Wet */
 } RataProcCtx;
 
 /* rata_proc.c */
 void  rata_proc_state_reset(RataProcState* d); /* Clears everything: release instances first */
 void  rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx);
+/* Samples the processor delays the signal with its current settings (lookahead, oversampling,
+   Gain delay not included: that one is asked for) */
+uint32_t rata_proc_latency(const RataProcState* d, const RataNode* nd, uint32_t sr);
 void  rata_proc_blend_dry_wet(float* wet_lr, const float* dry_lr, uint32_t step, float mix);
 static inline float rata_proc_clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -136,7 +142,7 @@ void  rata_proc_loudness_process(RataLoudMeter* m, const float* lr, uint32_t ste
 float rata_proc_loudness_integrated(const uint32_t* ig);
 /* Loudness Range (LU, negative when there is not enough) from a copy of RataLoudMeter.st_ig */
 float rata_proc_loudness_range(const uint32_t* st_ig);
-void  rata_proc_tuner_process(RataProcState* d, const float* lr, uint32_t step, uint32_t sr);
+void  rata_proc_tuner_process(RataProcState* d, const float* lr, uint32_t step, uint32_t sr, float ref);   /* ref: A4 in Hz */
 void  rata_proc_tuner_bypass(RataProcState* d);
 
 void  rata_proc_autotune_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx);
@@ -148,16 +154,20 @@ void  rata_proc_vibrato_bypass(RataProcState* d);
 void  rata_proc_pitch_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step);
 void  rata_proc_pitch_bypass(RataProcState* d);
 
-void  rata_proc_eq_update(RataProcState* d, const RataEqCurve* c, uint32_t sr); /* Outside the audio block */
-void  rata_proc_eq_process(RataProcState* d, float* lr, uint32_t step);
-
-/* EQ bank of a drawn curve (RATA_EQ_BANDS biquads), shared with the other processors' curves.
-   design() returns false when the curve is off or flat (the bank is then left untouched). */
-bool   rata_eq_bank_design(RataEqBiquad* bq, const RataEqCurve* c, uint32_t sr);
-void   rata_eq_bank_process(RataEqBiquad* bq, float* lr, uint32_t step);
-float  rata_eq_bank_tick(RataEqBiquad* bq, int ch, float x);
-void   rata_eq_bank_flush(RataEqBiquad* bq);
-double rata_eq_bank_mag_db(const RataEqBiquad* bq, double f, double sr);
+/* prepare() builds the tables of a sample rate (tens of ms, once): call it outside the audio
+   thread. A bank starts zeroed; design() takes a new curve at any time and crossfades to it
+   (a curve that is off or flat fades out and then costs nothing). */
+void   rata_eq_bank_prepare(uint32_t sr);
+void   rata_eq_bank_design(RataEqBank* q, const RataEqCurve* c, uint32_t sr);
+/* Same from a target in dB at the RATA_EQ_K frequencies of rata_eq_bank_freqs (NULL until
+   prepared), crossfading over ramp samples */
+const float* rata_eq_bank_freqs(uint32_t sr);
+void   rata_eq_bank_target(RataEqBank* q, const float* db, uint32_t sr, uint32_t ramp);
+void   rata_eq_bank_process(RataEqBank* q, float* lr, uint32_t step);
+float  rata_eq_bank_tick(RataEqBank* q, int ch, float x);   /* L then R of each frame */
+void   rata_eq_bank_flush(RataEqBank* q);
+void   rata_eq_bank_clear(RataEqBank* q);
+double rata_eq_bank_mag_db(const RataEqBank* q, double f, double sr);
 
 /* Table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic, Transient):
    one heap instance per node, created outside the audio thread for the engine's sample rate
@@ -167,10 +177,13 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
 void       rata_fx_dsp_destroy(RataFxDsp* f);
 int        rata_fx_dsp_type(const RataFxDsp* f);
 uint32_t   rata_fx_dsp_sr(const RataFxDsp* f);
-void       rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step);
+void       rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step, const float* sidechain);
+uint32_t   rata_fx_dsp_latency(const RataFxDsp* f, const RataFxSettings* fx, uint32_t sr);
 void       rata_fx_dsp_bypass(RataFxDsp* f);   /* Clears tails once, cheap to call every block */
 /* Compressor / Limiter meters of the last block; false for other types */
 bool       rata_fx_dsp_meters(const RataFxDsp* f, float* in_db, float* gr_db);
+/* Gain of each band of an EQ now, dynamics included; false for other types */
+bool       rata_fx_dsp_eq_gains(const RataFxDsp* f, float* db);
 /* Frequency response of a Mic Placement setting (dB at each hz[k]), for the inspector */
 void       rata_mic_response(const RataFxSettings* fx, double sr, const float* hz, float* db, int n);
 /* Response (dB at each hz[k]) of the fixed filters that work beside EQ curve curve of a
@@ -183,10 +196,5 @@ void  rata_proc_compressor_bypass(RataProcState* d);
 
 void  rata_proc_limiter_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
 void  rata_proc_limiter_bypass(RataProcState* d);
-
-void  rata_proc_normalize_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
-void  rata_proc_normalize_bypass(RataProcState* d);
-
-void  rata_proc_gain_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, bool on);
 
 #endif

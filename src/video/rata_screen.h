@@ -6,25 +6,20 @@
    frame producer of each running Video Encoder. Files are written by rata_export. */
 
 #include "common/rata_types.h"
+#include "common/rata_fx.h"
 #include <windows.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #define RATA_MAX_LAYOUT_LAYERS 16
-#define RATA_MAX_VFX           8
-
-#define RATA_VFX_TABS          6
+#define RATA_MAX_VFX           16
 
 /* One Video Processor resolved for rendering */
 typedef struct RataVideoFx {
     RataVideoProcType type;
-    float             hue;       /* HSL: -180..180 deg */
-    float             sat;       /* HSL: -100..100 % */
-    float             light;     /* HSL: -100..100 % */
-    uint8_t           lut[256];  /* Light Curve */
-    /* Table-driven processors (video/rata_vfx.h): parameter values and precomputed tables */
-    float             v[RATA_FX_MAX_PARAMS];
-    uint8_t           tab[RATA_VFX_TABS][256];
+    uint32_t          lut;       /* Color: number of its .cube LUT (video/rata_vfx.h), 0 = none */
+    float             v[RATA_FX_MAX_PARAMS];       /* HSL: hue (deg), saturation (%), lightness (%) */
+    RataEqCurve       curve[RATA_FX_MAX_CURVES];   /* Light Curve: curve[0] */
 } RataVideoFx;
 
 /* One view drawn into a frame. x/y/w/h are normalized to the output frame. */
@@ -40,12 +35,15 @@ typedef struct RataLayoutLayer {
     bool             black;
     bool             hidden;
     float            transp;               /* 0 opaque .. 1 invisible */
+    uint8_t          filter;               /* RataScaleFilter */
+    uint8_t          blend;                /* RataBlendMode */
     float            crop_x;
     float            crop_y;
     float            crop_w;
     float            crop_h;
     uint8_t          orient_q;             /* Source turned clockwise by orient_q quarter turns, */
     bool             flip_h, flip_v;       /* then mirrored */
+    float            src_v[RATA_SRC_V];    /* Settings of the source (rata_fx_def_source) */
     float            level;                /* Residual rotation (deg) done by fx[0] (Transform) */
     int              n_fx;                 /* Video Processors between the Screen and the Layout */
     RataVideoFx      fx[RATA_MAX_VFX];
@@ -58,12 +56,20 @@ typedef struct RataVideoJob {
     int             n_post;                /* Video Processors after the root (Layout or Screen) */
     RataVideoFx     post[RATA_MAX_VFX];
     float           post_x, post_y, post_w, post_h; /* Frame area the root occupies (normalized) */
-    uint32_t        solo_sig;              /* Layout: view shown fullscreen + 1 (0 none) */
-    float           fade_ms;               /* Layout: crossfade when solo_sig changes (0 cut) */
+    uint32_t        solo_sig;              /* Layout: which picture it shows (view in fullscreen, active Variants) */
+    float           fade_ms;               /* Layout: transition when solo_sig changes (0 cut) */
+    uint8_t         trans;                 /* RataTransition */
 } RataVideoJob;
 
 bool rata_screen_get_cached_cam_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h);
 void rata_screen_set_cached_cam_dims(const wchar_t* dev_id, uint32_t w, uint32_t h);
+/* What is known of a camera: its modes and controls once RATA has opened it, and the mode it runs in. Text for the
+ * inspector, up to three lines; false when it has not been opened yet. */
+bool rata_screen_cam_info(const wchar_t* dev_id, wchar_t out[3][160]);
+/* Sources RATA draws itself, with transparency: an image file ("IMG:path"), a color ("COL:"), a text
+ * ("TXT:font|text"). Size of the picture of such a Screen node; false when an image cannot be read. */
+bool rata_screen_is_drawn(const wchar_t* dev_id);
+bool rata_screen_drawn_size(const RataNode* nd, uint32_t* out_w, uint32_t* out_h);
 /* Returns true only the first time it is called for a camera, and never while RATA is
  * capturing from it: opening a camera just to read its size is expensive (Wi-Fi/virtual
  * cameras such as iVCam renegotiate with the phone) and must not be repeated on every
@@ -96,14 +102,24 @@ bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w,
 
 /* ---- Video Encoder frame producer -------------------------------------------------- */
 
-/* Called on the encoder's thread for every frame: `mf_buffer` is an IMFMediaBuffer* with
-   NV12 data (AddRef it to keep it), pts in 100 ns units since the shared start time. */
+/* Pixels a subscriber receives */
+typedef enum RataVencPix {
+    RATA_VENC_NV12 = 0,   /* BT.709 limited range, w*h*3/2 bytes */
+    RATA_VENC_BGRA = 1    /* 8-bit full range, alpha 255, w*h*4 bytes, top row first */
+} RataVencPix;
+
+/* Called on the encoder's thread for every frame: `mf_buffer` is an IMFMediaBuffer* with the
+   picture (AddRef it to keep it, never write to it), pts in 100 ns units since the shared start
+   time. */
 typedef void (*RataVencFrameFn)(void* user, void* mf_buffer, int64_t pts_hns, int64_t now_hns);
 
 typedef struct RataVencRun RataVencRun;
 
 RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qpc,
                              RataVencFrameFn fn, void* user);
+/* The same with a choice of pixels (rata_venc_start delivers NV12) */
+RataVencRun* rata_venc_start_ex(int enc_node, const RataAppState* st, int64_t t0_qpc, RataVencPix pix,
+                                RataVencFrameFn fn, void* user);
 void rata_venc_stop(RataVencRun* run);
 void rata_venc_update_live(RataVencRun* run, const RataAppState* st);
 void rata_venc_get_info(RataVencRun* run, uint32_t* out_w, uint32_t* out_h, uint32_t* out_fps,

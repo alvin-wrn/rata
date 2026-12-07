@@ -61,6 +61,7 @@ typedef enum RataMenuAction {
     RATA_ACT_AT_KEY,
     RATA_ACT_AT_SCALE,
     RATA_ACT_AT_MIDI_IN_DEV,
+    RATA_ACT_AT_MIDI_CH,        /* param: 0 all, 1..16 */
     RATA_ACT_BG_CHANGE,
     RATA_ACT_BG_REMOVE,
     RATA_ACT_BG_OP_10,
@@ -145,7 +146,29 @@ typedef enum RataMenuAction {
     RATA_ACT_VAR_DEL_POS,       /* target_idx: variant * 32 + position */
     RATA_ACT_VAR_POS_RENAME,    /* target_idx: variant * 32 + position */
     RATA_ACT_PWIRE_MUTE,        /* target_idx: port wire */
-    RATA_ACT_PWIRE_DELETE       /* target_idx: port wire */
+    RATA_ACT_PWIRE_DELETE,      /* target_idx: port wire */
+    RATA_ACT_LOCATE_FIT,        /* everything on the map in view */
+    RATA_ACT_LOCATE_FIT_SEL,    /* the selection in view */
+    RATA_ACT_SEL_COPY,
+    RATA_ACT_SEL_CUT,
+    RATA_ACT_SEL_DUPLICATE,
+    RATA_ACT_SEL_RENAME,        /* the one selected node */
+    RATA_ACT_SEL_COPY_SET,      /* settings of the one selected node */
+    RATA_ACT_SEL_PASTE_SET,     /* onto the selected nodes of the same type */
+    RATA_ACT_PASTE,             /* at the menu position */
+    RATA_ACT_PROJECT_OPEN,
+    RATA_ACT_PROJECT_SAVE,
+    RATA_ACT_VENC_PROFILE,      /* param: H.264 profile 0..2 */
+    RATA_ACT_VENC_BFRAMES,      /* param: 0..3 */
+    RATA_ACT_VENC_ENGINE,       /* param: -1 auto, -2 software, else index in rata_video_engine_list */
+    RATA_ACT_EXP_TRACKS,        /* param: RataExportTracks */
+    RATA_ACT_SCR_FILTER,        /* param: RataScaleFilter (Video Encoder) */
+    RATA_ACT_LAYER_FILTER,      /* param: RataScaleFilter (Layout view) */
+    RATA_ACT_LAYER_BLEND,       /* param: RataBlendMode */
+    RATA_ACT_LAY_TRANS,         /* param: RataTransition */
+    RATA_ACT_ARRANGE_ALL,       /* the whole map laid out by its wiring (rata_arrange) */
+    RATA_ACT_SEL_ARRANGE,       /* only the selected nodes */
+    RATA_ACT_ADD_DRAWN          /* param: 0 image file, 1 color, 2 text */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -173,6 +196,7 @@ typedef enum RataMenuGroup {
     RATA_GRP_AT_KEY,
     RATA_GRP_AT_SCALE,
     RATA_GRP_AT_MIDI_IN,
+    RATA_GRP_AT_MIDI_CH,
     RATA_GRP_CUSTOMIZE,
     RATA_GRP_BG,
     RATA_GRP_BG_OPACITY,
@@ -231,9 +255,23 @@ typedef enum RataMenuGroup {
     RATA_GRP_ADD_VIDEO_ANA,   /* Add > Video > Analyzer */
     RATA_GRP_INSERT_AUDIO_ANA,/* Insert > Analyzer (audio) */
     RATA_GRP_INSERT_VIDEO_ANA,/* Insert > Analyzer (video) */
+    RATA_GRP_SEL_EDIT,        /* Edit: copy, duplicate, rename, settings */
+    RATA_GRP_VENC_PROFILE,
+    RATA_GRP_VENC_BFRAMES,
+    RATA_GRP_VENC_ENGINE,
+    RATA_GRP_EXP_TRACKS,
+    RATA_GRP_SCR_FILTER,
+    RATA_GRP_LAYER_FILTER,
+    RATA_GRP_LAYER_BLEND,
+    RATA_GRP_LAY_TRANS,
     RATA_GRP_PRESET_CAT,      /* + RataPresetCat: the presets of a category, to add */
     RATA_GRP_PRESET_CAT_UPD = RATA_GRP_PRESET_CAT + 16   /* + RataPresetCat: the same, to overwrite. Keep last. */
 } RataMenuGroup;
+
+/* Names of the video choices, also shown by the inspector */
+const wchar_t* rata_scaler_label(int filter);
+const wchar_t* rata_blend_label(int mode);
+const wchar_t* rata_trans_label(int trans);
 
 typedef struct RataMenuResult {
     RataMenuAction action;
@@ -262,6 +300,10 @@ typedef struct RataMenuState {
     bool sel_fixed_only;/* only Variant Input / Output are selected: nothing to delete or save */
     int  fx_param;      /* RATA_GRP_FX_CHOICE: parameter whose choices are listed */
     int  sel_note_cnt;  /* selected map notes (selection menu) */
+    bool can_paste;     /* copied nodes are waiting (map menu) */
+    bool can_copy_set;  /* one node whose settings can be copied */
+    bool can_paste_set; /* copied settings fit a selected node */
+    int  wire_from;     /* adding at the loose end of a wire: 1 = from an output pin, 2 = from an input pin */
 
     /* Active cascading path: up to 4 open levels */
     int  hov_row[4];

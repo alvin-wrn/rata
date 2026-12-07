@@ -65,14 +65,14 @@ typedef struct Drive {
     bool       split_on;
     RataBq     pre_lc, pre_hc, pre_mid, emph_pre, emph_post;
     RataBq     bass, mid, treble, presence, post_lc, post_hc;
-    RataEqBiquad pre_eq[RATA_EQ_BANDS], post_eq[RATA_EQ_BANDS];
-    bool       pre_on, post_on;
+    RataEqBank pre_eq, post_eq;
     float      dc_x1[2], dc_y1[2], dc_r;
 
     /* Dynamics and smoothing */
     float      env, gate_env, gate_g;
     bool       gate_open;
     float      ag_in, ag_out, ag_g, ag_target;
+    uint32_t   ag_cold;                   /* frames with sound still to come until the gain is known well enough to move slowly */
     float      s_in, s_drive, s_bias, s_pdrive, s_out, s_mix, s_low;
     bool       smooth_init;
 
@@ -205,6 +205,7 @@ void* rata_drive_create(int proc_type, uint32_t sr)
                       &d->pre_mid, &d->emph_pre, &d->emph_post, &d->bass, &d->mid, &d->treble,
                       &d->presence, &d->post_lc, &d->post_hc };
     for (size_t i = 0; i < sizeof(bqs) / sizeof(bqs[0]); ++i) rata_bq_identity(bqs[i]);
+    d->ag_cold = 1u << 30;
     d->ag_g = d->ag_target = 1.0f;
     d->gate_g = 1.0f;
     return d;
@@ -219,6 +220,8 @@ void rata_drive_destroy(void* p)
     free(d->os.tmp[1]);
     free(d);
 }
+
+uint32_t rata_drive_latency(const void* p) { return p ? (uint32_t)((const Drive*)p)->os.latency : 0u; }
 
 void rata_drive_reset(void* p)
 {
@@ -244,15 +247,14 @@ void rata_drive_reset(void* p)
                       &d->pre_mid, &d->emph_pre, &d->emph_post, &d->bass, &d->mid, &d->treble,
                       &d->presence, &d->post_lc, &d->post_hc };
     for (size_t i = 0; i < sizeof(bqs) / sizeof(bqs[0]); ++i) rata_bq_clear(bqs[i]);
-    for (int b = 0; b < RATA_EQ_BANDS; ++b) {
-        d->pre_eq[b].z1[0] = d->pre_eq[b].z1[1] = d->pre_eq[b].z2[0] = d->pre_eq[b].z2[1] = 0.0f;
-        d->post_eq[b].z1[0] = d->post_eq[b].z1[1] = d->post_eq[b].z2[0] = d->post_eq[b].z2[1] = 0.0f;
-    }
+    rata_eq_bank_clear(&d->pre_eq);
+    rata_eq_bank_clear(&d->post_eq);
     d->env = d->gate_env = 0.0f;
     d->gate_g = 1.0f;
     d->gate_open = false;
     d->ag_in = d->ag_out = 0.0f;
     d->ag_g = d->ag_target = 1.0f;
+    d->ag_cold = 1u << 30;
     d->smooth_init = false;
 }
 
@@ -308,8 +310,8 @@ void rata_drive_update(void* p, const RataFxSettings* fx, int proc_type, uint32_
     rata_bq_highshelf(&d->presence, cl_f(v[RATA_DRV_PRESENCE_FREQ], fs), 0.9, v[RATA_DRV_PRESENCE], fs);
     set_lc(&d->post_lc, v[RATA_DRV_POST_LOWCUT], fs);
     set_hc(&d->post_hc, v[RATA_DRV_POST_HICUT], fs);
-    d->pre_on  = rata_eq_bank_design(d->pre_eq,  &fx->curve[RATA_DRV_C_PRE],  sr);
-    d->post_on = rata_eq_bank_design(d->post_eq, &fx->curve[RATA_DRV_C_POST], sr);
+    rata_eq_bank_design(&d->pre_eq,  &fx->curve[RATA_DRV_C_PRE],  sr);
+    rata_eq_bank_design(&d->post_eq, &fx->curve[RATA_DRV_C_POST], sr);
     d->dc_r = expf(-2.0f * (float)M_PI * 8.0f / d->sr);
 
     /* Shaper tables */
@@ -399,7 +401,7 @@ void rata_drive_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n
     rata_bq_run(&d->pre_lc, lr, n);
     rata_bq_run(&d->pre_hc, lr, n);
     rata_bq_run(&d->pre_mid, lr, n);
-    if (d->pre_on) rata_eq_bank_process(d->pre_eq, lr, n);
+    rata_eq_bank_process(&d->pre_eq, lr, n);
     rata_bq_run(&d->emph_pre, lr, n);
 
     /* Envelopes -> per-frame stage gain / bias / power drive / gate */
@@ -522,7 +524,7 @@ void rata_drive_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n
     rata_bq_run(&d->presence, lr, n);
     rata_bq_run(&d->post_lc, lr, n);
     rata_bq_run(&d->post_hc, lr, n);
-    if (d->post_on) rata_eq_bank_process(d->post_eq, lr, n);
+    rata_eq_bank_process(&d->post_eq, lr, n);
     if (gate_on) {
         for (uint32_t f = 0; f < n; ++f) { lr[f * 2u] *= d->gmod[f]; lr[f * 2u + 1u] *= d->gmod[f]; }
     }
@@ -537,11 +539,15 @@ void rata_drive_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n
         d->ag_out = rata_flush(d->ag_out);
         if (d->ag_in > 1e-8f && d->ag_out > 1e-12f) {
             d->ag_target = rata_proc_clampf(sqrtf(d->ag_in / d->ag_out), 0.0631f, 15.85f);
+            /* The first sound after a start: the gain goes there at once, or the first notes come out
+               as loud as the drive makes them */
+            if (d->ag_cold == 1u << 30) { d->ag_g = d->ag_target < 1.0f ? d->ag_target : 1.0f; d->ag_cold = (uint32_t)sr / 4u; }
+            else d->ag_cold -= d->ag_cold < n ? d->ag_cold : n;
         }
     } else {
         d->ag_target = 1.0f;
     }
-    const float kag = rata_coef_ms(120.0f, sr);
+    const float kag = rata_coef_ms(d->ag_cold && d->ag_cold < 1u << 30 ? 8.0f : 120.0f, sr);
 
     /* Output and latency-aligned dry/wet */
     for (uint32_t f = 0; f < n; ++f) {

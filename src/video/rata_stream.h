@@ -30,6 +30,11 @@ typedef struct RataStreamStatus {
     RataStreamLinkState rtmp;
     uint32_t            rtmp_kbps;       /* Measured send rate */
     uint32_t            rtmp_dropped;    /* Video frames dropped because the link was slow */
+    uint32_t            enc_dropped;     /* ... because the encoder was late */
+    uint32_t            rtmp_video_kbps; /* Video bitrate in use (lower than the set one while the link is slow) */
+    uint32_t            rtmp_set_kbps;
+    char                enc_text[160];   /* Encoder in use and the settings it applied */
+    bool                closing;         /* Stopped, the camera or the server still being let go */
     char                status_text[160];
 } RataStreamStatus;
 
@@ -58,12 +63,21 @@ bool rata_stream_check(const RataAppState* st, int node, char* msg, size_t msg_c
    picked from the size and frame rate within what the service ingests */
 uint32_t rata_stream_video_kbps(const RataNode* stream, const RataNode* venc, uint32_t w, uint32_t h, uint32_t fps);
 
+/* A key written into a custom server URL (rtmp://host/app/key) moves to `key` when that is
+   empty: the key is stored encrypted and left out of presets, the URL is not */
+bool rata_stream_split_url_key(char* url, char* key, size_t key_cap);
+
+/* Neither waits: the camera and the server start (and end) on their own threads; the status
+   tells how far they are and what failed */
 bool rata_stream_start(int node, const RataAppState* st, char* msg, size_t msg_cap);
 void rata_stream_stop(int node);
 bool rata_stream_is_live(int node);
+bool rata_stream_any_active(void);
 void rata_stream_get_status(int node, RataStreamStatus* out);
 /* Graph or settings changed while live: the running Video Encoder re-reads its views */
 void rata_stream_update_live(const RataAppState* st);
+/* Stops every stream and waits for it, 10 s at most; may be called again, and from
+   WM_ENDSESSION */
 void rata_stream_shutdown_all(void);
 
 #endif

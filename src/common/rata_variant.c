@@ -263,7 +263,8 @@ static bool vid_same(const RataWire* a, const RataWire* b) {
     return a->vid_x == b->vid_x && a->vid_y == b->vid_y && a->vid_w == b->vid_w && a->vid_h == b->vid_h &&
            a->vid_black == b->vid_black && a->vid_hidden == b->vid_hidden && a->vid_z == b->vid_z &&
            a->vid_aspect == b->vid_aspect && a->vid_fit == b->vid_fit && a->vid_lock_pos == b->vid_lock_pos &&
-           a->vid_lock_ar == b->vid_lock_ar && a->vid_hotkey == b->vid_hotkey && a->vid_transp == b->vid_transp;
+           a->vid_lock_ar == b->vid_lock_ar && a->vid_hotkey == b->vid_hotkey && a->vid_transp == b->vid_transp &&
+           a->vid_filter == b->vid_filter && a->vid_blend == b->vid_blend;
 }
 
 static void vid_copy(RataWire* dst, const RataWire* src) {
@@ -272,6 +273,7 @@ static void vid_copy(RataWire* dst, const RataWire* src) {
     dst->vid_aspect = src->vid_aspect; dst->vid_fit = src->vid_fit;
     dst->vid_lock_pos = src->vid_lock_pos; dst->vid_lock_ar = src->vid_lock_ar;
     dst->vid_hotkey = src->vid_hotkey; dst->vid_transp = src->vid_transp;
+    dst->vid_filter = src->vid_filter; dst->vid_blend = src->vid_blend;
 }
 
 void rata_variant_writeback(RataAppState* st) {
@@ -553,7 +555,7 @@ int rata_variant_create(RataAppState* st, const bool* sel, const bool* sel_notes
     if (n_mem == 0) { *err = "Select the nodes for the variant first"; return -1; }
     int free_nodes = 0;
     for (int i = 0; i < RATA_MAX_NODES; ++i) if (rata_node_slot_free(st, i)) free_nodes++;
-    if (free_nodes < 3) { *err = "No room for the variant's nodes (it takes 3 of the 64 nodes)"; return -1; }
+    if (free_nodes < 3) { *err = "No room for the variant's nodes (it takes 3 nodes)"; return -1; }
     for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
         const RataPortWire* p = &st->pwires[i];
         if (p->used && !p->inner && p->node >= 0 && p->node < RATA_MAX_NODES && mem[p->node]) {
@@ -751,7 +753,7 @@ bool rata_variant_add_position(RataAppState* st, int v, const char** err) {
         else if (nt->kind != RATA_NOTE_MAP && nt->node >= 0 && nt->node < RATA_MAX_NODES &&
                  st->nodes[nt->node].used && is_member(&st->nodes[nt->node], v)) n_notes++;
     }
-    if (n_nodes > f_nodes) { *err = "No room for more nodes (positions count toward the 64 nodes)"; return false; }
+    if (n_nodes > f_nodes) { *err = "No room for more nodes (positions count toward the map's nodes)"; return false; }
     if (n_wires > f_wires) { *err = "No room for more wires"; return false; }
     if (n_pw > f_pw)       { *err = "No room for more port wires"; return false; }
     if (n_notes > f_notes) { *err = "No room for more notes (positions count toward the 128 notes)"; return false; }

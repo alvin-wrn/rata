@@ -181,14 +181,12 @@ static uint32_t find_root_pid_in_list(const ProcPair* list, int cnt, const wchar
     return root_pid ? root_pid : fallback_pid;
 }
 
-uint32_t rata_devices_find_root_pid(const wchar_t* exe_name) {
-    if (!exe_name || !exe_name[0]) return 0;
+void rata_devices_find_root_pids(const wchar_t* const* exe_names, int n, uint32_t* out_pids) {
+    if (n <= 0) return;
     ProcPair* list = (ProcPair*)calloc(2048, sizeof(ProcPair));
-    if (!list) return 0;
-    int cnt = snapshot_proc_list(list, 2048);
-    uint32_t res = find_root_pid_in_list(list, cnt, exe_name, GetCurrentProcessId());
+    int cnt = list ? snapshot_proc_list(list, 2048) : 0;
+    for (int i = 0; i < n; ++i) out_pids[i] = find_root_pid_in_list(list, cnt, exe_names[i], GetCurrentProcessId());
     free(list);
-    return res;
 }
 
 typedef struct AppEnumCtx {

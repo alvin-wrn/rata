@@ -19,12 +19,15 @@ static inline bool rata_node_is_encoder(RataNodeKind k) {
     return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC;
 }
 
+/* Analyzers that propose a chain: once it is accepted they rest (bypass), and start again when they are woken */
+static inline bool rata_aproc_is_adviser(int t) { return t == RATA_APROC_DIAGNOSIS || t == RATA_APROC_MATCH; }
+
 /* Analyzers: processors that only look at the signal (it passes unchanged) */
 static inline bool rata_aproc_is_analyzer(int t) {
-    return t == RATA_APROC_TUNER || (t >= RATA_APROC_WAVEFORM && t <= RATA_APROC_TONALITY);
+    return t == RATA_APROC_TUNER || (t >= RATA_APROC_WAVEFORM && t <= RATA_APROC_TONALITY) || rata_aproc_is_adviser(t);
 }
 static inline bool rata_vproc_is_analyzer(int t) {
-    return t >= RATA_VPROC_HISTOGRAM && t <= RATA_VPROC_ATTENTION;
+    return t >= RATA_VPROC_HISTOGRAM && t <= RATA_VPROC_ASSIST;
 }
 static inline bool rata_node_is_analyzer(const RataNode* nd) {
     return (nd->kind == RATA_NODE_AUDIO_PROC && rata_aproc_is_analyzer(nd->proc_type)) ||
@@ -32,11 +35,19 @@ static inline bool rata_node_is_analyzer(const RataNode* nd) {
 }
 
 /* Nodes that can be bypassed: their input is passed straight to their output (an analyzer
-   changes nothing, there is nothing to bypass). A Variant passes each of its input ports to
+   changes nothing, there is nothing to bypass; one that gives advice stops listening). A Variant passes each of its input ports to
    the matching output port, skipping the active position's inside. */
 static inline bool rata_node_can_bypass(const RataNode* nd) {
     if (nd->kind == RATA_NODE_VARIANT) return true;
+    if (nd->kind == RATA_NODE_AUDIO_PROC && rata_aproc_is_adviser(nd->proc_type)) return true;
     return (nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_VIDEO_PROC) && !rata_node_is_analyzer(nd);
+}
+
+/* Nodes with a Sidechain input (audio pin 2): what arrives there only steers them. In a Diagnosis it is
+   the reference the sound is compared with, in a Match the second sound. */
+static inline bool rata_node_has_sidechain(const RataNode* nd) {
+    return nd->kind == RATA_NODE_AUDIO_PROC &&
+           (nd->proc_type == RATA_APROC_COMPRESSOR || nd->proc_type == RATA_APROC_GATE || rata_aproc_is_adviser(nd->proc_type));
 }
 
 /* File and Stream exports: the destinations encoders feed */
@@ -64,14 +75,14 @@ static inline const char* rata_audio_proc_name(int t) {
         "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain",
         "Overdrive", "Distortion", "Fuzz", "Delay", "Reverb", "Mic Placement", "Transient Shaper",
         "Waveform", "Spectrum", "Stereo", "Loudness", "Tonality",
-        "Gate", "Modulation", "Filter"
+        "Gate", "Modulation", "Filter", "Noise Reduction", "Pitch Experimental", "Diagnosis", "Match"
     };
     return (t >= 0 && t < RATA_APROC_COUNT) ? names[t] : "Processor";
 }
 
 static inline const char* rata_video_proc_name(int t) {
     static const char* const names[RATA_VPROC_COUNT] = { "Hue / Saturation", "Light Curve", "Color", "Detail", "Keyer", "Stylize", "Transform",
-                                                          "Histogram", "Waveform", "Vectorscope", "Palette", "Attention" };
+                                                          "Histogram", "Waveform", "Vectorscope", "Palette", "Attention", "Monitor" };
     return (t >= 0 && t < RATA_VPROC_COUNT) ? names[t] : "Processor";
 }
 
@@ -108,9 +119,29 @@ static inline const char* rata_jpeg_sub_name(int s) {
     return (s >= 0 && s < 3) ? names[s] : "4:2:2";
 }
 
+static inline const char* rata_venc_rc_name(int r) {
+    static const char* const names[RATA_VENC_RC_COUNT] = { "Variable", "Constant", "Quality" };
+    return (r >= 0 && r < RATA_VENC_RC_COUNT) ? names[r] : "Variable";
+}
+static inline const char* rata_venc_profile_name(int p) {
+    static const char* const names[3] = { "High", "Main", "Baseline" };
+    return (p >= 0 && p < 3) ? names[p] : "High";
+}
+/* Exact frame rate of a Video Encoder as a fraction (59.94 = 60000 / 1001) */
+static inline void rata_node_fps(const RataNode* nd, uint32_t* num, uint32_t* den) {
+    uint32_t f = nd->scr_fps < 5u ? 5u : (nd->scr_fps > 240u ? 240u : nd->scr_fps);
+    if (nd->scr_fps_den == 1001) { *num = f * 1000u; *den = 1001u; }
+    else                         { *num = f;         *den = 1u; }
+}
+
 static inline const char* rata_export_mode_name(int m) {
     static const char* const names[RATA_EXPORT_MODE_COUNT] = { "Split", "Single", "Both" };
     return (m >= 0 && m < RATA_EXPORT_MODE_COUNT) ? names[m] : "Split";
+}
+
+static inline const char* rata_export_tracks_name(int m) {
+    static const char* const names[RATA_TRACKS_COUNT] = { "Mixed", "Separate", "Mix + separate" };
+    return (m >= 0 && m < RATA_TRACKS_COUNT) ? names[m] : "Mixed";
 }
 
 /* Parameter table of a node's processor (Audio or Video Processor), NULL when it has none */
@@ -118,7 +149,17 @@ static inline const RataFxDef* rata_node_fx_def(const RataNode* nd) {
     if (!nd) return NULL;
     if (nd->kind == RATA_NODE_AUDIO_PROC) return rata_fx_def(nd->proc_type);
     if (nd->kind == RATA_NODE_VIDEO_PROC) return rata_fx_def_video(nd->proc_type);
+    if (nd->kind == RATA_NODE_SCREEN)     return rata_fx_def_source(nd->dev_id);
     return NULL;
+}
+
+/* A Screen's source changed: its settings start at the defaults of the new kind. Call it whenever dev_id
+   of a Screen is set to another kind of source. */
+static inline void rata_node_source_defaults(RataNode* nd) {
+    if (nd->kind != RATA_NODE_SCREEN) return;
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (def) rata_fx_init_defaults_def(&nd->fx, def);
+    nd->fx.on = def != NULL;
 }
 
 /* Resets every setting of a node to its default. Kind (and proc_type for processors)
@@ -134,6 +175,7 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->sample_rate     = 0u;
 
     nd->tuner_on        = proc && pt == RATA_APROC_TUNER;
+    nd->tuner_ref       = 440.0f;
     nd->at_on           = proc && pt == RATA_APROC_AUTOTUNE;
     nd->at_mode         = RATA_AT_CHROMATIC;
     nd->at_key          = 0;
@@ -196,6 +238,7 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->scr_fit          = RATA_SCR_FIT;
     nd->scr_fps          = 60u;
     nd->scr_fps_lock     = true;
+    nd->scr_fps_den      = 1;
     nd->scr_bitrate_kbps = 0u;
     nd->scr_cursor       = true;
     nd->scr_crop_x       = 0.0f;
@@ -219,17 +262,29 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->venc_codec        = RATA_VCODEC_H264;
     nd->venc_jpeg_q       = 90u;
     nd->venc_jpeg_sub     = 1u;      /* 4:2:2 */
+    nd->venc_rc           = RATA_VENC_RC_VBR;
+    nd->venc_quality      = 75u;
+    nd->venc_max_kbps     = 0u;
+    nd->venc_keyint_ds    = 20u;     /* 2 s */
+    nd->venc_bframes      = 0u;
+    nd->venc_profile      = 0u;      /* High */
+    nd->venc_speed        = 50u;
+    nd->venc_engine[0]    = '\0';
     nd->aenc_codec        = RATA_ACODEC_AAC;
     nd->aenc_sample_rate  = 48000u;
     nd->aenc_bitrate_kbps = 192u;
     nd->aenc_fmt          = 1u;      /* 24-bit */
     nd->aenc_dither       = 1u;      /* TPDF */
     nd->aenc_flac_level   = 5u;
+    nd->aenc_offset_ms    = 0;
 
     nd->exp_mode          = RATA_EXPORT_SPLIT;
     nd->exp_same_dir      = true;
     nd->exp_dir[0]        = L'\0';
     nd->exp_mix_name[0]   = '\0';
+    nd->exp_tracks        = RATA_TRACKS_MIXED;
+    nd->exp_split_min     = 0u;
+    nd->exp_split_mb      = 0u;
     for (int i = 0; i < RATA_EXPORT_MAX_FILES; ++i) {
         nd->exp_files[i].enc_node = -1;
         nd->exp_files[i].dir[0]   = L'\0';
@@ -241,6 +296,8 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->str_service       = RATA_STREAM_TWITCH;
     nd->str_server[0]     = '\0';
     nd->str_key[0]        = '\0';
+    nd->str_dyn           = true;
+    nd->str_min_kbps      = 0u;
 }
 
 #endif

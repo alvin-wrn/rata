@@ -56,6 +56,8 @@ static void loud_start(RataLoudMeter* m, uint32_t sr) {
     m->acc = 0.0;
     m->bpk[0] = m->bpk[1] = 0.0f;
     m->max_pk = 0.0f;
+    m->bsq[0] = m->bsq[1] = 0.0;
+    m->max_mom = m->max_sht = -200.0f;
     m->armed = true;
     InterlockedExchange(&m->seq0, m->seq);
     InterlockedIncrement(&m->gen);
@@ -96,6 +98,9 @@ static void publish_block(RataLoudMeter* m) {
     m->pk[1][k] = m->bpk[1];
     m->tp[0][k] = m->btp[0];
     m->tp[1][k] = m->btp[1];
+    for (int c = 0; c < 2; ++c) { m->msq[c][k] = (float)(m->bsq[c] / (double)m->blk_len); m->bsq[c] = 0.0; }
+    if (m->blk_n >= 4 && lm > m->max_mom) m->max_mom = lm;
+    if (m->blk_n >= 30 && ls > m->max_sht) m->max_sht = ls;
     InterlockedIncrement(&m->seq);   /* full barrier: the entry is written before it is counted */
     m->acc = 0.0;
     m->blk_pos = 0;
@@ -110,6 +115,7 @@ void rata_proc_loudness_process(RataLoudMeter* m, const float* lr, uint32_t step
         for (int c = 0; c < 2; ++c) {
             float x = lr[i * 2u + (uint32_t)c];
             float ax = fabsf(x);
+            m->bsq[c] += (double)x * (double)x;
             if (ax > m->bpk[c]) m->bpk[c] = ax;
             if (ax > m->max_pk) m->max_pk = ax;
             /* true peak: the 4 interpolated points between this sample and the previous ones.

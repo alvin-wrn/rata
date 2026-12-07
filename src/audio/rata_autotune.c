@@ -21,6 +21,10 @@ struct RataAutotune {
     uint16_t    note_mask;
     uint32_t    hop_len;
 
+    /* The detector listens at 44.1 / 48 kHz whatever the engine rate: every dec samples averaged */
+    float       det_sr;
+    uint32_t    dec, dec_n;
+    float       dec_acc;
     float       mono[RATA_AT_RING];
     uint32_t    wp;
     uint32_t    hop_cnt;
@@ -42,6 +46,8 @@ struct RataAutotune {
     uint32_t           midi_cursor;
     double             midi_time_sec;
     double             midi_silence_sec;
+    int                midi_ch;
+    uint8_t            file_cnt[128];    /* channels and tracks holding each note */
     uint32_t           file_notes[4];
     int                file_last_note;
     int                last_tgt_midi;
@@ -63,6 +69,23 @@ static const uint16_t kScaleMasks[RATA_SCALE_COUNT] = {
     /* RATA_SCALE_MAJ_PENT   */ (1u<<0)|(1u<<2)|(1u<<4)|(1u<<7)|(1u<<9),
     /* RATA_SCALE_MIN_PENT   */ (1u<<0)|(1u<<3)|(1u<<5)|(1u<<7)|(1u<<10)
 };
+
+static void clear_file_notes(RataAutotune* at) {
+    memset(at->file_notes, 0, sizeof(at->file_notes));
+    memset(at->file_cnt, 0, sizeof(at->file_cnt));
+}
+
+static void play_file_event(RataAutotune* at, const RataMidiSeq* seq, const RataMidiEvent* ev) {
+    if (at->midi_ch > 0 ? (ev->ch != at->midi_ch - 1) : (ev->ch == 9u && !seq->only_drums)) return;
+    uint8_t  n   = ev->note & 0x7Fu;
+    uint32_t bit = 1u << (n & 31u);
+    if (ev->on) {
+        if (at->file_cnt[n] < 255u) at->file_cnt[n]++;
+        at->file_notes[n >> 5] |= bit;
+    } else if (at->file_cnt[n] > 0u && --at->file_cnt[n] == 0u) {
+        at->file_notes[n >> 5] &= ~bit;
+    }
+}
 
 const wchar_t* rata_autotune_mode_name(RataAtMode mode) {
     static const wchar_t* kMNames[RATA_AT_MODE_COUNT] = {
@@ -157,7 +180,9 @@ void rata_autotune_reset(RataAutotune* at) {
     memset(at->mono, 0, sizeof(at->mono));
     at->wp               = 0;
     at->hop_cnt          = 0;
-    at->det_period       = at->sr / 220.0f;
+    at->dec_n            = 0u;
+    at->dec_acc          = 0.0f;
+    at->det_period       = at->det_sr / 220.0f;
     at->det_midi         = 57.0f;
     at->voiced           = false;
     at->cur_st           = 0.0f;
@@ -169,7 +194,7 @@ void rata_autotune_reset(RataAutotune* at) {
     at->midi_cursor      = 0u;
     at->midi_time_sec    = 0.0;
     at->midi_silence_sec = 0.0;
-    memset(at->file_notes, 0, sizeof(at->file_notes));
+    clear_file_notes(at);
     at->file_last_note   = -1;
     at->last_tgt_midi    = -1;
     if (at->pitch_l) rata_pitch_reset(at->pitch_l);
@@ -188,7 +213,9 @@ RataAutotune* rata_autotune_create(uint32_t sample_rate) {
     at->note_mask  = 0x0FFFu;
     at->trig_db    = -40.0f;
     at->wait_s     = 1.0f;
-    at->hop_len    = (sr_u > 60000u) ? 256u : 128u;
+    at->dec        = (sr_u > 120000u) ? 4u : (sr_u > 60000u) ? 2u : 1u;
+    at->det_sr     = (float)sr_u / (float)at->dec;
+    at->hop_len    = 128u * at->dec;
     at->pitch_l    = rata_pitch_create(sr_u);
     at->pitch_r    = rata_pitch_create(sr_u);
     if (!at->pitch_l || !at->pitch_r) {
@@ -215,7 +242,7 @@ void rata_autotune_set_params(RataAutotune* at, RataAtMode mode, int key,
         at->midi_cursor      = 0u;
         at->midi_time_sec    = 0.0;
         at->midi_silence_sec = 0.0;
-        memset(at->file_notes, 0, sizeof(at->file_notes));
+        clear_file_notes(at);
         at->file_last_note   = -1;
         at->last_tgt_midi    = -1;
     }
@@ -250,9 +277,16 @@ void rata_autotune_set_midi_seq(RataAutotune* at, const RataMidiSeq* seq) {
     at->midi_cursor      = 0u;
     at->midi_time_sec    = 0.0;
     at->midi_silence_sec = 0.0;
-    memset(at->file_notes, 0, sizeof(at->file_notes));
+    clear_file_notes(at);
     at->file_last_note   = -1;
     at->last_tgt_midi    = -1;
+}
+
+void rata_autotune_set_midi_ch(RataAutotune* at, int ch) {
+    if (!at || at->midi_ch == ch) return;
+    at->midi_ch = ch;
+    clear_file_notes(at);
+    at->file_last_note = -1;
 }
 
 void rata_autotune_get_status(const RataAutotune* at, bool* out_playing, int* out_target_midi, bool* out_has_file) {
@@ -279,9 +313,9 @@ static float yin_diff_at_lag(const float* mono, uint32_t base_idx, int W, int ta
 }
 
 static void detect_pitch_fast(RataAutotune* at) {
-    const int W = (at->sr > 60000.0f) ? 1024 : 640;
-    int min_lag = (int)(at->sr / 1100.0f);
-    int hi_lag  = (int)(at->sr / 65.0f);
+    const int W = 640;
+    int min_lag = (int)(at->det_sr / 1100.0f);
+    int hi_lag  = (int)(at->det_sr / 65.0f);
     if (min_lag < 20)   min_lag = 20;
     if (hi_lag > 1600)  hi_lag = 1600;
 
@@ -300,7 +334,7 @@ static void detect_pitch_fast(RataAutotune* at) {
     }
 
     float cmnd[1604];
-    int stride = (at->sr > 60000.0f) ? 3 : 2;
+    const int stride = 2;
     float running = 0.0f;
     cmnd[0] = 1.0f;
     for (int tau = 1; tau <= hi_lag; tau += stride) {
@@ -393,7 +427,7 @@ static void detect_pitch_fast(RataAutotune* at) {
 
     if (period >= (float)min_lag && period <= (float)hi_lag) {
         at->det_period = period;
-        at->det_midi   = 69.0f + 12.0f * log2f(at->sr / (period * 440.0f));
+        at->det_midi   = 69.0f + 12.0f * log2f(at->det_sr / (period * 440.0f));
         at->voiced     = true;
     } else {
         at->voiced = false;
@@ -451,8 +485,16 @@ void rata_autotune_process_stereo_ext(RataAutotune* at, float* lr, uint32_t fram
             float mono = 0.5f * (xl + xr);
             float mag = fmaxf(fabsf(xl), fabsf(xr));
             peak_or_rms2 += mag * mag;
-            at->mono[at->wp & RATA_AT_MASK] = mono;
-            at->wp++;
+            if (at->dec == 1u) {
+                at->mono[at->wp++ & RATA_AT_MASK] = mono;
+            } else {
+                at->dec_acc += mono;
+                if (++at->dec_n == at->dec) {
+                    at->mono[at->wp++ & RATA_AT_MASK] = at->dec_acc / (float)at->dec;
+                    at->dec_acc = 0.0f;
+                    at->dec_n   = 0u;
+                }
+            }
         }
 
         if (at->mode == RATA_AT_MIDI_FILE) {
@@ -467,7 +509,7 @@ void rata_autotune_process_stereo_ext(RataAutotune* at, float* lr, uint32_t fram
                         at->midi_cursor      = 0u;
                         at->midi_time_sec    = 0.0;
                         at->midi_silence_sec = 0.0;
-                        memset(at->file_notes, 0, sizeof(at->file_notes));
+                        clear_file_notes(at);
                         at->file_last_note   = -1;
                     }
                 }
@@ -482,7 +524,7 @@ void rata_autotune_process_stereo_ext(RataAutotune* at, float* lr, uint32_t fram
                         at->midi_cursor      = 0u;
                         at->midi_time_sec    = 0.0;
                         at->midi_silence_sec = 0.0;
-                        memset(at->file_notes, 0, sizeof(at->file_notes));
+                        clear_file_notes(at);
                         at->file_last_note   = -1;
                     } else {
                         at->midi_time_sec += dt_sec;
@@ -490,34 +532,25 @@ void rata_autotune_process_stereo_ext(RataAutotune* at, float* lr, uint32_t fram
                         if (loop_sec > 0.0 && at->midi_time_sec >= loop_sec) {
                             while (at->midi_cursor < seq->count &&
                                    seq->events[at->midi_cursor].time_sec <= loop_sec) {
-                                uint8_t n = seq->events[at->midi_cursor].note & 0x7Fu;
-                                uint32_t bit = 1u << (n & 31u);
-                                if (seq->events[at->midi_cursor].on) at->file_notes[n >> 5] |= bit;
-                                else                                 at->file_notes[n >> 5] &= ~bit;
+                                play_file_event(at, seq, &seq->events[at->midi_cursor]);
                                 at->midi_cursor++;
                             }
                             while (at->midi_time_sec >= loop_sec) {
                                 at->midi_time_sec -= loop_sec;
                             }
                             at->midi_cursor = 0u;
-                            memset(at->file_notes, 0, sizeof(at->file_notes));
+                            clear_file_notes(at);
                         }
                         while (at->midi_cursor < seq->count &&
                                seq->events[at->midi_cursor].time_sec <= at->midi_time_sec) {
-                            uint8_t n = seq->events[at->midi_cursor].note & 0x7Fu;
-                            uint32_t bit = 1u << (n & 31u);
-                            if (seq->events[at->midi_cursor].on) {
-                                at->file_notes[n >> 5] |= bit;
-                            } else {
-                                at->file_notes[n >> 5] &= ~bit;
-                            }
+                            play_file_event(at, seq, &seq->events[at->midi_cursor]);
                             at->midi_cursor++;
                         }
                     }
                 }
             } else {
                 at->midi_playing = false;
-                memset(at->file_notes, 0, sizeof(at->file_notes));
+                clear_file_notes(at);
             }
         }
 

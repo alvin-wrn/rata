@@ -1,0 +1,181 @@
+rata_preset=1
+category=voice
+tags=sidechain ducking radio microphone background podcast
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=1
+name=System Loopback
+x=196.0
+y=0.0
+dev_id=SYSTEM_LOOPBACK
+[node 2]
+kind=7
+proc_type=24
+name=Noise Reduction
+x=0.0
+y=104.0
+fx_reduce=12,0,40
+[node 3]
+kind=7
+proc_type=5
+name=Voice Level
+x=0.0
+y=208.0
+fx_threshold=-28,-60,0
+fx_ratio=3,1,20
+fx_knee=10,0,24
+fx_attack=8,0.1,200
+fx_release=140,5,2000
+fx_adaptive=60,0,100
+fx_sc_low_cut=100,20,500
+fx_makeup=8,-12,24
+[node 4]
+kind=7
+proc_type=5
+name=Music Ducking
+x=196.0
+y=312.0
+fx_threshold=-36,-60,0
+fx_ratio=6,1,20
+fx_knee=6,0,24
+fx_range=12,1,60
+fx_attack=40,0.1,200
+fx_hold=350,0,500
+fx_release=600,5,2000
+fx_detect=60,0,100
+fx_sc_low_cut=120,20,500
+[node 5]
+kind=7
+proc_type=6
+name=Limiter
+x=98.0
+y=416.0
+fx_ceiling=-1.5,-24,0
+[node 6]
+kind=9
+name=Audio Encoder
+x=98.0
+y=520.0
+[node 7]
+kind=11
+name=File
+x=98.0
+y=624.0
+exp_mode=0
+[wire 0]
+src=0
+sp=0
+dst=2
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=2
+dp=1
+[wire 2]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 3]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 4]
+src=3
+sp=0
+dst=5
+dp=0
+[wire 5]
+src=3
+sp=1
+dst=5
+dp=1
+[wire 6]
+src=1
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=1
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=3
+sp=0
+dst=4
+dp=2
+[wire 9]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 10]
+src=4
+sp=1
+dst=5
+dp=1
+[wire 11]
+src=5
+sp=0
+dst=6
+dp=0
+[wire 12]
+src=5
+sp=1
+dst=6
+dp=1
+[wire 13]
+src=6
+sp=0
+dst=7
+dp=1
+[wire 14]
+src=6
+sp=1
+dst=7
+dp=2
+[note 0]
+kind=1
+node=4
+color=2
+title=What it does
+text=Turns the music down while you talk. It listens to your voice through its Sidechain pin, not to the music.
+[note 1]
+kind=2
+node=4
+color=3
+key=Range (Max Reduction)
+title=Try changing it
+text=How far the music goes down under your voice.
+[note 2]
+kind=2
+node=4
+color=3
+key=Threshold
+title=Try changing it
+text=Music stays loud while you talk: lower it. It ducks when you only breathe: raise it.
+[note 3]
+kind=2
+node=4
+color=1
+key=# Timing
+title=Better left as it is
+text=Slow on purpose: the music comes back after the sentence, not between words.
+[note 4]
+kind=0
+color=0
+x=416.0
+y=0
+w=270
+h=200
+title=Music Ducks Under Voice
+text=Records you talking over the computer's sound: the music makes room every time you speak and comes back when you stop.\n\nUse headphones so the mic doesn't hear the speakers.

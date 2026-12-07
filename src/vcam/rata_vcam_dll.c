@@ -95,6 +95,7 @@ typedef struct RcSource {
     /* Frames from RATA */
     HANDLE                      map;
     RataVcamHeader*             hdr;
+    size_t                      view_bytes;      /* size of the mapped view */
     ULONGLONG                   last_open_try;
     int64_t                     last_seq;
     ULONGLONG                   last_deliver_ms;
@@ -155,9 +156,12 @@ static void src_try_open(RcSource* s) {
         if (!m) continue;
         RataVcamHeader* h = (RataVcamHeader*)MapViewOfFile(m, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
         if (!h) h = (RataVcamHeader*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
-        if (h && h->magic == RATA_VCAM_MAGIC && h->version == RATA_VCAM_VERSION && h->active) {
+        MEMORY_BASIC_INFORMATION mbi;
+        size_t bytes = (h && VirtualQuery(h, &mbi, sizeof(mbi))) ? mbi.RegionSize : 0;
+        if (bytes >= RATA_VCAM_HEADER_SIZE && h->magic == RATA_VCAM_MAGIC && h->version == RATA_VCAM_VERSION && h->active) {
             s->map = m;
             s->hdr = h;
+            s->view_bytes = bytes;
             s->last_seq = 0;
             return;
         }
@@ -186,9 +190,12 @@ static bool src_grab_frame(RcSource* s) {
     if (seq == 0 || seq == s->last_seq) return false;
     int slot = h->latest;
     if (slot < 0 || slot >= RATA_VCAM_SLOTS) return false;
+    /* This runs inside a Windows service: never read past the view, whatever the header says */
+    uint64_t at = RATA_VCAM_HEADER_SIZE + (uint64_t)slot * *(volatile uint32_t*)&h->slot_stride;
+    if (at + s->frame_bytes > s->view_bytes) return false;
     MemoryBarrier();
     int64_t s1 = h->slot_seq[slot];
-    const BYTE* px = (const BYTE*)h + RATA_VCAM_HEADER_SIZE + (size_t)slot * h->slot_stride;
+    const BYTE* px = (const BYTE*)h + (size_t)at;
     memcpy(s->last_frame, px, s->frame_bytes);
     MemoryBarrier();
     int64_t s2 = h->slot_seq[slot];

@@ -1,0 +1,167 @@
+rata_preset=1
+category=voice
+tags=microphone noise fan hum hiss denoise speech call
+new_layouts=1
+[node 0]
+kind=0
+name=Microphone
+x=0.0
+y=0.0
+dev_id=ROLE:MIC
+[node 1]
+kind=7
+proc_type=24
+name=Noise Reduction
+x=0.0
+y=104.0
+fx_reduce=18,0,40
+fx_threshold=6,-6,24
+fx_release=120,10,1000
+[node 2]
+kind=7
+proc_type=4
+name=EQ
+x=0.0
+y=208.0
+fx_on=1
+fx_b1_type=4
+fx_b1_freq=85,20,20000
+fx_b1_slope=3
+fx_b2_type=1
+fx_b2_freq=280,20,20000
+fx_b2_gain=-2.5,-24,24
+fx_b2_q=1,0.1,20
+fx_b4_type=1
+fx_b4_freq=3600,20,20000
+fx_b4_gain=2.5,-24,24
+fx_b4_q=0.8,0.1,20
+fx_b5_type=1
+fx_b5_freq=6800.0,20,20000
+fx_b5_q=1.4,0.1,20
+fx_b5_dynamic=1
+fx_b5_threshold=-38,-80,0
+fx_b5_ratio=6,1,20
+fx_b5_range=-9,-24,24
+fx_b5_attack=1,0.1,200
+fx_b5_release=60,5,2000
+[node 3]
+kind=7
+proc_type=5
+name=Compressor
+x=0.0
+y=312.0
+fx_threshold=-28,-60,0
+fx_ratio=3,1,20
+fx_knee=10,0,24
+fx_attack=8,0.1,200
+fx_release=140,5,2000
+fx_adaptive=60,0,100
+fx_sc_low_cut=100,20,500
+fx_makeup=8,-12,24
+[node 4]
+kind=7
+proc_type=6
+name=Limiter
+x=0.0
+y=416.0
+fx_input=3,0,24
+fx_ceiling=-1.5,-24,0
+[node 5]
+kind=3
+name=Speakers / Headphones
+x=0.0
+y=520.0
+dev_id=ROLE:OUT
+muted=1
+[wire 0]
+src=0
+sp=0
+dst=1
+dp=0
+[wire 1]
+src=0
+sp=0
+dst=1
+dp=1
+[wire 2]
+src=1
+sp=0
+dst=2
+dp=0
+[wire 3]
+src=1
+sp=1
+dst=2
+dp=1
+[wire 4]
+src=2
+sp=0
+dst=3
+dp=0
+[wire 5]
+src=2
+sp=1
+dst=3
+dp=1
+[wire 6]
+src=3
+sp=0
+dst=4
+dp=0
+[wire 7]
+src=3
+sp=1
+dst=4
+dp=1
+[wire 8]
+src=4
+sp=0
+dst=5
+dp=0
+[wire 9]
+src=4
+sp=1
+dst=5
+dp=1
+[note 0]
+kind=1
+node=1
+color=2
+title=What it does
+text=Learns the steady noise around you (fan, air conditioning, hiss) and takes it down, also while you talk. It adds no delay.
+[note 1]
+kind=2
+node=1
+color=3
+key=Reduction
+title=Try changing it
+text=How much quieter the noise gets. If the voice starts to sound hollow, go back a little.
+[note 2]
+kind=2
+node=1
+color=3
+key=Hum Removal
+title=Try changing it
+text=An electric hum under the voice? Raise it. Mains Frequency is 50 Hz in most of the world and 60 Hz in most of America.
+[note 3]
+kind=1
+node=2
+color=2
+title=What it does
+text=Cuts the rumble, thins the boxy area, lifts the consonants. Band 5 turns harsh esses down only when they happen.
+[note 4]
+kind=2
+node=4
+color=3
+key=Input Gain
+title=Try changing it
+text=Too quiet or too loud overall? Change it only here.
+[note 5]
+kind=0
+color=0
+x=220.0
+y=0
+w=270
+h=251
+title=Voice in a Noisy Room
+text=For a room with a fan, a computer or air conditioning.\n\nAfter starting, stay quiet for a few seconds so it hears the noise alone.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.

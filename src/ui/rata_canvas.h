@@ -41,6 +41,7 @@ typedef struct RataCanvasOverlay {
     const uint32_t* bg_px;     /* Optional pre-scaled BGRA pixels (size bg_w * bg_h covering vp) */
     int             bg_w;
     int             bg_h;
+    uint32_t        bg_ver;    /* Another number when the pixels change */
 } RataCanvasOverlay;
 
 /* The map the canvas shows and hits: 0 the main map, v + 1 the inside of variant v. A node
@@ -60,6 +61,7 @@ bool rata_canvas_tick_anim(RataViewConfig* cfg, RataCanvasAnim* anim);
 bool rata_canvas_locate(RataViewConfig* cfg, RataCanvasAnim* anim, const RataNode* nodes, int max_nodes, RataLocateTarget target);
 bool rata_canvas_organize_selected(RataAppState* st, const bool* sel_nodes, RataLocateTarget dir);
 
+void rata_canvas_free_fonts(void);   /* The card fonts, when the window goes */
 void rata_canvas_node_pin_counts(const RataAppState* st, int node_idx, int* out_in_cnt, int* out_out_cnt);
 bool rata_canvas_get_pin_pos(const RataAppState* st, RECT vp, int node_idx, bool is_in, int pin_idx, float* out_sx, float* out_sy);
 bool rata_canvas_hit_pin(const RataAppState* st, RECT vp, int sx, int sy, int* out_node, bool* out_is_in, int* out_pin);

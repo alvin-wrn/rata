@@ -48,6 +48,9 @@ bool rata_undo_can_redo(const RataUndo* u);
 bool rata_undo_undo(RataUndo* u, RataAppState* st);
 bool rata_undo_redo(RataUndo* u, RataAppState* st);
 
+/* Puts another state's map (an opened project) into st as one undoable step */
+bool rata_undo_load(RataUndo* u, RataAppState* st, const RataAppState* from);
+
 /* The current state becomes the recorded one without adding a step (after the caller's
    own adjustments to a restored state) */
 void rata_undo_rebase(RataUndo* u, const RataAppState* st);

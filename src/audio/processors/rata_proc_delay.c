@@ -22,8 +22,7 @@ typedef struct Delay {
     uint32_t     ap_len[2][DLY_N_AP];
     RataBq       lc, hc;
     bool         lc_on, hc_on;
-    RataEqBiquad fb_eq[RATA_EQ_BANDS];
-    bool         fb_on;
+    RataEqBank   fb_eq;
     float        t_cur[2];
     bool         t_init;
     double       lfo_ph, fl_ph;
@@ -77,9 +76,7 @@ void rata_delay_reset(void* p)
     }
     rata_bq_clear(&d->lc);
     rata_bq_clear(&d->hc);
-    for (int b = 0; b < RATA_EQ_BANDS; ++b) {
-        d->fb_eq[b].z1[0] = d->fb_eq[b].z1[1] = d->fb_eq[b].z2[0] = d->fb_eq[b].z2[1] = 0.0f;
-    }
+    rata_eq_bank_clear(&d->fb_eq);
     d->t_init = false;
     d->s_init = false;
     d->duck_env = 0.0f;
@@ -97,7 +94,7 @@ void rata_delay_update(void* p, const RataFxSettings* fx, uint32_t sr)
     d->hc_on = hc < nyq && hc < 19990.0;
     if (d->lc_on) rata_bq_hp(&d->lc, lc, 0.7071, fs); else rata_bq_identity(&d->lc);
     if (d->hc_on) rata_bq_lp(&d->hc, hc, 0.7071, fs); else rata_bq_identity(&d->hc);
-    d->fb_on = rata_eq_bank_design(d->fb_eq, &fx->curve[RATA_DLY_C_FB], sr);
+    rata_eq_bank_design(&d->fb_eq, &fx->curve[RATA_DLY_C_FB], sr);
 }
 
 /* Safety limiter of the loop: exactly linear up to 1.0, then a knee with continuous slope
@@ -235,7 +232,7 @@ void rata_delay_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n
             if (filt) {
                 if (d->lc_on) x = rata_bq_tick(&d->lc, c, x);
                 if (d->hc_on) x = rata_bq_tick(&d->hc, c, x);
-                if (d->fb_on) x = rata_eq_bank_tick(d->fb_eq, c, x);
+                if (d->fb_eq.active) x = rata_eq_bank_tick(&d->fb_eq, c, x);
             }
             if (diff_g > 0.0f) {
                 for (int a = 0; a < DLY_N_AP; ++a) {
@@ -280,6 +277,6 @@ void rata_delay_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n
     }
     rata_bq_flush(&d->lc);
     rata_bq_flush(&d->hc);
-    if (d->fb_on) rata_eq_bank_flush(d->fb_eq);
+    if (d->fb_eq.active) rata_eq_bank_flush(&d->fb_eq);
     d->duck_env = rata_flush(d->duck_env);
 }

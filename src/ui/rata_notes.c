@@ -1,6 +1,7 @@
 #include "ui/rata_notes.h"
 #include "ui/rata_canvas.h"
 #include "ui/rata_svg_icons.h"
+#include "ui/rata_uigpu.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -203,7 +204,7 @@ static void flow_piece(NoteFlow* fl, HFONT f, const wchar_t* s, int n, int x, in
     if (!fl->xf || y + lh > fl->max_h) return;
     HGDIOBJ of = SelectObject(fl->hdc, f);
     SetTextColor(fl->hdc, col);
-    TextOutW(fl->hdc, x, y, s, n);
+    rata_text_out(fl->hdc, x, y, NULL, s, n);
     SelectObject(fl->hdc, of);
     if (is_link && fl->links && fl->ui->n_hits < RATA_NOTE_MAX_HITS) {
         RECT r = xf_rect(fl->xf, (float)x, (float)y, (float)(x + text_w(fl->hdc, f, s, n)), (float)(y + lh));
@@ -330,6 +331,12 @@ static float sd_box(float u, float v, float hw, float hh) {
    folded over, a soft shadow that grows under that corner. Centre and half sizes in pixels. */
 static void draw_paper(RataSurface* s, float cx, float cy, float hw, float hh, float ang, float z,
                        COLORREF paper, bool sel, COLORREF sel_col, bool dark) {
+    if (s->gpu) {
+        RECT clip = { 0, 0, s->w, s->h };
+        if (s->has_clip) clip = s->clip;
+        rata_uigpu_paper(s->gpu, clip, cx, cy, hw, hh, ang, z, paper, sel, sel_col, dark ? 0.46f : 0.22f);
+        return;
+    }
     float ca = cosf(ang), sa = sinf(ang);
     float cut = 15.0f * z;
     if (cut < 6.0f) cut = 6.0f;

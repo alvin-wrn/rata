@@ -14,8 +14,55 @@ typedef struct RawNoteEv {
     uint64_t tick;
     uint32_t order;
     uint8_t  note;
+    uint8_t  ch;
     bool     on;
 } RawNoteEv;
+
+typedef struct RawNotes {
+    RawNoteEv* ev;
+    size_t     cnt, cap;
+    uint32_t   order;
+} RawNotes;
+
+static bool push_note(RawNotes* n, uint64_t tick, uint8_t ch, uint8_t note, bool on) {
+    if (n->cnt >= n->cap) {
+        size_t nc = n->cap ? n->cap * 2u : 256u;
+        RawNoteEv* e = (RawNoteEv*)realloc(n->ev, nc * sizeof(RawNoteEv));
+        if (!e) return false;
+        n->ev  = e;
+        n->cap = nc;
+    }
+    n->ev[n->cnt++] = (RawNoteEv){ tick, n->order++, note, ch, on };
+    return true;
+}
+
+/* The On of a note on the tick the list ends at; NULL if there is none */
+static RawNoteEv* on_now(RawNotes* n, uint64_t tick, uint8_t ch, uint8_t note) {
+    for (size_t i = n->cnt; i > 0u && n->ev[i - 1u].tick == tick; --i) {
+        RawNoteEv* e = &n->ev[i - 1u];
+        if (e->on && e->ch == ch && e->note == note) return e;
+    }
+    return NULL;
+}
+
+/* Keeps the notes of a track balanced: a note struck again while it sounds ends first (twice on
+   one tick is once), an Off without its On is dropped, and so is a note that ends on the tick it
+   starts. held: per channel and note, the notes of this track that sound. */
+static bool add_note(RawNotes* n, uint64_t tick, uint8_t ch, uint8_t note, bool on, bool held[16][128]) {
+    if (on) {
+        if (held[ch][note] && on_now(n, tick, ch, note)) return true;
+        if (held[ch][note] && !push_note(n, tick, ch, note, false)) return false;
+        held[ch][note] = true;
+        return push_note(n, tick, ch, note, true);
+    }
+    if (!held[ch][note]) return true;
+    held[ch][note] = false;
+    RawNoteEv* e = on_now(n, tick, ch, note);
+    if (!e) return push_note(n, tick, ch, note, false);
+    memmove(e, e + 1, (size_t)(n->ev + n->cnt - (e + 1)) * sizeof(*e));
+    n->cnt--;
+    return true;
+}
 
 typedef struct RawTempoEv {
     uint64_t tick;
@@ -106,17 +153,16 @@ RataMidiSeq* rata_midi_load_file(const wchar_t* path) {
         if (ppqn == 0u) ppqn = 480u;
     }
 
-    size_t n_cap = 256u, n_cnt = 0u;
-    RawNoteEv* notes = (RawNoteEv*)malloc(n_cap * sizeof(RawNoteEv));
+    RawNotes rn;
+    memset(&rn, 0, sizeof(rn));
     size_t t_cap = 32u, t_cnt = 0u;
     RawTempoEv* tempos = (RawTempoEv*)malloc(t_cap * sizeof(RawTempoEv));
-    if (!notes || !tempos) {
-        free(notes); free(tempos); free(raw);
+    if (!tempos) {
+        free(raw);
         return NULL;
     }
     tempos[t_cnt++] = (RawTempoEv){ 0ULL, 500000u }; /* Default 120 BPM */
 
-    uint32_t seq_ord = 0u;
     uint64_t max_eot_tick = 0ULL;
     uint64_t max_note_tick = 0ULL;
     for (uint16_t tr = 0; tr < ntrks && (end - p) >= 8; ++tr) {
@@ -133,6 +179,8 @@ RataMidiSeq* rata_midi_load_file(const wchar_t* path) {
 
         uint64_t tick = 0ULL;
         uint8_t running = 0u;
+        bool held[16][128];
+        memset(held, 0, sizeof(held));
         while (p < trk_end) {
             uint32_t delta = 0u;
             if (!read_vlq(&p, trk_end, &delta)) break;
@@ -193,16 +241,14 @@ RataMidiSeq* rata_midi_load_file(const wchar_t* path) {
 
                 if (hi == 0x80u || hi == 0x90u) {
                     bool is_on = (hi == 0x90u && d2 > 0u);
-                    if (n_cnt >= n_cap) {
-                        size_t nc = n_cap * 2u;
-                        RawNoteEv* nn = (RawNoteEv*)realloc(notes, nc * sizeof(RawNoteEv));
-                        if (!nn) break;
-                        notes = nn;
-                        n_cap = nc;
-                    }
-                    notes[n_cnt++] = (RawNoteEv){ tick, seq_ord++, (uint8_t)(d1 & 0x7Fu), is_on };
+                    if (!add_note(&rn, tick, st & 0x0Fu, d1 & 0x7Fu, is_on, held)) break;
                     if (tick > max_note_tick) max_note_tick = tick;
                 }
+            }
+        }
+        for (int c = 0; c < 16; ++c) {               /* notes the track never ends */
+            for (int k = 0; k < 128; ++k) {
+                if (held[c][k]) add_note(&rn, tick, (uint8_t)c, (uint8_t)k, false, held);
             }
         }
         if (tick > max_eot_tick) max_eot_tick = tick;
@@ -210,6 +256,8 @@ RataMidiSeq* rata_midi_load_file(const wchar_t* path) {
     }
 
     free(raw);
+    RawNoteEv* notes = rn.ev;
+    size_t     n_cnt = rn.cnt;
 
     if (t_cnt > 1u) qsort(tempos, t_cnt, sizeof(RawTempoEv), cmp_tempo);
     if (n_cnt > 1u) qsort(notes,  n_cnt, sizeof(RawNoteEv),  cmp_note);
@@ -226,6 +274,9 @@ RataMidiSeq* rata_midi_load_file(const wchar_t* path) {
             return NULL;
         }
     }
+
+    seq->only_drums = true;
+    for (size_t i = 0; i < n_cnt; ++i) if (notes[i].ch != 9u) seq->only_drums = false;
 
     size_t ti = 0u;
     uint64_t prev_tick = 0ULL;
@@ -253,6 +304,7 @@ RataMidiSeq* rata_midi_load_file(const wchar_t* path) {
         }
         seq->events[i].time_sec = cur_sec;
         seq->events[i].note     = notes[i].note;
+        seq->events[i].ch       = notes[i].ch;
         seq->events[i].on       = notes[i].on;
         if (cur_sec > seq->duration_sec) seq->duration_sec = cur_sec;
     }

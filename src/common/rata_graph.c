@@ -1,4 +1,5 @@
 #include "common/rata_graph.h"
+#include "common/rata_node.h"
 
 #include <string.h>
 
@@ -32,7 +33,7 @@ void rata_graph_pin_counts(const RataAppState* st, int node, int* out_in, int* o
         case RATA_NODE_LAYOUT:
         case RATA_NODE_VIDEO_PROC:
         case RATA_NODE_VIDEO_ENC:  nin = nout = 1; break;
-        case RATA_NODE_AUDIO_PROC:
+        case RATA_NODE_AUDIO_PROC: nin = rata_node_has_sidechain(&st->nodes[node]) ? 3 : 2; nout = 2; break;
         case RATA_NODE_AUDIO_ENC:  nin = nout = 2; break;
         case RATA_NODE_EXPORT:
         case RATA_NODE_STREAM:     nin = 3; break;
@@ -225,47 +226,27 @@ int rata_graph_prune_invalid(RataAppState* st) {
    Queries
    --------------------------------------------------------------------------------------------- */
 
-int rata_graph_topo_order(const RataNode* nodes, const RataWire* wires, int* out_order) {
-    int  indeg[RATA_MAX_NODES];
-    bool done[RATA_MAX_NODES];
-    memset(indeg, 0, sizeof(indeg));
-    memset(done, 0, sizeof(done));
-
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-        const RataWire* wr = &wires[w];
-        if (!wr->used) continue;
-        if (wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES) continue;
-        if (wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) continue;
-        if (!nodes[wr->src_node].used || !nodes[wr->dst_node].used) continue;
-        if (nodes[wr->dst_node].kind == RATA_NODE_BUS) continue;
-        indeg[wr->dst_node]++;
-    }
+void rata_graph_topo_order(int n, const int* src, const int* dst, int n_edges, int* out_order, int* work) {
+    int* indeg = work;
+    int* done  = work + n;
+    memset(work, 0, (size_t)n * 2u * sizeof(int));
+    for (int e = 0; e < n_edges; ++e) indeg[dst[e]]++;
 
     int cnt = 0;
     bool progress = true;
     while (progress) {
         progress = false;
-        for (int i = 0; i < RATA_MAX_NODES; ++i) {
-            if (!nodes[i].used || done[i] || indeg[i] != 0) continue;
-            done[i] = true;
+        for (int i = 0; i < n; ++i) {
+            if (done[i] || indeg[i] != 0) continue;
+            done[i] = 1;
             out_order[cnt++] = i;
             progress = true;
-            for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-                const RataWire* wr = &wires[w];
-                if (!wr->used || wr->src_node != i) continue;
-                if (wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) continue;
-                if (!nodes[wr->dst_node].used || nodes[wr->dst_node].kind == RATA_NODE_BUS) continue;
-                indeg[wr->dst_node]--;
-            }
+            for (int e = 0; e < n_edges; ++e) if (src[e] == i) indeg[dst[e]]--;
         }
     }
     /* A cycle cannot be created through the UI; keep any leftover node processable anyway. */
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
-        if (nodes[i].used && !done[i]) out_order[cnt++] = i;
-    }
-    return cnt;
+    for (int i = 0; i < n; ++i) if (!done[i]) out_order[cnt++] = i;
 }
-
 int rata_graph_video_upstream(const RataAppState* st, int src_node, int* out_procs, int max_procs, int* out_nprocs) {
     if (out_nprocs) *out_nprocs = 0;
     if (!st) return -1;

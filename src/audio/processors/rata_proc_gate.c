@@ -1,6 +1,6 @@
 /* Gate: downward expander with hysteresis (table-driven).
 
-   detector  : low / high cut on the detection signal only, then a peak follower (instant rise,
+   detector  : the signal itself or, when the Sidechain pin is wired, what arrives there; low / high cut on the detection signal only, then a peak follower (instant rise,
                held 15 ms so a low note never ripples, 10 ms fall); Stereo Link moves each
                channel's level toward the louder one
    state     : opens above the threshold, closes below threshold - hysteresis. Open, the gain is
@@ -19,13 +19,14 @@ typedef struct Gte {
     float    sr;
     RataBq   lc, hc;
     bool     lc_on, hc_on;
+    const float* sc;         /* external sidechain of this block, or NULL */
     RataDl   la[2];
     float    pk[2];
     uint32_t pk_hold[2];
     bool     open[2];
     float    gr[2];          /* smoothed gain, dB (<= 0) */
     uint32_t hold[2];
-    float    s_mix;
+    float    s_mix, s_lis;
     bool     s_init;
     float    m_in, m_gr;     /* meters of the last block: loudest detector level, least reduction */
 } Gte;
@@ -83,6 +84,8 @@ void rata_gate_update(void* p, const RataFxSettings* fx, uint32_t sr)
     g->hc_on = hc;
 }
 
+void rata_gate_sidechain(void* p, const float* sc) { if (p) ((Gte*)p)->sc = sc; }
+
 void rata_gate_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
 {
     Gte* g = (Gte*)p;
@@ -100,10 +103,14 @@ void rata_gate_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
     float link  = rata_proc_clampf(v[RATA_GTE_LINK] * 0.01f, 0.0f, 1.0f);
     uint32_t la = (uint32_t)(rata_proc_clampf(v[RATA_GTE_LOOKAHEAD], 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS) * 0.001f * sr + 0.5f);
     float t_mix = rata_proc_clampf(v[RATA_GTE_MIX] * 0.01f, 0.0f, 1.0f);
+    float t_lis = v[RATA_GTE_LISTEN] >= 0.5f ? 1.0f : 0.0f;
+    const float* sc = g->sc;
+    g->sc = NULL;
     const uint32_t pk_hold_n = (uint32_t)(0.015f * sr);
     const float k_pk = rata_coef_ms(10.0f, sr), ks = rata_coef_ms(20.0f, sr);
     if (!g->s_init) {
         g->s_mix = t_mix;
+        g->s_lis = t_lis;
         g->gr[0] = g->gr[1] = rata_gate_curve_gr(-120.0f, thr, ratio, knee, range);   /* starts closed */
         g->s_init = true;
     }
@@ -111,11 +118,14 @@ void rata_gate_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
 
     for (uint32_t f = 0; f < n; ++f) {
         float x[2] = { lr[f * 2u], lr[f * 2u + 1u] };
+        float heard[2];
         g->s_mix += (t_mix - g->s_mix) * ks;
+        g->s_lis += (t_lis - g->s_lis) * ks;
         for (int c = 0; c < 2; ++c) {
-            float s = x[c];
+            float s = sc ? sc[f * 2u + (uint32_t)c] : x[c];
             if (g->lc_on) s = rata_bq_tick(&g->lc, c, s);
             if (g->hc_on) s = rata_bq_tick(&g->hc, c, s);
+            heard[c] = s;
             s = fabsf(s);
             if (s >= g->pk[c])          { g->pk[c] = s; g->pk_hold[c] = pk_hold_n; }
             else if (g->pk_hold[c] > 0u) --g->pk_hold[c];
@@ -140,7 +150,8 @@ void rata_gate_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
             rata_dl_write(&g->la[c], x[c]);
             float xd = (la > 0u) ? rata_dl_read_int(&g->la[c], la + 1u) : x[c];
             float wet = xd * rata_db_to_lin(g->gr[c]);
-            lr[f * 2u + (uint32_t)c] = xd + g->s_mix * (wet - xd);
+            float y = xd + g->s_mix * (wet - xd);
+            lr[f * 2u + (uint32_t)c] = y + g->s_lis * (heard[c] - y);
         }
     }
     for (int c = 0; c < 2; ++c) { g->pk[c] = rata_flush(g->pk[c]); g->gr[c] = rata_flush(g->gr[c]); }

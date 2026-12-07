@@ -344,8 +344,8 @@ void rata_te_draw_line(RataTextEdit* te, RataSurface* s, RECT r, const RataTeSty
     of = SelectObject(hdc, st->font);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, st->text);
-    if (n > 0) ExtTextOutW(hdc, te->org_x, ty, ETO_CLIPPED, &clip, d, (UINT)n, NULL);
-    if (st->suffix && wsuf > 0) ExtTextOutW(hdc, te->org_x + wtxt, ty, ETO_CLIPPED, &clip, st->suffix, (UINT)wcslen(st->suffix), NULL);
+    if (n > 0) rata_text_out(hdc, te->org_x, ty, &clip, d, n);
+    if (st->suffix && wsuf > 0) rata_text_out(hdc, te->org_x + wtxt, ty, &clip, st->suffix, (int)wcslen(st->suffix));
     SelectObject(hdc, of);
     GdiFlush();
     if (st->focused && !rata_te_has_sel(te) && ((GetTickCount() / 500u) & 1u) == 0u) {

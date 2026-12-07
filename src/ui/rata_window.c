@@ -15,10 +15,13 @@
 #include "video/rata_screen.h"
 #include "video/rata_export.h"
 #include "video/rata_stream.h"
+#include "video/rata_vfx.h"
+#include "stream/rata_videnc.h"
 #include "vcam/rata_vcam.h"
 #include "common/rata_node.h"
 #include "common/rata_graph.h"
 #include "common/rata_variant.h"
+#include "common/rata_arrange.h"
 #include "ui/rata_theme.h"
 #include "ui/rata_draw.h"
 #include "ui/rata_svg_icons.h"
@@ -27,11 +30,14 @@
 #include "ui/rata_hotkeys.h"
 #include "ui/rata_varpanel.h"
 #include "ui/rata_analyzer.h"
+#include "ui/rata_underlay.h"
 #include "ui/rata_menu.h"
 #include "ui/rata_notes.h"
 #include "ui/rata_library.h"
 #include "ui/rata_textedit.h"
 #include "ui/rata_undo.h"
+#include "ui/rata_diagnosis.h"
+#include "ui/rata_match_view.h"
 #include "common/rata_preset.h"
 
 #include <windowsx.h>
@@ -49,7 +55,8 @@
 #define RATA_TB_H               34
 #define RATA_SB_H               26
 #define RATA_LEFT_W             340
-#define RATA_RIGHT_W            340
+#define RATA_RIGHT_MIN_W        340
+#define RATA_RIGHT_MAX_W        640
 #define RATA_TIMER_ANIM         1
 #define RATA_TIMER_DEV_REFRESH  2
 #define RATA_MSG_DEV_CHANGE     (WM_APP + 10)
@@ -71,7 +78,10 @@ typedef enum RataModalMode {
     MODAL_PRESET_RENAME,    /* modal_bus_idx: preset index */
     MODAL_RENAME_VARIANT,   /* modal_bus_idx: variant slot */
     MODAL_RENAME_POSITION,  /* modal_bus_idx: variant slot * 32 + position */
-    MODAL_NOTE              /* the note editor (its own drawing and keys) */
+    MODAL_RENAME_NODE,      /* modal_bus_idx: node */
+    MODAL_NOTE,             /* the note editor (its own drawing and keys) */
+    MODAL_CONFIRM_CLOSE,    /* closing while recording or live: a question, no field */
+    MODAL_SRC_TEXT          /* modal_node_idx: text source */
 } RataModalMode;
 
 typedef enum RataDspParamId {
@@ -115,7 +125,16 @@ typedef enum RataDspParamId {
     DSP_PARAM_SCR_BITRATE,
     DSP_PARAM_VP_HUE,
     DSP_PARAM_VP_SAT,
-    DSP_PARAM_VP_LIGHT
+    DSP_PARAM_VP_LIGHT,
+    DSP_PARAM_TUNER_REF,
+    DSP_PARAM_VENC_QUALITY,
+    DSP_PARAM_VENC_MAX,
+    DSP_PARAM_VENC_KEYINT,
+    DSP_PARAM_VENC_SPEED,
+    DSP_PARAM_AENC_OFFSET,
+    DSP_PARAM_EXP_SPLIT_MIN,
+    DSP_PARAM_EXP_SPLIT_MB,
+    DSP_PARAM_STR_MIN
 } RataDspParamId;
 
 typedef struct RataEqUiBoxes {
@@ -128,6 +147,9 @@ typedef struct RataEqUiBoxes {
     RECT xmax;
     RECT mix_slider;
     RECT mix_val;
+    RECT mode;          /* EQ: Bands | Draw */
+    RECT pt_x;          /* the selected point, as numbers */
+    RECT pt_y;
 } RataEqUiBoxes;
 
 typedef struct RataLayUiSlot {
@@ -157,6 +179,8 @@ typedef struct RataLayUiSlot {
     RECT btn_key;       /* its global hotkey */
     RECT btn_key_clr;
     RECT sld_opacity;   /* view opacity track */
+    RECT btn_blend;
+    RECT btn_filter;
 } RataLayUiSlot;
 
 /* Hit boxes of the inspector controls: cleared before every repaint, so a control that is
@@ -164,6 +188,8 @@ typedef struct RataLayUiSlot {
 typedef struct RataInspHits {
     RECT               r_insp_nd_mode;
     RECT               r_insp_nd_buf;
+    RECT               r_insp_ch_pair[17];      /* Auto, then channels 1-2, 3-4 ... */
+    RECT               r_insp_level[2];         /* [to app] a click forgets the clipping */
     RECT               r_insp_sr;
     RECT               r_insp_scr_rec;
     RECT               r_insp_scr_res;
@@ -180,7 +206,14 @@ typedef struct RataInspHits {
     RECT               r_insp_scr_flip_h;
     RECT               r_insp_scr_flip_v;
     RECT               r_insp_scr_orient_reset;
-    RECT               r_insp_lay_fade;         /* Layout: fullscreen switch crossfade */
+    RECT               r_insp_lay_fade;         /* Layout: length of the transition */
+    RECT               r_insp_lay_trans;
+    RECT               r_insp_lay_trans_var;
+    RECT               r_insp_scr_filter;       /* Video Encoder */
+    RECT               r_insp_src;              /* Screen: image file or text */
+    RECT               r_insp_src_font;         /* text source: font */
+    RECT               r_insp_vc_lut;           /* Color: .cube file */
+    RECT               r_insp_vc_lut_clr;
     RECT               r_insp_scr_crop_mm;
     RECT               r_insp_scr_crop_frame;
     RECT               r_insp_scr_crop_box;
@@ -208,6 +241,7 @@ typedef struct RataInspHits {
     RECT               r_insp_vp_cv_reset;
     RECT               r_insp_vp_cv_plot;
     RECT               r_insp_tuner_btn;
+    RECT               r_insp_tuner_ref;
     RECT               r_insp_at_btn;
     RECT               r_insp_at_mode;
     RECT               r_insp_at_strict_slider;
@@ -222,6 +256,7 @@ typedef struct RataInspHits {
     RECT               r_insp_at_wait_slider;
     RECT               r_insp_at_wait_val;
     RECT               r_insp_at_midi_dev;
+    RECT               r_insp_at_midi_ch;
     RECT               r_insp_at_kbd_oct_dn;
     RECT               r_insp_at_kbd_oct_up;
     RECT               r_insp_at_mix_slider;
@@ -282,7 +317,8 @@ typedef struct RataInspHits {
     RECT               fx_min[RATA_FX_MAX_PARAMS];
     RECT               fx_max[RATA_FX_MAX_PARAMS];
     RECT               fx_slider[RATA_FX_MAX_PARAMS];
-    RECT               fx_ctl[RATA_FX_MAX_PARAMS];   /* choice dropdown / toggle pill */
+    RECT               fx_ctl[RATA_FX_MAX_PARAMS];   /* choice dropdown / toggle pill / Tap of a tempo */
+    RECT               fx_tempo_all;
     RataEqUiBoxes      fx_cv[RATA_FX_MAX_CURVES];
     RECT               r_insp_proc_type;
     RECT               r_insp_vp_type;
@@ -293,8 +329,25 @@ typedef struct RataInspHits {
     RECT               r_insp_aenc_bits;
     RECT               r_insp_aenc_dither;
     RECT               r_insp_aenc_flac;
-    RECT               r_insp_venc_q;       /* MJPEG quality slider */
+    RECT               r_insp_venc_q;       /* quality slider: MJPEG, and constant quality of H.264 / HEVC */
+    RECT               r_insp_venc_q_val;
     RECT               r_insp_venc_sub;     /* MJPEG chroma dropdown */
+    RECT               r_insp_venc_rc[RATA_VENC_RC_COUNT];
+    RECT               r_insp_venc_max;
+    RECT               r_insp_venc_speed;
+    RECT               r_insp_venc_speed_val;
+    RECT               r_insp_venc_key;
+    RECT               r_insp_venc_bf;
+    RECT               r_insp_venc_prof;
+    RECT               r_insp_venc_engine;
+    RECT               r_insp_aenc_off;
+    RECT               r_insp_aenc_off_val;
+    RECT               r_insp_exp_pause;
+    RECT               r_insp_exp_tracks;
+    RECT               r_insp_exp_split_min;
+    RECT               r_insp_exp_split_mb;
+    RECT               r_insp_str_dyn;
+    RECT               r_insp_str_min;
     RECT               r_insp_exp_rec;
     RECT               r_insp_exp_mode;
     RECT               r_insp_exp_same;
@@ -369,6 +422,14 @@ typedef struct RataWinState {
     int                wire_src_node;
     bool               wire_src_is_in;
     int                wire_src_pin;
+    bool               loose;            /* a wire was let go over the empty map: the next node added takes it */
+    int                hov_zone;         /* where the mouse was: 1 = plain map, 2 = inspector, 0 = anywhere else */
+    double             tap_ms[8];        /* Tap of a tempo: the last taps */
+    int                n_taps, tap_node;
+    bool               anim_was;         /* paint_anim when the message being handled came in */
+    float              wheel_rest;       /* part of a scroll step a touchpad has not filled yet */
+    bool               set_clip_ok;      /* settings copied from a node (Ctrl+Shift+C) */
+    RataNode           set_clip;
 
     /* Left-click marquee selection */
     bool               marquee;
@@ -383,6 +444,10 @@ typedef struct RataWinState {
     int                modal_node_idx;
     int                modal_param_id;
     char               modal_title[64];
+    char               modal_init[48];     /* the number as it was opened: left alone, nothing changes */
+    int                modal_ih;           /* legacy number: its box in ih, -1 none */
+    bool               modal_inline;       /* drawn in place of the number, not as a dialog */
+    bool               press_insp;         /* the press being handled is on an inspector control */
     char               modal_buf[256];     /* UTF-8 copy of modal_w, read by the commits */
     wchar_t            modal_w[256];
     RataTextEdit       modal_te;
@@ -426,6 +491,18 @@ typedef struct RataWinState {
     int                insp_drag_slider; /* 0=none, 1=vol, 2=norm, 3=pitch, 4=at_strict, 5=thresh, 6=ratio, 7=makeup, 8=lim_ceil, 9..14=dry/wet mix */
     int                eq_drag_kind;     /* 0 = Corrective EQ, 1 = Tonal EQ */
     int                eq_drag_pt;       /* -1 or point index */
+    /* Pointer the drags follow: the mouse, or a tenth of its movement with Shift */
+    float              vd_x, vd_y;
+    float              vd_x0, vd_y0;     /* where it began */
+    int                vd_px, vd_py;     /* last real mouse position */
+    bool               vd_fine;
+    bool               fx_scrubbing;     /* a number is being dragged (not just pressed) */
+    int                fx_range_part;    /* range control: 0 low end, 1 high end, 2 both */
+    bool               fx_seg[RATA_FX_MAX_PARAMS];   /* choice drawn as a row of buttons */
+    uint8_t            cv_sel[RATA_FX_MAX_CURVES];   /* selected point of each curve + 1, 0 none */
+    int                cv_sel_node;
+    bool               underlay;         /* a curve shows the live spectrum: the inspector keeps repainting */
+    bool               eq_draw;          /* EQ graph: the mouse draws the curve (else it moves the bands) */
     int                insp_scroll;
     int                insp_max_scroll;
     RECT               r_insp_panel;
@@ -438,12 +515,8 @@ typedef struct RataWinState {
     bool               paint_anim;
     bool               paint_from_timer; /* this repaint was triggered by the animation timer */
     DWORD              last_anim_paint;
-    uint32_t*          insp_bg;          /* saved canvas pixels behind the inspector panel */
-    int                insp_bg_w, insp_bg_h;
-    bool               insp_bg_valid;
-    uint32_t*          lib_cache;        /* saved library panel; reused on timer-driven repaints */
-    int                lib_cache_w, lib_cache_h;
-    bool               lib_cache_valid;
+    bool               insp_bg_valid;    /* the surface keeps the canvas behind the inspector panel */
+    bool               lib_cache_valid;  /* ...and the library panel; reused on timer-driven repaints */
     RataInspHits       ih;
     int                scr_crop_drag_mode; /* -1=none, 0=move, 1=TL, 2=TR, 3=BL, 4=BR */
     float              scr_crop_dx;
@@ -494,12 +567,42 @@ typedef struct RataWinState {
     uint32_t*          bg_scaled_px;
     int                bg_scaled_w;
     int                bg_scaled_h;
+    uint32_t           bg_ver;           /* changes with the pixels of the scaled picture */
 
     wchar_t            toast[128];
     DWORD              toast_until;
     volatile LONG      dev_enum_busy;
+    LONG               dev_enum_again;     /* RATA_ENUM_*: asked for while one was running */
+    RataDeviceList*    devs_pending;       /* arrived while a menu was showing the old list */
+    DWORD              menu_open_ms;
     uint32_t           last_scr_pv_seq;
+    bool               releasing_mouse;    /* our own ReleaseCapture: the drag ends normally */
+    int                drag0_node;         /* the inspector's node and the views as the last press found them (Esc) */
+    RataNode           drag0_nd;
+    RataWire           drag0_wires[RATA_MAX_WIRES];
+    bool               close_ok;           /* closing was confirmed */
+    int                awake;              /* 0 no, 1 system, 2 system and display kept on (recording, live) */
+    bool               save_fail_told;
 } RataWinState;
+
+#define FX_DRAG_VALUE 300   /* insp_drag_slider: the number of parameter n - 300 */
+#define FX_DRAG_BAND  100   /* eq_drag_kind: band n - 100 of the EQ */
+
+static float clampf_ui(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* As wide as the user made it, leaving room for the map */
+static int insp_width(const RataWinState* ws) {
+    int w = ws->app->cfg.insp_w, room = ws->w - 360;
+    if (w > room)             w = room;
+    if (w > RATA_RIGHT_MAX_W) w = RATA_RIGHT_MAX_W;
+    return w < RATA_RIGHT_MIN_W ? RATA_RIGHT_MIN_W : w;
+}
+
+static void release_mouse(RataWinState* ws) {
+    ws->releasing_mouse = true;
+    ReleaseCapture();
+    ws->releasing_mouse = false;
+}
 
 static bool preset_commit_modal(RataWinState* ws);
 
@@ -612,31 +715,59 @@ static bool load_bg_image_file(RataWinState* ws, const wchar_t* path) {
     return ok;
 }
 
+/* Device lists are always read on a worker: a slow driver never stops the window */
+#define RATA_ENUM_SOURCES 1   /* open apps, windows, screens, cameras */
+#define RATA_ENUM_ALL     2   /* and the audio devices */
+
+typedef struct DevEnumJob { HWND hwnd; LONG what; } DevEnumJob;
+
 static DWORD WINAPI dev_enum_worker_proc(LPVOID param) {
-    HWND hwnd = (HWND)param;
+    DevEnumJob job = *(DevEnumJob*)param;
+    free(param);
     RataDeviceList* dl = (RataDeviceList*)calloc(1, sizeof(RataDeviceList));
-    if (!dl) return 0;
-    rata_devices_enum(dl);
-    if (!IsWindow(hwnd) || !PostMessageW(hwnd, RATA_MSG_DEV_READY, 0, (LPARAM)dl)) {
-        free(dl);
+    if (dl) {
+        if (job.what == RATA_ENUM_ALL) rata_devices_enum(dl);
+        else                           rata_devices_enum_apps(dl);   /* reads the screens too */
     }
+    /* Without a list too: the window has to know this one is over */
+    if (!PostMessageW(job.hwnd, RATA_MSG_DEV_READY, (WPARAM)job.what, (LPARAM)dl)) free(dl);
     return 0;
 }
 
-static void start_async_dev_enum(HWND hwnd, volatile LONG* in_flight_flag) {
-    if (!hwnd || !in_flight_flag) return;
-    if (InterlockedCompareExchange(in_flight_flag, 1, 0) != 0) return;
-    HANDLE th = CreateThread(NULL, 0, dev_enum_worker_proc, (LPVOID)hwnd, 0, NULL);
+static void start_async_dev_enum(HWND hwnd, RataWinState* ws, LONG what) {
+    if (!hwnd || !ws) return;
+    if (InterlockedCompareExchange(&ws->dev_enum_busy, 1, 0) != 0) {
+        /* A device may come after the running one looked: once more when it is done */
+        if (what > ws->dev_enum_again) ws->dev_enum_again = what;
+        return;
+    }
+    DevEnumJob* job = (DevEnumJob*)malloc(sizeof(DevEnumJob));
+    HANDLE th = NULL;
+    if (job) {
+        job->hwnd = hwnd;
+        job->what = what;
+        th = CreateThread(NULL, 0, dev_enum_worker_proc, job, 0, NULL);
+    }
     if (th) {
         CloseHandle(th);
     } else {
-        InterlockedExchange(in_flight_flag, 0);
+        free(job);
+        InterlockedExchange(&ws->dev_enum_busy, 0);
     }
+}
+
+/* A finished list into the state; true when something in it changed */
+static bool take_device_list(RataWinState* ws, RataDeviceList* dl) {
+    RataDeviceList* d = &ws->app->devs;
+    if (memcmp(d, dl, sizeof(*d)) == 0) return false;
+    memcpy(d, dl, sizeof(*d));
+    return true;
 }
 
 static void ensure_bg_cover_cache(RataWinState* ws, int vw, int vh) {
     if (!ws || !ws->bg_src_px || ws->bg_src_w <= 0 || ws->bg_src_h <= 0 || vw <= 0 || vh <= 0) return;
     if (ws->bg_scaled_px && ws->bg_scaled_w == vw && ws->bg_scaled_h == vh) return;
+    ws->bg_ver++;
 
     uint32_t* out = (uint32_t*)realloc(ws->bg_scaled_px, (size_t)vw * (size_t)vh * sizeof(uint32_t));
     if (!out) return;
@@ -821,6 +952,10 @@ typedef struct BridgeEnd {
     RataWire props;            /* outgoing ends: the settings the joined wire keeps */
 } BridgeEnd;
 
+static bool is_sidechain_pin(const RataAppState* st, int node, int in_pin) {
+    return in_pin == 2 && node >= 0 && node < RATA_MAX_NODES && rata_node_has_sidechain(&st->nodes[node]);
+}
+
 static void bridge_node(RataAppState* st, int b) {
     int nin = 0, nout = 0;
     rata_graph_pin_counts(st, b, &nin, &nout);
@@ -831,6 +966,7 @@ static void bridge_node(RataAppState* st, int b) {
         const RataWire* wr = &st->wires[w];
         if (!wr->used || wr->derived) continue;
         if (wr->dst_node == b && wr->src_node != b) {
+            if (is_sidechain_pin(st, b, wr->dst_pin)) continue;   /* never heard: nothing to join */
             BridgeEnd e = { wr->src_node, wr->src_pin, wr->dst_pin, wr->muted, *wr };
             ins[ni++] = e;
         } else if (wr->src_node == b && wr->dst_node != b) {
@@ -842,6 +978,7 @@ static void bridge_node(RataAppState* st, int b) {
         int sn, sp, dn, dp;
         if (st->pwires[i].parked || !rata_variant_pwire_ends(st, i, &sn, &sp, &dn, &dp)) continue;
         const RataWire* pr = &st->pwires[i].props;
+        if (dn == b && sn != b && is_sidechain_pin(st, b, dp)) continue;
         if (dn == b && sn != b) { BridgeEnd e = { sn, sp, dp, pr->muted, *pr }; ins[ni++] = e; }
         else if (sn == b && dn != b) { BridgeEnd e = { dn, dp, sp, pr->muted, *pr }; outs[no++] = e; }
     }
@@ -866,6 +1003,28 @@ static void bridge_node(RataAppState* st, int b) {
             }
         }
     }
+}
+
+/* The node is becoming one without a Sidechain input: its wires there go */
+static void drop_sidechain(RataWinState* ws, int node) {
+    RataAppState* st = ws->app;
+    int n = 0;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        RataWire* wr = &st->wires[w];
+        if (!wr->used || wr->dst_node != node || wr->dst_pin != 2) continue;
+        if (!wr->derived) n++;
+        wr->used = false;
+        ws->sel_wires[w] = false;
+    }
+    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+        RataPortWire* p = &st->pwires[i];
+        bool node_in = p->inner ? (p->side == 0) : (p->side == 1);
+        if (!p->used || p->node != node || !node_in || p->node_pin != 2) continue;
+        p->used = false;
+        ws->sel_pwires[i] = false;
+        n++;
+    }
+    if (n) set_toast(ws, L"This processor has no Sidechain input: its wires there were removed", 2600);
 }
 
 /* Deletes the selected nodes (their wires joined across, see bridge_node), the selected wires
@@ -1095,7 +1254,17 @@ static void unique_node_name(const RataAppState* st, const char* base, char* out
             taken = st->nodes[i].used && st->nodes[i].name != out && strcmp(st->nodes[i].name, out) == 0;
         }
         if (!taken) return;
-        snprintf(out, cap, "%s %d", base, k);
+        /* The number always fits: a long name gives up its end, between two characters */
+        char num[16];
+        int  nl = snprintf(num, sizeof(num), " %d", k);
+        size_t keep = strlen(base);
+        if (cap <= (size_t)nl + 1) return;
+        if (keep > cap - 1 - (size_t)nl) {
+            keep = cap - 1 - (size_t)nl;
+            while (keep > 0 && ((unsigned char)base[keep] & 0xC0) == 0x80) keep--;
+        }
+        memcpy(out, base, keep);
+        memcpy(out + keep, num, (size_t)nl + 1);
     }
 }
 
@@ -1191,13 +1360,16 @@ static void replace_nodes_with(RataWinState* ws, const bool* olds, int new_idx) 
     nn->muted = (n_muted == n_old);
 
     static RataWire saved[RATA_MAX_WIRES];
-    int ns = 0;
+    int ns = 0, lost = 0;
+    bool new_sc = rata_node_has_sidechain(nn);
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
         const RataWire* wr = &st->wires[w];
         if (!wr->used || wr->derived) continue;   /* port wires were moved above */
         bool s_old = wr->src_node >= 0 && wr->src_node < RATA_MAX_NODES && olds[wr->src_node];
         bool d_old = wr->dst_node >= 0 && wr->dst_node < RATA_MAX_NODES && olds[wr->dst_node];
-        if (s_old != d_old) saved[ns++] = *wr;   /* both inside: dropped with the old nodes */
+        if (s_old == d_old) continue;   /* both inside: dropped with the old nodes */
+        if (d_old && !new_sc && is_sidechain_pin(st, wr->dst_node, wr->dst_pin)) { lost++; continue; }   /* not into L or R */
+        saved[ns++] = *wr;
     }
     /* Node notes move to the new node; setting notes only when it has the same settings */
     for (int n = 0; n < RATA_MAX_NOTES; ++n) {
@@ -1225,6 +1397,7 @@ static void replace_nodes_with(RataWinState* ws, const bool* olds, int new_idx) 
         bool node_in = pw->inner ? (pw->side == 0) : (pw->side == 1);
         int n = node_in ? nin2 : nout2;
         if (n <= 0) continue;
+        if (node_in && !new_sc && is_sidechain_pin(st, pw->node, pw->node_pin)) { pw->used = false; lost++; continue; }
         pw->node = new_idx;
         pw->node_pin %= n;
     }
@@ -1234,7 +1407,6 @@ static void replace_nodes_with(RataWinState* ws, const bool* olds, int new_idx) 
 
     int nin = 0, nout = 0;
     rata_graph_pin_counts(st, new_idx, &nin, &nout);
-    int lost = 0;
     for (int i = 0; i < ns; ++i) {
         RataWire c  = saved[i];
         bool     ok = true;
@@ -1306,7 +1478,7 @@ static void swap_nodes(RataWinState* ws, int a, int b) {
         }
         if (wr->dst_node == a || wr->dst_node == b) {
             int to = (wr->dst_node == a) ? b : a, n = (to == a) ? ain : bin;
-            if (n <= 0) ok = false; else { wr->dst_node = to; wr->dst_pin %= n; }
+            if (n <= 0 || (is_sidechain_pin(st, wr->dst_node, wr->dst_pin) && !rata_node_has_sidechain(&st->nodes[to]))) ok = false; else { wr->dst_node = to; wr->dst_pin %= n; }
         }
         if (!ok) { wr->used = false; ws->sel_wires[w] = false; lost++; }
     }
@@ -1349,6 +1521,37 @@ static void replace_node_wires(RataWinState* ws, int old_idx, int new_idx) {
     one[old_idx] = true;
     replace_nodes_with(ws, one, new_idx);
 }
+static bool connect_any(RataAppState* st, int sn, int sp, int dn, int dp);
+
+/* The wire let go over the empty map goes to the node just added there: its first pins that take
+   it. A stereo pair comes whole (the other channel along the same way). */
+static void loose_wire_connect(RataWinState* ws, int slot) {
+    RataAppState* st = ws->app;
+    int from = ws->wire_src_node, p0 = ws->wire_src_pin;
+    bool from_in = ws->wire_src_is_in;
+    ws->loose = false;
+    if (from < 0 || from >= RATA_MAX_NODES || from == slot || !st->nodes[from].used) return;
+    int fi = 0, fo = 0, ni = 0, no = 0;
+    rata_canvas_node_pin_counts(st, from, &fi, &fo);
+    rata_canvas_node_pin_counts(st, slot, &ni, &no);
+    int n_from = from_in ? fi : fo, n_new = from_in ? no : ni, made = 0;
+    RataMedia md = rata_graph_pin_media(st, from, from_in, p0);
+    bool pair = md == RATA_MEDIA_AUDIO && n_from >= 2 && n_new >= 2 && p0 < 2 && !rata_node_is_export(st->nodes[from].kind) &&
+                rata_graph_pin_media(st, from, from_in, 1 - p0) == md;
+    for (int k = 0; k < (pair ? 2 : 1); ++k) {
+        int fp = k ? 1 - p0 : p0;
+        for (int t = 0; t < n_new; ++t) {
+            int np = pair ? (fp + t) % n_new : t;
+            if (from_in ? connect_any(st, slot, np, from, fp) : connect_any(st, from, fp, slot, np)) { made++; break; }
+        }
+    }
+    if (!made) { set_toast(ws, L"Added: this wire can't go to it", 2200); return; }
+    rata_variant_rebuild(st);
+    int ex = from_in ? from : slot;
+    if (st->nodes[ex].kind == RATA_NODE_EXPORT) rata_export_sync_sections(st, ex);
+    rata_export_update_live(st);
+}
+
 static int add_node_at_screen_ex(RataWinState* ws, RataNodeKind kind, int proc_type, const char* name,
                                  const wchar_t* dev_id, uint32_t bus_id, int sx, int sy) {
     RataAppState* st = ws->app;
@@ -1379,6 +1582,7 @@ static int add_node_at_screen_ex(RataWinState* ws, RataNodeKind kind, int proc_t
     rata_node_init_defaults(nd);
     snprintf(nd->name, sizeof(nd->name), "%s", (name && name[0]) ? name : "Node");
     if (dev_id && dev_id[0]) wcsncpy(nd->dev_id, dev_id, 255);
+    rata_node_source_defaults(nd);
 
     int repl = ws->replace_node;
     ws->replace_node = -1;
@@ -1402,6 +1606,7 @@ static int add_node_at_screen_ex(RataWinState* ws, RataNodeKind kind, int proc_t
     memset(ws->sel_nodes, 0, sizeof(ws->sel_nodes));
     memset(ws->sel_wires, 0, sizeof(ws->sel_wires));
     ws->sel_nodes[slot] = true;
+    if (ws->loose) loose_wire_connect(ws, slot);
     if (kind == RATA_NODE_AUDIO_PROC) rata_audio_prepare_node(ws->audio, slot);
     rata_audio_sync(ws->audio);
     rata_config_save(st);
@@ -1481,6 +1686,7 @@ static void insert_on_pwires(RataWinState* ws, const int* pws, int n, bool audio
         st->nodes[P].y = wy - 0.5f * st->nodes[P].h;
         int nin = 0, nout = 0;
         rata_graph_pin_counts(st, P, &nin, &nout);
+        if (rata_node_has_sidechain(&st->nodes[P])) nin = 2;   /* the sound goes through L and R */
         if (nin <= 0 || nout <= 0) continue;
         if (np == 1) {
             for (int k = 0; k < nin; ++k) if (!connect_any(st, S, pins[0], P, k)) (*lost)++;
@@ -1575,6 +1781,7 @@ static void insert_processors(RataWinState* ws, bool audio, int ptype) {
 
         int nin = 0, nout = 0;
         rata_graph_pin_counts(st, P, &nin, &nout);
+        if (rata_node_has_sidechain(&st->nodes[P])) nin = 2;   /* the sound goes through L and R */
         if (nin <= 0 || nout <= 0) continue;
         bool one_pin = (pins & (pins - 1u)) == 0u;
         if (one_pin) {
@@ -1618,6 +1825,107 @@ static void insert_processors(RataWinState* ws, bool audio, int ptype) {
         swprintf(msg, 96, L"Inserted \u2014 %d wire%ls could not be connected", lost, lost == 1 ? L"" : L"s");
         set_toast(ws, msg, 2600);
     }
+}
+
+static void map_fit(HWND hwnd, RataWinState* ws, bool sel);
+
+/* A repair or a match that was accepted: its processors go between node and everything it feeds, in a
+   column under it; what comes after moves down. What an earlier proposal of the analyzer left there is
+   replaced; when it was the same processors they only take the new settings. */
+static void apply_chain(HWND hwnd, RataWinState* ws, int node, const RataRepairStep* step, int n)
+{
+    RataAppState* st = ws->app;
+    if (node < 0 || node >= RATA_MAX_NODES || !st->nodes[node].used || n <= 0) return;
+    int  c[RATA_REPAIR_STEPS + 2], m = rata_diagnosis_chain(st, node, c, RATA_REPAIR_STEPS + 2);
+    bool same = m == n;
+    wchar_t msg[96];
+    for (int i = 0; i < n && same; ++i) same = st->nodes[c[i]].proc_type == step[i].type;
+    if (same) {
+        for (int i = 0; i < n; ++i) { st->nodes[c[i]].fx = step[i].fx; st->nodes[c[i]].bypass = false; }
+        swprintf(msg, 96, L"New settings for the %d processor%ls that follow", n, n == 1 ? L"" : L"s");
+    } else {
+        int used = 0;
+        for (int i = 0; i < RATA_MAX_NODES; ++i) used += st->nodes[i].used;
+        if (used - m + n > RATA_MAX_NODES) { set_toast(ws, L"There is no room for these processors: the map is full", 2600); return; }
+        const RataNode at = st->nodes[node];
+        int src = node, made = 0;
+        for (int i = 0; i < m; ++i) { bridge_node(st, c[i]); delete_node_and_wires(ws, c[i]); }
+        for (int i = 0; i < n; ++i) {
+            int outs = 0;
+            clear_selection(ws);
+            for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+                if (!st->wires[w].used || st->wires[w].src_node != src || st->wires[w].derived) continue;
+                ws->sel_wires[w] = true; outs++;
+            }
+            for (int w = 0; w < RATA_MAX_PORT_WIRES; ++w) {
+                int sn, spn, dn, dp;
+                if (!st->pwires[w].used || !rata_variant_pwire_ends(st, w, &sn, &spn, &dn, &dp) || sn != src) continue;
+                ws->sel_pwires[w] = true; outs++;
+            }
+            int P = -1;
+            if (outs) {
+                insert_processors(ws, true, step[i].type);
+                for (int k = 0; k < RATA_MAX_NODES && P < 0; ++k) if (ws->sel_nodes[k]) P = k;
+            } else {
+                char nm[64];
+                RECT vp = get_canvas_vp(ws);
+                unique_node_name(st, rata_audio_proc_name(step[i].type), nm, sizeof(nm));
+                ws->replace_node = -1;
+                P = add_node_at_screen_ex(ws, RATA_NODE_AUDIO_PROC, step[i].type, nm, NULL, 0, (vp.left + vp.right) / 2, (vp.top + vp.bottom) / 2);
+                if (P >= 0) {
+                    st->nodes[P].variant = at.variant; st->nodes[P].vpos = at.vpos;
+                    rata_canvas_add_wire(st, src, 0, P, 0);
+                    rata_canvas_add_wire(st, src, 1, P, 1);
+                }
+            }
+            if (P < 0 || P == src) break;
+            st->nodes[P].fx = step[i].fx;
+            st->nodes[P].advised = true;
+            c[made++] = src = P;
+            if (made > RATA_REPAIR_STEPS) break;
+        }
+        if (!made) return;
+        /* In a column under the node (wires go down); what comes after it makes room */
+        static bool after[RATA_MAX_NODES];
+        memset(after, 0, sizeof(after));
+        after[src] = true;
+        for (bool more = true; more;) {
+            more = false;
+            for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+                const RataWire* q = &st->wires[w];
+                if (q->used && after[q->src_node] && !after[q->dst_node] && q->dst_node != node) after[q->dst_node] = more = true;
+            }
+        }
+        const float gap = 40.0f;
+        float y = at.y + at.h + gap, push = 0.0f;
+        for (int i = 0; i < made; ++i) {
+            RataNode* p = &st->nodes[c[i]];
+            p->x = at.x + 0.5f * (at.w - p->w); p->y = y;
+            y += p->h + gap;
+            after[c[i]] = false;
+        }
+        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+            const RataNode* q = &st->nodes[i];
+            if (q->used && after[i] && q->variant == at.variant && q->vpos == at.vpos && y - q->y > push) push = y - q->y;
+        }
+        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+            RataNode* q = &st->nodes[i];
+            if (q->used && after[i] && q->variant == at.variant && q->vpos == at.vpos) q->y += push;
+        }
+        clear_selection(ws);
+        ws->sel_nodes[node] = true;
+        ws->insp_node_idx = node;                   /* the analyzer stays in the inspector */
+        map_fit(hwnd, ws, false);
+        for (int i = 0; i < made; ++i) rata_audio_prepare_node(ws->audio, c[i]);
+        swprintf(msg, 96, L"%d processor%ls %ls after the analyzer", made, made == 1 ? L"" : L"s", m ? L"now" : L"added");
+    }
+    st->nodes[node].bypass = true;                  /* its work is done: it rests until it is woken */
+    rata_variant_rebuild(st);
+    rata_audio_sync(ws->audio);
+    rata_export_update_live(st);
+    rata_config_save(st);
+    set_toast(ws, msg, 2600);
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 
 /* Order along an alignment line: position on the line, ties broken by the other axis */
@@ -1669,6 +1977,7 @@ static void modal_sync_buf(RataWinState* ws) {
 }
 
 static void open_modal(RataWinState* ws, RataModalMode mode, int bus_idx, const char* init_txt) {
+    if (ws->audio) rata_audio_clear_kbd_notes(ws->audio);   /* a held key's release goes to the field */
     ws->modal_mode    = mode;
     ws->modal_bus_idx = bus_idx;
     ws->modal_w[0]    = L'\0';
@@ -1683,17 +1992,29 @@ static void open_modal(RataWinState* ws, RataModalMode mode, int bus_idx, const 
 /* Truncating copy (the modal buffer is larger than most fields it fills) */
 static void copy_trunc(char* dst, size_t cap, const char* src) {
     size_t n = strlen(src);
-    if (n >= cap) n = cap - 1;
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0u) == 0x80u) --n;   /* not inside a UTF-8 letter */
+    }
     memcpy(dst, src, n);
     dst[n] = '\0';
 }
 
+/* The name of a bus as typed; it also names a registry key and goes in a command line, where \ and " cannot be */
+static void copy_bus_name(char* dst, size_t cap, const char* src) {
+    copy_trunc(dst, cap, src);
+    size_t n = strlen(dst);
+    while (n > 0 && dst[n - 1] == ' ') dst[--n] = '\0';
+    for (char* p = dst; *p; ++p) *p = *p == '\\' ? '-' : *p == '"' ? '\'' : *p;
+}
+
 static bool modal_is_wide(const RataWinState* ws) {
-    return ws->modal_mode == MODAL_STREAM_SERVER || ws->modal_mode == MODAL_STREAM_KEY;
+    return ws->modal_mode == MODAL_STREAM_SERVER || ws->modal_mode == MODAL_STREAM_KEY || ws->modal_mode == MODAL_SRC_TEXT;
 }
 
 static size_t modal_max_len(const RataWinState* ws) {
     if (ws->modal_mode == MODAL_ZOOM || ws->modal_mode == MODAL_BG_OPACITY) return 3u;
+    if (ws->modal_mode == MODAL_SRC_TEXT) return 215u;   /* with the font name it fills dev_id */
     if (modal_is_wide(ws)) return sizeof(ws->modal_buf) - 1u;
     if (ws->modal_mode == MODAL_PRESET_NAME || ws->modal_mode == MODAL_PRESET_RENAME) return 90u;   /* UTF-8 bytes */
     if (ws->modal_mode == MODAL_RENAME_POSITION) return RATA_VARIANT_POS_NAME - 4u;   /* short: it is a tab */
@@ -1705,11 +2026,24 @@ static bool modal_char_allowed(const RataWinState* ws, wchar_t ch) {
         /* Any letter (the name is the file name): only what Windows forbids, and lone surrogates */
         return ch >= 32 && !(ch >= 0xD800 && ch <= 0xDFFF) && wcschr(L"<>:\"/\\|?*", ch) == NULL;
     }
-    if (ch < 32 || ch >= 127) return false;
+    if (ch < 32 || ch == 127 || (ch >= 0xD800 && ch <= 0xDFFF)) return false;
+    if (ws->modal_mode == MODAL_SRC_TEXT) return true;
+    if (ch > 127) {
+        /* Names in any language; a bus name is also its ASIO driver name, which hosts read as ASCII */
+        switch (ws->modal_mode) {
+        case MODAL_NEW_LAYOUT:
+        case MODAL_RENAME_LAYOUT:
+        case MODAL_RENAME_VARIANT:
+        case MODAL_RENAME_POSITION:
+        case MODAL_RENAME_NODE:
+        case MODAL_EXPORT_NAME:   return true;
+        default:                  return false;
+        }
+    }
     switch (ws->modal_mode) {
     case MODAL_ZOOM:
     case MODAL_BG_OPACITY:    return ch >= L'0' && ch <= L'9';
-    case MODAL_DSP_VAL:       return (ch >= L'0' && ch <= L'9') || ch == L'-' || ch == L'.' || ch == L',';
+    case MODAL_DSP_VAL:       return iswalnum(ch) || wcschr(L"-+.,/:#% ", ch) != NULL;   /* 2.5k, -6 dB, 3/4, F#2 */
     case MODAL_EXPORT_NAME:   return wcschr(L"<>:\"/\\|?*", ch) == NULL; /* characters Windows forbids in file names */
     case MODAL_STREAM_SERVER: return ch != L' ';
     case MODAL_STREAM_KEY:    return ch != L' ';
@@ -1752,12 +2086,30 @@ static double round_half_up_val(double v, int decimals) {
     return r / sc;
 }
 
+static void num_text(double v, int decimals, char* out, size_t cap) {
+    snprintf(out, cap, "%.*f", decimals > 0 ? decimals : 0, round_half_up_val(v, decimals));
+    if (strchr(out, '.')) {   /* 250 and not 250.00 */
+        size_t n = strlen(out);
+        while (n > 1 && out[n - 1] == '0') out[--n] = '\0';
+        if (n > 1 && out[n - 1] == '.') out[--n] = '\0';
+    }
+}
+
 static void open_dsp_modal(RataWinState* ws, int node_idx, int param_id, const char* title, float init_val, int decimals) {
-    char buf[32];
-    double rv = round_half_up_val((double)init_val, decimals);
-    if (decimals <= 0)      snprintf(buf, sizeof(buf), "%.0f", rv);
-    else if (decimals == 1) snprintf(buf, sizeof(buf), "%.1f", rv);
-    else                    snprintf(buf, sizeof(buf), "%.2f", rv);
+    char buf[48];
+    num_text((double)init_val, decimals, buf, sizeof(buf));
+    snprintf(ws->modal_init, sizeof(ws->modal_init), "%s", buf);
+    /* The number is edited in its own box: for the older inspectors, the smallest one under the mouse */
+    ws->modal_ih     = -1;
+    ws->modal_inline = false;
+    if (ws->press_insp) {
+        const RECT* r = (const RECT*)&ws->ih;
+        LONG best = 0x7FFFFFFF;
+        for (int k = 0; k < (int)(sizeof(ws->ih) / sizeof(RECT)); ++k) {
+            LONG area = (r[k].right - r[k].left) * (r[k].bottom - r[k].top);
+            if (PtInRect(&r[k], (POINT){ ws->mouse_x, ws->mouse_y }) && area < best) { best = area; ws->modal_ih = k; }
+        }
+    }
     ws->modal_node_idx = node_idx;
     ws->modal_param_id = param_id;
     snprintf(ws->modal_title, sizeof(ws->modal_title), "%s", title ? title : "Set value");
@@ -1766,8 +2118,118 @@ static void open_dsp_modal(RataWinState* ws, int node_idx, int param_id, const c
 
 /* Modal ids of the table-driven processors (above every DSP_PARAM_* id) */
 #define FX_MODAL_PARAM 0x10000   /* | (which << 8) | parameter; which: 0 = value, 1 = min, 2 = max */
-#define FX_MODAL_CURVE 0x20000   /* | (curve << 8) | which; which: 0 = y max, 1 = y min, 2 = x min, 3 = x max */
+#define FX_MODAL_CURVE 0x20000   /* | (curve << 8) | which; which: 0 = y max, 1 = y min, 2 = x min, 3 = x max,
+                                    4 / 5 = x / y of the selected point */
 static void fx_set_curve_bound(RataEqCurve* c, int kind, int which, float v);
+static void fx_set_curve_point(RataEqCurve* c, int kind, int k, bool is_y, float v);
+static void fx_set_checked(RataFxSettings* fx, const RataFxDef* def, int i, float v);
+
+/* Text source: dev_id = "TXT:font|text" */
+static const wchar_t* src_text(const RataNode* nd) {
+    const wchar_t* bar = wcschr(nd->dev_id + 4, L'|');
+    return bar ? bar + 1 : nd->dev_id + 4;
+}
+static void src_text_font(const RataNode* nd, wchar_t out[LF_FACESIZE]) {
+    const wchar_t* bar = wcschr(nd->dev_id + 4, L'|');
+    size_t n = bar ? (size_t)(bar - nd->dev_id - 4) : 0u;
+    if (n == 0u || n >= LF_FACESIZE) { wcscpy(out, L"Segoe UI"); return; }
+    memcpy(out, nd->dev_id + 4, n * sizeof(wchar_t));
+    out[n] = L'\0';
+}
+static void src_text_set(RataNode* nd, const wchar_t* font, const wchar_t* text) {
+    wchar_t t[256];
+    swprintf(t, 256, L"TXT:%.31ls|%.219ls", font, text);
+    wcscpy(nd->dev_id, t);
+}
+static void src_text_edit(RataWinState* ws, int ni) {
+    char u8[256];
+    if (WideCharToMultiByte(CP_UTF8, 0, src_text(&ws->app->nodes[ni]), -1, u8, sizeof(u8), NULL, NULL) <= 0) u8[0] = '\0';
+    ws->modal_node_idx = ni;
+    snprintf(ws->modal_title, sizeof(ws->modal_title), "Text (\\n starts a new line)");
+    open_modal(ws, MODAL_SRC_TEXT, -1, u8);
+}
+static void src_font_pick(HWND hwnd, RataWinState* ws, int ni) {
+    RataNode* nd = &ws->app->nodes[ni];
+    const RataFxDef* def = rata_node_fx_def(nd);
+    LOGFONTW lf;
+    memset(&lf, 0, sizeof(lf));
+    src_text_font(nd, lf.lfFaceName);
+    lf.lfHeight  = -24;
+    lf.lfWeight  = nd->fx.val[RATA_TXT_BOLD] >= 0.5f ? FW_BOLD : FW_NORMAL;
+    lf.lfItalic  = nd->fx.val[RATA_TXT_ITALIC] >= 0.5f;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    CHOOSEFONTW cf;
+    memset(&cf, 0, sizeof(cf));
+    cf.lStructSize = sizeof(cf);
+    cf.hwndOwner   = hwnd;
+    cf.lpLogFont   = &lf;
+    cf.Flags       = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_TTONLY | CF_NOVERTFONTS | CF_FORCEFONTEXIST | CF_NOSCRIPTSEL | CF_NOSIZESEL;
+    if (!ChooseFontW(&cf) || !lf.lfFaceName[0]) return;
+    wchar_t text[256];
+    wcscpy(text, src_text(nd));
+    src_text_set(nd, lf.lfFaceName, text);
+    rata_fx_set_value(&nd->fx, def, RATA_TXT_BOLD, lf.lfWeight >= FW_SEMIBOLD ? 1.0f : 0.0f);
+    rata_fx_set_value(&nd->fx, def, RATA_TXT_ITALIC, lf.lfItalic ? 1.0f : 0.0f);
+    sync_screen_node_preview_and_layouts(ws->app, ni);
+    rata_config_save(ws->app);
+}
+/* Asks for an image file; id: "IMG:path", in: the one it has now */
+static bool src_image_pick(HWND hwnd, RataWinState* ws, wchar_t id[256]) {
+    wchar_t fbuf[260] = L"";
+    if (wcsncmp(id, L"IMG:", 4) == 0) wcscpy(fbuf, id + 4);
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = hwnd;
+    ofn.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.jfif;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif;*.ico;*.jxr;*.dds\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile   = fbuf;
+    ofn.nMaxFile    = 260;
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    if (wcslen(fbuf) > 250u) { set_toast(ws, L"The path of that file is too long", 2200); return false; }
+    RataNode t;
+    memset(&t, 0, sizeof(t));
+    t.kind = RATA_NODE_SCREEN;
+    swprintf(t.dev_id, 256, L"IMG:%.250ls", fbuf);
+    uint32_t w = 0, h = 0;
+    if (!rata_screen_drawn_size(&t, &w, &h)) { set_toast(ws, L"Windows cannot read that image", 2200); return false; }
+    wcscpy(id, t.dev_id);
+    return true;
+}
+
+/* Unit of the number being typed ("" none) */
+static void modal_unit(const RataWinState* ws, char* out, size_t cap) {
+    out[0] = '\0';
+    int id = ws->modal_param_id, ni = ws->modal_node_idx;
+    if (id >= FX_MODAL_PARAM) {
+        const RataFxDef* def = (ni >= 0 && ni < RATA_MAX_NODES) ? rata_node_fx_def(&ws->app->nodes[ni]) : NULL;
+        if (!def) return;
+        if (id < FX_MODAL_CURVE) {
+            int i = id & 0xFF;
+            if (i < def->n_params && def->params[i].unit) snprintf(out, cap, "%s", def->params[i].unit);
+        } else {
+            int c = (id >> 8) & 0xFF, w = id & 0xFF;
+            if (c >= def->n_curves) return;
+            int kind = def->curves[c].kind;
+            bool is_y = w < 2 || w == 5;
+            const char* u = (kind == RATA_FXC_EQ) ? (is_y ? "dB" : "Hz")
+                          : is_y ? ((kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) ? "%" : "")
+                                 : ((kind == RATA_FXC_HUE || kind == RATA_FXC_WAVE) ? "\xC2\xB0" : "");
+            snprintf(out, cap, "%s", u);
+        }
+        return;
+    }
+    /* The older inspectors name it at the end of the title: "Saturation (-100..+100 %)" */
+    const char* a = strrchr(ws->modal_title, '(');
+    const char* b = strrchr(ws->modal_title, ')');
+    if (!a || !b || b <= a) return;
+    const char* sp = a + 1;
+    for (const char* p = a + 1; p < b; ++p) if (*p == ' ') sp = p + 1;
+    size_t n = (size_t)(b - sp);
+    if (n == 0 || n >= cap || strpbrk(sp, "0123456789") != NULL) return;
+    memcpy(out, sp, n);
+    out[n] = '\0';
+}
 
 static void fx_commit_modal(RataWinState* ws) {
     RataAppState* st = ws->app;
@@ -1776,27 +2238,46 @@ static void fx_commit_modal(RataWinState* ws) {
     RataNode* nd = &st->nodes[ni];
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return;
-    char* end = NULL;
-    double dv = strtod(ws->modal_buf, &end);
-    if (end == ws->modal_buf || !isfinite(dv)) return;
+    char  unit[24];
+    float dv = 0.0f;
+    modal_unit(ws, unit, sizeof(unit));
+    if (!rata_fx_parse_text(unit, ws->modal_buf, &dv)) {
+        set_toast(ws, L"Not a value for this setting: nothing changed", 2200);
+        return;
+    }
     int id = ws->modal_param_id;
     if (id >= FX_MODAL_CURVE) {
         int c = (id >> 8) & 0xFF;
         if (c >= def->n_curves || c >= RATA_FX_MAX_CURVES) return;
-        fx_set_curve_bound(&nd->fx.curve[c], def->curves[c].kind, id & 0xFF, (float)dv);
+        int which = id & 0xFF;
+        if (which < 4) fx_set_curve_bound(&nd->fx.curve[c], def->curves[c].kind, which, dv);
+        else           fx_set_curve_point(&nd->fx.curve[c], def->curves[c].kind, (int)ws->cv_sel[c] - 1, which == 5, dv);
     } else {
         int i = id & 0xFF, which = (id >> 8) & 0xFF;
         if (i >= def->n_params) return;
-        if (which == 0) rata_fx_set_value(&nd->fx, def, i, (float)dv);
-        else            rata_fx_set_bound(&nd->fx, def, i, which - 1, (float)dv);
+        if (which == 0) {
+            fx_set_checked(&nd->fx, def, i, dv);
+        } else {
+            rata_fx_set_bound(&nd->fx, def, i, which - 1, dv);
+            /* both ends of a range lie on the same track */
+            if (def->params[i].ui == RATA_FXW_RANGE && i + 1 < def->n_params) rata_fx_set_bound(&nd->fx, def, i + 1, which - 1, dv);
+            if (def->params[i].ui == RATA_FXW_RANGE_HI && i > 0)              rata_fx_set_bound(&nd->fx, def, i - 1, which - 1, dv);
+        }
     }
-    if (nd->kind == RATA_NODE_VIDEO_PROC) refresh_video_node(st, ni);
+    if (nd->kind == RATA_NODE_VIDEO_PROC)  refresh_video_node(st, ni);
+    else if (nd->kind == RATA_NODE_SCREEN) sync_screen_node_preview_and_layouts(st, ni);
     else rata_audio_sync(ws->audio);
     rata_config_save(st);
 }
 
 static void commit_modal(HWND hwnd, RataWinState* ws) {
     if (ws->modal_mode == MODAL_NONE || ws->modal_mode == MODAL_NOTE) return;
+    if (ws->modal_mode == MODAL_CONFIRM_CLOSE) {
+        ws->modal_mode = MODAL_NONE;
+        ws->close_ok   = true;
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
     if (ws->modal_mode == MODAL_PRESET_NAME || ws->modal_mode == MODAL_PRESET_RENAME) {
         if (!preset_commit_modal(ws)) return;   /* name not usable: stays open */
         ws->modal_mode = MODAL_NONE;
@@ -1804,6 +2285,10 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         return;
     }
     RataAppState* st = ws->app;
+    if (ws->modal_mode == MODAL_DSP_VAL && ws->modal_inline && strcmp(ws->modal_buf, ws->modal_init) == 0) {
+        ws->modal_mode = MODAL_NONE;   /* looked at, not changed (the number shown may be rounded) */
+        return;
+    }
     if (ws->modal_mode == MODAL_DSP_VAL) {
         /* Decimal comma accepted as well */
         for (char* p = ws->modal_buf; *p; ++p) if (*p == ',') *p = '.';
@@ -1833,9 +2318,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         }
     } else if (ws->modal_mode == MODAL_NEW_BUS) {
         char name[48];
-        copy_trunc(name, sizeof(name), ws->modal_buf);
-        size_t l = strlen(name);
-        while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
+        copy_bus_name(name, sizeof(name), ws->modal_buf);
         if (name[0]) {
             int slot = -1;
             for (int i = 0; i < RATA_MAX_BUSES; ++i) {
@@ -1869,6 +2352,18 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                 rata_config_save(st);
             }
         }
+    } else if (ws->modal_mode == MODAL_RENAME_NODE) {
+        int ni = ws->modal_bus_idx;
+        if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used) {
+            char name[48];
+            copy_trunc(name, sizeof(name), ws->modal_buf);
+            size_t l = strlen(name);
+            while (l > 0 && name[l - 1] == ' ') name[--l] = '\0';
+            if (name[0] && strcmp(name, st->nodes[ni].name) != 0) {
+                unique_node_name(st, name, st->nodes[ni].name, sizeof(st->nodes[ni].name));
+                rata_config_save(st);
+            }
+        }
     } else if (ws->modal_mode == MODAL_RENAME_POSITION) {
         int v = ws->modal_bus_idx / 32, p = ws->modal_bus_idx % 32;
         if (ws->modal_bus_idx >= 0 && v < RATA_MAX_VARIANTS && st->variants[v].used && p < st->variants[v].n_pos) {
@@ -1885,9 +2380,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         if (idx >= 0 && idx < RATA_MAX_BUSES && st->buses[idx].used) {
             RataBus* b = &st->buses[idx];
             char new_name[48];
-            copy_trunc(new_name, sizeof(new_name), ws->modal_buf);
-            size_t l = strlen(new_name);
-            while (l > 0 && new_name[l - 1] == ' ') new_name[--l] = '\0';
+            copy_bus_name(new_name, sizeof(new_name), ws->modal_buf);
             if (new_name[0] && strcmp(new_name, b->name) != 0) {
                 bool ok = true;
                 if (b->registered) {
@@ -1956,7 +2449,14 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         int ni = ws->modal_node_idx;
         if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used && ws->modal_buf[0]) {
             RataNode* nd = &st->nodes[ni];
-            float val = (float)atof(ws->modal_buf);
+            char  unit[24];
+            float val = 0.0f;
+            modal_unit(ws, unit, sizeof(unit));
+            if (!rata_fx_parse_text(unit, ws->modal_buf, &val)) {
+                set_toast(ws, L"Not a value for this setting: nothing changed", 2200);
+                ws->modal_mode = MODAL_NONE;
+                return;
+            }
             switch (ws->modal_param_id) {
                 case DSP_PARAM_GAIN_VAL:
                     nd->gain_on = true;
@@ -2156,10 +2656,12 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     break;
                 }
                 case DSP_PARAM_SCR_FPS: {
+                    /* 23.98, 29.97, 59.94 ... mean the exact rate n * 1000 / 1001 */
                     uint32_t fp = (uint32_t)roundf(val);
                     if (fp < 5u) fp = 5u;
                     if (fp > 120u) fp = 120u;
-                    nd->scr_fps = fp;
+                    nd->scr_fps     = fp;
+                    nd->scr_fps_den = (fp >= 24u && fabsf(val - (float)fp / 1.001f) < 0.011f && fabsf(val - (float)fp) > 0.011f) ? 1001 : 1;
                     break;
                 }
                 case DSP_PARAM_SCR_BITRATE: {
@@ -2191,6 +2693,22 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     nd->vp_light  = val;
                     nd->vp_hsl_on = true;
                     break;
+                case DSP_PARAM_TUNER_REF:
+                    nd->tuner_ref = clampf_ui(val, 390.0f, 494.0f);
+                    break;
+                case DSP_PARAM_VENC_QUALITY: {
+                    uint8_t q = (uint8_t)lroundf(clampf_ui(val, 1.0f, 100.0f));
+                    if (nd->venc_codec == RATA_VCODEC_MJPEG) nd->venc_jpeg_q = q;
+                    else                                     nd->venc_quality = q;
+                    break;
+                }
+                case DSP_PARAM_VENC_MAX:      nd->venc_max_kbps  = val <= 0.0f ? 0u : (uint32_t)lroundf(clampf_ui(val, 0.5f, 300.0f) * 1000.0f); break;
+                case DSP_PARAM_VENC_KEYINT:   nd->venc_keyint_ds = val <= 0.0f ? 0u : (uint16_t)lroundf(clampf_ui(val, 0.1f, 20.0f) * 10.0f); break;
+                case DSP_PARAM_VENC_SPEED:    nd->venc_speed     = (uint8_t)lroundf(clampf_ui(val, 0.0f, 100.0f)); break;
+                case DSP_PARAM_AENC_OFFSET:   nd->aenc_offset_ms = (int16_t)lroundf(clampf_ui(val, -1000.0f, 1000.0f)); break;
+                case DSP_PARAM_EXP_SPLIT_MIN: nd->exp_split_min  = (uint16_t)lroundf(clampf_ui(val, 0.0f, 1440.0f)); break;
+                case DSP_PARAM_EXP_SPLIT_MB:  nd->exp_split_mb   = val <= 0.0f ? 0u : (uint32_t)lroundf(clampf_ui(val, 0.05f, 4000.0f) * 1000.0f); break;
+                case DSP_PARAM_STR_MIN:       nd->str_min_kbps   = val <= 0.0f ? 0u : (uint32_t)lroundf(clampf_ui(val, 0.2f, 100.0f) * 1000.0f); break;
                 default: break;
             }
             if (nd->kind == RATA_NODE_SCREEN) {
@@ -2205,12 +2723,26 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
         int ni = ws->modal_node_idx;
         if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used && st->nodes[ni].kind == RATA_NODE_STREAM) {
             RataNode* nd = &st->nodes[ni];
-            if (ws->modal_mode == MODAL_STREAM_SERVER) snprintf(nd->str_server, sizeof(nd->str_server), "%s", ws->modal_buf);
-            else                                       snprintf(nd->str_key, sizeof(nd->str_key), "%s", ws->modal_buf);
+            if (ws->modal_mode == MODAL_STREAM_SERVER) {
+                snprintf(nd->str_server, sizeof(nd->str_server), "%s", ws->modal_buf);
+                if (rata_stream_split_url_key(nd->str_server, nd->str_key, sizeof(nd->str_key)))
+                    set_toast(ws, L"The key in the URL was moved to the encrypted Key field", 2600);
+            } else {
+                snprintf(nd->str_key, sizeof(nd->str_key), "%s", ws->modal_buf);
+            }
             rata_config_save(st);
         }
         SecureZeroMemory(ws->modal_buf, sizeof(ws->modal_buf));
         SecureZeroMemory(ws->modal_w, sizeof(ws->modal_w));
+    } else if (ws->modal_mode == MODAL_SRC_TEXT) {
+        int ni = ws->modal_node_idx;
+        if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used && wcsncmp(st->nodes[ni].dev_id, L"TXT:", 4) == 0 && ws->modal_w[0]) {
+            wchar_t font[LF_FACESIZE];
+            src_text_font(&st->nodes[ni], font);
+            src_text_set(&st->nodes[ni], font, ws->modal_w);
+            sync_screen_node_preview_and_layouts(st, ni);
+            rata_config_save(st);
+        }
     } else if (ws->modal_mode == MODAL_EXPORT_NAME) {
         int ni = ws->modal_node_idx;
         int sec = ws->modal_param_id;
@@ -2240,6 +2772,7 @@ static void variant_panel_open(HWND hwnd, RataWinState* ws, int v);
 static void variant_panel_layout(RataWinState* ws);
 static void vhotkeys_sync(HWND hwnd, RataWinState* ws);
 static void variant_panel_close(HWND hwnd, RataWinState* ws);
+static void project_dialog(HWND hwnd, RataWinState* ws, bool save);
 static void variant_switch_ui(HWND hwnd, RataWinState* ws, int v, int pos);
 static void variant_add_pos_ui(HWND hwnd, RataWinState* ws, int v);
 static void variant_key_capture(HWND hwnd, RataWinState* ws, int v, int p);
@@ -2270,14 +2803,13 @@ static void render_library(RataWinState* ws, const RataTheme* th) {
 }
 
 /* Apps and windows come and go: polled while the library shows them */
-static bool lib_poll_sources(RataWinState* ws, bool now) {
+static bool lib_poll_sources(HWND hwnd, RataWinState* ws, bool now) {
     if (!ws->left_open || !rata_library_shows_sources(&ws->lib)) return false;
     DWORD t = GetTickCount();
     if (!now && (uint32_t)(t - ws->last_apps_poll) < 1500u) return false;
     ws->last_apps_poll = t;
-    rata_devices_enum_apps(&ws->app->devs);
-    rata_devices_enum_screens(&ws->app->devs);
-    return true;
+    start_async_dev_enum(hwnd, ws, RATA_ENUM_SOURCES);   /* RATA_MSG_DEV_READY shows them */
+    return false;
 }
 
 /* A library entry made into its node at (sx, sy). Device entries are found again by id, so a
@@ -2369,7 +2901,7 @@ static bool lib_lbutton(HWND hwnd, RataWinState* ws, POINT pt) {
         lib->search_focus = true;
         rata_te_mouse_down(&lib->search_te, ws->surf.hdc, pt.x, was && (GetKeyState(VK_SHIFT) & 0x8000) != 0, false);
         SetCapture(hwnd);
-        lib_poll_sources(ws, true);
+        lib_poll_sources(hwnd, ws, true);
         return true;
     }
     lib->search_focus = false;
@@ -2379,7 +2911,7 @@ static bool lib_lbutton(HWND hwnd, RataWinState* ws, POINT pt) {
         lib->search[0] = L'\0';
         rata_te_reset(&lib->search_te, false);
         if (t == RATA_LIB_PRESETS) rata_preset_refresh();
-        lib_poll_sources(ws, true);
+        lib_poll_sources(hwnd, ws, true);
         return true;
     }
     int g = rata_library_header_at(lib, pt);
@@ -2778,7 +3310,7 @@ static void render_note_editor(RataWinState* ws, const RataTheme* th) {
         SetBkMode(s->hdc, TRANSPARENT);
         SetTextColor(s->hdc, NOTE_INK);
         RECT clip = { in.left - 2, in.top, in.right + 4, in.bottom };
-        ExtTextOutW(s->hdc, in.left, y, ETO_CLIPPED, &clip, ws->note_buf + a, (UINT)(b - a), NULL);
+        rata_text_out(s->hdc, in.left, y, &clip, ws->note_buf + a, b - a);
         SelectObject(s->hdc, of);
     }
     GdiFlush();
@@ -2922,7 +3454,7 @@ static bool text_fields_release(HWND hwnd, RataWinState* ws) {
     ws->modal_te.mouse_sel      = false;
     ws->lib.search_te.mouse_sel = false;
     if (any) {
-        ReleaseCapture();
+        release_mouse(ws);
         InvalidateRect(hwnd, NULL, FALSE);
     }
     return any;
@@ -2955,12 +3487,15 @@ typedef struct NoteHookCtx {
     COLORREF      soft, muted, title;
 } NoteHookCtx;
 static NoteHookCtx g_note_hook;
+static bool        g_note_right;   /* the next label is a setting's too, though at the right edge */
 
 static void note_text_hook(void* ctx, HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT f, UINT fmt) {
     NoteHookCtx* c = (NoteHookCtx*)ctx;
     RataNotesUi* ui = &c->ws->notes_ui;
-    if (fmt & (DT_CENTER | DT_RIGHT)) return;
-    if (r.left < ui->insp_left + 8 || r.left > ui->insp_left + 16) return;
+    if (!g_note_right) {
+        if (fmt & (DT_CENTER | DT_RIGHT)) return;
+        if (r.left < ui->insp_left + 8 || r.left > ui->insp_left + 16) return;
+    }
     bool is_title = (col == c->title);
     if (col != c->soft && col != c->muted && !is_title) return;
     size_t n = wcslen(txt);
@@ -2979,6 +3514,7 @@ static void note_text_hook(void* ctx, HDC hdc, RECT r, const wchar_t* txt, COLOR
     GetTextExtentPoint32W(hdc, txt, (int)n, &sz);
     SelectObject(hdc, of);
     int top = (fmt & DT_VCENTER) ? (r.top + r.bottom - (int)sz.cy) / 2 : r.top;
+    if (fmt & DT_RIGHT) r.left = r.right - (int)sz.cx;
     RataNoteAnchor* a = &ui->anchors[ui->n_anchors++];
     a->r = (RECT){ r.left - 2, top - 2, r.left + (int)sz.cx + 4, top + (int)sz.cy + 2 };
     snprintf(a->key, sizeof(a->key), "%s", key);
@@ -3083,6 +3619,7 @@ static void preset_role_set(RataNode* nd, const wchar_t* id, const char* dev_nam
     static const char* const kGeneric[] = { "Microphone", "Instrument", "Speakers / Headphones", "Screen", "Camera", "Second Camera" };
     wcsncpy(nd->dev_id, id, 255);
     nd->dev_id[255] = L'\0';
+    rata_node_source_defaults(nd);
     for (int i = 0; i < (int)(sizeof(kGeneric) / sizeof(kGeneric[0])); ++i) {
         if (strcmp(nd->name, kGeneric[i]) == 0) { copy_trunc(nd->name, sizeof(nd->name), dev_name); return; }
     }
@@ -3140,16 +3677,10 @@ static void preset_resolve_roles(RataAppState* st, RataPreset* p) {
     }
 }
 
-/* Places preset `idx` centered at screen (sx, sy) and selects what it added */
-static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
+/* Places the nodes of p (freed here) centered at screen (sx, sy) and selects them. done: what to
+   say when it went well ("“Voice” added", "Pasted"). */
+static bool preset_insert(HWND hwnd, RataWinState* ws, RataPreset* p, const wchar_t* done, int sx, int sy) {
     RataAppState* st = ws->app;
-    int np = 0;
-    const RataPresetInfo* pl = rata_preset_list(&np);
-    if (idx < 0 || idx >= np) return;
-    char pname[96];
-    snprintf(pname, sizeof(pname), "%s", pl[idx].name);
-    RataPreset* p = rata_preset_load(pl[idx].path);
-    if (!p) { set_toast(ws, L"This preset could not be read", 2200); return; }
     preset_resolve_roles(st, p);
 
     int need = 0, room = 0;
@@ -3157,8 +3688,8 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
     for (int i = 0; i < RATA_MAX_NODES; ++i) if (rata_node_slot_free(st, i)) room++;
     if (need > room) {
         free(p);
-        set_toast(ws, L"Not enough room on the map for this preset (node limit)", 2600);
-        return;
+        set_toast(ws, L"Not enough room on the map for these nodes (node limit)", 2600);
+        return false;
     }
     /* Inside an open variant the preset's nodes join its shown position: sources, processors
        and layouts only, no variants */
@@ -3171,8 +3702,8 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
         }
         if (!fits) {
             free(p);
-            set_toast(ws, L"This preset can't go inside a variant: only sources, processors and layouts", 2800);
-            return;
+            set_toast(ws, L"This can't go inside a variant: only sources, processors and layouts", 2800);
+            return false;
         }
     }
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
@@ -3192,7 +3723,7 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
         if (n->x + n->w > x1) x1 = n->x + n->w;
         if (n->y + n->h > y1) y1 = n->y + n->h;
     }
-    if (x1 < x0) { free(p); set_toast(ws, L"This preset is empty", 1800); return; }
+    if (x1 < x0) { free(p); set_toast(ws, L"There is nothing in it", 1800); return false; }
 
     RECT vp = get_canvas_vp(ws);
     float wx = 0.0f, wy = 0.0f;
@@ -3411,21 +3942,308 @@ static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
     rata_export_update_live(st);
     rata_config_save(st);
 
-    wchar_t wn[96], msg[200];
-    MultiByteToWideChar(CP_UTF8, 0, pname, -1, wn, 96);
+    wchar_t msg[240];
     if (missing > 0) {
-        swprintf(msg, 200, L"“%ls” added · %d device%ls not found: right-click › Replace", wn, missing, missing == 1 ? L"" : L"s");
+        swprintf(msg, 240, L"%ls · %d device%ls not found: right-click › Replace", done, missing, missing == 1 ? L"" : L"s");
     } else if (streams > 0) {
-        swprintf(msg, 200, L"“%ls” added · register the Stream camera from its node menu", wn);
+        swprintf(msg, 240, L"%ls · register the Stream camera from its node menu", done);
     } else if (dropped > 0 || notes_lost > 0) {
-        swprintf(msg, 200, L"“%ls” added · some items did not fit", wn);
+        swprintf(msg, 240, L"%ls · some items did not fit", done);
     } else if (muted_out > 0) {
-        swprintf(msg, 200, L"“%ls” added · its output is muted: put headphones on, then unmute it", wn);
+        swprintf(msg, 240, L"%ls · its output is muted: put headphones on, then unmute it", done);
     } else {
-        swprintf(msg, 200, L"“%ls” added", wn);
+        swprintf(msg, 240, L"%ls", done);
     }
     set_toast(ws, msg, (missing > 0 || muted_out > 0) ? 4200 : 2400);
     InvalidateRect(hwnd, NULL, FALSE);
+    return true;
+}
+
+static void preset_apply(HWND hwnd, RataWinState* ws, int idx, int sx, int sy) {
+    int np = 0;
+    const RataPresetInfo* pl = rata_preset_list(&np);
+    if (idx < 0 || idx >= np) return;
+    wchar_t wn[96], done[120];
+    MultiByteToWideChar(CP_UTF8, 0, pl[idx].name, -1, wn, 96);
+    wn[95] = L'\0';
+    swprintf(done, 120, L"“%ls” added", wn);
+    RataPreset* p = rata_preset_load(pl[idx].path);
+    if (!p) { set_toast(ws, L"This preset could not be read", 2200); return; }
+    preset_insert(hwnd, ws, p, done, sx, sy);
+}
+
+/* ---- Copy, paste, duplicate ---------------------------------------------------------------------
+   The selection goes through the preset writer and reader, so wires, variants, notes and devices
+   come along as they do with a preset (a stream key never does). On the clipboard it is the preset
+   text in a format of its own. */
+static UINT clip_format(void) {
+    static UINT f;
+    if (!f) f = RegisterClipboardFormatW(L"RATA nodes");
+    return f;
+}
+
+static bool clip_temp_path(wchar_t* out) {
+    wchar_t dir[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, dir);
+    return n > 0 && n < MAX_PATH && GetTempFileNameW(dir, L"rat", 0, out) != 0;
+}
+
+static bool clip_anything_selected(const RataWinState* ws) {
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &ws->app->nodes[i];
+        if (nd->used && ws->sel_nodes[i] && (nd->kind == RATA_NODE_VARIANT || !rata_variant_is_special(nd->kind))) return true;
+    }
+    for (int n = 0; n < RATA_MAX_NOTES; ++n) if (ws->app->notes[n].used && ws->app->notes[n].kind == RATA_NOTE_MAP && ws->sel_notes[n]) return true;
+    return false;
+}
+
+static bool sel_copy(HWND hwnd, RataWinState* ws) {
+    wchar_t path[MAX_PATH];
+    if (!clip_anything_selected(ws) || !clip_temp_path(path)) return false;
+    bool ok = false;
+    if (rata_preset_save(ws->app, ws->sel_nodes, ws->sel_notes, path)) {
+        FILE* f = _wfopen(path, L"rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            rewind(f);
+            HGLOBAL h = n > 0 ? GlobalAlloc(GMEM_MOVEABLE, sizeof(uint32_t) + (size_t)n) : NULL;
+            uint8_t* d = h ? (uint8_t*)GlobalLock(h) : NULL;
+            if (d) {
+                uint32_t len = (uint32_t)n;
+                memcpy(d, &len, sizeof(len));
+                ok = fread(d + sizeof(len), 1, (size_t)n, f) == (size_t)n;
+                GlobalUnlock(h);
+                if (ok) {
+                    ok = OpenClipboard(hwnd) != 0;
+                    if (ok) {
+                        EmptyClipboard();
+                        ok = SetClipboardData(clip_format(), h) != NULL;
+                        CloseClipboard();
+                    }
+                }
+            }
+            if (h && !ok) GlobalFree(h);
+            fclose(f);
+        }
+    }
+    DeleteFileW(path);
+    set_toast(ws, ok ? L"Copied" : L"Could not copy", 1200);
+    InvalidateRect(hwnd, NULL, FALSE);
+    return ok;
+}
+
+static void sel_paste(HWND hwnd, RataWinState* ws, int sx, int sy) {
+    wchar_t path[MAX_PATH];
+    if (!IsClipboardFormatAvailable(clip_format()) || !clip_temp_path(path)) return;
+    bool ok = false;
+    if (OpenClipboard(hwnd)) {
+        HGLOBAL h = GetClipboardData(clip_format());
+        const uint8_t* d = h ? (const uint8_t*)GlobalLock(h) : NULL;
+        if (d) {
+            uint32_t len = 0;
+            size_t have = GlobalSize(h);
+            if (have > sizeof(len)) memcpy(&len, d, sizeof(len));
+            FILE* f = (len > 0 && len <= have - sizeof(len)) ? _wfopen(path, L"wb") : NULL;
+            if (f) {
+                ok = fwrite(d + sizeof(len), 1, len, f) == len;
+                if (fclose(f) != 0) ok = false;
+            }
+            GlobalUnlock(h);
+        }
+        CloseClipboard();
+    }
+    RataPreset* p = ok ? rata_preset_load(path) : NULL;
+    DeleteFileW(path);
+    if (!p) { set_toast(ws, L"What was copied could not be read", 2000); InvalidateRect(hwnd, NULL, FALSE); return; }
+    p->new_layouts = true;
+    preset_insert(hwnd, ws, p, L"Pasted", sx, sy);
+}
+
+/* A copy beside the selection; the clipboard stays as it is */
+static void sel_duplicate(HWND hwnd, RataWinState* ws) {
+    RataAppState* st = ws->app;
+    wchar_t path[MAX_PATH];
+    if (!clip_anything_selected(ws) || !clip_temp_path(path)) return;
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used || !ws->sel_nodes[i] || (rata_variant_is_special(nd->kind) && nd->kind != RATA_NODE_VARIANT)) continue;
+        x0 = fminf(x0, nd->x); y0 = fminf(y0, nd->y); x1 = fmaxf(x1, nd->x + nd->w); y1 = fmaxf(y1, nd->y + nd->h);
+    }
+    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
+        const RataNote* nt = &st->notes[n];
+        if (!nt->used || nt->kind != RATA_NOTE_MAP || !ws->sel_notes[n]) continue;
+        x0 = fminf(x0, nt->x); y0 = fminf(y0, nt->y); x1 = fmaxf(x1, nt->x + nt->w); y1 = fmaxf(y1, nt->y + nt->h);
+    }
+    RataPreset* p = rata_preset_save(st, ws->sel_nodes, ws->sel_notes, path) ? rata_preset_load(path) : NULL;
+    DeleteFileW(path);
+    if (!p) { set_toast(ws, L"Could not duplicate", 1800); InvalidateRect(hwnd, NULL, FALSE); return; }
+    p->new_layouts = true;
+    float sx = 0.0f, sy = 0.0f;
+    rata_canvas_world_to_screen(&st->cfg, get_canvas_vp(ws), 0.5f * (x0 + x1) + (x1 - x0) + 32.0f, 0.5f * (y0 + y1), &sx, &sy);
+    preset_insert(hwnd, ws, p, L"Duplicated", (int)roundf(sx), (int)roundf(sy));
+}
+
+/* The one selected node, else the one in the inspector; -1 when several are selected */
+static int sel_one_node(const RataWinState* ws) {
+    int one = -1;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!ws->app->nodes[i].used || !ws->sel_nodes[i]) continue;
+        if (one >= 0) return -1;
+        one = i;
+    }
+    return one >= 0 ? one : get_active_insp_node(ws);
+}
+
+static bool settings_kind(const RataNode* nd) {
+    return nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_VIDEO_PROC || rata_node_is_encoder(nd->kind);
+}
+
+static bool settings_fit(const RataWinState* ws, int i) {
+    const RataNode* nd = &ws->app->nodes[i];
+    return ws->set_clip_ok && nd->used && nd->kind == ws->set_clip.kind && nd->proc_type == ws->set_clip.proc_type &&
+           !node_is_recording(ws->app, i);
+}
+
+static void settings_copy(HWND hwnd, RataWinState* ws) {
+    int i = sel_one_node(ws);
+    if (i < 0 || !settings_kind(&ws->app->nodes[i])) {
+        set_toast(ws, L"Select one processor or encoder to copy its settings", 2200);
+    } else {
+        ws->set_clip    = ws->app->nodes[i];
+        ws->set_clip_ok = true;
+        set_toast(ws, L"Settings copied", 1200);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void settings_paste(HWND hwnd, RataWinState* ws) {
+    RataAppState* st = ws->app;
+    int n = 0, one = sel_one_node(ws);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if ((!ws->sel_nodes[i] && i != one) || !settings_fit(ws, i)) continue;
+        RataNode* nd = &st->nodes[i];
+        RataNode  t  = ws->set_clip;   /* everything but what the node is and where it stands */
+        memcpy(t.name, nd->name, sizeof(t.name));
+        memcpy(t.dev_id, nd->dev_id, sizeof(t.dev_id));
+        t.bus_id = nd->bus_id; t.layout_id = nd->layout_id;
+        t.muted  = nd->muted;  t.bypass    = nd->bypass;
+        t.x = nd->x; t.y = nd->y; t.w = nd->w; t.h = nd->h;
+        t.variant = nd->variant; t.vpos = nd->vpos; t.parked = nd->parked; t.var_ref = nd->var_ref;
+        *nd = t;
+        if (nd->kind == RATA_NODE_AUDIO_PROC) rata_audio_prepare_node(ws->audio, i);
+        else if (nd->kind != RATA_NODE_AUDIO_ENC) refresh_video_node(st, i);
+        n++;
+    }
+    if (n) {
+        rata_audio_sync(ws->audio);
+        rata_export_update_live(st);
+        rata_config_save(st);
+        wchar_t msg[64];
+        swprintf(msg, 64, n == 1 ? L"Settings pasted" : L"Settings pasted to %d nodes", n);
+        set_toast(ws, msg, 1400);
+    } else {
+        set_toast(ws, ws->set_clip_ok ? L"The copied settings are for another type of node" : L"No settings copied yet (Ctrl+Shift+C)", 2200);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void node_rename_open(HWND hwnd, RataWinState* ws) {
+    RataAppState* st = ws->app;
+    int i = sel_one_node(ws);
+    if (i < 0) return;
+    const RataNode* nd = &st->nodes[i];
+    if (rata_variant_is_special(nd->kind)) {
+        int v = (int)nd->var_ref - 1;
+        if (v >= 0 && v < RATA_MAX_VARIANTS && st->variants[v].used) open_modal(ws, MODAL_RENAME_VARIANT, v, st->variants[v].name);
+    } else if (nd->kind == RATA_NODE_BUS) {
+        for (int b = 0; b < RATA_MAX_BUSES; ++b) if (st->buses[b].used && st->buses[b].id == nd->bus_id) { open_modal(ws, MODAL_RENAME_BUS, b, st->buses[b].name); break; }
+    } else if (nd->kind == RATA_NODE_LAYOUT) {
+        for (int l = 0; l < RATA_MAX_LAYOUTS; ++l) if (st->layouts[l].used && st->layouts[l].id == nd->layout_id) { open_modal(ws, MODAL_RENAME_LAYOUT, l, st->layouts[l].name); break; }
+    } else {
+        open_modal(ws, MODAL_RENAME_NODE, i, nd->name);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* Everything on the map in view (or the selection) in the part the side panels leave free */
+static void map_fit(HWND hwnd, RataWinState* ws, bool sel) {
+    RataAppState* st = ws->app;
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!rata_canvas_node_shown(st, i) || (sel && !ws->sel_nodes[i])) continue;
+        x0 = fminf(x0, nd->x); y0 = fminf(y0, nd->y); x1 = fmaxf(x1, nd->x + nd->w); y1 = fmaxf(y1, nd->y + nd->h);
+    }
+    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
+        const RataNote* nt = &st->notes[n];
+        if (!nt->used || nt->kind != RATA_NOTE_MAP || nt->variant != rata_canvas_scope() || (sel && !ws->sel_notes[n])) continue;
+        x0 = fminf(x0, nt->x); y0 = fminf(y0, nt->y); x1 = fmaxf(x1, nt->x + nt->w); y1 = fmaxf(y1, nt->y + nt->h);
+    }
+    if (x1 < x0) return;
+    RECT vp = get_canvas_vp(ws);
+    int cx, cy, half;
+    visible_map_center(ws, &cx, &cy);
+    half = cx - vp.left;
+    if (ws->left_open && !IsRectEmpty(&ws->r_bus_panel) && cx - ws->r_bus_panel.right >= 40) half = cx - ws->r_bus_panel.right;
+    float z = fminf(2.0f * (float)half / (x1 - x0 + 80.0f), (float)(vp.bottom - vp.top) / (y1 - y0 + 80.0f));
+    z = clampf_ui(z, RATA_ZOOM_MIN, 1.0f);
+    rata_canvas_animate_to(&st->cfg, &ws->anim, z, 0.5f * (x0 + x1) - ((float)cx - 0.5f * (float)(vp.left + vp.right)) / z,
+                           0.5f * (y0 + y1) - ((float)cy - 0.5f * (float)(vp.top + vp.bottom)) / z);
+    rata_config_save(st);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* Arrange: the map shown laid out by its wiring, or only the selected nodes (two at least, else
+   all). The view follows when the result does not fit in it. */
+static void map_arrange(HWND hwnd, RataWinState* ws, bool sel) {
+    RataAppState* st = ws->app;
+    int n_sel = 0;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (rata_canvas_node_shown(st, i) && ws->sel_nodes[i]) n_sel++;
+    if (n_sel < 2) sel = false;
+    if (!rata_arrange(st, rata_canvas_scope(), sel ? ws->sel_nodes : NULL, sel ? ws->sel_notes : NULL)) {
+        set_toast(ws, L"Already arranged", 1200);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
+    rata_config_save(st);
+    RECT vp = get_canvas_vp(ws);
+    int cx, cy;
+    visible_map_center(ws, &cx, &cy);
+    if (ws->left_open && !IsRectEmpty(&ws->r_bus_panel) && ws->r_bus_panel.right < cx) vp.left = ws->r_bus_panel.right;
+    if (get_active_insp_node(ws) >= 0 && !IsRectEmpty(&ws->r_insp_panel) && ws->r_insp_panel.left > cx) vp.right = ws->r_insp_panel.left;
+    bool out = false;
+    for (int i = 0; i < RATA_MAX_NODES && !out; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!rata_canvas_node_shown(st, i) || (sel && !ws->sel_nodes[i])) continue;
+        float x0, y0, x1, y1;
+        rata_canvas_world_to_screen(&st->cfg, get_canvas_vp(ws), nd->x, nd->y, &x0, &y0);
+        rata_canvas_world_to_screen(&st->cfg, get_canvas_vp(ws), nd->x + nd->w, nd->y + nd->h, &x1, &y1);
+        out = x0 < (float)vp.left || y0 < (float)vp.top || x1 > (float)vp.right || y1 > (float)vp.bottom;
+    }
+    for (int n = 0; n < RATA_MAX_NOTES && !out; ++n) {
+        const RataNote* nt = &st->notes[n];
+        if (!nt->used || nt->kind != RATA_NOTE_MAP || nt->variant != rata_canvas_scope() || (sel && !ws->sel_notes[n])) continue;
+        float x0, y0, x1, y1;
+        rata_canvas_world_to_screen(&st->cfg, get_canvas_vp(ws), nt->x, nt->y, &x0, &y0);
+        rata_canvas_world_to_screen(&st->cfg, get_canvas_vp(ws), nt->x + nt->w, nt->y + nt->h, &x1, &y1);
+        out = x0 < (float)vp.left || y0 < (float)vp.top || x1 > (float)vp.right || y1 > (float)vp.bottom;
+    }
+    if (out) map_fit(hwnd, ws, sel);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* Arrows: the selected nodes and notes, 8 units (Shift 1) */
+static bool sel_nudge(HWND hwnd, RataWinState* ws, float dx, float dy) {
+    RataAppState* st = ws->app;
+    bool any = false;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) if (rata_canvas_node_shown(st, i) && ws->sel_nodes[i]) { st->nodes[i].x += dx; st->nodes[i].y += dy; any = true; }
+    for (int n = 0; n < RATA_MAX_NOTES; ++n) {
+        if (st->notes[n].used && st->notes[n].kind == RATA_NOTE_MAP && ws->sel_notes[n]) { st->notes[n].x += dx; st->notes[n].y += dy; any = true; }
+    }
+    if (any) { rata_config_save(st); InvalidateRect(hwnd, NULL, FALSE); }
+    return any;
 }
 
 static bool preset_save_to(RataWinState* ws, const wchar_t* path, const char* name, bool update) {
@@ -3609,6 +4427,25 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             if (i < st->devs.num_screens) {
                 add_node_at_screen(ws, RATA_NODE_SCREEN, st->devs.screens[i].name, st->devs.screens[i].id, 0, ws->ctx_menu_x, ws->ctx_menu_y);
             }
+            break;
+        }
+        case RATA_ACT_ADD_DRAWN: {
+            static const wchar_t* const kId[3] = { L"", L"COL:", L"TXT:Segoe UI|Text" };
+            wchar_t id[256];
+            char base[64], nm[64];
+            int  k = (res.param == 1 || res.param == 2) ? (int)res.param : 0;
+            wcscpy(id, kId[k]);
+            snprintf(base, sizeof(base), "%s", k == 1 ? "Color" : "Text");
+            if (k == 0) {
+                if (!src_image_pick(hwnd, ws, id)) { ws->replace_node = -1; break; }
+                const wchar_t* bn = wcsrchr(id, L'\\');
+                char u8[780];
+                if (WideCharToMultiByte(CP_UTF8, 0, bn ? bn + 1 : id + 4, -1, u8, sizeof(u8), NULL, NULL) <= 0) strcpy(u8, "Image");
+                copy_trunc(base, 44, u8);
+            }
+            unique_node_name(st, base, nm, 48);
+            int ni = add_node_at_screen_ex(ws, RATA_NODE_SCREEN, 0, nm, id, 0, ws->ctx_menu_x, ws->ctx_menu_y);
+            if (ni >= 0 && k == 2) src_text_edit(ws, ni);
             break;
         }
         case RATA_ACT_ADD_LAYOUT: {
@@ -3815,6 +4652,8 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             align_selected(ws, res.action == RATA_ACT_SEL_ALIGN_H);
             rata_config_save(st);
             break;
+        case RATA_ACT_ARRANGE_ALL: map_arrange(hwnd, ws, false); break;
+        case RATA_ACT_SEL_ARRANGE: map_arrange(hwnd, ws, true);  break;
         case RATA_ACT_INSERT_AUDIO_PROC:
         case RATA_ACT_INSERT_VIDEO_PROC: {
             bool aud = (res.action == RATA_ACT_INSERT_AUDIO_PROC);
@@ -3879,6 +4718,22 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             variant_resync(hwnd, ws, NULL);
             break;
         }
+        case RATA_ACT_PROJECT_OPEN:   project_dialog(hwnd, ws, false); break;
+        case RATA_ACT_PROJECT_SAVE:   project_dialog(hwnd, ws, true);  break;
+        case RATA_ACT_LOCATE_FIT:     map_fit(hwnd, ws, false); break;
+        case RATA_ACT_LOCATE_FIT_SEL: map_fit(hwnd, ws, true);  break;
+        case RATA_ACT_SEL_COPY:       sel_copy(hwnd, ws); break;
+        case RATA_ACT_SEL_CUT:
+            if (sel_copy(hwnd, ws) && release_cameras(hwnd, ws, -1)) {
+                delete_selection(ws);
+                variant_resync(hwnd, ws, NULL);
+            }
+            break;
+        case RATA_ACT_SEL_DUPLICATE:  sel_duplicate(hwnd, ws); break;
+        case RATA_ACT_SEL_RENAME:     node_rename_open(hwnd, ws); break;
+        case RATA_ACT_SEL_COPY_SET:   settings_copy(hwnd, ws); break;
+        case RATA_ACT_SEL_PASTE_SET:  settings_paste(hwnd, ws); break;
+        case RATA_ACT_PASTE:          sel_paste(hwnd, ws, ws->ctx_menu_x, ws->ctx_menu_y); break;
         case RATA_ACT_PRESET_NEW: {
             char nm[96];
             preset_default_name(ws, nm, sizeof(nm));
@@ -3984,6 +4839,15 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                         }
                     }
                 }
+                rata_audio_sync(ws->audio);
+                rata_config_save(st);
+            }
+            break;
+        }
+        case RATA_ACT_AT_MIDI_CH: {
+            int ni = ws->menu.target_idx;
+            if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used) {
+                st->nodes[ni].at_midi_ch = (uint8_t)res.param;
                 rata_audio_sync(ws->audio);
                 rata_config_save(st);
             }
@@ -4134,14 +4998,38 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 }
             }
             break;
+        case RATA_ACT_SCR_FILTER:
+        case RATA_ACT_LAY_TRANS:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used && res.param >= 0) {
+                if (res.action == RATA_ACT_SCR_FILTER) st->nodes[target_idx].scr_filter = (uint8_t)(res.param < RATA_SCALER_COUNT ? res.param : 0);
+                else                                   st->nodes[target_idx].lay_trans  = (uint8_t)(res.param < RATA_TRANS_COUNT ? res.param : 0);
+                rata_screen_preview_sync(target_idx, st);
+                rata_export_update_live(st);
+                rata_config_save(st);
+            }
+            break;
+        case RATA_ACT_LAYER_FILTER:
+        case RATA_ACT_LAYER_BLEND:
+            if (target_idx >= 0 && target_idx < RATA_MAX_WIRES && st->wires[target_idx].used && res.param >= 0) {
+                if (res.action == RATA_ACT_LAYER_FILTER) st->wires[target_idx].vid_filter = (uint8_t)(res.param < RATA_SCALER_COUNT ? res.param : 0);
+                else                                     st->wires[target_idx].vid_blend  = (uint8_t)(res.param < RATA_BLEND_COUNT ? res.param : 0);
+                rata_export_update_live(st);
+                rata_config_save(st);
+            }
+            break;
         case RATA_ACT_SCR_FPS:
             if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
                 if (node_is_recording(st, target_idx)) {
                     set_toast(ws, L"Stop recording before changing FPS", 1800);
                 } else if (res.param < 0) {
-                    open_dsp_modal(ws, target_idx, DSP_PARAM_SCR_FPS, "Frame Rate (5 - 120 fps)", (float)st->nodes[target_idx].scr_fps, 0);
-                } else if (res.param >= 5 && res.param <= 120) {
-                    st->nodes[target_idx].scr_fps = (uint32_t)res.param;
+                    const RataNode* fn = &st->nodes[target_idx];
+                    bool frac = fn->scr_fps_den == 1001;
+                    open_dsp_modal(ws, target_idx, DSP_PARAM_SCR_FPS, "Frame Rate (5 - 120, 59.94 ... fps)",
+                                   frac ? (float)fn->scr_fps / 1.001f : (float)fn->scr_fps, frac ? 3 : 0);
+                } else if (res.param >= 5 && res.param <= 120000) {
+                    bool frac = res.param >= 1000;      /* 60000 = 60000 / 1001 */
+                    st->nodes[target_idx].scr_fps     = (uint32_t)(frac ? res.param / 1000 : res.param);
+                    st->nodes[target_idx].scr_fps_den = frac ? 1001 : 1;
                     rata_config_save(st);
                 }
             }
@@ -4236,6 +5124,11 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 bool auto_name = strncmp(nd->name, aud ? rata_audio_proc_name(nd->proc_type) : rata_video_proc_name(nd->proc_type),
                                          strlen(aud ? rata_audio_proc_name(nd->proc_type) : rata_video_proc_name(nd->proc_type))) == 0;
                 bool muted = nd->muted;
+                if (is_sidechain_pin(st, target_idx, 2)) {
+                    RataNode to = *nd;
+                    to.proc_type = pt;
+                    if (!rata_node_has_sidechain(&to)) drop_sidechain(ws, target_idx);
+                }
                 nd->proc_type = pt;
                 rata_node_init_defaults(nd);
                 nd->muted = muted;
@@ -4256,7 +5149,8 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 int pi = (int)(res.param >> 8), ch = (int)(res.param & 0xFF);
                 if (def && pi >= 0 && pi < def->n_params && def->params[pi].kind == RATA_FXP_CHOICE) {
                     rata_fx_set_value(&nd->fx, def, pi, (float)ch);
-                    if (nd->kind == RATA_NODE_VIDEO_PROC) refresh_video_node(st, target_idx);
+                    if (nd->kind == RATA_NODE_VIDEO_PROC)  refresh_video_node(st, target_idx);
+                    else if (nd->kind == RATA_NODE_SCREEN) sync_screen_node_preview_and_layouts(st, target_idx);
                     else rata_audio_sync(ws->audio);
                     rata_config_save(st);
                 }
@@ -4281,6 +5175,9 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_AENC_DITHER:
         case RATA_ACT_AENC_FLAC:
         case RATA_ACT_VENC_JPEG_SUB:
+        case RATA_ACT_VENC_PROFILE:
+        case RATA_ACT_VENC_BFRAMES:
+        case RATA_ACT_VENC_ENGINE:
             if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used) {
                 RataNode* nd = &st->nodes[target_idx];
                 if (node_is_recording(st, target_idx)) {
@@ -4302,6 +5199,16 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 case RATA_ACT_AENC_DITHER:  if (res.param >= 0 && res.param < 3) nd->aenc_dither = (uint8_t)res.param; break;
                 case RATA_ACT_AENC_FLAC:    if (res.param >= 0 && res.param <= 8) nd->aenc_flac_level = (uint8_t)res.param; break;
                 case RATA_ACT_VENC_JPEG_SUB: if (res.param >= 0 && res.param < 3) nd->venc_jpeg_sub = (uint8_t)res.param; break;
+                case RATA_ACT_VENC_PROFILE:  if (res.param >= 0 && res.param < 3) nd->venc_profile = (uint8_t)res.param; break;
+                case RATA_ACT_VENC_BFRAMES:  if (res.param >= 0 && res.param <= 3) nd->venc_bframes = (uint8_t)res.param; break;
+                case RATA_ACT_VENC_ENGINE: {
+                    char names[8][RATA_VIDEO_ENGINE_NAME];
+                    int  n = rata_video_engine_list(nd->venc_codec == RATA_VCODEC_HEVC, 0, names, 8);
+                    if (res.param == -1)                        nd->venc_engine[0] = '\0';
+                    else if (res.param == -2)                   snprintf(nd->venc_engine, sizeof(nd->venc_engine), "software");
+                    else if (res.param >= 0 && res.param < n)   snprintf(nd->venc_engine, sizeof(nd->venc_engine), "%s", names[res.param]);
+                    break;
+                }
                 default:                    if (res.param >= 0 && res.param < 5) nd->aenc_fmt = (uint8_t)res.param; break;
                 }
                 rata_config_save(st);
@@ -4311,6 +5218,13 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used &&
                 st->nodes[target_idx].kind == RATA_NODE_EXPORT && res.param >= 0 && res.param < RATA_EXPORT_MODE_COUNT) {
                 st->nodes[target_idx].exp_mode = (RataExportMode)res.param;
+                rata_config_save(st);
+            }
+            break;
+        case RATA_ACT_EXP_TRACKS:
+            if (target_idx >= 0 && target_idx < RATA_MAX_NODES && st->nodes[target_idx].used &&
+                st->nodes[target_idx].kind == RATA_NODE_EXPORT && res.param >= 0 && res.param < RATA_TRACKS_COUNT) {
+                st->nodes[target_idx].exp_tracks = (uint8_t)res.param;
                 rata_config_save(st);
             }
             break;
@@ -4338,11 +5252,77 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+/* Sliders of the encoder inspectors (insp_drag_slider): 27 quality, 40 effort, 41 sync offset */
+static void enc_slider_set(RataNode* nd, int id, float t, bool fine) {
+    t = clampf_ui(t, 0.0f, 1.0f);
+    if (id == 27) {
+        uint8_t q = (uint8_t)(1 + lroundf(t * 99.0f));
+        if (nd->venc_codec == RATA_VCODEC_MJPEG) nd->venc_jpeg_q = q;
+        else                                     nd->venc_quality = q;
+    } else if (id == 40) {
+        nd->venc_speed = (uint8_t)lroundf(t * 100.0f);
+    } else if (id == 41) {
+        int ms = (int)lroundf(-1000.0f + t * 2000.0f);
+        nd->aenc_offset_ms = (int16_t)((!fine && abs(ms) < 12) ? 0 : ms);
+    }
+}
+
+/* Presses on the sliders, their numbers and the other settings of the encoders. True when used. */
+static bool handle_encoder_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) {
+    RataNode* nd = &ws->app->nodes[idx];
+    struct { const RECT* track; int id; } sl[3] = {
+        { &ws->ih.r_insp_venc_q, 27 }, { &ws->ih.r_insp_venc_speed, 40 }, { &ws->ih.r_insp_aenc_off, 41 }
+    };
+    struct { const RECT* r; int grp; } dd[3] = {
+        { &ws->ih.r_insp_venc_prof, RATA_GRP_VENC_PROFILE }, { &ws->ih.r_insp_venc_bf, RATA_GRP_VENC_BFRAMES },
+        { &ws->ih.r_insp_venc_engine, RATA_GRP_VENC_ENGINE }
+    };
+    bool mjpeg = nd->venc_codec == RATA_VCODEC_MJPEG;
+    struct { const RECT* r; int id; const char* title; float v; int dec; } num[5] = {
+        { &ws->ih.r_insp_venc_q_val, DSP_PARAM_VENC_QUALITY, "Quality (1..100)", (float)(mjpeg ? nd->venc_jpeg_q : nd->venc_quality), 0 },
+        { &ws->ih.r_insp_venc_max, DSP_PARAM_VENC_MAX, "Peak bitrate (0 = auto, Mbps)", (float)nd->venc_max_kbps * 0.001f, 1 },
+        { &ws->ih.r_insp_venc_speed_val, DSP_PARAM_VENC_SPEED, "Effort: 100 = best picture (0..100)", (float)nd->venc_speed, 0 },
+        { &ws->ih.r_insp_venc_key, DSP_PARAM_VENC_KEYINT, "Keyframe every (0 = auto, s)", (float)nd->venc_keyint_ds * 0.1f, 1 },
+        { &ws->ih.r_insp_aenc_off_val, DSP_PARAM_AENC_OFFSET, "Sync offset (-1000..1000 ms)", (float)nd->aenc_offset_ms, 0 }
+    };
+    int slider = -1, menu = -1, number = -1, rc = -1;
+    for (int k = 0; k < 3; ++k) {
+        RECT hit = *sl[k].track;
+        if (hit.right > hit.left) { InflateRect(&hit, 0, 5); if (PtInRect(&hit, pt)) slider = k; }
+        if (PtInRect(dd[k].r, pt)) menu = k;
+    }
+    for (int k = 0; k < 5; ++k) if (PtInRect(num[k].r, pt)) number = k;
+    for (int k = 0; k < RATA_VENC_RC_COUNT; ++k) if (PtInRect(&ws->ih.r_insp_venc_rc[k], pt)) rc = k;
+    if (slider < 0 && menu < 0 && number < 0 && rc < 0) return false;
+
+    if (node_is_recording(ws->app, idx)) {
+        set_toast(ws, L"Stop recording before changing the format", 1800);
+    } else if (slider >= 0) {
+        RECT tr = *sl[slider].track;
+        ws->insp_drag_slider = sl[slider].id;
+        enc_slider_set(nd, sl[slider].id, (float)(pt.x - tr.left) / (float)(tr.right - tr.left), false);
+        SetCapture(hwnd);
+    } else if (menu >= 0) {
+        char names[1][RATA_VIDEO_ENGINE_NAME];
+        if (dd[menu].grp == RATA_GRP_VENC_ENGINE && rata_video_engine_list(false, 0, names, 1) < 0)
+            set_toast(ws, L"Still looking for the encoders of this computer", 1600);
+        else
+            rata_menu_open_node_dropdown(&ws->menu, dd[menu].grp, idx, *dd[menu].r, ws->w, ws->h, ws->app);
+    } else if (number >= 0) {
+        open_dsp_modal(ws, idx, num[number].id, num[number].title, num[number].v, num[number].dec);
+    } else {
+        nd->venc_rc = (uint8_t)rc;
+        rata_config_save(ws->app);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+    return true;
+}
+
 static void open_export_name_modal(RataWinState* ws, int exp_node, int section, const char* cur) {
     ws->modal_node_idx = exp_node;
     ws->modal_param_id = section;   /* -1 = single file */
     snprintf(ws->modal_title, sizeof(ws->modal_title), "%s",
-             section < 0 ? "Single file name (no extension)" : "File name (no extension)");
+             section < 0 ? "Single file name: {date} {time} {take} {node}" : "File name: {date} {time} {take} {node}");
     open_modal(ws, MODAL_EXPORT_NAME, -1, cur);
 }
 
@@ -4381,12 +5361,20 @@ static void handle_export_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
         InvalidateRect(hwnd, NULL, FALSE);
         return;
     }
+    if (PtInRect(&ws->ih.r_insp_exp_pause, pt)) {
+        rata_export_pause(idx, !es.paused);
+        set_toast(ws, es.paused ? L"Recording goes on" : L"Recording paused", 1400);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
     if (PtInRect(&ws->ih.r_insp_exp_open, pt)) {
         open_folder_in_shell(hwnd, nd->exp_dir);
         return;
     }
     bool hit_any = PtInRect(&ws->ih.r_insp_exp_mode, pt) || PtInRect(&ws->ih.r_insp_exp_same, pt) ||
-                   PtInRect(&ws->ih.r_insp_exp_dir, pt) || PtInRect(&ws->ih.r_insp_exp_mix_name, pt);
+                   PtInRect(&ws->ih.r_insp_exp_dir, pt) || PtInRect(&ws->ih.r_insp_exp_mix_name, pt) ||
+                   PtInRect(&ws->ih.r_insp_exp_tracks, pt) || PtInRect(&ws->ih.r_insp_exp_split_min, pt) ||
+                   PtInRect(&ws->ih.r_insp_exp_split_mb, pt);
     for (int i = 0; i < RATA_EXPORT_MAX_FILES; ++i) {
         hit_any = hit_any || PtInRect(&ws->ih.r_insp_exp_sec_dir[i], pt) || PtInRect(&ws->ih.r_insp_exp_sec_name[i], pt);
     }
@@ -4399,6 +5387,12 @@ static void handle_export_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
 
     if (PtInRect(&ws->ih.r_insp_exp_mode, pt)) {
         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_EXP_MODE, idx, ws->ih.r_insp_exp_mode, ws->w, ws->h, st);
+    } else if (PtInRect(&ws->ih.r_insp_exp_tracks, pt)) {
+        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_EXP_TRACKS, idx, ws->ih.r_insp_exp_tracks, ws->w, ws->h, st);
+    } else if (PtInRect(&ws->ih.r_insp_exp_split_min, pt)) {
+        open_dsp_modal(ws, idx, DSP_PARAM_EXP_SPLIT_MIN, "New file every (0 = off, min)", (float)nd->exp_split_min, 0);
+    } else if (PtInRect(&ws->ih.r_insp_exp_split_mb, pt)) {
+        open_dsp_modal(ws, idx, DSP_PARAM_EXP_SPLIT_MB, "New file at about (0 = off, GB)", (float)nd->exp_split_mb * 0.001f, 2);
     } else if (PtInRect(&ws->ih.r_insp_exp_same, pt)) {
         nd->exp_same_dir = !nd->exp_same_dir;
         rata_config_save(st);
@@ -4472,7 +5466,8 @@ static void handle_stream_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
     }
     bool hit_any = PtInRect(&ws->ih.r_insp_str_vcam, pt) || PtInRect(&ws->ih.r_insp_str_rtmp, pt) ||
                    PtInRect(&ws->ih.r_insp_str_service, pt) || PtInRect(&ws->ih.r_insp_str_server, pt) ||
-                   PtInRect(&ws->ih.r_insp_str_key, pt);
+                   PtInRect(&ws->ih.r_insp_str_key, pt) || PtInRect(&ws->ih.r_insp_str_dyn, pt) ||
+                   PtInRect(&ws->ih.r_insp_str_min, pt);
     if (!hit_any) return;
     if (live) {
         set_toast(ws, L"End the stream before changing its settings", 1800);
@@ -4495,6 +5490,11 @@ static void handle_stream_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
         ws->modal_node_idx = idx;
         snprintf(ws->modal_title, sizeof(ws->modal_title), "Stream key (Ctrl+V to paste)");
         open_modal(ws, MODAL_STREAM_KEY, -1, nd->str_key);
+    } else if (PtInRect(&ws->ih.r_insp_str_dyn, pt)) {
+        nd->str_dyn = !nd->str_dyn;
+        rata_config_save(st);
+    } else if (PtInRect(&ws->ih.r_insp_str_min, pt)) {
+        open_dsp_modal(ws, idx, DSP_PARAM_STR_MIN, "Lowest bitrate (0 = auto, Mbps)", (float)nd->str_min_kbps * 0.001f, 1);
     }
     InvalidateRect(hwnd, NULL, FALSE);
 }
@@ -4581,13 +5581,18 @@ static int eq_x_to_px(RECT pr, float x_norm) {
     return pr.left + (int)roundf(x_norm * (float)(pr.right - pr.left - 1));
 }
 
-static int eq_y_to_py(RECT pr, const RataEqCurve* c, float y_db) {
+/* Between pixels, for curves */
+static float eq_y_to_pyf(RECT pr, const RataEqCurve* c, float y_db) {
     float span = c->y_max - c->y_min;
     if (span < 0.1f) span = 1.0f;
     float t = (y_db - c->y_min) / span;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
-    return pr.bottom - 1 - (int)roundf(t * (float)(pr.bottom - pr.top - 1));
+    return (float)(pr.bottom - 1) - t * (float)(pr.bottom - pr.top - 1);
+}
+
+static int eq_y_to_py(RECT pr, const RataEqCurve* c, float y_db) {
+    return pr.bottom - 1 - (int)roundf((float)(pr.bottom - 1) - eq_y_to_pyf(pr, c, y_db));
 }
 
 static void draw_insp_slider(RataWinState* ws, const RataTheme* th, RECT track,
@@ -4664,21 +5669,20 @@ static int render_eq_section(RataWinState* ws, const RataTheme* th, int px, int 
     int plot_w = pr.right - pr.left;
     int zy_clamp = eq_y_to_py(pr, ec, 0.0f);
     COLORREF curve_col = ec->enabled ? th->accent_hi : th->text_muted;
-    int prev_x = pr.left, prev_y = eq_y_to_py(pr, ec, rata_eq_eval(ec, 0.0f));
+    rata_path_start();
     for (int dx = 0; dx < plot_w; ++dx) {
         float xn = (float)dx / (float)(plot_w > 1 ? plot_w - 1 : 1);
         int cur_x = pr.left + dx;
-        int cur_y = eq_y_to_py(pr, ec, rata_eq_eval(ec, xn));
+        float yf = eq_y_to_pyf(pr, ec, rata_eq_eval(ec, xn));
+        int cur_y = (int)roundf(yf);
         int y0 = cur_y < zy_clamp ? cur_y : zy_clamp;
         int y1 = cur_y > zy_clamp ? cur_y : zy_clamp;
         if (y1 > y0 && (dx & 1) == 0) {
             rata_fill_rect(s, (RECT){ cur_x, y0, cur_x + 1, y1 }, curve_col, 0.20f);
         }
-        if (dx > 0) {
-            rata_draw_line_aa(s, (float)prev_x, (float)prev_y, (float)cur_x, (float)cur_y, 2.0f, curve_col, 0.95f);
-        }
-        prev_x = cur_x; prev_y = cur_y;
+        rata_path_to((float)cur_x, yf);
     }
+    rata_path_stroke(s, 2.0f, curve_col, 0.95f);
 
     for (int k = 0; k < ec->num_pts; ++k) {
         float px_k = (float)eq_x_to_px(pr, ec->pts[k].x_norm);
@@ -4832,7 +5836,12 @@ static void draw_preview_widget(RataWinState* ws, const RataTheme* th, int px, i
     RECT pv_inner = { pv_box.left + 2, pv_box.top + 2, pv_box.right - 2, pv_box.bottom - 2 };
     uint32_t draw_pw = 0, draw_ph = 0;
     GdiFlush();
-    if (!rata_screen_preview_blit(s->px, s->w, s->h, pv_inner, th->bg_canvas, &draw_pw, &draw_ph)) {
+    int pv_stride = 0;
+    RECT pv_at = { 0, 0, pv_inner.right - pv_inner.left, pv_inner.bottom - pv_inner.top };
+    uint32_t* pv_px = rata_surface_pixels(s, pv_inner, &pv_stride);
+    if (pv_px && rata_screen_preview_blit(pv_px, pv_stride, pv_at.bottom, pv_at, th->bg_canvas, &draw_pw, &draw_ph)) {
+        rata_surface_pixels_draw(s, pv_inner);
+    } else {
         rata_draw_text(s->hdc, pv_inner, L"Capturing live preview...", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
     }
     RECT pv_pill = { pv_inner.left + 6, pv_inner.top + 6, pv_inner.left + 132, pv_inner.top + 22 };
@@ -4904,6 +5913,10 @@ static void scr_rot_drag(RataWinState* ws, int sni, POINT pt) {
     sync_screen_node_preview_and_layouts(ws->app, sni);
 }
 
+static int  render_fx_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd, int px, int pw, int y, POINT mpt);
+static void insp_hint(RataWinState* ws, const RataTheme* th, int px, int pw, int y, const wchar_t* txt, COLORREF col);
+static void draw_insp_box(RataWinState* ws, const RataTheme* th, RECT r, const wchar_t* lbl, bool on, POINT mpt);
+
 static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                         int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -4919,7 +5932,31 @@ static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, c
     y += 184;
 
     bool is_cam = (wcsncmp(nd->dev_id, L"CAM:", 4) == 0);
-    if (!is_cam) {
+    if (rata_screen_is_drawn(nd->dev_id)) {
+        wchar_t  t[300];
+        uint32_t iw = 0, ih = 0;
+        bool     txt = wcsncmp(nd->dev_id, L"TXT:", 4) == 0, img = wcsncmp(nd->dev_id, L"IMG:", 4) == 0;
+        bool     ok  = rata_screen_drawn_size(nd, &iw, &ih);
+        if (img || txt) {
+            const wchar_t* bn = wcsrchr(nd->dev_id, L'\\');
+            swprintf(t, 300, L"%ls", txt ? src_text(nd) : bn ? bn + 1 : nd->dev_id + 4);
+            ws->ih.r_insp_src = (RECT){ px + 12, y, px + pw - 14, y + 24 };
+            draw_insp_box(ws, th, ws->ih.r_insp_src, t, false, mpt);
+            y += 30;
+        }
+        if (txt) {
+            wchar_t font[LF_FACESIZE];
+            src_text_font(nd, font);
+            swprintf(t, 300, L"Font: %ls", font);
+            ws->ih.r_insp_src_font = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+            draw_insp_box(ws, th, ws->ih.r_insp_src_font, t, false, mpt);
+            y += 28;
+        }
+        if (ok) swprintf(t, 300, L"%u \u00D7 %u pixels", iw, ih);
+        else    swprintf(t, 300, L"The file cannot be read");
+        insp_hint(ws, th, px, pw, y, t, ok ? th->text_muted : th->danger);
+        y -= 4;
+    } else if (!is_cam) {
         ws->ih.r_insp_scr_cursor = (RECT){ px + 12, y, px + 122, y + 22 };
         rata_fill_round_rect(s, ws->ih.r_insp_scr_cursor, 4.0f,
                              nd->scr_cursor ? th->accent_soft : (PtInRect(&ws->ih.r_insp_scr_cursor, mpt) ? th->bg_hover : th->bg_chrome),
@@ -4936,6 +5973,24 @@ static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, c
                        th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
     }
     y += 28;
+
+    /* What the source itself can be set to */
+    if (is_cam) {
+        wchar_t info[3][160];
+        if (rata_screen_cam_info(nd->dev_id, info)) {
+            for (int k = 0; k < 3; ++k) {
+                if (!info[k][0]) continue;
+                GdiFlush();
+                int h = rata_measure_text_wrap(s->hdc, info[k], ws->f_sm, pw - 26);
+                rata_draw_text_wrap(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + h }, info[k], k ? th->text_muted : th->text_soft, ws->f_sm);
+                y += h + 3;
+            }
+        } else {
+            insp_hint(ws, th, px, pw, y, L"The camera tells its modes once it is running", th->text_muted);
+            y += 20;
+        }
+    }
+    if (rata_node_fx_def(nd)) y = render_fx_inspector(ws, th, nd, px, pw, y, mpt);
 
     /* Orientation: free rotation on a dial (quarter turns are exact, other angles zoom in just
        enough to stay covered), quick angles and mirrors */
@@ -5153,6 +6208,8 @@ static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, c
 static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                int px, int pw, int y, POINT mpt);
 
+static void draw_insp_box(RataWinState* ws, const RataTheme* th, RECT r, const wchar_t* lbl, bool on, POINT mpt);
+
 static int render_video_proc_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
                                        int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -5172,6 +6229,20 @@ static int render_video_proc_inspector(RataWinState* ws, const RataTheme* th, in
     y += 30;
     (void)idx;
 
+    if (nd->proc_type == RATA_VPROC_COLOR) {
+        const wchar_t* bn = wcsrchr(nd->vc_lut_path, L'\\');
+        bool    has = nd->vc_lut_path[0] != 0;
+        wchar_t ll[300];
+        if (!has) swprintf(ll, 300, L"LUT: none \u00B7 click to load a .cube file");
+        else      swprintf(ll, 300, rata_lut_load(nd->vc_lut_path) ? L"LUT: %ls" : L"LUT cannot be read: %ls", bn ? bn + 1 : nd->vc_lut_path);
+        ws->ih.r_insp_vc_lut = (RECT){ px + 12, y, px + pw - (has ? 40 : 14), y + 22 };
+        draw_insp_box(ws, th, ws->ih.r_insp_vc_lut, ll, has, mpt);
+        if (has) {
+            ws->ih.r_insp_vc_lut_clr = (RECT){ px + pw - 36, y, px + pw - 14, y + 22 };
+            draw_insp_box(ws, th, ws->ih.r_insp_vc_lut_clr, L"\u00D7", false, mpt);
+        }
+        y += 30;
+    }
     if (rata_node_fx_def(nd)) {
         rata_fill_rect(s, (RECT){ px + 10, y, px + pw - 14, y + 1 }, th->border_strong, 0.72f);
         return render_fx_inspector(ws, th, nd, px, pw, y + 10, mpt);
@@ -5245,14 +6316,12 @@ static int render_video_proc_inspector(RataWinState* ws, const RataTheme* th, in
 
     const RataEqCurve* cv = &nd->vp_curve;
     COLORREF cv_col = cv->enabled ? th->accent_hi : th->text_muted;
-    int prev_x = pr.left, prev_y = eq_y_to_py(pr, cv, rata_eq_eval(cv, 0.0f));
-    for (int dx = 1; dx < gw; ++dx) {
+    rata_path_start();
+    for (int dx = 0; dx < gw; ++dx) {
         float xn = (float)dx / (float)(gw > 1 ? gw - 1 : 1);
-        int cur_x = pr.left + dx;
-        int cur_y = eq_y_to_py(pr, cv, rata_eq_eval(cv, xn));
-        rata_draw_line_aa(s, (float)prev_x, (float)prev_y, (float)cur_x, (float)cur_y, 2.2f, cv_col, 0.96f);
-        prev_x = cur_x; prev_y = cur_y;
+        rata_path_to((float)(pr.left + dx), eq_y_to_pyf(pr, cv, rata_eq_eval(cv, xn)));
     }
+    rata_path_stroke(s, 2.2f, cv_col, 0.96f);
 
     for (int k = 0; k < cv->num_pts; ++k) {
         float px_k = (float)eq_x_to_px(pr, cv->pts[k].x_norm);
@@ -5329,6 +6398,8 @@ static int render_frame_size_rows(RataWinState* ws, const RataTheme* th, const R
 }
 
 
+static void draw_insp_box(RataWinState* ws, const RataTheme* th, RECT r, const wchar_t* lbl, bool on, POINT mpt);
+
 static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
                                    int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -5356,18 +6427,29 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
     rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 18 }, sec_hdr, th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
     y += 22;
 
-    /* How a view's fullscreen hotkey switches: cut, or a crossfade of up to a second */
+    /* How a view's fullscreen hotkey switches: cut, or a transition of up to a second */
     if (n_lay > 0) {
         ws->ih.r_insp_lay_fade = (RECT){ px + 112, y + 5, px + pw - 92, y + 15 };
         draw_insp_slider(ws, th, ws->ih.r_insp_lay_fade, (float)nd->lay_fade_ms, 0.0f, 1000.0f, th->accent);
         wchar_t fl[24];
-        if (nd->lay_fade_ms) swprintf(fl, 24, L"Fade %u ms", (unsigned)nd->lay_fade_ms);
+        if (nd->lay_fade_ms) swprintf(fl, 24, L"%u ms", (unsigned)nd->lay_fade_ms);
         else                 swprintf(fl, 24, L"Cut");
         GdiFlush();
         rata_draw_text(s->hdc, (RECT){ px + 12, y, px + 108, y + 20 }, L"Fullscreen switch", th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         rata_draw_text(s->hdc, (RECT){ px + pw - 86, y, px + pw - 14, y + 20 }, fl,
                        nd->lay_fade_ms ? th->accent_hi : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
-        y += 26;
+        y += 24;
+        if (nd->lay_fade_ms) {
+            wchar_t tl[40];
+            int     half = (pw - 30) / 2;
+            ws->ih.r_insp_lay_trans     = (RECT){ px + 12, y, px + 12 + half, y + 20 };
+            ws->ih.r_insp_lay_trans_var = (RECT){ px + 16 + half, y, px + pw - 14, y + 20 };
+            swprintf(tl, 40, L"%ls \u25BE", rata_trans_label(nd->lay_trans));
+            draw_insp_box(ws, th, ws->ih.r_insp_lay_trans, tl, false, mpt);
+            draw_insp_box(ws, th, ws->ih.r_insp_lay_trans_var, L"Also for Variants", nd->lay_trans_variant, mpt);
+            y += 24;
+        }
+        y += 2;
     }
 
     if (n_lay == 0) {
@@ -5529,6 +6611,17 @@ static int render_layout_inspector(RataWinState* ws, const RataTheme* th, int id
             rata_draw_text(s->hdc, (RECT){ px + pw - 54, y, px + pw - 14, y + 20 }, ol,
                            op < 0.999f ? th->accent_hi : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
             y += 24;
+
+            /* How it mixes with what is below it, and how it is resampled */
+            wchar_t bl[40], sf[40];
+            int     half = (pw - 30) / 2;
+            sl->btn_blend  = (RECT){ px + 12, y, px + 12 + half, y + 20 };
+            sl->btn_filter = (RECT){ px + 16 + half, y, px + pw - 14, y + 20 };
+            swprintf(bl, 40, L"Blend: %ls \u25BE", rata_blend_label(wr->vid_blend));
+            swprintf(sf, 40, L"Filter: %ls \u25BE", rata_scaler_label(wr->vid_filter));
+            draw_insp_box(ws, th, sl->btn_blend, bl, false, mpt);
+            draw_insp_box(ws, th, sl->btn_filter, sf, false, mpt);
+            y += 24;
         }
 
         /* Dot-matrix Minimap (no video preview inside; shows Layout boundary + draggable Screen box) */
@@ -5633,6 +6726,58 @@ static void folder_label(const wchar_t* dir, wchar_t* out, size_t cap) {
     out[cap - 1] = L'\0';
 }
 
+/* "Label 75" (click to type it) and a slider next to it */
+static void insp_value_slider(RataWinState* ws, const RataTheme* th, int x0, int x1, int y, const wchar_t* lbl, int lbl_w,
+                              float v, float vmin, float vmax, RECT* r_val, RECT* r_slider, POINT mpt) {
+    *r_val    = (RECT){ x0, y, x0 + lbl_w, y + 22 };
+    *r_slider = (RECT){ x0 + lbl_w + 6, y + 5, x1, y + 17 };
+    GdiFlush();
+    rata_draw_text(ws->surf.hdc, *r_val, lbl, PtInRect(r_val, mpt) ? th->accent_hi : th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
+    draw_insp_slider(ws, th, *r_slider, v, vmin, vmax, th->accent);
+}
+
+/* "Adapter: settings applied" in two lines, so that neither is cut off; returns the next y */
+static int insp_applied(RataWinState* ws, const RataTheme* th, int px, int pw, int y, const wchar_t* txt) {
+    const wchar_t* c = wcsstr(txt, L": ");
+    wchar_t name[128];
+    size_t  n = c ? (size_t)(c - txt) : 0;
+    if (n && n < 128) {
+        wmemcpy(name, txt, n);
+        name[n] = L'\0';
+        insp_hint(ws, th, px, pw, y, name, th->text_muted);
+        y += 18;
+        txt = c + 2;
+    }
+    insp_hint(ws, th, px, pw, y, txt, th->text_soft);
+    return y + 20;
+}
+
+/* What the encoder in use really applied, from the recording or stream it feeds; "" when that
+   is not known, or could be another encoder's */
+static void venc_applied_text(const RataWinState* ws, int idx, wchar_t* out, int cap) {
+    const RataAppState* st = ws->app;
+    out[0] = L'\0';
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        if (!st->wires[w].used || st->wires[w].src_node != idx) continue;
+        int d = st->wires[w].dst_node, n = 0;
+        if (d < 0 || d >= RATA_MAX_NODES) continue;
+        for (int k = 0; k < RATA_MAX_WIRES; ++k) {
+            if (st->wires[k].used && st->wires[k].dst_node == d && st->wires[k].src_node >= 0 &&
+                st->nodes[st->wires[k].src_node].kind == RATA_NODE_VIDEO_ENC) n++;
+        }
+        if (n != 1) continue;
+        if (st->nodes[d].kind == RATA_NODE_EXPORT) {
+            RataExportStatus es;
+            rata_export_get_status(d, &es);
+            if (es.recording && es.enc_text[0]) { MultiByteToWideChar(CP_UTF8, 0, es.enc_text, -1, out, cap); return; }
+        } else if (st->nodes[d].kind == RATA_NODE_STREAM) {
+            RataStreamStatus ss;
+            rata_stream_get_status(d, &ss);
+            if (ss.live && ss.enc_text[0]) { MultiByteToWideChar(CP_UTF8, 0, ss.enc_text, -1, out, cap); return; }
+        }
+    }
+}
+
 static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
                                       int px, int pw, int y, POINT mpt) {
     uint32_t rw = 1920u, rh = 1080u;
@@ -5647,28 +6792,88 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
     draw_insp_box(ws, th, ws->ih.r_insp_venc_codec, c_lbl, false, mpt);
     y += 28;
     y = render_frame_size_rows(ws, th, nd, px, pw, y, mpt, true);
+    wchar_t sf_lbl[48];
+    ws->ih.r_insp_scr_filter = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+    swprintf(sf_lbl, 48, L"Scaling Filter: %ls \u25BE", rata_scaler_label(nd->scr_filter));
+    draw_insp_box(ws, th, ws->ih.r_insp_scr_filter, sf_lbl, false, mpt);
+    y += 28;
 
     bool mp4 = !rata_video_codec_is_avi(nd->venc_codec);
     ws->ih.r_insp_scr_fps      = (RECT){ px + 12,  y, px + 112, y + 22 };
     ws->ih.r_insp_scr_fps_lock = (RECT){ px + 116, y, px + 176, y + 22 };
+    /* also with constant quality: servers get a bitrate whatever the files do */
     ws->ih.r_insp_scr_bitrate  = mp4 ? (RECT){ px + 180, y, px + pw - 14, y + 22 } : (RECT){ 0, 0, 0, 0 };
     wchar_t fps_lbl[24], br_lbl[32];
-    swprintf(fps_lbl, 24, nd->scr_fps_lock ? L"%u fps \u25BE" : L"\u2264%u fps \u25BE", (unsigned)nd->scr_fps);
-    if (nd->scr_bitrate_kbps == 0u) swprintf(br_lbl, 32, L"Quality: Auto \u25BE");
+    const wchar_t* cap_lbl = nd->scr_fps_lock ? L"" : L"\u2264";
+    if (nd->scr_fps_den == 1001) swprintf(fps_lbl, 24, nd->scr_fps == 24u ? L"%ls%.3f fps \u25BE" : L"%ls%.2f fps \u25BE", cap_lbl, (double)nd->scr_fps / 1.001);
+    else                         swprintf(fps_lbl, 24, L"%ls%u fps \u25BE", cap_lbl, (unsigned)nd->scr_fps);
+    if (nd->scr_bitrate_kbps == 0u) swprintf(br_lbl, 32, L"Bitrate: Auto \u25BE");
     else                            swprintf(br_lbl, 32, L"%.1f Mbps \u25BE", (double)nd->scr_bitrate_kbps * 0.001);
     draw_insp_box(ws, th, ws->ih.r_insp_scr_fps, fps_lbl, false, mpt);
     draw_insp_box(ws, th, ws->ih.r_insp_scr_fps_lock, L"Lock", nd->scr_fps_lock, mpt);
     if (mp4) draw_insp_box(ws, th, ws->ih.r_insp_scr_bitrate, br_lbl, false, mpt);
     y += 30;
     ws->ih.r_insp_venc_q = ws->ih.r_insp_venc_sub = (RECT){ 0, 0, 0, 0 };
+    if (mp4) {
+        wchar_t lbl[128];
+        char    names[1][RATA_VIDEO_ENGINE_NAME];
+        rata_video_engine_list(false, 0, names, 1);   /* looked up meanwhile, for the Encoder menu */
+
+        /* Rate control: three ways, one click */
+        int third = (pw - 26 - 8) / 3;
+        for (int k = 0; k < RATA_VENC_RC_COUNT; ++k) {
+            int x = px + 12 + k * (third + 4);
+            ws->ih.r_insp_venc_rc[k] = (RECT){ x, y, k == 2 ? px + pw - 14 : x + third, y + 22 };
+            draw_insp_box(ws, th, ws->ih.r_insp_venc_rc[k], wtxt(rata_venc_rc_name(k)), nd->venc_rc == k, mpt);
+        }
+        y += 28;
+        if (nd->venc_rc == RATA_VENC_RC_QUALITY) {
+            swprintf(lbl, 128, L"Quality %u", (unsigned)nd->venc_quality);
+            insp_value_slider(ws, th, px + 12, px + pw - 14, y, lbl, 76, (float)nd->venc_quality, 1.0f, 100.0f,
+                              &ws->ih.r_insp_venc_q_val, &ws->ih.r_insp_venc_q, mpt);
+            y += 28;
+        } else if (nd->venc_rc == RATA_VENC_RC_VBR) {
+            ws->ih.r_insp_venc_max = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+            if (nd->venc_max_kbps) swprintf(lbl, 128, L"Peak: %.1f Mbps", (double)nd->venc_max_kbps * 0.001);
+            else                   swprintf(lbl, 128, L"Peak: Auto");
+            draw_insp_box(ws, th, ws->ih.r_insp_venc_max, lbl, false, mpt);
+            y += 28;
+        }
+        swprintf(lbl, 128, L"Effort %u", (unsigned)nd->venc_speed);
+        insp_value_slider(ws, th, px + 12, px + pw - 14, y, lbl, 76, (float)nd->venc_speed, 0.0f, 100.0f,
+                          &ws->ih.r_insp_venc_speed_val, &ws->ih.r_insp_venc_speed, mpt);
+        y += 28;
+
+        bool avc = nd->venc_codec == RATA_VCODEC_H264;
+        int  cw  = avc ? third : (pw - 30) / 2;
+        ws->ih.r_insp_venc_key  = (RECT){ px + 12, y, px + 12 + cw, y + 22 };
+        ws->ih.r_insp_venc_bf   = (RECT){ px + 16 + cw, y, avc ? px + 16 + 2 * cw : px + pw - 14, y + 22 };
+        if (nd->venc_keyint_ds) swprintf(lbl, 128, L"Key: %.1f s", (double)nd->venc_keyint_ds * 0.1);
+        else                    swprintf(lbl, 128, L"Key: Auto");
+        draw_insp_box(ws, th, ws->ih.r_insp_venc_key, lbl, false, mpt);
+        swprintf(lbl, 128, L"B-frames: %u \u25BE", (unsigned)nd->venc_bframes);
+        draw_insp_box(ws, th, ws->ih.r_insp_venc_bf, lbl, false, mpt);
+        if (avc) {
+            ws->ih.r_insp_venc_prof = (RECT){ px + 20 + 2 * cw, y, px + pw - 14, y + 22 };
+            swprintf(lbl, 128, L"%ls \u25BE", wtxt(rata_venc_profile_name(nd->venc_profile)));
+            draw_insp_box(ws, th, ws->ih.r_insp_venc_prof, lbl, false, mpt);
+        }
+        y += 28;
+
+        wchar_t en[RATA_VIDEO_ENGINE_NAME] = L"Auto";
+        if (strcmp(nd->venc_engine, "software") == 0) wcscpy(en, L"Software");
+        else if (nd->venc_engine[0]) MultiByteToWideChar(CP_UTF8, 0, nd->venc_engine, -1, en, RATA_VIDEO_ENGINE_NAME);
+        ws->ih.r_insp_venc_engine = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+        swprintf(lbl, 128, L"Encoder: %ls \u25BE", en);
+        draw_insp_box(ws, th, ws->ih.r_insp_venc_engine, lbl, false, mpt);
+        y += 30;
+    }
     if (nd->venc_codec == RATA_VCODEC_MJPEG) {
         /* quality: a slider (1..100, granular), chroma: three named choices */
         wchar_t q_lbl[32], s_lbl[40];
         swprintf(q_lbl, 32, L"Quality %u", (unsigned)nd->venc_jpeg_q);
-        GdiFlush();
-        rata_draw_text(ws->surf.hdc, (RECT){ px + 12, y, px + 92, y + 22 }, q_lbl, th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER);
-        ws->ih.r_insp_venc_q = (RECT){ px + 94, y + 5, px + pw - 120, y + 17 };
-        draw_insp_slider(ws, th, ws->ih.r_insp_venc_q, (float)nd->venc_jpeg_q, 1.0f, 100.0f, th->accent);
+        insp_value_slider(ws, th, px + 12, px + pw - 120, y, q_lbl, 76, (float)nd->venc_jpeg_q, 1.0f, 100.0f,
+                          &ws->ih.r_insp_venc_q_val, &ws->ih.r_insp_venc_q, mpt);
         ws->ih.r_insp_venc_sub = (RECT){ px + pw - 112, y, px + pw - 14, y + 22 };
         swprintf(s_lbl, 40, L"%hs \u25BE", rata_jpeg_sub_name(nd->venc_jpeg_sub));
         draw_insp_box(ws, th, ws->ih.r_insp_venc_sub, s_lbl, false, mpt);
@@ -5679,6 +6884,11 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
     else if (nd->venc_codec == RATA_VCODEC_MJPEG) hint = L"AVI \u00B7 every frame a key frame, ideal for editing";
     else if (nd->venc_codec == RATA_VCODEC_RAW) hint = L"AVI \u00B7 lossless RGB, about 6 MB per 1080p frame";
     insp_hint(ws, th, px, pw, y, hint, rec ? RGB(244, 63, 94) : th->text_muted);
+    wchar_t applied[160];
+    venc_applied_text(ws, idx, applied, 160);
+    if (applied[0]) {          /* encoders round, cap or ignore settings */
+        y = insp_applied(ws, th, px, pw, y + 20, applied) - 20;
+    }
     return y + 26;
 }
 
@@ -5720,11 +6930,26 @@ static int render_audio_enc_inspector(RataWinState* ws, const RataTheme* th, int
             draw_insp_box(ws, th, ws->ih.r_insp_aenc_flac, f_lbl, false, mpt);
         }
     } else {
-        ws->ih.r_insp_aenc_br = (RECT){ px + 12, y, px + pw - 14, y + 22 };
-        swprintf(b_lbl, 40, L"Bitrate: %u kbps \u25BE", (unsigned)nd->aenc_bitrate_kbps);
+        /* these encoders take 16-bit samples: dither counts here too */
+        wchar_t d_lbl[40];
+        ws->ih.r_insp_aenc_br     = (RECT){ px + 12, y, px + 12 + half, y + 22 };
+        ws->ih.r_insp_aenc_dither = (RECT){ px + 16 + half, y, px + pw - 14, y + 22 };
+        swprintf(b_lbl, 40, L"%u kbps \u25BE", (unsigned)nd->aenc_bitrate_kbps);
+        swprintf(d_lbl, 40, L"Dither: %hs \u25BE", rata_dither_name(nd->aenc_dither));
         draw_insp_box(ws, th, ws->ih.r_insp_aenc_br, b_lbl, false, mpt);
+        draw_insp_box(ws, th, ws->ih.r_insp_aenc_dither, d_lbl, false, mpt);
     }
-    y += 30;
+    y += 28;
+    wchar_t o_lbl[40];
+    if (nd->aenc_offset_ms) swprintf(o_lbl, 40, L"Sync %+d ms", (int)nd->aenc_offset_ms);
+    else                    swprintf(o_lbl, 40, L"Sync 0 ms");
+    insp_value_slider(ws, th, px + 12, px + pw - 14, y, o_lbl, 92, (float)nd->aenc_offset_ms, -1000.0f, 1000.0f,
+                      &ws->ih.r_insp_aenc_off_val, &ws->ih.r_insp_aenc_off, mpt);
+    y += 28;
+    if (nd->aenc_offset_ms) {
+        insp_hint(ws, th, px, pw, y, nd->aenc_offset_ms > 0 ? L"The sound comes later than the picture" : L"The sound comes earlier than the picture", th->text_muted);
+        y += 20;
+    }
     const wchar_t* note = L"Wire L/R outputs into the right pins of an Export node";
     if (rec) note = L"Recording \u00B7 format settings are locked";
     else if (nd->aenc_codec == RATA_ACODEC_AAC) note = L"AAC uses 44.1 or 48 kHz and 96-192 kbps";
@@ -5743,7 +6968,11 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
     bool rec = es.recording;
 
     /* Record/Stop + status */
-    ws->ih.r_insp_exp_rec = (RECT){ px + 12, y, px + 114, y + 26 };
+    ws->ih.r_insp_exp_rec = (RECT){ px + 12, y, rec ? px + 80 : px + 114, y + 26 };
+    if (rec) {
+        ws->ih.r_insp_exp_pause = (RECT){ px + 84, y, px + 114, y + 26 };
+        draw_insp_box(ws, th, ws->ih.r_insp_exp_pause, es.paused ? L"\x25B6" : L"\x2759\x2759", es.paused, mpt);
+    }
     RECT st_box = { px + 120, y, px + pw - 14, y + 26 };
     bool hov = PtInRect(&ws->ih.r_insp_exp_rec, mpt);
     COLORREF rec_bg = rec ? (hov ? RGB(220, 38, 38) : RGB(185, 28, 28)) : (hov ? RGB(244, 63, 94) : RGB(225, 29, 72));
@@ -5760,7 +6989,8 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
                               es.gpu_encoders ? L" \u00B7 GPU" : (es.cpu_encoders ? L" \u00B7 CPU" : L"");
         wchar_t av[32] = L"";
         if (es.av_valid) swprintf(av, 32, L" \u00B7 A/V %+.1f ms", (double)es.av_offset_us / 1000.0);
-        swprintf(st_w, 200, L"\x25CF %02u:%02u:%02u \u00B7 %d file%ls%ls%ls", (unsigned)(sec / 3600u), (unsigned)((sec / 60u) % 60u),
+        swprintf(st_w, 200, es.paused ? L"Paused %02u:%02u:%02u \u00B7 %d file%ls%ls%ls" : L"\x25CF %02u:%02u:%02u \u00B7 %d file%ls%ls%ls",
+                 (unsigned)(sec / 3600u), (unsigned)((sec / 60u) % 60u),
                  (unsigned)(sec % 60u), es.num_files, es.num_files == 1 ? L"" : L"s", rend, av);
     } else if (es.status_text[0]) {
         MultiByteToWideChar(CP_UTF8, 0, es.status_text, -1, st_w, 200);
@@ -5779,6 +7009,33 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         insp_hint(ws, th, px, pw, y, wm, RGB(251, 191, 36));
         y += 22;
     }
+    if (rec) {
+        wchar_t wm[200];
+        if (es.has_error && es.status_text[0]) {
+            MultiByteToWideChar(CP_UTF8, 0, es.status_text, -1, wm, 200);
+            insp_hint(ws, th, px, pw, y, wm, th->danger);
+            y += 20;
+        }
+        bool low = es.remain_s < 300u;      /* the disk is full in less than 5 minutes */
+        int  n   = swprintf(wm, 200, L"%.2f GB", (double)es.bytes_written * 1e-9);
+        if (n > 0 && es.remain_s != UINT32_MAX) {
+            if (es.remain_s >= 360000u)     n += swprintf(wm + n, 200 - n, L" · room for 100 h or more");
+            else if (es.remain_s >= 3600u)  n += swprintf(wm + n, 200 - n, L" · room for %u h %02u min", (unsigned)(es.remain_s / 3600u), (unsigned)(es.remain_s / 60u % 60u));
+            else                            n += swprintf(wm + n, 200 - n, low ? L" · disk full in %u:%02u" : L" · room for %u:%02u min", (unsigned)(es.remain_s / 60u), (unsigned)(es.remain_s % 60u));
+        }
+        insp_hint(ws, th, px, pw, y, wm, low ? th->danger : th->text_soft);
+        y += 20;
+        if (es.dropped_frames || es.lost_audio_ms) {
+            swprintf(wm, 200, L"Too slow: %llu frames dropped, %u ms of sound lost", (unsigned long long)es.dropped_frames, (unsigned)es.lost_audio_ms);
+            insp_hint(ws, th, px, pw, y, wm, RGB(251, 191, 36));
+            y += 20;
+        }
+        if (es.enc_text[0]) {
+            MultiByteToWideChar(CP_UTF8, 0, es.enc_text, -1, wm, 200);
+            y = insp_applied(ws, th, px, pw, y, wm);
+        }
+        y += 4;
+    }
 
     /* Mode + same folder */
     int half = (pw - 30) / 2;
@@ -5788,6 +7045,18 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
     swprintf(m_lbl, 40, L"Mode: %ls \u25BE", wtxt(rata_export_mode_name(nd->exp_mode)));
     draw_insp_box(ws, th, ws->ih.r_insp_exp_mode, m_lbl, false, mpt);
     draw_insp_box(ws, th, ws->ih.r_insp_exp_same, L"Same folder", nd->exp_same_dir, mpt);
+    y += 28;
+
+    /* A long recording cut into several files: whichever comes first */
+    wchar_t s_lbl[64];
+    ws->ih.r_insp_exp_split_min = (RECT){ px + 12, y, px + 12 + half, y + 22 };
+    ws->ih.r_insp_exp_split_mb  = (RECT){ px + 16 + half, y, px + pw - 14, y + 22 };
+    if (nd->exp_split_min) swprintf(s_lbl, 64, L"New file: %u min", (unsigned)nd->exp_split_min);
+    else                   swprintf(s_lbl, 64, L"Cut by time: Off");
+    draw_insp_box(ws, th, ws->ih.r_insp_exp_split_min, s_lbl, nd->exp_split_min != 0, mpt);
+    if (nd->exp_split_mb)  swprintf(s_lbl, 64, L"New file: %.2f GB", (double)nd->exp_split_mb * 0.001);
+    else                   swprintf(s_lbl, 64, L"Cut by size: Off");
+    draw_insp_box(ws, th, ws->ih.r_insp_exp_split_mb, s_lbl, nd->exp_split_mb != 0, mpt);
     y += 28;
 
     wchar_t f_lbl[96];
@@ -5811,7 +7080,7 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         draw_insp_sep(s, th, px, pw, y + 4);
         y += 12;
         GdiFlush();
-        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 18 }, L"Single file (all encoders mixed)",
+        rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 18 }, L"Single file (all encoders)",
                        th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
         y += 22;
         ws->ih.r_insp_exp_mix_name = (RECT){ px + 12, y, px + pw - 14, y + 22 };
@@ -5819,6 +7088,10 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         MultiByteToWideChar(CP_UTF8, 0, nd->exp_mix_name, -1, wn, 64);
         swprintf(n_lbl, 96, wn[0] ? L"Name: %ls" : L"Name: (click to set)", wn);
         draw_insp_box(ws, th, ws->ih.r_insp_exp_mix_name, n_lbl, false, mpt);
+        y += 28;
+        ws->ih.r_insp_exp_tracks = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+        swprintf(n_lbl, 96, L"Audio tracks: %ls ▾", wtxt(rata_export_tracks_name(nd->exp_tracks)));
+        draw_insp_box(ws, th, ws->ih.r_insp_exp_tracks, n_lbl, false, mpt);
         y += 28;
     }
 
@@ -5840,7 +7113,9 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
                        DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         y += 22;
         if (!split) {
-            insp_hint(ws, th, px, pw, y, L"Mixed into the single file", th->text_muted);
+            insp_hint(ws, th, px, pw, y, is_v ? L"Picture of the single file" :
+                      nd->exp_tracks == RATA_TRACKS_MIXED ? L"Mixed into the single file" :
+                      nd->exp_tracks == RATA_TRACKS_SEPARATE ? L"A track of the single file" : L"In the mix, and a track of its own", th->text_muted);
             y += 22;
             continue;
         }
@@ -6012,6 +7287,36 @@ static int render_stream_inspector(RataWinState* ws, const RataTheme* th, int id
     y += 28;
     insp_hint(ws, th, px, pw, y, L"The key is stored encrypted for your Windows user", th->text_muted);
     y += 22;
+
+    /* What happens when the connection cannot keep up */
+    ws->ih.r_insp_str_dyn = (RECT){ px + 12, y, nd->str_dyn ? px + 12 + half : px + pw - 14, y + 22 };
+    draw_insp_box(ws, th, ws->ih.r_insp_str_dyn, nd->str_dyn ? L"\x2713 Adapt bitrate" : L"Adapt bitrate to the connection", nd->str_dyn, mpt);
+    if (nd->str_dyn) {
+        ws->ih.r_insp_str_min = (RECT){ px + 16 + half, y, px + pw - 14, y + 22 };
+        if (nd->str_min_kbps) swprintf(u_lbl, 300, L"Lowest: %.1f Mbps", (double)nd->str_min_kbps * 0.001);
+        else                  swprintf(u_lbl, 300, L"Lowest: Auto");
+        draw_insp_box(ws, th, ws->ih.r_insp_str_min, u_lbl, false, mpt);
+    }
+    y += 28;
+    if (live && nd->str_rtmp) {
+        if (ss.rtmp_set_kbps && ss.rtmp_video_kbps < ss.rtmp_set_kbps) {
+            swprintf(u_lbl, 300, L"Slow connection: video at %u of %u kbps", (unsigned)ss.rtmp_video_kbps, (unsigned)ss.rtmp_set_kbps);
+            insp_hint(ws, th, px, pw, y, u_lbl, RGB(251, 191, 36));
+            y += 20;
+        }
+        if (ss.rtmp_dropped || ss.enc_dropped) {
+            swprintf(u_lbl, 300, L"Frames dropped: %u connection, %u encoder", (unsigned)ss.rtmp_dropped, (unsigned)ss.enc_dropped);
+            insp_hint(ws, th, px, pw, y, u_lbl, RGB(251, 191, 36));
+            y += 20;
+        }
+        if (ss.enc_text[0]) {
+            MultiByteToWideChar(CP_UTF8, 0, ss.enc_text, -1, u_lbl, 300);
+            y = insp_applied(ws, th, px, pw, y, u_lbl);
+        }
+    } else if (nd->str_rtmp) {
+        insp_hint(ws, th, px, pw, y, L"Servers always get H.264 at a constant bitrate", th->text_muted);
+        y += 20;
+    }
     return y + 8;
 }
 
@@ -6041,6 +7346,26 @@ static float fx_curve_x_val(const RataEqCurve* c, int kind, float xn) {
     return c->x_min + xn * (c->x_max - c->x_min);
 }
 
+static float fx_curve_x_norm(const RataEqCurve* c, int kind, float v) {
+    if (kind == RATA_FXC_EQ) {
+        float a = c->x_min > 1.0f ? c->x_min : 1.0f;
+        float b = c->x_max > a * 1.01f ? c->x_max : a * 1.01f;
+        return logf((v > 1.0f ? v : 1.0f) / a) / logf(b / a);
+    }
+    return (c->x_max - c->x_min > 1e-6f) ? (v - c->x_min) / (c->x_max - c->x_min) : 0.0f;
+}
+
+/* A whole number of few steps gets minus / plus buttons, a long one a slider */
+static bool fx_is_stepper(const RataFxParamDesc* d) { return d->ui == RATA_FXW_STEPS && d->hard_hi - d->hard_lo <= 24.0f; }
+
+/* Both ends of a range share one track */
+static void fx_range_bounds(const RataFxSettings* fx, int i, float* lo, float* hi) {
+    *lo = fminf(fx->lo[i], fx->lo[i + 1]);
+    *hi = fmaxf(fx->hi[i], fx->hi[i + 1]);
+}
+
+static bool fx_is_tempo(const RataFxParamDesc* d) { return d->kind == RATA_FXP_NUM && d->unit && strcmp(d->unit, "BPM") == 0; }
+
 static void fx_draw_btn(RataWinState* ws, const RataTheme* th, RECT r, const wchar_t* lbl, bool on, POINT mpt) {
     RataSurface* s = &ws->surf;
     rata_fill_round_rect(s, r, 5.0f, on ? th->accent : (PtInRect(&r, mpt) ? th->bg_hover : th->bg_chrome),
@@ -6056,7 +7381,76 @@ static void fx_draw_valbox(RataWinState* ws, const RataTheme* th, RECT r, const 
     rata_draw_text(s->hdc, r, txt, tc, ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
-static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode* nd, int c,
+static COLORREF fx_hue_col(float hue_deg, float sat, float val);
+static void fx_draw_segments(RataWinState* ws, const RataTheme* th, RECT r, const wchar_t* const* names, int n, int cur, POINT mpt);
+static void fx_arc(RataSurface* s, float cx, float cy, float r, float a0, float a1, float thick, COLORREF col, float alpha);
+static bool eq_is_band_node(const RataNode* nd);
+static int  eq_band_type(const RataFxSettings* fx, int b);
+static void eq_band_pos(const RataFxSettings* fx, int b, RECT pr, float* x, float* y);
+static int  eq_band_hit(const RataFxSettings* fx, RECT pr, POINT pt);
+static int  fx_curve_hit(const RataEqCurve* ec, RECT pr, POINT pt);
+
+static COLORREF eq_band_col(const RataWinState* ws, int b) {
+    static const float kHue[RATA_EQ_NB] = { 0.0f, 32.0f, 55.0f, 110.0f, 165.0f, 205.0f, 265.0f, 315.0f };
+    return ws->app->cfg.theme == RATA_THEME_DARK ? fx_hue_col(kHue[b], 0.62f, 1.0f) : fx_hue_col(kHue[b], 0.85f, 0.72f);
+}
+
+/* Numbers of a place on a curve, in its units */
+static void fx_fmt_curve_x(int kind, float v, wchar_t* out, int cap) {
+    if (kind == RATA_FXC_EQ && v >= 1000.0f)                     swprintf(out, (size_t)cap, L"%.2f kHz", (double)v * 0.001);
+    else if (kind == RATA_FXC_EQ)                                swprintf(out, (size_t)cap, L"%.*f Hz", v < 100.0f ? 1 : 0, (double)v);
+    else if (kind == RATA_FXC_HUE || kind == RATA_FXC_WAVE)      swprintf(out, (size_t)cap, L"%.0f\u00B0", (double)v);
+    else                                                         swprintf(out, (size_t)cap, L"%.3f", (double)v);
+}
+static void fx_fmt_curve_y(int kind, float v, wchar_t* out, int cap) {
+    if (kind == RATA_FXC_EQ)                                     swprintf(out, (size_t)cap, L"%+.1f dB", (double)v);
+    else if (kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA)      swprintf(out, (size_t)cap, L"%+.0f%%", (double)v);
+    else                                                         swprintf(out, (size_t)cap, L"%.3f", (double)v);
+}
+
+/* The bands over the graph: response of the selected one, then every handle */
+static void render_eq_bands(RataWinState* ws, const RataTheme* th, const RataNode* nd, RECT pr, const float* hz, int n, POINT mpt) {
+    RataSurface* s = &ws->surf;
+    const RataFxSettings* fx = &nd->fx;
+    const RataEqCurve* ec = &fx->curve[RATA_EQ_C_DRAWN];
+    int sel = (int)lroundf(fx->val[RATA_EQ_EDIT]);
+    if (sel >= 0 && sel < RATA_EQ_NB && eq_band_type(fx, sel) != RATA_EQT_OFF) {
+        static RataFxSettings one;
+        static float db[RATA_RIGHT_MAX_W];
+        one = *fx;
+        for (int b = 0; b < RATA_EQ_NB; ++b) if (b != sel) one.val[RATA_EQ_BAND(b, RATA_EQB_TYPE)] = (float)RATA_EQT_OFF;
+        if (rata_fx_filter_response(&one, nd->proc_type, RATA_EQ_C_DRAWN, 48000.0, hz, db, n)) {
+            int zy = eq_y_to_py(pr, ec, 0.0f);
+            for (int i = 0; i < n; ++i) {
+                int yy = eq_y_to_py(pr, ec, db[i]), y0 = yy < zy ? yy : zy, y1 = yy < zy ? zy : yy;
+                if (y1 > y0) rata_fill_rect(s, (RECT){ pr.left + i, y0, pr.left + i + 1, y1 }, eq_band_col(ws, sel), 0.20f);
+            }
+        }
+    }
+    int hov = (ws->eq_drag_pt >= 0 && ws->eq_drag_kind >= FX_DRAG_BAND) ? ws->eq_drag_kind - FX_DRAG_BAND : eq_band_hit(fx, pr, mpt);
+    for (int k = 0; k <= RATA_EQ_NB; ++k) {   /* the selected one last, on top */
+        int b = (k == RATA_EQ_NB) ? sel : k;
+        if (b < 0 || b >= RATA_EQ_NB || (k < RATA_EQ_NB && b == sel) || eq_band_type(fx, b) == RATA_EQT_OFF) continue;
+        float x, y;
+        eq_band_pos(fx, b, pr, &x, &y);
+        COLORREF col = fx->on ? eq_band_col(ws, b) : th->text_muted;
+        if (rata_eqt_has_gain(eq_band_type(fx, b)) && fx->val[RATA_EQ_BAND(b, RATA_EQB_DYN)] >= 0.5f) {
+            /* how far a dynamic band may go */
+            float ey = (float)eq_y_to_py(pr, ec, fx->val[RATA_EQ_BAND(b, RATA_EQB_GAIN)] + fx->val[RATA_EQ_BAND(b, RATA_EQB_RANGE)]);
+            rata_draw_line_aa(s, x, y, x, ey, 1.5f, col, 0.8f);
+            rata_draw_line_aa(s, x - 5.0f, ey, x + 5.0f, ey, 1.5f, col, 0.9f);
+        }
+        if (b == sel) rata_draw_circle_aa(s, x, y, 10.5f, th->text, 0.9f);
+        rata_draw_circle_aa(s, x, y, (b == hov) ? 9.5f : 8.5f, col, 1.0f);
+        wchar_t t[4];
+        swprintf(t, 4, L"%d", b + 1);
+        GdiFlush();
+        rata_draw_text(s->hdc, (RECT){ (int)x - 10, (int)y - 9, (int)x + 11, (int)y + 9 }, t,
+                       ws->app->cfg.theme == RATA_THEME_DARK ? RGB(16, 18, 24) : RGB(255, 255, 255), ws->f_xs, DT_CENTER | DT_VCENTER);
+    }
+}
+
+static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode* nd, int c, bool spectrum,
                            int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
     const RataFxDef* def = rata_node_fx_def(nd);
@@ -6065,12 +7459,20 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
     RataEqUiBoxes* bx = &ws->ih.fx_cv[c];
     int kind = cd->kind;
     bool active = nd->fx.on && ec->enabled;
+    bool eq     = c == RATA_EQ_C_DRAWN && eq_is_band_node(nd), bands = eq && !ws->eq_draw;
     COLORREF curve_col = active ? th->accent_hi : th->text_muted;
 
     wchar_t title[64];
     swprintf(title, 64, L"%ls", wtxt(cd->label));
     bx->reset = (RECT){ px + pw - 68, y, px + pw - 14, y + 22 };
-    if (kind == RATA_FXC_EQ) {
+    if (eq) {
+        static const wchar_t* const kMode[2] = { L"Bands", L"Draw" };
+        bx->mode = (RECT){ px + 12, y, px + 132, y + 22 };
+        fx_draw_segments(ws, th, bx->mode, kMode, 2, ws->eq_draw ? 1 : 0, mpt);
+        bx->btn = (RECT){ px + 140, y, px + pw - (bands ? 14 : 74), y + 22 };
+        fx_draw_btn(ws, th, bx->btn, ec->enabled ? L"Drawn curve: on" : L"Drawn curve: off", ec->enabled, mpt);
+        if (bands) SetRectEmpty(&bx->reset);
+    } else if (kind == RATA_FXC_EQ) {
         /* EQ curves are switched on and off; transfer and wave curves are blended by parameters */
         bx->btn = (RECT){ px + 12, y, px + 176, y + 22 };
         fx_draw_btn(ws, th, bx->btn, title, ec->enabled, mpt);
@@ -6079,12 +7481,14 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
         GdiFlush();
         rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 74, y + 22 }, title, th->text, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     }
-    rata_fill_round_rect(s, bx->reset, 5.0f, PtInRect(&bx->reset, mpt) ? th->bg_hover : th->bg_chrome, th->border, 0.7f);
-    GdiFlush();
-    rata_draw_text(s->hdc, bx->reset, L"Reset", th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    if (!bands) {
+        rata_fill_round_rect(s, bx->reset, 5.0f, PtInRect(&bx->reset, mpt) ? th->bg_hover : th->bg_chrome, th->border, 0.7f);
+        GdiFlush();
+        rata_draw_text(s->hdc, bx->reset, L"Reset", th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
+    }
 
     y += 28;
-    int gx = px + 12, gw = pw - 26, plot_h = 128;
+    int gx = px + 12, gw = pw - 26, plot_h = (eq ? 168 : 128) + (pw - RATA_RIGHT_MIN_W) * 6 / 10;
     RECT pr = { gx + 48, y, gx + gw, y + plot_h };
     bx->plot = pr;
     bx->ymax = (RECT){ gx, pr.top, gx + 44, pr.top + 18 };
@@ -6099,7 +7503,39 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
     }
     rata_fill_round_rect(s, pr, 6.0f, th->bg_canvas, th->border, 0.9f);
 
-    /* Grid */
+    /* Live spectrum: shape only, it has no scale here (90 dB over the height, 3 dB per octave lifted) */
+    static float uhz[RATA_RIGHT_MAX_W], udb[RATA_RIGHT_MAX_W];
+    int un = pr.right - pr.left;
+    if (un > RATA_RIGHT_MAX_W) un = RATA_RIGHT_MAX_W;
+    for (int i = 0; i < un && kind == RATA_FXC_EQ; ++i) uhz[i] = fx_curve_x_val(ec, kind, (float)i / (float)(un - 1));
+    if (spectrum) {
+        ws->underlay = true;
+        if (rata_underlay_spectrum(ws->audio, (int)(nd - ws->app->nodes), uhz, udb, un)) {
+            for (int i = 1; i < un - 1; ++i) {
+                float t = clampf_ui((udb[i] + 3.0f * log2f(uhz[i] / 1000.0f) + 90.0f) / 90.0f, 0.0f, 1.0f);
+                int top = pr.bottom - 1 - (int)(t * (float)(plot_h - 2));
+                if (top < pr.bottom - 1) rata_fill_rect(s, (RECT){ pr.left + i, top, pr.left + i + 1, pr.bottom - 1 }, th->text_muted, 0.22f);
+            }
+        }
+    }
+
+    /* Grid: lines at round values, with their numbers beside the plot */
+    {
+        static const float kStep[14] = { 0.05f, 0.1f, 0.25f, 0.5f, 1.0f, 2.0f, 3.0f, 6.0f, 12.0f, 20.0f, 25.0f, 50.0f, 100.0f, 200.0f };
+        float span = ec->y_max - ec->y_min, st = 200.0f;
+        for (int k = 0; k < 14; ++k) if (span / kStep[k] <= (float)plot_h / 24.0f) { st = kStep[k]; break; }
+        for (int k = (int)ceilf(ec->y_min / st); (float)k * st <= ec->y_max; ++k) {
+            float v = (float)k * st;
+            int   gy = eq_y_to_py(pr, ec, v);
+            if (gy <= pr.top + 2 || gy >= pr.bottom - 2) continue;
+            if (k != 0) rata_fill_rect(s, (RECT){ pr.left + 1, gy, pr.right - 1, gy + 1 }, th->border, 0.45f);
+            if (gy < pr.top + 26 || gy > pr.bottom - 26) continue;   /* the range boxes are there */
+            wchar_t gl[16];
+            swprintf(gl, 16, L"%.4g", (double)v);
+            GdiFlush();
+            rata_draw_text(s->hdc, (RECT){ gx, gy - 8, gx + 42, gy + 8 }, gl, th->text_muted, ws->f_xs, DT_RIGHT | DT_VCENTER);
+        }
+    }
     if (ec->y_min < 0.0f && ec->y_max > 0.0f) {
         int zy = eq_y_to_py(pr, ec, 0.0f);
         rata_fill_rect(s, (RECT){ pr.left + 1, zy, pr.right - 1, zy + 1 }, th->border_strong, 0.9f);
@@ -6113,6 +7549,10 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
             if (kTickHz[t] <= fmin * 1.15f || kTickHz[t] >= fmax * 0.85f) continue;
             int tx = eq_x_to_px(pr, logf(kTickHz[t] / fmin) / (lspan > 1e-5f ? lspan : 1.0f));
             rata_fill_rect(s, (RECT){ tx, pr.top + 1, tx + 1, pr.bottom - 1 }, th->border, 0.45f);
+            wchar_t gl[16];
+            fx_fmt_short(kTickHz[t], "Hz", gl, 16);
+            GdiFlush();
+            rata_draw_text(s->hdc, (RECT){ tx - 20, pr.bottom - 15, tx + 21, pr.bottom - 1 }, gl, th->text_muted, ws->f_xs, DT_CENTER | DT_VCENTER);
         }
     } else if (kind == RATA_FXC_WAVE || kind == RATA_FXC_TONE || kind == RATA_FXC_LUMA) {
         for (int t = 1; t < 4; ++t) {
@@ -6141,7 +7581,7 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
     }
 
     int plot_w = pr.right - pr.left;
-    if (plot_w > 512) plot_w = 512;
+    if (plot_w > RATA_RIGHT_MAX_W) plot_w = RATA_RIGHT_MAX_W;
 
     /* Reference: what the processor actually does with this curve and the parameters */
     bool filt_ref = false;
@@ -6152,69 +7592,112 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
         rata_curve_sample(&nd->fx.curve[RATA_DRV_C_SHAPE], shp, 256);
         rata_curve_sample(&nd->fx.curve[RATA_DRV_C_WAVE], wav, 256);
         const RataEqCurve* sc = &nd->fx.curve[RATA_DRV_C_SHAPE];
-        float prev_x = 0.0f, prev_y = 0.0f;
+        rata_path_start();
         for (int dx = 0; dx < plot_w; ++dx) {
             float xn = (float)dx / (float)(plot_w - 1);
             double aux = 0.0;
             double yv = rata_drive_curve_eval(&cp, (double)fx_curve_x_val(ec, kind, xn),
                                               shp, 256, sc->x_min, sc->x_max, wav, 256, &aux);
-            float cx = (float)(pr.left + dx), cy = (float)eq_y_to_py(pr, ec, (float)yv);
-            if (dx > 0) rata_draw_line_aa(s, prev_x, prev_y, cx, cy, 1.5f, th->text_soft, 0.55f);
-            prev_x = cx; prev_y = cy;
+            rata_path_to((float)(pr.left + dx), eq_y_to_pyf(pr, ec, (float)yv));
         }
+        rata_path_stroke(s, 1.5f, th->text_soft, 0.55f);
     } else if (nd->proc_type == RATA_APROC_MIC && c == RATA_MIC_C_RESP && plot_w > 2) {
-        static float hz[513], db[513];
+        static float hz[RATA_RIGHT_MAX_W + 1], db[RATA_RIGHT_MAX_W + 1];
         int n = plot_w;
         for (int dx = 0; dx < n; ++dx) hz[dx] = fx_curve_x_val(ec, kind, (float)dx / (float)(n - 1));
         hz[n] = 1000.0f;
         rata_mic_response(&nd->fx, 48000.0, hz, db, n + 1);
         float ref = db[n];
-        float prev_x = 0.0f, prev_y = 0.0f;
-        for (int dx = 0; dx < n; ++dx) {
-            float cx = (float)(pr.left + dx), cy = (float)eq_y_to_py(pr, ec, db[dx] - ref);
-            if (dx > 0) rata_draw_line_aa(s, prev_x, prev_y, cx, cy, 1.5f, th->text_soft, 0.55f);
-            prev_x = cx; prev_y = cy;
-        }
+        rata_path_start();
+        for (int dx = 0; dx < n; ++dx) rata_path_to((float)(pr.left + dx), eq_y_to_pyf(pr, ec, db[dx] - ref));
+        rata_path_stroke(s, 1.5f, th->text_soft, 0.55f);
     } else if (kind == RATA_FXC_EQ && plot_w > 2) {
         /* The processor's own filters (cuts, tone stack) plus this curve: what the band really gets */
-        static float hz[512], db[512];
+        static float hz[RATA_RIGHT_MAX_W], db[RATA_RIGHT_MAX_W];
         int n = plot_w;
         for (int dx = 0; dx < n; ++dx) hz[dx] = fx_curve_x_val(ec, kind, (float)dx / (float)(n - 1));
         if (rata_fx_filter_response(&nd->fx, nd->proc_type, c, 48000.0, hz, db, n)) {
-            float prev_x = 0.0f, prev_y = 0.0f;
+            rata_path_start();
             for (int dx = 0; dx < n; ++dx) {
                 float tot = db[dx] + (ec->enabled ? rata_eq_eval(ec, (float)dx / (float)(n - 1)) : 0.0f);
-                float cx = (float)(pr.left + dx), cy = (float)eq_y_to_py(pr, ec, tot);
-                if (dx > 0) rata_draw_line_aa(s, prev_x, prev_y, cx, cy, 1.5f, th->text_soft, 0.55f);
-                prev_x = cx; prev_y = cy;
+                rata_path_to((float)(pr.left + dx), eq_y_to_pyf(pr, ec, tot));
             }
-            filt_ref = true;
+            rata_path_stroke(s, bands ? 2.0f : 1.5f, bands ? (nd->fx.on ? th->accent_hi : th->text_muted) : th->text_soft, bands ? 0.95f : 0.55f);
+            filt_ref = !bands;
         }
     }
 
     /* The drawn curve */
     int zy_clamp = eq_y_to_py(pr, ec, (ec->y_min < 0.0f && ec->y_max > 0.0f) ? 0.0f : ec->y_min);
-    int prev_x = pr.left, prev_y = eq_y_to_py(pr, ec, rata_eq_eval(ec, 0.0f));
     int full_w = pr.right - pr.left;
-    for (int dx = 0; dx < full_w; ++dx) {
+    rata_path_start();
+    for (int dx = 0; dx < full_w && !bands; ++dx) {
         float xn = (float)dx / (float)(full_w > 1 ? full_w - 1 : 1);
         int cur_x = pr.left + dx;
-        int cur_y = eq_y_to_py(pr, ec, rata_eq_eval(ec, xn));
+        float yf = eq_y_to_pyf(pr, ec, rata_eq_eval(ec, xn));
+        int cur_y = (int)roundf(yf);
         int y0 = cur_y < zy_clamp ? cur_y : zy_clamp;
         int y1 = cur_y > zy_clamp ? cur_y : zy_clamp;
         if ((kind == RATA_FXC_EQ || kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) && y1 > y0 && (dx & 1) == 0) {
             rata_fill_rect(s, (RECT){ cur_x, y0, cur_x + 1, y1 }, curve_col, 0.20f);
         }
-        if (dx > 0) rata_draw_line_aa(s, (float)prev_x, (float)prev_y, (float)cur_x, (float)cur_y, 2.0f, curve_col, 0.95f);
-        prev_x = cur_x; prev_y = cur_y;
+        rata_path_to((float)cur_x, yf);
     }
-    for (int k = 0; k < ec->num_pts; ++k) {
+    rata_path_stroke(s, 2.0f, curve_col, 0.95f);
+    bool same = ws->cv_sel_node == (int)(nd - ws->app->nodes);
+    int  psel = (same && !bands) ? (int)ws->cv_sel[c] - 1 : -1;
+    if (psel >= ec->num_pts) psel = -1;
+    if (bands) render_eq_bands(ws, th, nd, pr, uhz, un, mpt);
+    for (int k = 0; k < ec->num_pts && !bands; ++k) {
         float px_k = (float)eq_x_to_px(pr, ec->pts[k].x_norm);
         float py_k = (float)eq_y_to_py(pr, ec, ec->pts[k].y_db);
         float ddx = (float)mpt.x - px_k, ddy = (float)mpt.y - py_k;
         bool hov = (ddx * ddx + ddy * ddy <= 64.0f) || (ws->eq_drag_kind == 10 + c && ws->eq_drag_pt == k);
+        if (k == psel) rata_draw_circle_aa(s, px_k, py_k, 6.5f, th->text, 0.9f);
         if (hov) rata_draw_circle_aa(s, px_k, py_k, 7.0f, curve_col, 0.35f);
         rata_draw_circle_aa(s, px_k, py_k, hov ? 5.0f : 4.0f, hov ? th->text : curve_col, 1.0f);
+    }
+
+    /* Where the mouse (or what it holds) is, in numbers */
+    bool held = ws->eq_drag_pt >= 0 && (ws->eq_drag_kind == 10 + c || (eq && ws->eq_drag_kind >= FX_DRAG_BAND));
+    if (held || (PtInRect(&pr, mpt) && ws->insp_drag_slider == 0 && ws->eq_drag_pt < 0)) {
+        float vx = fx_curve_x_val(ec, kind, clampf_ui((float)(mpt.x - pr.left) / (float)(pr.right - pr.left - 1), 0.0f, 1.0f));
+        float vy = ec->y_min + clampf_ui((float)(pr.bottom - 1 - mpt.y) / (float)(pr.bottom - pr.top - 1), 0.0f, 1.0f) * (ec->y_max - ec->y_min);
+        wchar_t rx[24], ry[40], rd[80];
+        int b = !bands ? -1 : held ? ws->eq_drag_kind - FX_DRAG_BAND : eq_band_hit(&nd->fx, pr, mpt);
+        int k = bands ? -1 : held ? ws->eq_drag_pt : fx_curve_hit(ec, pr, mpt);
+        if (k >= 0 && k < ec->num_pts) { vx = fx_curve_x_val(ec, kind, ec->pts[k].x_norm); vy = ec->pts[k].y_db; }
+        if (b >= 0 && b < RATA_EQ_NB)  { vx = nd->fx.val[RATA_EQ_BAND(b, RATA_EQB_FREQ)]; vy = nd->fx.val[RATA_EQ_BAND(b, RATA_EQB_GAIN)]; }
+        fx_fmt_curve_x(kind, vx, rx, 24);
+        fx_fmt_curve_y(kind, vy, ry, 40);
+        if (b >= 0 && b < RATA_EQ_NB) {
+            int bt = eq_band_type(&nd->fx, b);
+            wchar_t q[24];
+            if (rata_eqt_has_slope(bt)) rata_fx_format_value(&def->params[RATA_EQ_BAND(b, RATA_EQB_SLOPE)], nd->fx.val[RATA_EQ_BAND(b, RATA_EQB_SLOPE)], q, 24);
+            else                        swprintf(q, 24, L"Q %.2f", (double)nd->fx.val[RATA_EQ_BAND(b, RATA_EQB_Q)]);
+            if (rata_eqt_has_gain(bt)) swprintf(rd, 80, L"%d:  %ls  %ls  %ls", b + 1, rx, ry, q);
+            else                       swprintf(rd, 80, L"%d:  %ls  %ls", b + 1, rx, q);
+        } else {
+            swprintf(rd, 80, L"%ls  %ls", rx, ry);
+        }
+        int rw = measure_text_w(s->hdc, ws->f_sm, rd) + 12;
+        bool left = mpt.x > (pr.left + pr.right) / 2;   /* away from the mouse */
+        RECT rr = left ? (RECT){ pr.left + 4, pr.top + 4, pr.left + 4 + rw, pr.top + 21 } : (RECT){ pr.right - 4 - rw, pr.top + 4, pr.right - 4, pr.top + 21 };
+        rata_fill_round_rect(s, rr, 4.0f, th->bg_surface, th->border, 0.8f);
+        GdiFlush();
+        rata_draw_text(s->hdc, rr, rd, th->text, ws->f_sm, DT_CENTER | DT_VCENTER);
+    }
+
+    /* The selected point, to be read and typed */
+    if (psel >= 0) {
+        wchar_t tx[24], ty[40];
+        fx_fmt_curve_x(kind, fx_curve_x_val(ec, kind, ec->pts[psel].x_norm), tx, 24);
+        fx_fmt_curve_y(kind, ec->pts[psel].y_db, ty, 40);
+        int mx = (pr.left + 60 + pr.right - 68) / 2;
+        bx->pt_x = (RECT){ mx - 66, pr.bottom + 4, mx - 1, pr.bottom + 22 };
+        bx->pt_y = (RECT){ mx + 1, pr.bottom + 4, mx + 66, pr.bottom + 22 };
+        fx_draw_valbox(ws, th, bx->pt_x, tx, curve_col, mpt);
+        fx_draw_valbox(ws, th, bx->pt_y, ty, curve_col, mpt);
     }
 
     /* Range boxes */
@@ -6247,7 +7730,8 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
         fx_draw_valbox(ws, th, bx->xmin, ex_lo, th->text_soft, mpt);
         fx_draw_valbox(ws, th, bx->xmax, ex_hi, th->text_soft, mpt);
     }
-    const wchar_t* hint = (kind == RATA_FXC_EQ)
+    const wchar_t* hint = bands
+        ? L"Dbl-click: new band  ·  Wheel: Q  ·  Right-click: off" : (kind == RATA_FXC_EQ)
         ? L"Click: add/drag  ·  Dbl-click: 0dB  ·  Right-click: del"
         : L"Click: add/drag  ·  Dbl-click: neutral  ·  Right-click: del";
     GdiFlush();
@@ -6255,12 +7739,135 @@ static int render_fx_curve(RataWinState* ws, const RataTheme* th, const RataNode
     if (fx_curve_is_drive_shape(nd, c) || filt_ref || (nd->proc_type == RATA_APROC_MIC && c == RATA_MIC_C_RESP)) {
         rata_draw_text(s->hdc, (RECT){ gx, pr.bottom + 40, gx + gw, pr.bottom + 56 },
                        fx_curve_is_drive_shape(nd, c) ? L"Grey: resulting clipper curve"
+                       : eq       ? L"Grey: this curve plus the bands"
                        : filt_ref ? L"Grey: this curve plus the cut and tone controls"
                        : L"Grey: total mic response (rel. 1 kHz)",
                        th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
         return pr.bottom + 60;
     }
     return pr.bottom + 44;
+}
+
+/* Slider of a table parameter: filled from zero when its range has both signs, with a tick
+   there, and a small mark under the default value */
+static void fx_draw_slider(RataWinState* ws, const RataTheme* th, RECT tr, const RataFxParamDesc* d,
+                           float v, float lo, float hi, COLORREF col) {
+    RataSurface* s = &ws->surf;
+    float w = (float)(tr.right - tr.left);
+    int   ky = (tr.top + tr.bottom) / 2;
+    float t = rata_fx_to_norm(d, v, lo, hi), o = (lo < 0.0f && hi > 0.0f) ? rata_fx_to_norm(d, 0.0f, lo, hi) : 0.0f;
+    rata_fill_round_rect(s, (RECT){ tr.left, ky - 2, tr.right, ky + 2 }, 2.0f, th->bg_chrome, th->border, 0.7f);
+    if (o > 0.0f) {
+        int ox = tr.left + (int)roundf(o * w);
+        rata_fill_rect(s, (RECT){ ox, ky - 5, ox + 1, ky + 5 }, th->text_muted, 0.8f);
+    }
+    if (d->def >= lo && d->def <= hi && !(o > 0.0f && d->def == 0.0f)) {
+        int dx = tr.left + (int)roundf(rata_fx_to_norm(d, d->def, lo, hi) * w);
+        rata_fill_rect(s, (RECT){ dx, ky + 4, dx + 1, ky + 7 }, th->text_muted, 0.7f);
+    }
+    int x0 = tr.left + (int)roundf(fminf(o, t) * w), x1 = tr.left + (int)roundf(fmaxf(o, t) * w);
+    if (x1 - x0 > 1) rata_fill_round_rect(s, (RECT){ x0, ky - 2, x1, ky + 2 }, x1 - x0 > 4 ? 2.0f : 0.0f, col, col, 0.0f);
+    float kx = clampf_ui((float)tr.left + t * w, (float)tr.left + 4.0f, (float)tr.right - 4.0f);
+    rata_draw_circle_aa(s, kx, (float)ky, 4.5f, th->text, 1.0f);
+    rata_draw_circle_aa(s, kx, (float)ky, 2.2f, col, 1.0f);
+}
+
+/* Low and high end of one span: two numbers, one track with two handles */
+static int render_fx_range(RataWinState* ws, const RataTheme* th, const RataFxSettings* fx, const RataFxDef* def,
+                           int i, int px, int pw, int y, POINT mpt, COLORREF col) {
+    RataSurface* s = &ws->surf;
+    const RataFxParamDesc* d = &def->params[i];
+    const RataFxParamDesc* d2 = &def->params[i + 1];
+    int mid = px + pw / 2;
+    wchar_t a[48], b[48], mn[24], mx[24];
+    rata_fx_format_value(d, fx->val[i], a, 48);
+    rata_fx_format_value(d2, fx->val[i + 1], b, 48);
+    float lo, hi;
+    fx_range_bounds(fx, i, &lo, &hi);
+    fx_fmt_short(lo, d->unit, mn, 24);
+    fx_fmt_short(hi, d2->unit, mx, 24);
+    ws->ih.fx_val[i]     = (RECT){ px + 12, y + 20, px + 102, y + 40 };
+    ws->ih.fx_val[i + 1] = (RECT){ px + pw - 104, y + 20, px + pw - 14, y + 40 };
+    ws->ih.fx_min[i]     = (RECT){ px + 12, y + 44, px + 60, y + 62 };
+    ws->ih.fx_max[i + 1] = (RECT){ px + pw - 62, y + 44, px + pw - 14, y + 62 };
+    RECT tr = { px + 68, y + 45, px + pw - 70, y + 61 };
+    ws->ih.fx_slider[i] = tr;
+    fx_draw_valbox(ws, th, ws->ih.fx_val[i], a, col, mpt);
+    fx_draw_valbox(ws, th, ws->ih.fx_val[i + 1], b, col, mpt);
+    fx_draw_valbox(ws, th, ws->ih.fx_min[i], mn, th->text_muted, mpt);
+    fx_draw_valbox(ws, th, ws->ih.fx_max[i + 1], mx, th->text_muted, mpt);
+
+    float w = (float)(tr.right - tr.left);
+    int   ky = (tr.top + tr.bottom) / 2;
+    float x0 = (float)tr.left + rata_fx_to_norm(d, fx->val[i], lo, hi) * w;
+    float x1 = (float)tr.left + rata_fx_to_norm(d, fx->val[i + 1], lo, hi) * w;
+    rata_fill_round_rect(s, (RECT){ tr.left, ky - 2, tr.right, ky + 2 }, 2.0f, th->bg_chrome, th->border, 0.7f);
+    if (x1 - x0 > 1.0f) rata_fill_rect(s, (RECT){ (int)x0, ky - 2, (int)x1, ky + 2 }, col, 1.0f);
+    bool drag = ws->insp_drag_slider == 100 + i, hov = PtInRect(&tr, mpt);
+    for (int k = 0; k < 2; ++k) {
+        float kx = clampf_ui(k ? x1 : x0, (float)tr.left + 3.0f, (float)tr.right - 3.0f);
+        bool on = drag ? (ws->fx_range_part == k || ws->fx_range_part == 2) : (hov && fabsf((float)mpt.x - kx) <= 8.0f);
+        /* a handle with its flat side on the limit it sets */
+        RECT h = k ? (RECT){ (int)kx - 1, ky - 7, (int)kx + 5, ky + 7 } : (RECT){ (int)kx - 5, ky - 7, (int)kx + 1, ky + 7 };
+        rata_fill_round_rect(s, h, 2.0f, on ? th->text : col, th->text, 0.6f);
+    }
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, mid - 4, y + 18 }, wtxt(d->label), th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    g_note_right = true;
+    rata_draw_text(s->hdc, (RECT){ mid + 4, y, px + pw - 14, y + 18 }, wtxt(d2->label), th->text_soft, ws->f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+    g_note_right = false;
+    return y + 68;
+}
+
+/* Label  [-] value [+] */
+static int render_fx_steps(RataWinState* ws, const RataTheme* th, const RataFxSettings* fx, const RataFxParamDesc* d,
+                           int i, int px, int pw, int y, POINT mpt, COLORREF col) {
+    RataSurface* s = &ws->surf;
+    wchar_t v[48];
+    rata_fx_format_value(d, fx->val[i], v, 48);
+    int r = px + pw - 14;
+    ws->ih.fx_min[i] = (RECT){ r - 118, y + 1, r - 94, y + 21 };
+    ws->ih.fx_val[i] = (RECT){ r - 90, y + 1, r - 28, y + 21 };
+    ws->ih.fx_max[i] = (RECT){ r - 24, y + 1, r, y + 21 };
+    fx_draw_btn(ws, th, ws->ih.fx_min[i], L"\u2212", false, mpt);
+    fx_draw_btn(ws, th, ws->ih.fx_max[i], L"+", false, mpt);
+    fx_draw_valbox(ws, th, ws->ih.fx_val[i], v, col, mpt);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, r - 124, y + 22 }, wtxt(d->label), th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    return y + 28;
+}
+
+/* A choice with few, short names shows all of them at once. Returns 0 when they do not fit
+   (a dropdown then), else the number of rows used; sets fx_ctl. */
+static int fx_choice_rows(RataWinState* ws, const RataFxParamDesc* d, int i, int px, int pw, int y) {
+    if (d->n_choices < 2 || d->n_choices > 9) return 0;
+    int w = 0;
+    for (int k = 0; k < d->n_choices; ++k) {
+        int cw = measure_text_w(ws->surf.hdc, ws->f_sm, wtxt(d->choices[k]));
+        if (cw > w) w = cw;
+    }
+    w = (w + 10) * d->n_choices;
+    if (w <= pw - 138)                        { ws->ih.fx_ctl[i] = (RECT){ px + 124, y, px + pw - 14, y + 22 }; return 1; }
+    if (w <= pw - 26 && d->n_choices <= 4)    { ws->ih.fx_ctl[i] = (RECT){ px + 12, y + 20, px + pw - 14, y + 42 }; return 2; }
+    return 0;
+}
+
+static void fx_draw_segments(RataWinState* ws, const RataTheme* th, RECT r, const wchar_t* const* names, int n, int cur, POINT mpt) {
+    RataSurface* s = &ws->surf;
+    int w = r.right - r.left;
+    int hov = PtInRect(&r, mpt) ? (int)(mpt.x - r.left) * n / w : -1;
+    rata_fill_round_rect(s, r, 5.0f, th->bg_chrome, th->border, 0.7f);
+    for (int k = 0; k < n; ++k) {
+        RECT c = { r.left + k * w / n, r.top, r.left + (k + 1) * w / n, r.bottom };
+        if (k == cur)      rata_fill_round_rect(s, c, 5.0f, th->accent, th->accent_hi, 0.0f);
+        else if (k == hov) rata_fill_round_rect(s, c, 5.0f, th->bg_hover, th->bg_hover, 0.0f);
+        else if (k > 0 && k - 1 != cur && k - 1 != hov) rata_fill_rect(s, (RECT){ c.left, c.top + 5, c.left + 1, c.bottom - 5 }, th->border, 0.8f);
+    }
+    GdiFlush();
+    for (int k = 0; k < n; ++k) {
+        RECT c = { r.left + k * w / n, r.top, r.left + (k + 1) * w / n, r.bottom };
+        rata_draw_text(s->hdc, c, names[k], k == cur ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+    }
 }
 
 /* ---- Non-slider controls (RataFxWidget) -------------------------------------------------
@@ -6291,14 +7898,13 @@ static void fx_arc(RataSurface* s, float cx, float cy, float r, float a0, float 
     if (a1 < a0) { float t = a0; a0 = a1; a1 = t; }
     int n = (int)ceilf((a1 - a0) / 4.0f);
     if (n < 1) n = 1;
-    float px0, py0;
-    fx_dial_pt(cx, cy, r, a0, &px0, &py0);
-    for (int k = 1; k <= n; ++k) {
-        float px1, py1;
-        fx_dial_pt(cx, cy, r, a0 + (a1 - a0) * (float)k / (float)n, &px1, &py1);
-        rata_draw_line_aa(s, px0, py0, px1, py1, thick, col, alpha);
-        px0 = px1; py0 = py1;
+    rata_path_start();
+    for (int k = 0; k <= n; ++k) {
+        float qx, qy;
+        fx_dial_pt(cx, cy, r, a0 + (a1 - a0) * (float)k / (float)n, &qx, &qy);
+        rata_path_to(qx, qy);
     }
+    rata_path_stroke(s, thick, col, alpha);
 }
 
 static float fx_ang_dist(float a, float b) {
@@ -6363,9 +7969,10 @@ static int render_fx_dial(RataWinState* ws, const RataTheme* th, const RataFxSet
         }
     } else {
         float t = rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]);
+        float a0 = (fx->lo[i] < 0.0f && fx->hi[i] > 0.0f) ? -135.0f + 270.0f * rata_fx_to_norm(d, 0.0f, fx->lo[i], fx->hi[i]) : -135.0f;
         a_val = -135.0f + 270.0f * t;
         fx_arc(s, cx, cy, R - 5.0f, -135.0f, 135.0f, 3.0f, th->border, 0.9f);
-        fx_arc(s, cx, cy, R - 5.0f, -135.0f, a_val, 3.0f, col, 0.95f);
+        fx_arc(s, cx, cy, R - 5.0f, a0, a_val, 3.0f, col, 0.95f);
     }
     float ex, ey;
     fx_dial_pt(cx, cy, R - 10.0f, a_val, &ex, &ey);
@@ -6537,7 +8144,7 @@ static int render_fx_wheels(RataWinState* ws, const RataTheme* th, const RataFxS
         rata_fx_format_value(d, fx->val[i], vt, 48);
         ws->ih.fx_slider[i] = (RECT){ x0 + 2, yb + 6, x0 + cw - 66, yb + 16 };
         ws->ih.fx_val[i] = (RECT){ x0 + cw - 60, yb, x0 + cw - 8, yb + 20 };
-        draw_insp_slider(ws, th, ws->ih.fx_slider[i], rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]), 0.0f, 1.0f, col);
+        fx_draw_slider(ws, th, ws->ih.fx_slider[i], d, fx->val[i], fx->lo[i], fx->hi[i], col);
         fx_draw_valbox(ws, th, ws->ih.fx_val[i], vt, col, mpt);
         /* channels */
         int bw = (cw - 14) / 3;
@@ -6550,6 +8157,36 @@ static int render_fx_wheels(RataWinState* ws, const RataTheme* th, const RataFxS
         }
     }
     return y + ((count + 1) / 2) * cell_h;
+}
+
+/* ---- Dragging ------------------------------------------------------------------------------
+   Controls follow a virtual pointer (ws->vd_x, vd_y): the mouse itself, or a tenth of its
+   movement while Shift is held. A handle that is grabbed stays under the mouse where it was
+   taken, so pressing it never changes the value. */
+static bool key_down(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
+
+static void vdrag_begin(RataWinState* ws, float x, float y) {
+    ws->vd_x  = ws->vd_x0 = x;
+    ws->vd_y  = ws->vd_y0 = y;
+    ws->vd_px = ws->mouse_x;
+    ws->vd_py = ws->mouse_y;
+    ws->vd_fine = false;
+}
+
+static void vdrag_move(RataWinState* ws, int x, int y) {
+    float k = 1.0f;
+    if (key_down(VK_SHIFT)) { k = 0.1f; ws->vd_fine = true; }
+    ws->vd_x += (float)(x - ws->vd_px) * k;
+    ws->vd_y += (float)(y - ws->vd_py) * k;
+    ws->vd_px = x;
+    ws->vd_py = y;
+}
+
+/* After fine movement the pointer is no longer over the handle: it must not run away past the ends */
+static void vdrag_keep_in(RataWinState* ws, RECT r) {
+    if (!ws->vd_fine) return;
+    ws->vd_x = clampf_ui(ws->vd_x, (float)r.left, (float)r.right);
+    ws->vd_y = clampf_ui(ws->vd_y, (float)r.top, (float)r.bottom);
 }
 
 /* ---- Compressor / Limiter / Gate transfer graph ----------------------------------------------
@@ -6571,6 +8208,7 @@ static void dyn_range(const RataNode* nd, float* lo, float* hi) {
         *lo = -60.0f; *hi = 0.0f;
         if (t < -54.0f) *lo = 12.0f * floorf((t - 6.0f) / 12.0f);
         if (t > -6.0f)  *hi = 12.0f * ceilf((t + 6.0f) / 12.0f);
+        if (v[RATA_CMP_UP_RANGE] > 0.0f && v[RATA_CMP_UP_THRESH] < *lo + 6.0f) *lo = 12.0f * floorf((v[RATA_CMP_UP_THRESH] - 6.0f) / 12.0f);
     } else if (nd->proc_type == RATA_APROC_GATE) {
         float t = v[RATA_GTE_THRESH];
         *lo = -96.0f; *hi = 0.0f;
@@ -6589,13 +8227,18 @@ static float dyn_makeup(const float* v) {
            ? rata_comp_auto_makeup(v[RATA_CMP_THRESH], v[RATA_CMP_RATIO], v[RATA_CMP_KNEE], v[RATA_CMP_RANGE]) : 0.0f);
 }
 
+/* Compressor: what the upward part adds at an input level */
+static float dyn_up(const float* v, float x) {
+    return v[RATA_CMP_UP_RANGE] > 0.0f ? rata_comp_curve_up(x, v[RATA_CMP_UP_THRESH], v[RATA_CMP_UP_RATIO], v[RATA_CMP_KNEE], v[RATA_CMP_UP_RANGE]) : 0.0f;
+}
+
 /* Steady-state output level (dB) for an input level (dB) */
 static float dyn_out_db(const RataNode* nd, float x) {
     const float* v = nd->fx.val;
     if (nd->proc_type == RATA_APROC_LIMITER) return rata_lim_curve(x + v[RATA_LIM_INPUT], v[RATA_LIM_CEILING], v[RATA_LIM_KNEE]);
     bool gate = nd->proc_type == RATA_APROC_GATE;
     float wet = gate ? x + rata_gate_curve_gr(x, v[RATA_GTE_THRESH], v[RATA_GTE_RATIO], v[RATA_GTE_KNEE], v[RATA_GTE_RANGE])
-                     : x + rata_comp_curve_gr(x, v[RATA_CMP_THRESH], v[RATA_CMP_RATIO], v[RATA_CMP_KNEE], v[RATA_CMP_RANGE]) + dyn_makeup(v);
+                     : x + rata_comp_curve_gr(x, v[RATA_CMP_THRESH], v[RATA_CMP_RATIO], v[RATA_CMP_KNEE], v[RATA_CMP_RANGE]) + dyn_up(v, x) + dyn_makeup(v);
     float m = v[gate ? RATA_GTE_MIX : RATA_CMP_MIX] * 0.01f;
     if (m >= 0.999f) return wet;
     if (m < 0.0f) m = 0.0f;
@@ -6661,27 +8304,30 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
         float hx = DYN_X(kx - v[RATA_GTE_HYST]);
         for (int dy = pr.top + 3; dy < pr.bottom - 4; dy += 8) rata_draw_line_aa(s, hx, (float)dy, hx, (float)dy + 4.0f, 1.0f, col, 0.45f);
     }
+    if (cmp && v[RATA_CMP_UP_RANGE] > 0.0f && v[RATA_CMP_UP_THRESH] > lo && v[RATA_CMP_UP_THRESH] < hi) {   /* raised under here */
+        float ux = DYN_X(v[RATA_CMP_UP_THRESH]);
+        for (int dy = pr.top + 3; dy < pr.bottom - 4; dy += 8) rata_draw_line_aa(s, ux, (float)dy, ux, (float)dy + 4.0f, 1.0f, col, 0.45f);
+    }
     if (!cmp && !gate) {
         float c = v[RATA_LIM_CEILING];
         if (c > lo && c < hi) rata_draw_line_aa(s, (float)pr.left + 2.0f, DYN_Y(c), (float)pr.right - 2.0f, DYN_Y(c), 1.0f, col, 0.35f);
     }
 
     /* the curve, clipped to the plot */
-    float x_prev = 0.0f, y_prev = 0.0f;
+    rata_path_start();
     for (int k = 0; k <= side - 1; k += 2) {
         float xin = lo + (float)k / sc;
         float yo = dyn_out_db(nd, xin);
         if (yo < lo) yo = lo;
         if (yo > hi) yo = hi;
-        float qx = DYN_X(xin), qy = DYN_Y(yo);
-        if (k > 0) rata_draw_line_aa(s, x_prev, y_prev, qx, qy, 2.0f, col, 1.0f);
-        x_prev = qx; y_prev = qy;
+        rata_path_to(DYN_X(xin), DYN_Y(yo));
     }
+    rata_path_stroke(s, 2.0f, col, 1.0f);
 
     /* handles: the corner, and (compressor) a ratio grip on the upper segment */
     bool drag = ws->insp_drag_slider == 31;
     bool hov = PtInRect(&pr, mpt) || drag;
-    float cy_db = cmp ? v[RATA_CMP_THRESH] + dyn_makeup(v) : gate ? kx : v[RATA_LIM_CEILING];
+    float cy_db = cmp ? v[RATA_CMP_THRESH] + dyn_up(v, v[RATA_CMP_THRESH]) + dyn_makeup(v) : gate ? kx : v[RATA_LIM_CEILING];
     if (kx >= lo && kx <= hi && cy_db >= lo && cy_db <= hi) {
         rata_draw_circle_aa(s, DYN_X(kx), DYN_Y(cy_db), 8.0f, col, hov ? 0.35f : 0.2f);
         rata_draw_circle_aa(s, DYN_X(kx), DYN_Y(cy_db), 5.0f, hov ? th->text : col, 1.0f);
@@ -6730,6 +8376,10 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
     if (cmp) {
         if (v[RATA_CMP_RATIO] >= 99.5f) swprintf(rd, 96, L"Threshold %.1f dB  \u00B7  Ratio \u221E:1", (double)v[RATA_CMP_THRESH]);
         else swprintf(rd, 96, L"Threshold %.1f dB  \u00B7  Ratio %.2f:1", (double)v[RATA_CMP_THRESH], (double)v[RATA_CMP_RATIO]);
+        if (v[RATA_CMP_UP_RANGE] > 0.0f) {
+            size_t n = wcslen(rd);
+            swprintf(rd + n, 96 - n, L"  \u00B7  Up %.1f dB", (double)v[RATA_CMP_UP_THRESH]);
+        }
     } else if (gate) {
         swprintf(rd, 96, L"Opens %.1f dB  \u00B7  Closes %.1f dB", (double)v[RATA_GTE_THRESH], (double)(v[RATA_GTE_THRESH] - v[RATA_GTE_HYST]));
     } else {
@@ -6751,7 +8401,7 @@ static int render_dyn_graph(RataWinState* ws, const RataTheme* th, const RataNod
 static float g_dyn_lo, g_dyn_hi;
 static int   g_dyn_mode;   /* 0 threshold, 1 ratio, 2 limiter corner */
 
-static void dyn_graph_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start) {
+static void dyn_graph_drag(RataWinState* ws, RataNode* nd, bool start) {
     const RataFxDef* def = rata_node_fx_def(nd);
     RECT pr = ws->ih.fx_dyn;
     int side = pr.right - pr.left;
@@ -6760,15 +8410,20 @@ static void dyn_graph_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start)
     RataFxSettings* fx = &nd->fx;
     if (start) dyn_range(nd, &g_dyn_lo, &g_dyn_hi);
     float sc = (float)(side - 1) / (g_dyn_hi - g_dyn_lo);
-    float xd = g_dyn_lo + (float)(pt.x - pr.left) / sc;
-    float yd = g_dyn_lo + (float)(pr.bottom - 1 - pt.y) / sc;
+    vdrag_keep_in(ws, pr);
+    float xd = g_dyn_lo + (ws->vd_x - (float)pr.left) / sc;
+    float yd = g_dyn_lo + ((float)(pr.bottom - 1) - ws->vd_y) / sc;
+    bool  fine = key_down(VK_SHIFT);
     if (cmp) {
         float t = fx->val[RATA_CMP_THRESH];
         if (start) {
-            float cy = t + dyn_makeup(fx->val);
-            float dx = (float)pt.x - ((float)pr.left + (t - g_dyn_lo) * sc);
-            float dy = (float)pt.y - ((float)pr.bottom - 1.0f - (cy - g_dyn_lo) * sc);
+            float cy = t + dyn_up(fx->val, t) + dyn_makeup(fx->val);
+            float dx = ws->vd_x - ((float)pr.left + (t - g_dyn_lo) * sc);
+            float dy = ws->vd_y - ((float)pr.bottom - 1.0f - (cy - g_dyn_lo) * sc);
             g_dyn_mode = (dx * dx + dy * dy <= 100.0f || xd <= t) ? 0 : 1;
+            float ly = (float)pr.bottom - 1.0f - (cy + (xd - t) / fx->val[RATA_CMP_RATIO] - g_dyn_lo) * sc;
+            if (g_dyn_mode == 0 && (fine || fabsf(dx) <= 10.0f))           { vdrag_begin(ws, ws->vd_x - dx, ws->vd_y); return; }
+            if (g_dyn_mode == 1 && (fine || fabsf(ws->vd_y - ly) <= 10.0f)) { vdrag_begin(ws, ws->vd_x, ly); return; }
         }
         if (g_dyn_mode == 0) {
             rata_fx_set_value(fx, def, RATA_CMP_THRESH, roundf(xd * 10.0f) / 10.0f);
@@ -6788,6 +8443,9 @@ static void dyn_graph_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start)
             float dc = (xd - t) * (xd - t) + (yd - t) * (yd - t);
             float dg = (xd - gx) * (xd - gx) + (yd - gy) * (yd - gy);
             g_dyn_mode = (yd < t && dg < dc) ? 1 : 0;
+            float hx = (float)pr.left + ((g_dyn_mode ? gx : t) - g_dyn_lo) * sc;
+            float hy = (float)pr.bottom - 1.0f - ((g_dyn_mode ? gy : t) - g_dyn_lo) * sc;
+            if (fine || fabsf(ws->vd_x - hx) <= 10.0f) { vdrag_begin(ws, hx, hy); return; }
         }
         if (g_dyn_mode == 0) {
             rata_fx_set_value(fx, def, RATA_GTE_THRESH, roundf(xd * 10.0f) / 10.0f);
@@ -6801,6 +8459,12 @@ static void dyn_graph_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start)
         }
     } else {
         g_dyn_mode = 2;
+        if (start) {
+            float hx = (float)pr.left + (fx->val[RATA_LIM_CEILING] - fx->val[RATA_LIM_INPUT] - g_dyn_lo) * sc;
+            float hy = (float)pr.bottom - 1.0f - (fx->val[RATA_LIM_CEILING] - g_dyn_lo) * sc;
+            float gx = ws->vd_x - hx, gy = ws->vd_y - hy;
+            if (fine || gx * gx + gy * gy <= 144.0f) { vdrag_begin(ws, hx, hy); return; }
+        }
         float c = yd > 0.0f ? 0.0f : yd;
         c = roundf(c * 10.0f) / 10.0f;
         rata_fx_set_value(fx, def, RATA_LIM_CEILING, c);
@@ -6981,8 +8645,7 @@ static int render_rvb_room(RataWinState* ws, const RataTheme* th, const RataNode
 }
 
 /* Room drag (insp_drag_slider = 32) */
-static void rvb_room_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start) {
-    (void)ws;
+static void rvb_room_drag(RataWinState* ws, RataNode* nd, bool start) {
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def || g_rvb_k <= 0.0f) return;
     RataFxSettings* fx = &nd->fx;
@@ -6993,12 +8656,14 @@ static void rvb_room_drag(RataWinState* ws, RataNode* nd, POINT pt, bool start) 
         rvb_proj(0.5f * W, D, 0.0f, &hx, &hy);
         rvb_listener(fx->val, W, D, &lx, &lz);
         rvb_proj(lx, lz, 0.0f, &lsx, &lsy);
-        float dc = ((float)pt.x - hx) * ((float)pt.x - hx) + ((float)pt.y - hy) * ((float)pt.y - hy);
-        float dl = ((float)pt.x - lsx) * ((float)pt.x - lsx) + ((float)pt.y - lsy) * ((float)pt.y - lsy);
+        float dc = (ws->vd_x - hx) * (ws->vd_x - hx) + (ws->vd_y - hy) * (ws->vd_y - hy);
+        float dl = (ws->vd_x - lsx) * (ws->vd_x - lsx) + (ws->vd_y - lsy) * (ws->vd_y - lsy);
         g_rvb_mode = (dc <= 144.0f && dc <= dl) ? 0 : 1;
+        if (g_rvb_mode == 0) { vdrag_begin(ws, hx, hy); return; }
+        if (dl <= 144.0f || key_down(VK_SHIFT)) { vdrag_begin(ws, lsx, lsy); return; }
     }
     float x, z;
-    rvb_unproj((float)pt.x, (float)pt.y, &x, &z);
+    rvb_unproj(ws->vd_x, ws->vd_y, &x, &z);
     if (g_rvb_mode == 0) {
         float w = fmaxf(2.0f * fabsf(x), 0.3f), d = fmaxf(z, 0.3f);
         if (d < w * 1.02f) d = w * 1.02f;   /* drawn deeper than wide */
@@ -7026,7 +8691,9 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
     const RataFxSettings* fx = &nd->fx;
     COLORREF col = fx->on ? th->accent_hi : th->text_muted;
 
-    if (rata_node_is_analyzer(nd)) {
+    if (nd->kind == RATA_NODE_SCREEN) {
+        SetRectEmpty(&ws->ih.fx_on);      /* a source has no bypass */
+    } else if (rata_node_is_analyzer(nd)) {
         /* passive: nothing to switch off; the display is the point of the node */
         SetRectEmpty(&ws->ih.fx_on);
         GdiFlush();
@@ -7045,6 +8712,7 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
                        th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
         y += 30;
     }
+    if (eq_is_band_node(nd)) y = render_fx_curve(ws, th, nd, RATA_EQ_C_DRAWN, true, px, pw, y, mpt) + 6;
     if (dyn_is_graph_node(nd)) y = render_dyn_graph(ws, th, nd, px, pw, y, mpt, col);
     if (rvb_is_room_node(nd)) y = render_rvb_room(ws, th, nd, px, pw, y, mpt, col);
 
@@ -7064,6 +8732,9 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
         }
         if (d->kind == RATA_FXP_NUM) {
             if (d->ui == RATA_FXW_PAD_Y || d->ui == RATA_FXW_WHEEL_CH) continue;   /* drawn with their leader */
+            if (d->ui == RATA_FXW_RANGE_HI && i > 0 && def->params[i - 1].ui == RATA_FXW_RANGE && rata_fx_param_visible(fx, def, i - 1)) continue;
+            if (d->ui == RATA_FXW_RANGE && i + 1 < def->n_params && rata_fx_param_visible(fx, def, i + 1)) { y = render_fx_range(ws, th, fx, def, i, px, pw, y, mpt, col); continue; }
+            if (fx_is_stepper(d)) { y = render_fx_steps(ws, th, fx, d, i, px, pw, y, mpt, col); continue; }
             if (d->ui == RATA_FXW_DIAL) { y = render_fx_dial(ws, th, fx, d, i, px, pw, y, mpt, col); continue; }
             if (d->ui == RATA_FXW_PAD && i + 1 < def->n_params) { y = render_fx_pad(ws, th, fx, def, i, px, pw, y, mpt, col) + 4; continue; }
             if (d->ui == RATA_FXW_WHEEL && i + 3 < def->n_params) {
@@ -7079,14 +8750,43 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
         RECT lbl = { px + 12, y, px + pw - 110, y + 22 };
 
         if (d->kind == RATA_FXP_CHOICE) {
-            ws->ih.fx_ctl[i] = (RECT){ px + 124, y, px + pw - 14, y + 22 };
-            wchar_t dl[64];
-            swprintf(dl, 64, L"%ls ▾", vtxt);
-            draw_insp_box(ws, th, ws->ih.fx_ctl[i], dl, false, mpt);
-            lbl.right = px + 120;
+            int rows = fx_choice_rows(ws, d, i, px, pw, y);
+            ws->fx_seg[i] = rows > 0;
+            if (i == RATA_EQ_EDIT && eq_is_band_node(nd)) {
+                /* The bands as numbers in their colours; hollow: off */
+                RECT r = { px + 12, y, px + pw - 14, y + 24 };
+                int w = r.right - r.left, cur = (int)lroundf(fx->val[i]);
+                ws->ih.fx_ctl[i] = r;
+                ws->fx_seg[i]    = true;
+                for (int k = 0; k < RATA_EQ_NB; ++k) {
+                    RECT b = { r.left + k * w / RATA_EQ_NB + 1, r.top, r.left + (k + 1) * w / RATA_EQ_NB - 1, r.bottom };
+                    bool on = eq_band_type(fx, k) != RATA_EQT_OFF;
+                    wchar_t t[4];
+                    swprintf(t, 4, L"%d", k + 1);
+                    rata_fill_round_rect(s, b, 5.0f, k == cur ? th->bg_hover : th->bg_chrome, k == cur ? th->text : th->border, k == cur ? 0.95f : 0.7f);
+                    if (on) rata_fill_rect(s, (RECT){ b.left + 5, b.bottom - 5, b.right - 5, b.bottom - 2 }, eq_band_col(ws, k), 1.0f);
+                    GdiFlush();
+                    rata_draw_text(s->hdc, b, t, on ? th->text : th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+                }
+                y += 30;
+                continue;
+            }
+            if (rows) {
+                static wchar_t nm[9][32];
+                const wchar_t* names[9];
+                for (int k = 0; k < d->n_choices; ++k) { swprintf(nm[k], 32, L"%.31ls", wtxt(d->choices[k])); names[k] = nm[k]; }
+                fx_draw_segments(ws, th, ws->ih.fx_ctl[i], names, d->n_choices, (int)lroundf(fx->val[i]), mpt);
+            } else {
+                ws->ih.fx_ctl[i] = (RECT){ px + 124, y, px + pw - 14, y + 22 };
+                wchar_t dl[64];
+                swprintf(dl, 64, L"%ls ▾", vtxt);
+                draw_insp_box(ws, th, ws->ih.fx_ctl[i], dl, false, mpt);
+            }
+            lbl.right = (rows == 2) ? px + pw - 14 : px + 120;
+            if (rows == 2) lbl.bottom = y + 18;
             GdiFlush();
             rata_draw_text(s->hdc, lbl, wtxt(d->label), th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-            y += 28;
+            y += (rows == 2) ? 48 : 28;
         } else if (d->kind == RATA_FXP_TOGGLE) {
             bool on = fx->val[i] >= 0.5f;
             ws->ih.fx_ctl[i] = (RECT){ px + pw - 64, y + 1, px + pw - 14, y + 21 };
@@ -7109,7 +8809,14 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
             fx_draw_valbox(ws, th, ws->ih.fx_val[i], vtxt, col, mpt);
             fx_draw_valbox(ws, th, ws->ih.fx_min[i], mn, th->text_muted, mpt);
             fx_draw_valbox(ws, th, ws->ih.fx_max[i], mx, th->text_muted, mpt);
-            draw_insp_slider(ws, th, ws->ih.fx_slider[i], rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]), 0.0f, 1.0f, col);
+            fx_draw_slider(ws, th, ws->ih.fx_slider[i], d, fx->val[i], fx->lo[i], fx->hi[i], col);
+            if (fx_is_tempo(d)) {
+                ws->ih.fx_ctl[i]    = (RECT){ px + pw - 156, y + 1, px + pw - 110, y + 21 };
+                ws->ih.fx_tempo_all = (RECT){ px + pw - 208, y + 1, px + pw - 162, y + 21 };
+                draw_insp_box(ws, th, ws->ih.fx_ctl[i], L"Tap", false, mpt);
+                draw_insp_box(ws, th, ws->ih.fx_tempo_all, L"To all", false, mpt);
+                lbl.right = px + pw - 212;
+            }
             GdiFlush();
             rata_draw_text(s->hdc, lbl, wtxt(d->label), th->text_soft, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
             y += 48;
@@ -7119,6 +8826,7 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
     bool any_curve = false;
     for (int c = 0; c < def->n_curves && c < RATA_FX_MAX_CURVES; ++c) {
         if (!rata_fx_curve_visible(fx, def, c)) continue;
+        if (c == RATA_EQ_C_DRAWN && eq_is_band_node(nd)) continue;   /* at the top */
         if (!any_curve) {
             y += 4;
             GdiFlush();
@@ -7127,7 +8835,8 @@ static int render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rata
             y += 28;
             any_curve = true;
         }
-        y = render_fx_curve(ws, th, nd, c, px, pw, y, mpt) + 10;
+        bool spec = nd->kind == RATA_NODE_AUDIO_PROC && def->curves[c].kind == RATA_FXC_EQ && !ws->underlay && !rata_node_is_analyzer(nd);
+        y = render_fx_curve(ws, th, nd, c, spec, px, pw, y, mpt) + 10;
     }
     return y + 8;
 }
@@ -7169,6 +8878,18 @@ static void fx_set_curve_bound(RataEqCurve* c, int kind, int which, float v) {
     }
 }
 
+/* Typed position of a curve point: x between its neighbours (the ends stay at the ends) */
+static void fx_set_curve_point(RataEqCurve* c, int kind, int k, bool is_y, float v) {
+    if (k < 0 || k >= c->num_pts) return;
+    if (is_y) {
+        c->pts[k].y_db = clampf_ui(v, c->y_min, c->y_max);
+        if (rata_fx_curve_periodic(kind) && (k == 0 || k == c->num_pts - 1)) c->pts[0].y_db = c->pts[c->num_pts - 1].y_db = c->pts[k].y_db;
+    } else if (k > 0 && k < c->num_pts - 1) {
+        float lo = c->pts[k - 1].x_norm + 0.001f, hi = c->pts[k + 1].x_norm - 0.001f;
+        if (lo < hi) c->pts[k].x_norm = clampf_ui(fx_curve_x_norm(c, kind, v), lo, hi);
+    }
+}
+
 static void fx_modal_title(const RataFxParamDesc* d, const char* what, char* out, size_t cap) {
     if (d->unit && d->unit[0] && strcmp(d->unit, "\xC2\xB0") != 0) snprintf(out, cap, "%s%s (%s)", d->label, what, d->unit);
     else                                                           snprintf(out, cap, "%s%s", d->label, what);
@@ -7176,7 +8897,9 @@ static void fx_modal_title(const RataFxParamDesc* d, const char* what, char* out
 
 /* A table-driven processor changed: audio engine or video chain picks it up */
 static void fx_notify(RataWinState* ws, int ni) {
-    if (ni >= 0 && ni < RATA_MAX_NODES && ws->app->nodes[ni].kind == RATA_NODE_VIDEO_PROC) refresh_video_node(ws->app, ni);
+    int kind = (ni >= 0 && ni < RATA_MAX_NODES) ? (int)ws->app->nodes[ni].kind : -1;
+    if (kind == RATA_NODE_VIDEO_PROC)  refresh_video_node(ws->app, ni);
+    else if (kind == RATA_NODE_SCREEN) sync_screen_node_preview_and_layouts(ws->app, ni);
     else rata_audio_sync(ws->audio);
 }
 
@@ -7186,42 +8909,374 @@ static void fx_after_edit(HWND hwnd, RataWinState* ws, bool save) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-/* Sets parameter i (and its partners) from the mouse, by its control: slider, dial, pad or
-   color wheel (i = first channel). start: the button just went down. */
-static float g_fx_drag_norm0;
-static int   g_fx_drag_y0;
+/* A slider position as a value: exact at the ends and at zero, and no finer than one pixel can
+   tell (dt = travel of a pixel), so a drag gives 250 Hz and not 249.37 */
+static float fx_value_at(const RataFxParamDesc* d, float t, float lo, float hi, float dt, bool snap) {
+    if (t <= 0.0f) return lo;
+    if (t >= 1.0f) return hi;
+    if (snap && lo < 0.0f && hi > 0.0f && fabsf(t - rata_fx_to_norm(d, 0.0f, lo, hi)) <= 3.0f * dt) return 0.0f;
+    float v  = rata_fx_from_norm(d, t, lo, hi);
+    float dv = 0.5f * fabsf(rata_fx_from_norm(d, t + dt, lo, hi) - rata_fx_from_norm(d, t - dt, lo, hi));
+    if (!(dv > 1e-9f)) return v;
+    double q = pow(10.0, floor(log10((double)dv)));
+    return (float)(floor((double)v / q + 0.5) * q);
+}
 
-static void fx_drag_param(RataWinState* ws, RataNode* nd, int i, POINT pt, bool start) {
+/* The low and high end of a RANGE never cross */
+static void fx_set_checked(RataFxSettings* fx, const RataFxDef* def, int i, float v) {
+    if (def->params[i].ui == RATA_FXW_RANGE && i + 1 < def->n_params && v > fx->val[i + 1]) v = fx->val[i + 1];
+    if (def->params[i].ui == RATA_FXW_RANGE_HI && i > 0 && v < fx->val[i - 1]) v = fx->val[i - 1];
+    rata_fx_set_value(fx, def, i, v);
+}
+
+/* Sets parameter i (and its partners) from the mouse, by its control: slider, range, dial, pad
+   or color wheel (i = first channel). start: the button just went down. */
+static float g_fx_drag_norm0, g_fx_drag_norm1;   /* dial / range ends when the drag began */
+static float g_fx_dial_a, g_fx_dial_v;           /* direction dial: last mouse angle, exact value */
+
+static void fx_drag_param(RataWinState* ws, RataNode* nd, int i, bool start) {
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def || i < 0 || i >= def->n_params || i >= RATA_FX_MAX_PARAMS) return;
     const RataFxParamDesc* d = &def->params[i];
     RataFxSettings* fx = &nd->fx;
     RECT r = ws->ih.fx_slider[i];
-    int w = r.right - r.left, h = r.bottom - r.top;
-    if (w <= 1 || h <= 1) return;
-    if (d->ui == RATA_FXW_DIAL) {
-        if (fx_dial_geometric(d)) {
-            rata_fx_set_value(fx, def, i, fx_dial_value_at(d, r, pt));
-        } else {
-            if (start) { g_fx_drag_norm0 = rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]); g_fx_drag_y0 = pt.y; }
-            float t = g_fx_drag_norm0 + (float)(g_fx_drag_y0 - pt.y) / 200.0f;
-            t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
-            rata_fx_set_value(fx, def, i, rata_fx_from_norm(d, t, fx->lo[i], fx->hi[i]));
+    float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
+    if (w <= 2.0f || h <= 2.0f) return;
+    bool fine = key_down(VK_SHIFT);
+    float sp = fine ? 0.1f : 1.0f;
+    if (d->ui == RATA_FXW_DIAL && fx_dial_geometric(d)) {
+        float dx = (float)ws->mouse_x - 0.5f * (float)(r.left + r.right), dy = 0.5f * (float)(r.top + r.bottom) - (float)ws->mouse_y;
+        if (dx * dx + dy * dy < 9.0f) return;   /* on the centre there is no direction */
+        float a = atan2f(dx, dy) * 180.0f / 3.14159265f;
+        if (start) {
+            if (!fine && fx_ang_dist(a, fx->val[i]) > 15.0f) rata_fx_set_value(fx, def, i, roundf(fx_dial_value_at(d, r, (POINT){ ws->mouse_x, ws->mouse_y })));
+            g_fx_dial_a = a;
+            g_fx_dial_v = fx->val[i];
+            return;
         }
+        float da = fmodf(a - g_fx_dial_a + 540.0f, 360.0f) - 180.0f;
+        g_fx_dial_a = a;
+        g_fx_dial_v += da * sp;
+        if (d->hard_hi - d->hard_lo >= 359.0f) {   /* a whole turn goes round */
+            if (g_fx_dial_v > d->hard_hi) g_fx_dial_v -= 360.0f;
+            if (g_fx_dial_v < d->hard_lo) g_fx_dial_v += 360.0f;
+        }
+        g_fx_dial_v = clampf_ui(g_fx_dial_v, d->hard_lo, d->hard_hi);
+        rata_fx_set_value(fx, def, i, fine ? roundf(g_fx_dial_v * 10.0f) / 10.0f : roundf(g_fx_dial_v));
+    } else if (d->ui == RATA_FXW_DIAL) {
+        if (start) { g_fx_drag_norm0 = rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]); return; }
+        float t = g_fx_drag_norm0 + (ws->vd_y0 - ws->vd_y) / 200.0f;
+        if (ws->vd_fine) {   /* back from the end at once */
+            if (t > 1.0f) ws->vd_y = ws->vd_y0 - (1.0f - g_fx_drag_norm0) * 200.0f;
+            if (t < 0.0f) ws->vd_y = ws->vd_y0 + g_fx_drag_norm0 * 200.0f;
+        }
+        rata_fx_set_value(fx, def, i, fx_value_at(d, t, fx->lo[i], fx->hi[i], sp / 200.0f, !fine));
     } else if (d->ui == RATA_FXW_PAD && i + 1 < def->n_params) {
-        float tx = (float)(pt.x - r.left - 1) / (float)(w - 2), ty = (float)(r.bottom - 1 - pt.y) / (float)(h - 2);
-        tx = tx < 0.0f ? 0.0f : (tx > 1.0f ? 1.0f : tx);
-        ty = ty < 0.0f ? 0.0f : (ty > 1.0f ? 1.0f : ty);
-        rata_fx_set_value(fx, def, i, rata_fx_from_norm(d, tx, fx->lo[i], fx->hi[i]));
-        rata_fx_set_value(fx, def, i + 1, rata_fx_from_norm(&def->params[i + 1], ty, fx->lo[i + 1], fx->hi[i + 1]));
+        const RataFxParamDesc* d2 = &def->params[i + 1];
+        if (start) {
+            float hx = (float)r.left + 1.0f + rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]) * (w - 2.0f);
+            float hy = (float)r.bottom - 1.0f - rata_fx_to_norm(d2, fx->val[i + 1], fx->lo[i + 1], fx->hi[i + 1]) * (h - 2.0f);
+            float gx = ws->vd_x - hx, gy = ws->vd_y - hy;
+            if (fine || gx * gx + gy * gy <= 144.0f) { vdrag_begin(ws, hx, hy); return; }
+        }
+        vdrag_keep_in(ws, r);
+        float px = ws->vd_x, py = ws->vd_y;
+        if (key_down(VK_CONTROL)) {   /* one of the two only */
+            if (fabsf(px - ws->vd_x0) >= fabsf(py - ws->vd_y0)) py = ws->vd_y0; else px = ws->vd_x0;
+        }
+        fx_set_checked(fx, def, i, fx_value_at(d, (px - (float)r.left - 1.0f) / (w - 2.0f), fx->lo[i], fx->hi[i], sp / w, !fine));
+        fx_set_checked(fx, def, i + 1, fx_value_at(d2, ((float)r.bottom - 1.0f - py) / (h - 2.0f), fx->lo[i + 1], fx->hi[i + 1], sp / h, !fine));
     } else if (d->ui == RATA_FXW_WHEEL_CH && i + 2 < def->n_params) {
-        float R = (float)(w - 5) * 0.5f;
-        float cx = (float)(r.left + r.right) * 0.5f, cy = (float)(r.top + r.bottom) * 0.5f;
-        fx_wheel_set(fx, def, i, ((float)pt.x - cx) / R, (cy - (float)pt.y) / R);
+        float R = (w - 5.0f) * 0.5f, cx = (float)(r.left + r.right) * 0.5f, cy = (float)(r.top + r.bottom) * 0.5f;
+        if (start) {
+            float ux, uy;
+            fx_wheel_point(fx, i, &ux, &uy);
+            float hx = cx + ux * R, hy = cy - uy * R, gx = ws->vd_x - hx, gy = ws->vd_y - hy;
+            if (fine || gx * gx + gy * gy <= 100.0f) { vdrag_begin(ws, hx, hy); return; }
+        }
+        vdrag_keep_in(ws, r);
+        float ux = (ws->vd_x - cx) / R, uy = (cy - ws->vd_y) / R;
+        if (!fine && ux * ux + uy * uy < (3.0f / R) * (3.0f / R)) ux = uy = 0.0f;   /* neutral is easy to find */
+        fx_wheel_set(fx, def, i, ux, uy);
+    } else if (d->ui == RATA_FXW_RANGE && i + 1 < def->n_params) {
+        float lo, hi;
+        fx_range_bounds(fx, i, &lo, &hi);
+        float t0 = rata_fx_to_norm(d, fx->val[i], lo, hi), t1 = rata_fx_to_norm(d, fx->val[i + 1], lo, hi);
+        float h0 = (float)r.left + t0 * w, h1 = (float)r.left + t1 * w;
+        if (start) {
+            float m = ws->vd_x;
+            bool near0 = fabsf(m - h0) <= 8.0f, near1 = fabsf(m - h1) <= 8.0f;
+            if (near0 && near1)     ws->fx_range_part = (m < 0.5f * (h0 + h1) || (h1 - h0 < 1.0f && t0 > 0.5f)) ? 0 : 1;
+            else if (near0)         ws->fx_range_part = 0;
+            else if (near1)         ws->fx_range_part = 1;
+            else if (m > h0 && m < h1) ws->fx_range_part = 2;
+            else                    ws->fx_range_part = (m < h0) ? 0 : 1;
+            g_fx_drag_norm0 = t0;
+            g_fx_drag_norm1 = t1;
+            if (near0 || near1 || fine) { vdrag_begin(ws, ws->fx_range_part == 1 ? h1 : h0, ws->vd_y); return; }
+            if (ws->fx_range_part == 2) return;
+        }
+        if (ws->fx_range_part == 2) {
+            float dt = clampf_ui((ws->vd_x - ws->vd_x0) / w, -g_fx_drag_norm0, 1.0f - g_fx_drag_norm1);
+            float v0 = fx_value_at(d, g_fx_drag_norm0 + dt, lo, hi, sp / w, !fine), v1 = fx_value_at(d, g_fx_drag_norm1 + dt, lo, hi, sp / w, !fine);
+            if (v0 < fx->val[i]) { fx_set_checked(fx, def, i, v0); fx_set_checked(fx, def, i + 1, v1); }
+            else                 { fx_set_checked(fx, def, i + 1, v1); fx_set_checked(fx, def, i, v0); }
+        } else {
+            vdrag_keep_in(ws, r);
+            fx_set_checked(fx, def, i + ws->fx_range_part, fx_value_at(d, (ws->vd_x - (float)r.left) / w, lo, hi, sp / w, !fine));
+        }
     } else {
-        float t = (float)(pt.x - r.left) / (float)w;
-        rata_fx_set_value(fx, def, i, rata_fx_from_norm(d, t, fx->lo[i], fx->hi[i]));
+        if (start) {
+            float hx = (float)r.left + rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]) * w;
+            if (fine || fabsf(ws->vd_x - hx) <= 8.0f) { vdrag_begin(ws, hx, ws->vd_y); return; }
+        }
+        vdrag_keep_in(ws, r);
+        rata_fx_set_value(fx, def, i, fx_value_at(d, (ws->vd_x - (float)r.left) / w, fx->lo[i], fx->hi[i], sp / w, !fine));
     }
+}
+
+/* Dragging the number itself: sideways, its whole range in 220 pixels */
+static void fx_scrub_param(RataWinState* ws, RataNode* nd, int i) {
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (!def || i < 0 || i >= def->n_params || i >= RATA_FX_MAX_PARAMS) return;
+    if (!ws->fx_scrubbing && abs(ws->mouse_x - (int)ws->vd_x0) < 4) return;   /* still a click */
+    const RataFxParamDesc* d = &def->params[i];
+    RataFxSettings* fx = &nd->fx;
+    if (!ws->fx_scrubbing) {
+        ws->fx_scrubbing = true;
+        g_fx_drag_norm0  = rata_fx_to_norm(d, fx->val[i], fx->lo[i], fx->hi[i]);
+        g_fx_dial_v      = fx->val[i];
+        vdrag_begin(ws, (float)ws->mouse_x, (float)ws->mouse_y);
+        return;
+    }
+    bool fine = key_down(VK_SHIFT);
+    float dx = ws->vd_x - ws->vd_x0, sp = fine ? 0.1f : 1.0f;
+    if (d->ui == RATA_FXW_STEPS && d->hard_hi - d->hard_lo <= 24.0f) {
+        rata_fx_set_value(fx, def, i, g_fx_dial_v + dx / 12.0f);
+    } else {
+        float t = g_fx_drag_norm0 + dx / 220.0f;
+        if (t > 1.0f) ws->vd_x = ws->vd_x0 + (1.0f - g_fx_drag_norm0) * 220.0f;
+        if (t < 0.0f) ws->vd_x = ws->vd_x0 - g_fx_drag_norm0 * 220.0f;
+        fx_set_checked(fx, def, i, fx_value_at(d, t, fx->lo[i], fx->hi[i], sp / 220.0f, !fine));
+    }
+}
+
+/* Tap: the tempo of the last taps, from the second on; a pause of 2 s starts again */
+static void tempo_tap(HWND hwnd, RataWinState* ws, int ni, int i, double ms) {
+    RataNode* nd = &ws->app->nodes[ni];
+    if (ws->tap_node != ni || (ws->n_taps > 0 && ms - ws->tap_ms[ws->n_taps - 1] > 2000.0)) ws->n_taps = 0;
+    ws->tap_node = ni;
+    if (ws->n_taps == 8) memmove(&ws->tap_ms[0], &ws->tap_ms[1], (size_t)(--ws->n_taps) * sizeof(ws->tap_ms[0]));
+    ws->tap_ms[ws->n_taps++] = ms;
+    double len = ms - ws->tap_ms[0];
+    if (ws->n_taps < 2 || len < 1.0) { set_toast(ws, L"Keep tapping", 2000); InvalidateRect(hwnd, NULL, FALSE); return; }
+    double bpm = 60000.0 * (double)(ws->n_taps - 1) / len;
+    rata_fx_set_value(&nd->fx, rata_node_fx_def(nd), i, (float)(floor(bpm * 10.0 + 0.5) / 10.0));
+    fx_after_edit(hwnd, ws, true);
+}
+
+/* One tempo for the whole project: every node that has one takes it, also where it now runs free
+   and in the variant positions not shown */
+static int tempo_to_all(HWND hwnd, RataWinState* ws, float bpm) {
+    int n = 0;
+    for (int k = 0; k < RATA_MAX_NODES; ++k) {
+        RataNode* nd = &ws->app->nodes[k];
+        if ((!nd->used && !nd->parked) || nd->kind != RATA_NODE_AUDIO_PROC) continue;
+        const RataFxDef* def = rata_node_fx_def(nd);
+        bool has = nd->vib_on;
+        if (has) nd->vib_rate_bpm = clampf_ui(bpm, 20.0f, 300.0f);
+        for (int i = 0; def && i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
+            if (fx_is_tempo(&def->params[i])) { rata_fx_set_value(&nd->fx, def, i, bpm); has = true; }
+        }
+        if (has) n++;
+    }
+    wchar_t t[80];
+    swprintf(t, 80, L"%.4g BPM in %d node%ls", (double)bpm, n, n == 1 ? L"" : L"s");
+    set_toast(ws, t, 2200);
+    fx_after_edit(hwnd, ws, true);
+    return n;
+}
+
+static double tap_now(void) {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+/* Over the control of parameter i. A slider's handle sticks out past its ends and its bar. */
+static bool fx_on_slider(const RataWinState* ws, int i, POINT pt) {
+    RECT r = ws->ih.fx_slider[i];
+    if (IsRectEmpty(&r)) return false;
+    if (r.bottom - r.top <= 14) InflateRect(&r, 6, 3);
+    return PtInRect(&r, pt);
+}
+
+/* Ctrl + wheel over a control (fine = Shift): 1 % of its travel, one step, the next choice */
+static bool fx_wheel_at(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt, float notches, bool fine) {
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (!def) return false;
+    RataFxSettings* fx = &nd->fx;
+    for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
+        const RataFxParamDesc* d = &def->params[i];
+        if (!fx_on_slider(ws, i, pt) && !PtInRect(&ws->ih.fx_val[i], pt) && !PtInRect(&ws->ih.fx_ctl[i], pt)) continue;
+        if (d->kind != RATA_FXP_NUM) {
+            rata_fx_set_value(fx, def, i, fx->val[i] + (notches > 0.0f ? -1.0f : 1.0f));   /* up = the one above in the list */
+            if (d->kind == RATA_FXP_TOGGLE) rata_fx_set_value(fx, def, i, notches > 0.0f ? 1.0f : 0.0f);
+        } else if (d->ui == RATA_FXW_STEPS) {
+            rata_fx_set_value(fx, def, i, fx->val[i] + (notches > 0.0f ? 1.0f : -1.0f));
+        } else if (d->ui == RATA_FXW_WHEEL_CH && PtInRect(&ws->ih.fx_slider[i], pt)) {
+            return false;   /* a colour has no up and down */
+        } else {
+            int k = i;
+            if (d->ui == RATA_FXW_RANGE && fx_on_slider(ws, i, pt)) {   /* the nearer handle */
+                RECT r = ws->ih.fx_slider[i];
+                float lo, hi, m = (float)(pt.x - r.left) / (float)(r.right - r.left);
+                fx_range_bounds(fx, i, &lo, &hi);
+                if (fabsf(m - rata_fx_to_norm(d, fx->val[i + 1], lo, hi)) < fabsf(m - rata_fx_to_norm(d, fx->val[i], lo, hi))) k = i + 1;
+            }
+            const RataFxParamDesc* dk = &def->params[k];
+            float st = fine ? 0.001f : 0.01f;
+            float v;
+            if (fx_dial_geometric(dk)) v = fx->val[k] + notches * (fine ? 0.1f : 1.0f);
+            else {
+                float t = rata_fx_to_norm(dk, fx->val[k], fx->lo[k], fx->hi[k]) + notches * st;
+                v = fx_value_at(dk, t, fx->lo[k], fx->hi[k], st, false);
+                /* the rounding must not hold the value where it is */
+                if (v == fx->val[k]) v = rata_fx_from_norm(dk, t, fx->lo[k], fx->hi[k]);
+            }
+            float was = fx->val[k], one = powf(10.0f, -(float)(dk->dec < 2 ? dk->dec : 2));
+            fx_set_checked(fx, def, k, v);
+            /* Next to zero on a log scale a notch is less than the number shows: then its last digit */
+            if (fabsf(fx->val[k] - was) < 0.5f * one && !fine && (notches > 0.0f ? was < fx->hi[k] : was > fx->lo[k]))
+                fx_set_checked(fx, def, k, clampf_ui(was + (notches > 0.0f ? one : -one), fx->lo[k], fx->hi[k]));
+        }
+        fx_after_edit(hwnd, ws, true);
+        return true;
+    }
+    return false;
+}
+
+/* ---- EQ bands on the graph -------------------------------------------------------------------
+   Every band that is on has a numbered handle at its frequency and gain (0 dB for the types
+   without one). Drag: frequency and gain; wheel: Q, or the slope of a cut; double-click: gain
+   back to 0, or a new band where there is none; right-click: off. */
+static bool eq_is_band_node(const RataNode* nd) { return nd->kind == RATA_NODE_AUDIO_PROC && nd->proc_type == RATA_APROC_EQ; }
+
+static float* eq_band_val(RataFxSettings* fx, int b, int p) { return &fx->val[RATA_EQ_BAND(b, p)]; }
+
+static int eq_band_type(const RataFxSettings* fx, int b) { return (int)lroundf(fx->val[RATA_EQ_BAND(b, RATA_EQB_TYPE)]); }
+
+static void eq_band_pos(const RataFxSettings* fx, int b, RECT pr, float* x, float* y) {
+    const RataEqCurve* ec = &fx->curve[RATA_EQ_C_DRAWN];
+    float g = rata_eqt_has_gain(eq_band_type(fx, b)) ? fx->val[RATA_EQ_BAND(b, RATA_EQB_GAIN)] : 0.0f;
+    *x = (float)pr.left + clampf_ui(fx_curve_x_norm(ec, RATA_FXC_EQ, fx->val[RATA_EQ_BAND(b, RATA_EQB_FREQ)]), 0.0f, 1.0f) * (float)(pr.right - pr.left - 1);
+    *y = (float)eq_y_to_py(pr, ec, g);
+}
+
+/* Band handle under the point (the selected one first, then the nearest), -1 none */
+static int eq_band_hit(const RataFxSettings* fx, RECT pr, POINT pt) {
+    int best = -1;
+    float bd = 121.0f;
+    for (int b = 0; b < RATA_EQ_NB; ++b) {
+        if (eq_band_type(fx, b) == RATA_EQT_OFF) continue;
+        float x, y;
+        eq_band_pos(fx, b, pr, &x, &y);
+        float d2 = ((float)pt.x - x) * ((float)pt.x - x) + ((float)pt.y - y) * ((float)pt.y - y);
+        if (b == (int)lroundf(fx->val[RATA_EQ_EDIT])) d2 *= 0.5f;
+        if (d2 < bd) { bd = d2; best = b; }
+    }
+    return best;
+}
+
+static void eq_band_drag(RataWinState* ws, RataNode* nd, int b) {
+    const RataFxDef* def = rata_node_fx_def(nd);
+    RataFxSettings* fx = &nd->fx;
+    const RataEqCurve* ec = &fx->curve[RATA_EQ_C_DRAWN];
+    RECT pr = ws->ih.fx_cv[RATA_EQ_C_DRAWN].plot;
+    float pw = (float)(pr.right - pr.left - 1), ph = (float)(pr.bottom - pr.top - 1);
+    if (b < 0 || b >= RATA_EQ_NB || pw < 2.0f || ph < 2.0f) return;
+    bool fine = key_down(VK_SHIFT);
+    vdrag_keep_in(ws, pr);
+    float x = ws->vd_x, y = ws->vd_y;
+    if (key_down(VK_CONTROL)) {
+        if (fabsf(x - ws->vd_x0) >= fabsf(y - ws->vd_y0)) y = ws->vd_y0; else x = ws->vd_x0;
+    }
+    float xn = clampf_ui((x - (float)pr.left) / pw, 0.0f, 1.0f), dx = (fine ? 0.1f : 1.0f) / pw;
+    float f  = fx_curve_x_val(ec, RATA_FXC_EQ, xn), df = fx_curve_x_val(ec, RATA_FXC_EQ, xn + dx) - f;
+    double q = pow(10.0, floor(log10((double)(df > 0.01f ? df : 0.01f))));
+    if (x != ws->vd_x0) rata_fx_set_value(fx, def, RATA_EQ_BAND(b, RATA_EQB_FREQ), (float)(floor((double)f / q + 0.5) * q));
+    if (rata_eqt_has_gain(eq_band_type(fx, b)) && y != ws->vd_y0) {
+        float dy = (ec->y_max - ec->y_min) / ph, g = ec->y_min + ((float)(pr.bottom - 1) - y) / ph * (ec->y_max - ec->y_min);
+        g = clampf_ui(g, ec->y_min, ec->y_max);
+        if (!fine && fabsf(g) < 2.0f * dy) g = 0.0f;
+        g = fine ? roundf(g * 100.0f) / 100.0f : roundf(g * 10.0f) / 10.0f;
+        rata_fx_set_value(fx, def, RATA_EQ_BAND(b, RATA_EQB_GAIN), g);
+    }
+}
+
+/* Double-click on the empty graph: the first band that is off goes there */
+static bool eq_band_add(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) {
+    const RataFxDef* def = rata_node_fx_def(nd);
+    RataFxSettings* fx = &nd->fx;
+    const RataEqCurve* ec = &fx->curve[RATA_EQ_C_DRAWN];
+    RECT pr = ws->ih.fx_cv[RATA_EQ_C_DRAWN].plot;
+    int b = 0;
+    while (b < RATA_EQ_NB && eq_band_type(fx, b) != RATA_EQT_OFF) ++b;
+    if (b >= RATA_EQ_NB) { set_toast(ws, L"All 8 bands are in use: right-click one to free it", 2200); InvalidateRect(hwnd, NULL, FALSE); return true; }
+    float xn = clampf_ui((float)(pt.x - pr.left) / (float)(pr.right - pr.left - 1), 0.0f, 1.0f);
+    float f  = fx_curve_x_val(ec, RATA_FXC_EQ, xn);
+    float g  = ec->y_min + (float)(pr.bottom - 1 - pt.y) / (float)(pr.bottom - pr.top - 1) * (ec->y_max - ec->y_min);
+    int type = (f < 45.0f) ? RATA_EQT_LOW_CUT : (f > 14000.0f) ? RATA_EQT_HIGH_CUT : RATA_EQT_BELL;
+    for (int p = 0; p < RATA_EQB_COUNT; ++p) rata_fx_reset_value(fx, def, RATA_EQ_BAND(b, p));
+    rata_fx_set_value(fx, def, RATA_EQ_BAND(b, RATA_EQB_TYPE), (float)type);
+    rata_fx_set_value(fx, def, RATA_EQ_BAND(b, RATA_EQB_FREQ), f < 100.0f ? roundf(f) : roundf(f / 10.0f) * 10.0f);
+    if (type == RATA_EQT_BELL) rata_fx_set_value(fx, def, RATA_EQ_BAND(b, RATA_EQB_GAIN), roundf(g * 10.0f) / 10.0f);
+    rata_fx_set_value(fx, def, RATA_EQ_EDIT, (float)b);
+    if (!fx->on) fx->on = true;
+    fx_after_edit(hwnd, ws, true);
+    return true;
+}
+
+/* Plain wheel over a band handle */
+static bool eq_band_wheel(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt, float notches, bool fine) {
+    RECT pr = ws->ih.fx_cv[RATA_EQ_C_DRAWN].plot;
+    if (!eq_is_band_node(nd) || ws->eq_draw || !PtInRect(&pr, pt)) return false;
+    int b = eq_band_hit(&nd->fx, pr, pt);
+    if (b < 0) return false;
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (rata_eqt_has_slope(eq_band_type(&nd->fx, b))) {
+        rata_fx_set_value(&nd->fx, def, RATA_EQ_BAND(b, RATA_EQB_SLOPE), *eq_band_val(&nd->fx, b, RATA_EQB_SLOPE) + (notches > 0.0f ? 1.0f : -1.0f));
+    } else {
+        float q = *eq_band_val(&nd->fx, b, RATA_EQB_Q), k = powf(fine ? 1.02f : 1.12f, notches);
+        rata_fx_set_value(&nd->fx, def, RATA_EQ_BAND(b, RATA_EQB_Q), q * k);
+        if (*eq_band_val(&nd->fx, b, RATA_EQB_Q) == q) rata_fx_set_value(&nd->fx, def, RATA_EQ_BAND(b, RATA_EQB_Q), q + (notches > 0.0f ? 0.01f : -0.01f));
+    }
+    rata_fx_set_value(&nd->fx, def, RATA_EQ_EDIT, (float)b);
+    fx_after_edit(hwnd, ws, true);
+    return true;
+}
+
+/* ---- Inspector input of a table-driven processor --------------------------------------------- */
+
+static void fx_open_value(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, int i, int which) {
+    static const char* kWhat[3] = { "", " Min", " Max" };
+    const RataFxDef* def = rata_node_fx_def(nd);
+    char title[64];
+    fx_modal_title(&def->params[i], kWhat[which], title, sizeof(title));
+    open_dsp_modal(ws, sni, FX_MODAL_PARAM | (which << 8) | i, title, which == 0 ? nd->fx.val[i] : (which == 2 ? nd->fx.hi[i] : nd->fx.lo[i]),
+                   def->params[i].dec > 2 ? def->params[i].dec : 2);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* The nearest point of a curve within 10 pixels, -1 none */
+static int fx_curve_hit(const RataEqCurve* ec, RECT pr, POINT pt) {
+    int hit = -1, best = 100;
+    for (int k = 0; k < ec->num_pts; ++k) {
+        int dx = pt.x - eq_x_to_px(pr, ec->pts[k].x_norm), dy = pt.y - eq_y_to_py(pr, ec, ec->pts[k].y_db);
+        if (dx * dx + dy * dy <= best) { best = dx * dx + dy * dy; hit = k; }
+    }
+    return hit;
 }
 
 /* Left button inside the inspector of a table-driven processor; true when handled */
@@ -7229,7 +9284,16 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
     RataFxSettings* fx = &nd->fx;
+    vdrag_begin(ws, (float)pt.x, (float)pt.y);
     if (rata_node_is_analyzer(nd) && rata_analyzer_click(pt)) {
+        int at = -1;
+        const RataRepairResult* fix = rata_diagnosis_accepted(&at);
+        if (fix) apply_chain(hwnd, ws, at, fix->step, fix->n);
+        const RataMatchResult* alike = rata_match_view_accepted(&at);
+        if (alike) apply_chain(hwnd, ws, at, alike->step, alike->n);
+        int wake = rata_diagnosis_woken();
+        if (wake < 0) wake = rata_match_view_woken();
+        if (wake >= 0 && wake < RATA_MAX_NODES) { ws->app->nodes[wake].bypass = false; fx_after_edit(hwnd, ws, true); }
         InvalidateRect(hwnd, NULL, FALSE);
         return true;
     }
@@ -7239,14 +9303,14 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
         return true;
     }
     if (dyn_is_graph_node(nd) && PtInRect(&ws->ih.fx_dyn, pt)) {
-        dyn_graph_drag(ws, nd, pt, true);
+        dyn_graph_drag(ws, nd, true);
         ws->insp_drag_slider = 31;
         SetCapture(hwnd);
         fx_after_edit(hwnd, ws, false);
         return true;
     }
     if (rvb_is_room_node(nd) && PtInRect(&ws->ih.fx_room, pt)) {
-        rvb_room_drag(ws, nd, pt, true);
+        rvb_room_drag(ws, nd, true);
         ws->insp_drag_slider = 32;
         SetCapture(hwnd);
         fx_after_edit(hwnd, ws, false);
@@ -7254,9 +9318,15 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
     }
     for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
         const RataFxParamDesc* d = &def->params[i];
-        char title[64];
+        if (fx_is_tempo(d) && PtInRect(&ws->ih.fx_tempo_all, pt)) { tempo_to_all(hwnd, ws, fx->val[i]); return true; }
         if (PtInRect(&ws->ih.fx_ctl[i], pt)) {
-            if (d->kind == RATA_FXP_CHOICE) {
+            if (fx_is_tempo(d)) {
+                tempo_tap(hwnd, ws, sni, i, tap_now());
+            } else if (d->kind == RATA_FXP_CHOICE && ws->fx_seg[i]) {
+                RECT r = ws->ih.fx_ctl[i];
+                rata_fx_set_value(fx, def, i, (float)((pt.x - r.left) * d->n_choices / (r.right - r.left)));
+                fx_after_edit(hwnd, ws, true);
+            } else if (d->kind == RATA_FXP_CHOICE) {
                 rata_menu_open_fx_choice(&ws->menu, sni, i, ws->ih.fx_ctl[i], ws->w, ws->h, ws->app);
                 InvalidateRect(hwnd, NULL, FALSE);
             } else {
@@ -7266,26 +9336,31 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
             return true;
         }
         if (PtInRect(&ws->ih.fx_val[i], pt)) {
-            fx_modal_title(d, "", title, sizeof(title));
-            open_dsp_modal(ws, sni, FX_MODAL_PARAM | i, title, fx->val[i], 2);
-            InvalidateRect(hwnd, NULL, FALSE);
+            /* released where it was pressed: typed; moved: dragged */
+            ws->fx_scrubbing     = false;
+            ws->insp_drag_slider = FX_DRAG_VALUE + i;
+            SetCapture(hwnd);
             return true;
         }
         if (PtInRect(&ws->ih.fx_min[i], pt) || PtInRect(&ws->ih.fx_max[i], pt)) {
             bool mx = PtInRect(&ws->ih.fx_max[i], pt);
-            fx_modal_title(d, mx ? " Max" : " Min", title, sizeof(title));
-            open_dsp_modal(ws, sni, FX_MODAL_PARAM | ((mx ? 2 : 1) << 8) | i, title, mx ? fx->hi[i] : fx->lo[i], 2);
-            InvalidateRect(hwnd, NULL, FALSE);
+            if (d->ui == RATA_FXW_STEPS && fx_is_stepper(d)) {
+                rata_fx_set_value(fx, def, i, fx->val[i] + (mx ? 1.0f : -1.0f));
+                fx_after_edit(hwnd, ws, true);
+            } else {
+                fx_open_value(hwnd, ws, sni, nd, i, mx ? 2 : 1);
+            }
             return true;
         }
-        if (PtInRect(&ws->ih.fx_slider[i], pt)) {
-            fx_drag_param(ws, nd, i, pt, true);
+        if (fx_on_slider(ws, i, pt)) {
+            fx_drag_param(ws, nd, i, true);
             ws->insp_drag_slider = 100 + i;
             SetCapture(hwnd);
             fx_after_edit(hwnd, ws, false);
             return true;
         }
     }
+    if (ws->cv_sel_node != sni) { memset(ws->cv_sel, 0, sizeof(ws->cv_sel)); ws->cv_sel_node = sni; }
     for (int c = 0; c < def->n_curves && c < RATA_FX_MAX_CURVES; ++c) {
         RataEqUiBoxes* bx = &ws->ih.fx_cv[c];
         RataEqCurve* ec = &fx->curve[c];
@@ -7296,42 +9371,59 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
             fx_after_edit(hwnd, ws, true);
             return true;
         }
+        if (PtInRect(&bx->mode, pt)) {
+            ws->eq_draw = pt.x >= (bx->mode.left + bx->mode.right) / 2;
+            if (ws->eq_draw && !ec->enabled) { ec->enabled = true; fx_after_edit(hwnd, ws, true); }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return true;
+        }
         if (PtInRect(&bx->reset, pt)) {
             bool was_en = ec->enabled;
             rata_fx_curve_default(ec, kind);
             ec->enabled = was_en;
+            ws->cv_sel[c] = 0;
             fx_after_edit(hwnd, ws, true);
             return true;
         }
-        RECT* bb[4] = { &bx->ymax, &bx->ymin, &bx->xmin, &bx->xmax };
-        static const char* kWhat[4] = { "Max", "Min", "Min", "Max" };
-        for (int w = 0; w < 4; ++w) {
+        RECT* bb[6] = { &bx->ymax, &bx->ymin, &bx->xmin, &bx->xmax, &bx->pt_x, &bx->pt_y };
+        static const char* kWhat[6] = { "Max", "Min", "Min", "Max", "Point", "Point" };
+        for (int w = 0; w < 6; ++w) {
             if (!PtInRect(bb[w], pt)) continue;
-            const char* ax = (w < 2) ? ((kind == RATA_FXC_EQ) ? "Gain (dB)" : (kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) ? "Adjust (%)" : "Output")
-                                     : ((kind == RATA_FXC_EQ) ? "Freq (Hz)" : "Input");
+            int k = ws->cv_sel[c] - 1;
+            if (w >= 4 && (k < 0 || k >= ec->num_pts)) return true;
+            bool is_y = w < 2 || w == 5;
+            const char* ax = is_y ? ((kind == RATA_FXC_EQ) ? "Gain (dB)" : (kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) ? "Adjust (%)" : "Output")
+                                  : ((kind == RATA_FXC_EQ) ? "Freq (Hz)" : "Input");
             snprintf(title, sizeof(title), "%s %s %s", def->curves[c].label, kWhat[w], ax);
-            float cur = (w == 0) ? ec->y_max : (w == 1) ? ec->y_min : (w == 2) ? ec->x_min : ec->x_max;
+            float cur = (w == 0) ? ec->y_max : (w == 1) ? ec->y_min : (w == 2) ? ec->x_min : (w == 3) ? ec->x_max
+                      : (w == 4) ? fx_curve_x_val(ec, kind, ec->pts[k].x_norm) : ec->pts[k].y_db;
             open_dsp_modal(ws, sni, FX_MODAL_CURVE | (c << 8) | w, title, cur, 2);
             InvalidateRect(hwnd, NULL, FALSE);
             return true;
         }
         if (PtInRect(&bx->plot, pt)) {
             RECT pr = bx->plot;
-            int hit_k = -1, best_d2 = 100;
-            for (int k = 0; k < ec->num_pts; ++k) {
-                int px_k = eq_x_to_px(pr, ec->pts[k].x_norm);
-                int py_k = eq_y_to_py(pr, ec, ec->pts[k].y_db);
-                int d2 = (pt.x - px_k) * (pt.x - px_k) + (pt.y - py_k) * (pt.y - py_k);
-                if (d2 <= best_d2) { best_d2 = d2; hit_k = k; }
+            if (c == RATA_EQ_C_DRAWN && eq_is_band_node(nd) && !ws->eq_draw) {
+                int b = eq_band_hit(fx, pr, pt);
+                if (b >= 0) {
+                    float hx, hy;
+                    eq_band_pos(fx, b, pr, &hx, &hy);
+                    vdrag_begin(ws, hx, hy);
+                    rata_fx_set_value(fx, def, RATA_EQ_EDIT, (float)b);
+                    ws->eq_drag_kind = FX_DRAG_BAND + b;
+                    ws->eq_drag_pt   = 0;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return true;
             }
+            int hit_k = fx_curve_hit(ec, pr, pt);
             if (hit_k < 0 && ec->num_pts < RATA_EQ_MAX_PTS) {
                 int pw = pr.right - pr.left - 1, ph = pr.bottom - pr.top - 1;
                 float xn = (pw > 1) ? ((float)(pt.x - pr.left) / (float)pw) : 0.5f;
                 float yn = (ph > 1) ? ((float)(pr.bottom - 1 - pt.y) / (float)ph) : 0.5f;
-                if (xn < 0.01f) xn = 0.01f;
-                if (xn > 0.99f) xn = 0.99f;
-                if (yn < 0.0f) yn = 0.0f;
-                if (yn > 1.0f) yn = 1.0f;
+                xn = clampf_ui(xn, 0.01f, 0.99f);
+                yn = clampf_ui(yn, 0.0f, 1.0f);
                 int ins = 1;
                 while (ins < ec->num_pts && ec->pts[ins].x_norm < xn) ins++;
                 for (int m = ec->num_pts; m > ins; --m) ec->pts[m] = ec->pts[m - 1];
@@ -7339,8 +9431,13 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
                 ec->num_pts++;
                 hit_k = ins;
                 fx_notify(ws, sni);
+            } else if (hit_k < 0) {
+                set_toast(ws, L"A curve has 16 points at most: right-click one to remove it", 2200);
+                InvalidateRect(hwnd, NULL, FALSE);
             }
             if (hit_k >= 0) {
+                vdrag_begin(ws, (float)eq_x_to_px(pr, ec->pts[hit_k].x_norm), (float)eq_y_to_py(pr, ec, ec->pts[hit_k].y_db));
+                ws->cv_sel[c]    = (uint8_t)(hit_k + 1);
                 ws->eq_drag_kind = 10 + c;
                 ws->eq_drag_pt   = hit_k;
                 SetCapture(hwnd);
@@ -7352,38 +9449,49 @@ static bool fx_insp_lbutton(HWND hwnd, RataWinState* ws, int sni, RataNode* nd, 
     return false;
 }
 
-/* Slider drag (insp_drag_slider = 100 + parameter) */
-static void fx_insp_drag_slider(RataWinState* ws, RataNode* nd, POINT pt) {
-    fx_drag_param(ws, nd, ws->insp_drag_slider - 100, pt, false);
+/* Slider drag (insp_drag_slider = 100 + parameter), number drag (FX_DRAG_VALUE + parameter) */
+static void fx_insp_drag_slider(RataWinState* ws, RataNode* nd) {
+    if (ws->insp_drag_slider >= FX_DRAG_VALUE) fx_scrub_param(ws, nd, ws->insp_drag_slider - FX_DRAG_VALUE);
+    else                                       fx_drag_param(ws, nd, ws->insp_drag_slider - 100, false);
 }
 
-/* Curve point drag (eq_drag_kind = 10 + curve) */
-static void fx_insp_drag_point(RataWinState* ws, RataNode* nd, int x, int y) {
-    const RataFxDef* def = rata_node_fx_def(nd);
-    int c = ws->eq_drag_kind - 10;
-    if (!def || c < 0 || c >= def->n_curves || c >= RATA_FX_MAX_CURVES) return;
-    RataEqCurve* ec = &nd->fx.curve[c];
-    int k = ws->eq_drag_pt;
-    if (k < 0 || k >= ec->num_pts) return;
-    RECT pr = ws->ih.fx_cv[c].plot;
-    int pw = pr.right - pr.left - 1, ph = pr.bottom - pr.top - 1;
-    if (k > 0 && k < ec->num_pts - 1 && pw > 1) {
-        float xn = (float)(x - pr.left) / (float)pw;
+/* Moves point k of a curve to (x, y) in plot pixels, between its neighbours */
+static void fx_curve_move(RataEqCurve* ec, int kind, int k, RECT pr, float x, float y, bool fine) {
+    float pw = (float)(pr.right - pr.left - 1), ph = (float)(pr.bottom - pr.top - 1);
+    if (k < 0 || k >= ec->num_pts || pw < 2.0f || ph < 2.0f) return;
+    if (k > 0 && k < ec->num_pts - 1) {
         float lo = ec->pts[k - 1].x_norm + 0.008f, hi = ec->pts[k + 1].x_norm - 0.008f;
-        if (xn < lo) xn = lo;
-        if (xn > hi) xn = hi;
-        ec->pts[k].x_norm = xn;
+        float xn = (x - (float)pr.left) / pw;
+        ec->pts[k].x_norm = (lo > hi) ? 0.5f * (lo + hi) : clampf_ui(xn, lo, hi);
     }
-    if (ph > 1) {
-        float yn = (float)(pr.bottom - 1 - y) / (float)ph;
-        if (yn < 0.0f) yn = 0.0f;
-        if (yn > 1.0f) yn = 1.0f;
-        ec->pts[k].y_db = ec->y_min + yn * (ec->y_max - ec->y_min);
-        /* One cycle of a wave: both ends are the same instant */
-        if (rata_fx_curve_periodic(def->curves[c].kind) && (k == 0 || k == ec->num_pts - 1)) {
-            ec->pts[0].y_db = ec->pts[ec->num_pts - 1].y_db = ec->pts[k].y_db;
-        }
+    float span = ec->y_max - ec->y_min, yn = clampf_ui(((float)(pr.bottom - 1) - y) / ph, 0.0f, 1.0f);
+    float v = ec->y_min + yn * span, dv = span / ph, neutral = rata_fx_curve_default_y(ec, kind, ec->pts[k].x_norm);
+    if (!fine && fabsf(v - neutral) < 2.0f * dv) {
+        v = neutral;
+    } else if (kind == RATA_FXC_EQ || kind == RATA_FXC_HUE || kind == RATA_FXC_LUMA) {
+        double q = pow(10.0, floor(log10((double)(fine ? 0.1f * dv : dv))));
+        v = (float)(floor((double)v / q + 0.5) * q);
     }
+    ec->pts[k].y_db = clampf_ui(v, ec->y_min, ec->y_max);
+    /* One cycle of a wave: both ends are the same instant */
+    if (rata_fx_curve_periodic(kind) && (k == 0 || k == ec->num_pts - 1)) ec->pts[0].y_db = ec->pts[ec->num_pts - 1].y_db = ec->pts[k].y_db;
+}
+
+/* Curve point drag (eq_drag_kind = 10 + curve), EQ band (FX_DRAG_BAND + band). Ctrl: only along the axis it moved most */
+static void fx_insp_drag_point(RataWinState* ws, RataNode* nd) {
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (!def) return;
+    if (ws->eq_drag_kind >= FX_DRAG_BAND) { if (eq_is_band_node(nd)) eq_band_drag(ws, nd, ws->eq_drag_kind - FX_DRAG_BAND); return; }
+    int c = ws->eq_drag_kind - 10;
+    if (c < 0 || c >= def->n_curves || c >= RATA_FX_MAX_CURVES) return;
+    RECT pr = ws->ih.fx_cv[c].plot;
+    vdrag_keep_in(ws, pr);
+    float x = ws->vd_x, y = ws->vd_y;
+    if (key_down(VK_CONTROL)) {
+        if (fabsf(x - ws->vd_x0) >= fabsf(y - ws->vd_y0)) y = ws->vd_y0; else x = ws->vd_x0;
+    }
+    if (x == ws->vd_x0 && y == ws->vd_y0) return;   /* not moved: the exact value stays */
+    fx_curve_move(&nd->fx.curve[c], def->curves[c].kind, ws->eq_drag_pt, pr, x, y, key_down(VK_SHIFT));
 }
 
 /* Double click: slider back to its default, curve point back to neutral; true when handled */
@@ -7406,10 +9514,20 @@ static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) 
         return true;
     }
     for (int i = 0; i < def->n_params && i < RATA_FX_MAX_PARAMS; ++i) {
-        if (!PtInRect(&ws->ih.fx_slider[i], pt)) continue;
+        if (fx_is_tempo(&def->params[i]) && PtInRect(&ws->ih.fx_ctl[i], pt)) {   /* fast taps come as double clicks */
+            tempo_tap(hwnd, ws, (int)(nd - ws->app->nodes), i, tap_now());
+            return true;
+        }
+        if (!fx_on_slider(ws, i, pt)) continue;
+        int ui = def->params[i].ui;
+        if (ui == RATA_FXW_RANGE && i + 1 < def->n_params) {   /* the handle that was pressed, or both */
+            if (ws->fx_range_part != 1) rata_fx_set_value(&nd->fx, def, i, fminf(def->params[i].def, ws->fx_range_part == 2 ? def->params[i].def : nd->fx.val[i + 1]));
+            if (ws->fx_range_part != 0) rata_fx_set_value(&nd->fx, def, i + 1, fmaxf(def->params[i + 1].def, nd->fx.val[i]));
+            fx_after_edit(hwnd, ws, true);
+            return true;
+        }
         rata_fx_reset_value(&nd->fx, def, i);
         /* a pad resets its point, a wheel its three channels */
-        int ui = def->params[i].ui;
         if (ui == RATA_FXW_PAD && i + 1 < def->n_params) rata_fx_reset_value(&nd->fx, def, i + 1);
         if (ui == RATA_FXW_WHEEL_CH && i + 2 < def->n_params) {
             rata_fx_reset_value(&nd->fx, def, i + 1);
@@ -7423,22 +9541,28 @@ static bool fx_insp_dblclk(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) 
         if (!PtInRect(&pr, pt)) continue;
         RataEqCurve* ec = &nd->fx.curve[c];
         int kind = def->curves[c].kind;
-        for (int k = 0; k < ec->num_pts; ++k) {
-            int dx = pt.x - eq_x_to_px(pr, ec->pts[k].x_norm), dy = pt.y - eq_y_to_py(pr, ec, ec->pts[k].y_db);
-            if (dx * dx + dy * dy > 81) continue;
+        if (c == RATA_EQ_C_DRAWN && eq_is_band_node(nd) && !ws->eq_draw) {
+            int b = eq_band_hit(&nd->fx, pr, pt);
+            if (b < 0) return eq_band_add(hwnd, ws, nd, pt);
+            rata_fx_set_value(&nd->fx, def, RATA_EQ_BAND(b, rata_eqt_has_gain(eq_band_type(&nd->fx, b)) ? RATA_EQB_GAIN : RATA_EQB_Q),
+                              rata_eqt_has_gain(eq_band_type(&nd->fx, b)) ? 0.0f : def->params[RATA_EQ_BAND(b, RATA_EQB_Q)].def);
+            fx_after_edit(hwnd, ws, true);
+            return true;
+        }
+        int k = fx_curve_hit(ec, pr, pt);
+        if (k >= 0) {
             ec->pts[k].y_db = rata_fx_curve_default_y(ec, kind, ec->pts[k].x_norm);
             if (rata_fx_curve_periodic(kind) && (k == 0 || k == ec->num_pts - 1)) {
                 ec->pts[0].y_db = ec->pts[ec->num_pts - 1].y_db = ec->pts[k].y_db;
             }
             fx_after_edit(hwnd, ws, true);
-            return true;
         }
         return true;
     }
     return false;
 }
 
-/* Right click on an inner curve point deletes it; true when handled */
+/* Right click on an inner curve point deletes it, on a band of the EQ turns it off; true when handled */
 static bool fx_insp_rbutton(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt) {
     const RataFxDef* def = rata_node_fx_def(nd);
     if (!def) return false;
@@ -7446,17 +9570,121 @@ static bool fx_insp_rbutton(HWND hwnd, RataWinState* ws, RataNode* nd, POINT pt)
         RECT pr = ws->ih.fx_cv[c].plot;
         if (!PtInRect(&pr, pt)) continue;
         RataEqCurve* ec = &nd->fx.curve[c];
-        for (int k = 1; k < ec->num_pts - 1; ++k) {
-            int dx = pt.x - eq_x_to_px(pr, ec->pts[k].x_norm), dy = pt.y - eq_y_to_py(pr, ec, ec->pts[k].y_db);
-            if (dx * dx + dy * dy > 100) continue;
+        if (c == RATA_EQ_C_DRAWN && eq_is_band_node(nd) && !ws->eq_draw) {
+            int b = eq_band_hit(&nd->fx, pr, pt);
+            if (b >= 0) {
+                rata_fx_set_value(&nd->fx, def, RATA_EQ_BAND(b, RATA_EQB_TYPE), (float)RATA_EQT_OFF);
+                fx_after_edit(hwnd, ws, true);
+            }
+            return true;
+        }
+        int k = fx_curve_hit(ec, pr, pt);
+        if (k > 0 && k < ec->num_pts - 1) {
             for (int m = k; m + 1 < ec->num_pts; ++m) ec->pts[m] = ec->pts[m + 1];
             ec->num_pts--;
+            ws->cv_sel[c] = 0;
             fx_after_edit(hwnd, ws, true);
-            return true;
         }
         return true;
     }
     return false;
+}
+
+/* Tab / Shift+Tab: takes the number being typed and goes on to the next one of the inspector */
+static void modal_tab(HWND hwnd, RataWinState* ws, int dir) {
+    int sni = get_active_insp_node(ws), cur = -1;
+    if (ws->modal_mode == MODAL_DSP_VAL) {
+        if (ws->modal_param_id >= FX_MODAL_PARAM && ws->modal_param_id < FX_MODAL_CURVE) cur = ws->modal_param_id & 0xFF;
+        commit_modal(hwnd, ws);
+        rata_undo_poll(&ws->undo, ws->app, false, GetTickCount(), true);   /* each number is a step of its own */
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+    const RataFxDef* def = sni >= 0 ? rata_node_fx_def(&ws->app->nodes[sni]) : NULL;
+    if (!def) return;
+    int n = def->n_params < RATA_FX_MAX_PARAMS ? def->n_params : RATA_FX_MAX_PARAMS;
+    int j = (cur < 0) ? (dir > 0 ? -1 : n) : cur;
+    for (int k = 0; k < n; ++k) {
+        j = (j + dir + n) % n;
+        RECT r = ws->ih.fx_val[j];
+        if (def->params[j].kind != RATA_FXP_NUM || IsRectEmpty(&r) || !rata_fx_param_visible(&ws->app->nodes[sni].fx, def, j)) continue;
+        if (r.top < ws->r_insp_content.top + 30)          ws->insp_scroll -= ws->r_insp_content.top + 30 - r.top;
+        else if (r.bottom > ws->r_insp_content.bottom - 50) ws->insp_scroll += r.bottom - (ws->r_insp_content.bottom - 50);
+        ws->insp_scroll = ws->insp_scroll > ws->insp_max_scroll ? ws->insp_max_scroll : ws->insp_scroll;
+        if (ws->insp_scroll < 0) ws->insp_scroll = 0;
+        ws->press_insp = false;
+        fx_open_value(hwnd, ws, sni, &ws->app->nodes[sni], j, 0);
+        return;
+    }
+}
+
+/* Up / Down in a number: one unit (Shift a tenth, Ctrl ten) */
+static void modal_nudge(RataWinState* ws, int dir) {
+    char  unit[24], txt[48];
+    float v = 0.0f, st = 1.0f;
+    modal_unit(ws, unit, sizeof(unit));
+    if (!rata_fx_parse_text(unit, ws->modal_buf, &v)) return;
+    if (ws->modal_param_id >= FX_MODAL_PARAM && ws->modal_param_id < FX_MODAL_CURVE) {
+        const RataFxDef* def = rata_node_fx_def(&ws->app->nodes[ws->modal_node_idx]);
+        int i = ws->modal_param_id & 0xFF;
+        if (def && i < def->n_params) {
+            float span = def->params[i].hi - def->params[i].lo;
+            st = span <= 4.0f ? 0.01f : (span <= 40.0f ? 0.1f : 1.0f);
+            if (def->params[i].ui == RATA_FXW_STEPS) st = 1.0f;
+        }
+    }
+    if (key_down(VK_SHIFT))   st *= 0.1f;
+    if (key_down(VK_CONTROL)) st *= 10.0f;
+    num_text((double)v + (double)dir * (double)st, 3, txt, sizeof(txt));
+    MultiByteToWideChar(CP_UTF8, 0, txt, -1, ws->modal_w, 256);
+    rata_te_reset(&ws->modal_te, true);
+    modal_sync_buf(ws);
+}
+
+/* A number typed in place is taken when something else is used */
+static void modal_leave_inline(HWND hwnd, RataWinState* ws) {
+    if (ws->modal_mode != MODAL_DSP_VAL || !ws->modal_inline) return;
+    ws->modal_te.mouse_sel = false;
+    commit_modal(hwnd, ws);
+    ws->modal_mode = MODAL_NONE;
+    rata_undo_poll(&ws->undo, ws->app, false, GetTickCount(), true);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* Tuner: the A4 it measures from. Dragged sideways (4 pixels a Hz, Shift a tenth), wheel, typed. */
+static float g_tuner_ref0;
+static void tuner_ref_set(RataWinState* ws, RataNode* nd, float hz) {
+    nd->tuner_ref = clampf_ui(hz, 390.0f, 494.0f);
+    rata_audio_sync(ws->audio);
+    rata_config_save(ws->app);
+}
+static void tuner_ref_drag(RataWinState* ws, RataNode* nd) {
+    if (!ws->fx_scrubbing && abs(ws->mouse_x - (int)ws->vd_x0) < 4) return;   /* still a click */
+    if (!ws->fx_scrubbing) {
+        ws->fx_scrubbing = true;
+        g_tuner_ref0     = nd->tuner_ref;
+        vdrag_begin(ws, (float)ws->mouse_x, (float)ws->mouse_y);
+        return;
+    }
+    float q = key_down(VK_SHIFT) ? 10.0f : 2.0f;
+    tuner_ref_set(ws, nd, roundf((g_tuner_ref0 + 0.25f * (ws->vd_x - ws->vd_x0)) * q) / q);
+}
+
+static bool fx_over_number(const RataWinState* ws, POINT pt) {
+    int sni = get_active_insp_node(ws);
+    if (sni < 0 || ws->menu.open || !PtInRect(&ws->r_insp_content, pt)) return false;
+    if (PtInRect(&ws->ih.r_insp_tuner_ref, pt)) return true;
+    if (!rata_node_fx_def(&ws->app->nodes[sni])) return false;
+    for (int i = 0; i < RATA_FX_MAX_PARAMS; ++i) if (PtInRect(&ws->ih.fx_val[i], pt)) return true;
+    return false;
+}
+
+/* The MIDI channel Auto-Tune follows */
+static void draw_at_channel(RataWinState* ws, const RataTheme* th, const RataNode* nd, RECT r, POINT mpt) {
+    wchar_t t[16];
+    if (nd->at_midi_ch) swprintf(t, 16, L"Ch %d \u25BE", nd->at_midi_ch);
+    else                wcscpy(t, L"All ch \u25BE");
+    ws->ih.r_insp_at_midi_ch = r;
+    fx_draw_valbox(ws, th, r, t, nd->at_on ? th->text : th->text_soft, mpt);
 }
 
 static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
@@ -7518,7 +9746,16 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
     rata_draw_text(s->hdc, ws->ih.r_insp_tuner_btn, L"Tuner",
                    nd->tuner_on ? th->accent_text : th->text_soft, ws->f_sm, DT_CENTER | DT_VCENTER);
 
-    y += 49;
+    y += 36;
+    wchar_t ref_lbl[24];
+    char    ref_num[24];
+    num_text((double)nd->tuner_ref, 2, ref_num, sizeof(ref_num));
+    swprintf(ref_lbl, 24, L"%hs Hz", ref_num);
+    ws->ih.r_insp_tuner_ref = (RECT){ px + 120, y, px + 206, y + 22 };
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, px + 116, y + 22 }, L"Reference A4", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    fx_draw_valbox(ws, th, ws->ih.r_insp_tuner_ref, ref_lbl, th->accent_hi, mpt);
+
+    y += 36;
     draw_insp_sep(s, th, px, pw, y);
     y += 22;
 
@@ -7554,6 +9791,7 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
     SetRectEmpty(&ws->ih.r_insp_at_wait_slider);
     SetRectEmpty(&ws->ih.r_insp_at_wait_val);
     SetRectEmpty(&ws->ih.r_insp_at_midi_dev);
+    SetRectEmpty(&ws->ih.r_insp_at_midi_ch);
     SetRectEmpty(&ws->ih.r_insp_at_kbd_oct_dn);
     SetRectEmpty(&ws->ih.r_insp_at_kbd_oct_up);
 
@@ -7594,7 +9832,8 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
     } else if (nd->at_mode == RATA_AT_CHROMATIC) {
         after_at_y = draw_at_piano(ws, th, nd, px, pw, y + 53, mpt);
     } else if (nd->at_mode == RATA_AT_MIDI_FILE) {
-        ws->ih.r_insp_at_midi_file   = (RECT){ px + 12, y + 52, px + pw - 14, y + 72 };
+        ws->ih.r_insp_at_midi_file   = (RECT){ px + 12, y + 52, px + pw - 88, y + 72 };
+        draw_at_channel(ws, th, nd, (RECT){ px + pw - 82, y + 52, px + pw - 14, y + 72 }, mpt);
         ws->ih.r_insp_at_trig_slider = (RECT){ px + 76, y + 81, px + pw - 74, y + 93 };
         ws->ih.r_insp_at_trig_val    = (RECT){ px + pw - 68, y + 77, px + pw - 14, y + 97 };
         ws->ih.r_insp_at_wait_slider = (RECT){ px + 76, y + 106, px + pw - 74, y + 118 };
@@ -7645,7 +9884,8 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
                        at_playing ? th->accent_hi : th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
         after_at_y = y + 143;
     } else if (nd->at_mode == RATA_AT_MIDI_IN) {
-        ws->ih.r_insp_at_midi_dev = (RECT){ px + 12, y + 52, px + pw - 14, y + 74 };
+        ws->ih.r_insp_at_midi_dev = (RECT){ px + 12, y + 52, px + pw - 88, y + 74 };
+        draw_at_channel(ws, th, nd, (RECT){ px + pw - 82, y + 52, px + pw - 14, y + 74 }, mpt);
         rata_fill_round_rect(s, ws->ih.r_insp_at_midi_dev, 4.0f,
                              PtInRect(&ws->ih.r_insp_at_midi_dev, mpt) ? th->bg_hover : th->bg_chrome,
                              PtInRect(&ws->ih.r_insp_at_midi_dev, mpt) ? th->accent : th->border, 0.75f);
@@ -7653,9 +9893,9 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
         if (nd->at_midi_in_name[0]) {
             wchar_t wn[64] = L"";
             MultiByteToWideChar(CP_UTF8, 0, nd->at_midi_in_name, -1, wn, 64);
-            swprintf(dlbl, 80, L"In: %.38ls \u25BE", wn);
+            swprintf(dlbl, 80, L"In: %.24ls \u25BE", wn);
         } else {
-            swprintf(dlbl, 80, L"In: Auto (First Available) \u25BE");
+            swprintf(dlbl, 80, L"In: Auto (first one) \u25BE");
         }
         if (nd->at_on && at_tgt_midi >= 0) {
             swprintf(stlbl, 64, L"Active Note: %ls%d (MIDI %d)",
@@ -7988,6 +10228,106 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
     return y;
 }
 
+static uint32_t s_clip_seen[RATA_MAX_NODES][2];
+
+/* Level of an audio node, L over R, -60 .. 0 dBFS, with the peak in dB (red: it clipped) */
+static int insp_level(RataWinState* ws, const RataTheme* th, int idx, bool to_app, const wchar_t* lbl, int px, int pw, int y) {
+    RataSurface* s = &ws->surf;
+    float    pk[2];
+    uint32_t clips = 0u;
+    rata_audio_node_level(ws->audio, idx, to_app, pk, &clips);
+    const int x0 = px + 74, x1 = px + pw - 70;
+    float mx = pk[0] > pk[1] ? pk[0] : pk[1];
+    ws->ih.r_insp_level[to_app ? 1 : 0] = (RECT){ x0, y, px + pw - 14, y + 18 };
+    for (int c = 0; c < 2; ++c) {
+        int   yy = y + 3 + c * 7;
+        float db = pk[c] > 0.001f ? 20.0f * log10f(pk[c]) : -60.0f;
+        float t  = (db + 60.0f) / 60.0f;
+        t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+        rata_fill_rect(s, (RECT){ x0, yy, x1, yy + 5 }, th->bg_chrome, 1.0f);
+        rata_fill_rect(s, (RECT){ x0, yy, x0 + (int)(t * (float)(x1 - x0)), yy + 5 }, pk[c] >= 0.9999f ? th->danger : th->accent, 1.0f);
+    }
+    wchar_t v[24];
+    if (mx > 0.001f) swprintf(v, 24, L"%.1f dB", 20.0f * log10f(mx));
+    else             swprintf(v, 24, L"\u2013");
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, x0 - 4, y + 18 }, lbl, th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ x1 + 4, y, px + pw - 14, y + 18 }, v, clips > s_clip_seen[idx][to_app ? 1 : 0] ? th->danger : th->text_soft, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    return y + 22;
+}
+
+/* Input / Loopback / App / Output: what the stream is doing, and which channels of the device */
+static int insp_stream(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd, int px, int pw, int y, POINT mpt) {
+    static const wchar_t* const kState[7] = {
+        L"", L"Opening\u2026", L"", L"Device not available \u00B7 trying again",
+        L"In use by another program in exclusive mode", L"Blocked by the Windows privacy settings", L"The app is not running"
+    };
+    const COLORREF amber = RGB(217, 119, 6);
+    RataAudioStreamInfo in;
+    rata_audio_node_stream(ws->audio, idx, &in);
+    if (in.state != RATA_STREAM_RUNNING) {
+        if (in.state > 0 && in.state < 7) insp_hint(ws, th, px, pw, y, kState[in.state], in.state == RATA_STREAM_OPENING ? th->text_muted : amber);
+        return in.state == RATA_STREAM_NONE ? y : y + 20;
+    }
+
+    uint32_t pairs = nd->kind == RATA_NODE_APP ? 0u : in.channels / 2u;
+    if (pairs > 16u) pairs = 16u;
+    if (pairs > 1u || nd->ch_pair) {
+        const int bw = (pw - 26 - 4 * 4) / 5;
+        for (uint32_t i = 0; i <= (pairs > nd->ch_pair ? pairs : nd->ch_pair) && i < 17u; ++i) {
+            wchar_t l[16];
+            if (i == 0u) swprintf(l, 16, L"Auto");
+            else         swprintf(l, 16, L"%u\u2013%u", 2u * i - 1u, 2u * i);
+            int bx = px + 12 + (int)(i % 5u) * (bw + 4), by = y + (int)(i / 5u) * 24;
+            ws->ih.r_insp_ch_pair[i] = (RECT){ bx, by, bx + bw, by + 20 };
+            draw_insp_box(ws, th, ws->ih.r_insp_ch_pair[i], l, nd->ch_pair == i, mpt);
+        }
+        y += ((int)(pairs > nd->ch_pair ? pairs : nd->ch_pair) / 5 + 1) * 24 + 4;
+    }
+
+    wchar_t l[128], ch[48] = L"";
+    if (in.downmix)           swprintf(ch, 48, L" \u00B7 %u channels to stereo", in.channels);
+    else if (in.channels > 2) swprintf(ch, 48, L" \u00B7 channels %u\u2013%u of %u", in.ch_left, in.ch_right, in.channels);
+    swprintf(l, 128, L"%ls \u00B7 %.1f kHz \u00B7 %u-bit%ls%ls", in.exclusive ? L"Exclusive" : L"Shared", (double)in.sample_rate * 0.001,
+             in.bits, in.is_float ? L" float" : L"", ch);
+    insp_hint(ws, th, px, pw, y, l, th->text_soft);
+    y += 18;
+    swprintf(l, 128, L"Latency %.1f ms \u00B7 clock %+.0f ppm", (double)in.latency_ms, (double)in.drift_ppm);
+    insp_hint(ws, th, px, pw, y, l, th->text_muted);
+    y += 18;
+    if (in.excl_refused) {
+        insp_hint(ws, th, px, pw, y, L"The device refused exclusive mode", amber);
+        y += 18;
+    }
+    if (in.underruns + in.overruns > 0u) {
+        swprintf(l, 128, L"Dropouts: %u \u00B7 a larger Buf helps", in.underruns + in.overruns);
+        insp_hint(ws, th, px, pw, y, l, amber);
+        y += 18;
+    }
+    return y + 4;
+}
+
+/* Bus: the ASIO program on the other side and the engine */
+static int insp_bus(RataWinState* ws, const RataTheme* th, const RataNode* nd, int px, int pw, int y) {
+    RataAudioBusInfo    b;
+    RataAudioEngineInfo e;
+    wchar_t l[128];
+    rata_audio_bus_info(ws->audio, nd->bus_id, &b);
+    rata_audio_engine_info(ws->audio, &e);
+    if (b.app_active) swprintf(l, 128, L"ASIO app: %.1f kHz \u00B7 %u samples", (double)b.app_sr * 0.001, b.app_block);
+    else              swprintf(l, 128, L"No ASIO app is using this bus");
+    insp_hint(ws, th, px, pw, y, l, b.app_active ? th->text_soft : th->text_muted);
+    y += 18;
+    if (b.dropouts > 0u) {
+        swprintf(l, 128, L"Dropouts from the app: %u", b.dropouts);
+        insp_hint(ws, th, px, pw, y, l, RGB(217, 119, 6));
+        y += 18;
+    }
+    swprintf(l, 128, L"Engine load %.0f%% \u00B7 peak %.0f%%", (double)e.load * 100.0, (double)e.load_peak * 100.0);
+    insp_hint(ws, th, px, pw, y, l, e.load_peak > 0.8f ? RGB(217, 119, 6) : th->text_muted);
+    return y + 22;
+}
+
 static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     int idx = get_active_insp_node(ws);
     if (idx < 0 || ws->w < 500) {
@@ -8002,7 +10342,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     RataSurface* s = &ws->surf;
     POINT mpt = { ws->mouse_x, ws->mouse_y };
 
-    const int pw = RATA_RIGHT_W;
+    const int pw = insp_width(ws);
     const int px = ws->w - pw;
     const int py = RATA_TB_H;
     const int bottom = ws->h - RATA_SB_H;
@@ -8037,6 +10377,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     else if (nd->kind == RATA_NODE_SCREEN) {
         if (wcsncmp(nd->dev_id, L"WIN:", 4) == 0)      klbl = L"SCREEN \u00B7 APP";
         else if (wcsncmp(nd->dev_id, L"CAM:", 4) == 0) klbl = L"CAMERA";
+        else if (wcsncmp(nd->dev_id, L"IMG:", 4) == 0) klbl = L"IMAGE";
+        else if (wcsncmp(nd->dev_id, L"COL:", 4) == 0) klbl = L"COLOR";
+        else if (wcsncmp(nd->dev_id, L"TXT:", 4) == 0) klbl = L"TEXT";
         else                                           klbl = L"SCREEN";
     }
     else if (nd->kind == RATA_NODE_LAYOUT)     klbl = L"LAYOUT";
@@ -8096,6 +10439,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
         ws->ih.r_insp_sr = (RECT){ px + 12, y, px + pw - 14, y + 22 };
         draw_insp_box(ws, th, ws->ih.r_insp_sr, sr_lbl, false, mpt);
         y += 30;
+        y = insp_level(ws, th, idx, true,  L"To app",   px, pw, y);
+        y = insp_level(ws, th, idx, false, L"From app", px, pw, y);
+        y = insp_bus(ws, th, nd, px, pw, y + 2);
         break;
     }
     default: {
@@ -8112,6 +10458,10 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
         ws->ih.r_insp_sr = (RECT){ px + 210, y, px + pw - 14, y + 22 };
         draw_insp_box(ws, th, ws->ih.r_insp_sr, sr_lbl, false, mpt);
         y += 30;
+        if (rata_node_is_wasapi(nd->kind)) {
+            y = insp_level(ws, th, idx, false, L"Level", px, pw, y);
+            y = insp_stream(ws, th, idx, nd, px, pw, y + 2, mpt);
+        }
         insp_hint(ws, th, px, pw, y, L"Effects: add Audio Processor nodes after this one", th->text_muted);
         y += 26;
         break;
@@ -8198,9 +10548,62 @@ static void render_statusbar(RataWinState* ws, const RataTheme* th) {
     GdiFlush();
 }
 
+/* Where the number being typed stands in the inspector; false: it is not on screen (a dialog then) */
+static bool modal_inline_rect(const RataWinState* ws, RECT* out) {
+    if (ws->modal_mode != MODAL_DSP_VAL || ws->modal_node_idx != get_active_insp_node(ws)) return false;
+    int id = ws->modal_param_id, i = id & 0xFF, hi = (id >> 8) & 0xFF;
+    RECT r = { 0, 0, 0, 0 };
+    if (id >= FX_MODAL_CURVE) {
+        if (hi >= RATA_FX_MAX_CURVES || i > 5) return false;
+        const RataEqUiBoxes* b = &ws->ih.fx_cv[hi];
+        const RECT* bb[6] = { &b->ymax, &b->ymin, &b->xmin, &b->xmax, &b->pt_x, &b->pt_y };
+        r = *bb[i];
+    } else if (id >= FX_MODAL_PARAM) {
+        if (i >= RATA_FX_MAX_PARAMS) return false;
+        r = (hi == 0) ? ws->ih.fx_val[i] : (hi == 1) ? ws->ih.fx_min[i] : ws->ih.fx_max[i];
+    } else if (ws->modal_ih >= 0) {
+        r = ((const RECT*)&ws->ih)[ws->modal_ih];
+    }
+    if (IsRectEmpty(&r) || r.top < ws->r_insp_content.top || r.bottom > ws->r_insp_content.bottom) return false;
+    int grow = 96 - (r.right - r.left);
+    if (grow > 0) { r.left -= grow / 2; r.right += grow - grow / 2; }
+    int l = ws->r_insp_panel.left + 6, rr = ws->r_insp_panel.right - 8;
+    if (r.left < l)   OffsetRect(&r, l - r.left, 0);
+    if (r.right > rr) OffsetRect(&r, rr - r.right, 0);
+    InflateRect(&r, 0, 1);
+    *out = r;
+    return true;
+}
+
+static void render_modal_inline(RataWinState* ws, const RataTheme* th, RECT r) {
+    ws->modal_inline  = true;
+    ws->r_modal_box   = r;
+    ws->r_modal_input = r;
+    SetRectEmpty(&ws->r_modal_ok);
+    SetRectEmpty(&ws->r_modal_cancel);
+    rata_fill_round_rect(&ws->surf, r, 4.0f, th->bg_input, th->accent, 1.0f);
+    char unit[24];
+    wchar_t suffix[32];
+    modal_unit(ws, unit, sizeof(unit));
+    swprintf(suffix, 32, (unit[0] && unit[0] != '\xC2' && unit[0] != ':') ? L" %ls" : L"%ls", wtxt(unit));
+    RataTeStyle ts = { 0 };
+    ts.font      = ws->f_sm;
+    ts.text      = th->text;
+    ts.sel_bg    = th->accent;
+    ts.sel_alpha = 0.38f;
+    ts.caret     = th->accent_hi;
+    ts.center    = true;
+    ts.focused   = true;
+    ts.suffix    = suffix;
+    rata_te_draw_line(&ws->modal_te, &ws->surf, r, &ts);
+}
+
 static void render_modal(RataWinState* ws, const RataTheme* th) {
     if (ws->modal_mode == MODAL_NONE) return;
     if (ws->modal_mode == MODAL_NOTE) { render_note_editor(ws, th); return; }
+    RECT ir;
+    if (modal_inline_rect(ws, &ir)) { render_modal_inline(ws, th, ir); return; }
+    ws->modal_inline = false;
     RataSurface* s = &ws->surf;
     POINT mpt = { ws->mouse_x, ws->mouse_y };
     float sh_alpha = (ws->app->cfg.theme == RATA_THEME_DARK) ? 0.50f : 0.22f;
@@ -8208,7 +10611,8 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     rata_fill_rect(s, (RECT){ 0, RATA_TB_H, ws->w, ws->h - RATA_SB_H }, RGB(0, 0, 0),
                    (ws->app->cfg.theme == RATA_THEME_DARK) ? 0.45f : 0.25f);
 
-    int mw = modal_is_wide(ws) ? 460 : 296, mh = 142;
+    bool ask = ws->modal_mode == MODAL_CONFIRM_CLOSE;
+    int mw = (modal_is_wide(ws) || ask) ? 460 : 296, mh = 142;
     int mx = (ws->w - mw) / 2;
     int my = (ws->h - mh) / 2;
     ws->r_modal_box    = (RECT){ mx, my, mx + mw, my + mh };
@@ -8218,7 +10622,7 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
 
     rata_draw_soft_shadow(s, ws->r_modal_box, 10.0f, 18.0f, 6.0f, sh_alpha);
     rata_fill_round_rect(s, ws->r_modal_box,   10.0f, th->bg_surface, th->border, 0.95f);
-    rata_fill_round_rect(s, ws->r_modal_input,  6.0f, th->bg_input,   th->accent, 0.90f);
+    if (!ask) rata_fill_round_rect(s, ws->r_modal_input,  6.0f, th->bg_input,   th->accent, 0.90f);
 
     bool hc = PtInRect(&ws->r_modal_cancel, mpt);
     bool ho = PtInRect(&ws->r_modal_ok,     mpt);
@@ -8249,6 +10653,9 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     } else if (ws->modal_mode == MODAL_PRESET_RENAME) {
         title  = L"Rename Preset";
         ok_lbl = L"Rename";
+    } else if (ws->modal_mode == MODAL_RENAME_NODE) {
+        title  = L"Rename Node";
+        ok_lbl = L"Rename";
     } else if (ws->modal_mode == MODAL_RENAME_VARIANT) {
         title  = L"Rename Variant";
         ok_lbl = L"Rename";
@@ -8258,6 +10665,9 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     } else if (ws->modal_mode == MODAL_DSP_VAL || ws->modal_mode == MODAL_EXPORT_NAME || modal_is_wide(ws)) {
         MultiByteToWideChar(CP_UTF8, 0, ws->modal_title, -1, wtitle, 70);
         ok_lbl = (ws->modal_mode == MODAL_DSP_VAL) ? L"Apply" : L"Save";
+    } else if (ask) {
+        title  = L"RATA is recording or live";
+        ok_lbl = L"Stop and close";
     }
 
     static wchar_t masked[256];
@@ -8272,6 +10682,12 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     rata_draw_text(s->hdc, (RECT){ mx + 18, my + 14, mx + mw - 18, my + 38 }, title, th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_modal_cancel, L"Cancel", th->text_soft, ws->f_reg, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, ws->r_modal_ok,     ok_lbl,    th->accent_text, ws->f_bold, DT_CENTER | DT_VCENTER);
+    if (ask) {
+        SetRectEmpty(&ws->r_modal_input);
+        rata_draw_text(s->hdc, (RECT){ mx + 18, my + 48, mx + mw - 18, my + 82 },
+                       L"Closing ends the stream and finishes the files being recorded.", th->text_soft, ws->f_reg, DT_LEFT | DT_VCENTER);
+        return;
+    }
 
     RataTeStyle ts = { 0 };
     ts.font      = ws->f_bold;
@@ -8286,70 +10702,55 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     rata_te_draw_line(&ws->modal_te, s, ws->r_modal_input, &ts);
 }
 
-/* Save / restore the surface pixels behind the inspector panel (see paint_anim). */
+/* Save / restore the picture behind the inspector panel (see paint_anim): slot 0 of the surface. */
 static void insp_bg_save(RataWinState* ws) {
-    int pw = RATA_RIGHT_W, px = ws->w - pw, py = RATA_TB_H, h = ws->h - RATA_SB_H - py;
-    if (px < 0 || h <= 0 || !ws->surf.px) { ws->insp_bg_valid = false; return; }
-    if (ws->insp_bg_w != pw || ws->insp_bg_h != h) {
-        free(ws->insp_bg);
-        ws->insp_bg = (uint32_t*)malloc((size_t)pw * (size_t)h * sizeof(uint32_t));
-        ws->insp_bg_w = pw; ws->insp_bg_h = h;
-    }
-    if (!ws->insp_bg) { ws->insp_bg_valid = false; ws->insp_bg_w = ws->insp_bg_h = 0; return; }
-    for (int y = 0; y < h; ++y)
-        memcpy(ws->insp_bg + (size_t)y * pw,
-               ws->surf.px + (size_t)(py + y) * ws->surf.w + px, (size_t)pw * sizeof(uint32_t));
-    ws->insp_bg_valid = true;
+    int px = ws->w - insp_width(ws);
+    ws->insp_bg_valid = px >= 0 && rata_surface_keep(&ws->surf, 0, (RECT){ px, RATA_TB_H, ws->w, ws->h - RATA_SB_H });
 }
 static void insp_bg_load(RataWinState* ws) {
-    int pw = ws->insp_bg_w, px = ws->w - pw, py = RATA_TB_H, h = ws->insp_bg_h;
-    if (!ws->insp_bg || !ws->insp_bg_valid || px < 0 || h <= 0 || !ws->surf.px) return;
-    for (int y = 0; y < h; ++y)
-        memcpy(ws->surf.px + (size_t)(py + y) * ws->surf.w + px,
-               ws->insp_bg + (size_t)y * pw, (size_t)pw * sizeof(uint32_t));
+    if (ws->insp_bg_valid) rata_surface_restore(&ws->surf, 0);
 }
 /* The library panel occupies the left strip; it never changes while only animation is driving
-   repaints, so it is saved once and copied back instead of being redrawn (its ~5 ms). */
+   repaints, so it is saved once (slot 1) and copied back instead of being redrawn. */
 static void lib_cache_store(RataWinState* ws) {
-    int pw = RATA_LEFT_W, py = RATA_TB_H, h = ws->h - RATA_SB_H - py;
-    if (pw > ws->w) pw = ws->w;
-    if (h <= 0 || !ws->surf.px) { ws->lib_cache_valid = false; return; }
-    if (ws->lib_cache_w != pw || ws->lib_cache_h != h) {
-        free(ws->lib_cache);
-        ws->lib_cache = (uint32_t*)malloc((size_t)pw * (size_t)h * sizeof(uint32_t));
-        ws->lib_cache_w = pw; ws->lib_cache_h = h;
-    }
-    if (!ws->lib_cache) { ws->lib_cache_valid = false; ws->lib_cache_w = ws->lib_cache_h = 0; return; }
-    for (int y = 0; y < h; ++y)
-        memcpy(ws->lib_cache + (size_t)y * pw,
-               ws->surf.px + (size_t)(py + y) * ws->surf.w, (size_t)pw * sizeof(uint32_t));
-    ws->lib_cache_valid = true;
+    ws->lib_cache_valid = rata_surface_keep(&ws->surf, 1, (RECT){ 0, RATA_TB_H, RATA_LEFT_W, ws->h - RATA_SB_H });
 }
 static void lib_cache_blit(RataWinState* ws) {
-    int pw = ws->lib_cache_w, py = RATA_TB_H, h = ws->lib_cache_h;
-    if (!ws->lib_cache || !ws->lib_cache_valid || h <= 0 || !ws->surf.px) return;
-    for (int y = 0; y < h; ++y)
-        memcpy(ws->surf.px + (size_t)(py + y) * ws->surf.w,
-               ws->lib_cache + (size_t)y * pw, (size_t)pw * sizeof(uint32_t));
+    if (ws->lib_cache_valid) rata_surface_restore(&ws->surf, 1);
+}
+
+/* Only the inspector changed. A repaint of the whole window already asked for stays one. */
+static void repaint_insp(HWND hwnd, RataWinState* ws) {
+    if (ws->anim_was || !GetUpdateRect(hwnd, NULL, FALSE)) ws->paint_anim = true;
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void paint_window(HWND hwnd, RataWinState* ws) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
+    bool insp_only = ws->paint_anim;   /* for this paint alone: the next one is full unless asked again */
+    ws->paint_anim = false;
     RECT cr;
     GetClientRect(hwnd, &cr);
     ws->w = cr.right - cr.left;
     ws->h = cr.bottom - cr.top;
     if (ws->w <= 0 || ws->h <= 0) { EndPaint(hwnd, &ps); return; }
 
-    int prev_w = ws->surf.w, prev_h = ws->surf.h;
     rata_surface_resize(&ws->surf, hdc, ws->w, ws->h);
     if (!ws->surf.px) { EndPaint(hwnd, &ps); return; }
-    if (ws->surf.w != prev_w || ws->surf.h != prev_h) { ws->insp_bg_valid = false; ws->lib_cache_valid = false; }
+    bool holds = rata_surface_begin(&ws->surf, hwnd);   /* the last frame is still there */
+    if (!holds) { ws->insp_bg_valid = false; ws->lib_cache_valid = false; }
     bool from_timer = ws->paint_from_timer; ws->paint_from_timer = false;
 
     RataTheme th = rata_get_theme(ws->app->cfg.theme);
     RataAppState* st = ws->app;
+    if (holds && ps.rcPaint.top >= ws->h - RATA_SB_H && ws->modal_mode == MODAL_NONE && !ws->menu.open) {
+        /* The mouse moved over the plain map: only its coordinates changed */
+        render_statusbar(ws, &th);
+        rata_surface_show(&ws->surf, hwnd, hdc, (RECT){ 0, ws->h - RATA_SB_H, ws->w, ws->h });
+        EndPaint(hwnd, &ps);
+        return;
+    }
     variant_panel_layout(ws);
     RECT base = get_base_vp(ws);
     RECT vp = get_canvas_vp(ws);
@@ -8357,8 +10758,8 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     /* Animation-only frame: the map and library are unchanged, so skip re-rendering them and
        keep what the surface already holds; only the inspector (a meter / graph) is redrawn. */
     int anim_node = get_active_insp_node(ws);
-    bool anim = ws->paint_anim && !st->map_scope && ws->insp_bg_valid && anim_node >= 0 && ws->w >= 500 &&
-                !ws->menu.open && ws->modal_mode == MODAL_NONE;
+    bool anim = insp_only && !st->map_scope && ws->insp_bg_valid && anim_node >= 0 && ws->w >= 500 &&
+                !ws->menu.open && (ws->modal_mode == MODAL_NONE || (ws->modal_mode == MODAL_DSP_VAL && ws->modal_inline));
 
     RataCanvasOverlay ov;
     memset(&ov, 0, sizeof(ov));
@@ -8390,7 +10791,8 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
         ov.bg_px = ws->bg_scaled_px ? ws->bg_scaled_px : ws->bg_src_px;
         ov.bg_w  = ws->bg_scaled_px ? ws->bg_scaled_w  : ws->bg_src_w;
         ov.bg_h  = ws->bg_scaled_px ? ws->bg_scaled_h  : ws->bg_src_h;
-        ov_main.bg_px = ov.bg_px; ov_main.bg_w = ov.bg_w; ov_main.bg_h = ov.bg_h;
+        ov.bg_ver = ws->bg_ver;
+        ov_main.bg_px = ov.bg_px; ov_main.bg_w = ov.bg_w; ov_main.bg_h = ov.bg_h; ov_main.bg_ver = ov.bg_ver;
         if (st->map_scope) ov.bg_px = NULL;   /* the picture covers the whole map area */
     }
 
@@ -8449,7 +10851,7 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     /* The inspector's setting labels are collected as note anchors while it is drawn */
     nu->anchor_node = an;
     nu->n_anchors   = 0;
-    nu->insp_left   = ws->w - RATA_RIGHT_W;
+    nu->insp_left   = ws->w - insp_width(ws);
     if (an >= 0) {
         g_note_hook.ws    = ws;
         g_note_hook.soft  = th.text_soft;
@@ -8458,8 +10860,9 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
         rata_text_hook     = note_text_hook;
         rata_text_hook_ctx = &g_note_hook;
     }
+    ws->underlay = false;
     render_node_inspector(ws, &th);
-    rata_analyzer_frame_end(ws->audio);
+    rata_analyzer_frame_end(ws->underlay ? NULL : ws->audio);   /* the spectrum behind a curve keeps the tap */
     rata_text_hook     = NULL;
     rata_text_hook_ctx = NULL;
     nu->anchor_clip = ws->r_insp_content;
@@ -8475,12 +10878,13 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
     }
 
     if (anim) {
+        if (ws->modal_mode == MODAL_DSP_VAL) render_modal(ws, &th);   /* the number being typed in it */
         /* Only the inspector changed: copy just its column to the window. */
-        int bx = ws->w - RATA_RIGHT_W, bw = RATA_RIGHT_W, by = RATA_TB_H, bh = ws->h - RATA_SB_H - by;
+        int bx = ws->w - insp_width(ws), bw = insp_width(ws), by = RATA_TB_H, bh = ws->h - RATA_SB_H - by;
         if (bx < 0) { bx = 0; bw = ws->w; }
-        BitBlt(hdc, bx, by, bw, bh, ws->surf.hdc, bx, by, SRCCOPY);
+        rata_surface_show(&ws->surf, hwnd, hdc, (RECT){ bx, by, bx + bw, by + bh });
     } else {
-        BitBlt(hdc, 0, 0, ws->w, ws->h, ws->surf.hdc, 0, 0, SRCCOPY);
+        rata_surface_show(&ws->surf, hwnd, hdc, (RECT){ 0, 0, ws->w, ws->h });
     }
     EndPaint(hwnd, &ps);
 }
@@ -8494,34 +10898,38 @@ static bool undo_busy(HWND hwnd, const RataWinState* ws) {
            ws->modal_mode != MODAL_NONE || ws->hk_cap_wire >= 0 || ws->vhk_cap >= 0;
 }
 
-static void undo_step(HWND hwnd, RataWinState* ws, bool redo) {
+/* open: the map of an opened project takes the place of this one, as a step that can be undone */
+static bool undo_step_ex(HWND hwnd, RataWinState* ws, bool redo, const RataAppState* open) {
     RataAppState* st = ws->app;
     static RataNode before[RATA_MAX_NODES];
     static bool     rec[RATA_MAX_NODES];
     uint32_t reg_bus[RATA_MAX_BUSES];
+    RataBus  bus0[RATA_MAX_BUSES];
+    memcpy(bus0, st->buses, sizeof(bus0));
     memcpy(before, st->nodes, sizeof(before));
     for (int i = 0; i < RATA_MAX_NODES; ++i) rec[i] = node_is_recording(st, i);
     for (int b = 0; b < RATA_MAX_BUSES; ++b) reg_bus[b] = (st->buses[b].used && st->buses[b].registered) ? st->buses[b].id : 0;
 
-    bool ok = redo ? rata_undo_redo(&ws->undo, st) : rata_undo_undo(&ws->undo, st);
+    bool ok = open ? rata_undo_load(&ws->undo, st, open) : redo ? rata_undo_redo(&ws->undo, st) : rata_undo_undo(&ws->undo, st);
     if (!ok) {
-        set_toast(ws, redo ? L"Nothing to redo" : L"Nothing to undo", 1400);
+        set_toast(ws, open ? L"Not enough memory to open it" : redo ? L"Nothing to redo" : L"Nothing to undo", 1400);
         InvalidateRect(hwnd, NULL, FALSE);
-        return;
+        return false;
     }
 
     const wchar_t* why = NULL;
     for (int b = 0; b < RATA_MAX_BUSES && !why; ++b) {
         if (!reg_bus[b]) continue;
         bool kept = false;
-        for (int k = 0; k < RATA_MAX_BUSES; ++k) if (st->buses[k].used && st->buses[k].id == reg_bus[b]) kept = true;
+        for (int k = 0; k < RATA_MAX_BUSES; ++k) if (st->buses[k].used && st->buses[k].id == reg_bus[b] &&
+                                                         (!open || strcmp(st->buses[k].name, bus0[b].name) == 0)) kept = true;
         if (!kept) why = L"a registered ASIO bus would be removed: unregister it first";
     }
     for (int i = 0; i < RATA_MAX_NODES && !why; ++i) {
         if (!before[i].used) continue;
         const RataNode* now = &st->nodes[i];
         bool gone = !now->used || now->kind != before[i].kind;
-        if (gone && before[i].kind == RATA_NODE_STREAM && before[i].str_cam_reg != RATA_VCAM_UNREGISTERED) {
+        if ((gone || (open && now->str_cam_id != before[i].str_cam_id)) && before[i].kind == RATA_NODE_STREAM && before[i].str_cam_reg != RATA_VCAM_UNREGISTERED) {
             why = L"a registered Stream camera would be removed: delete its node instead";
         } else if (rec[i]) {
             RataNode a = before[i];
@@ -8531,12 +10939,18 @@ static void undo_step(HWND hwnd, RataWinState* ws, bool redo) {
         }
     }
     if (why) {
-        if (redo) rata_undo_undo(&ws->undo, st); else rata_undo_redo(&ws->undo, st);
+        if (redo || open) rata_undo_undo(&ws->undo, st); else rata_undo_redo(&ws->undo, st);
+        /* What is live outside the steps was lost with what had gone */
+        for (int b = 0; b < RATA_MAX_BUSES; ++b) st->buses[b].registered = bus0[b].registered;
+        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+            st->nodes[i].str_cam_reg   = before[i].str_cam_reg;
+            st->nodes[i].lay_solo_wire = before[i].lay_solo_wire;
+        }
         wchar_t msg[160];
-        swprintf(msg, 160, L"Can't %ls: %ls", redo ? L"redo" : L"undo", why);
+        swprintf(msg, 160, L"Can't %ls: %ls", open ? L"open it" : redo ? L"redo" : L"undo", why);
         set_toast(ws, msg, 3000);
         InvalidateRect(hwnd, NULL, FALSE);
-        return;
+        return false;
     }
 
     rata_variant_rebuild(st);   /* the derived wires follow the port wires put back */
@@ -8582,6 +10996,56 @@ static void undo_step(HWND hwnd, RataWinState* ws, bool redo) {
     rata_undo_rebase(&ws->undo, st);   /* the resync above is part of this step */
     set_toast(ws, redo ? L"Redone" : L"Undone", 1100);
     InvalidateRect(hwnd, NULL, FALSE);
+    return true;
+}
+
+static void undo_step(HWND hwnd, RataWinState* ws, bool redo) { undo_step_ex(hwnd, ws, redo, NULL); }
+
+/* ---- Projects ---- the whole map in a file of its own (the same format as rata.ini). The map in
+   use goes on being saved by itself; opening a project leaves the theme, the background and the rest
+   of the program's settings as they are. */
+static bool project_open_file(HWND hwnd, RataWinState* ws, const wchar_t* path) {
+    RataAppState* in = (RataAppState*)calloc(1, sizeof(RataAppState));   /* several hundred KB */
+    bool ok = in && rata_config_open(in, path);
+    if (!ok) {
+        set_toast(ws, L"That file is not a project RATA can open", 3000);
+    } else {
+        if (ws->app->map_scope) variant_panel_close(hwnd, ws);
+        ok = undo_step_ex(hwnd, ws, false, in);
+        if (ok) {
+            clear_selection(ws);
+            ws->insp_node_idx = -1;
+            rata_screen_preview_sync(-1, NULL);
+            map_fit(hwnd, ws, false);
+            set_toast(ws, L"Project opened (Ctrl+Z brings the last map back)", 3000);
+        }
+    }
+    free(in);
+    InvalidateRect(hwnd, NULL, FALSE);
+    return ok;
+}
+
+static bool project_save_file(HWND hwnd, RataWinState* ws, const wchar_t* path) {
+    bool ok = rata_config_save_as(ws->app, path);
+    set_toast(ws, ok ? L"Project saved" : L"The project can't be saved there", ok ? 1600 : 3000);
+    InvalidateRect(hwnd, NULL, FALSE);
+    return ok;
+}
+
+static void project_dialog(HWND hwnd, RataWinState* ws, bool save) {
+    wchar_t path[260] = L"";
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = hwnd;
+    ofn.lpstrFilter = L"RATA projects (*.rata)\0*.rata\0All Files (*.*)\0*.*\0";
+    ofn.lpstrDefExt = L"rata";
+    ofn.lpstrFile   = path;
+    ofn.nMaxFile    = 260;
+    ofn.Flags       = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY : OFN_FILEMUSTEXIST);
+    if (save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn)) {
+        if (save) project_save_file(hwnd, ws, path); else project_open_file(hwnd, ws, path);
+    }
 }
 
 /* Ctrl+A on the map: every node, wire and map note */
@@ -8788,7 +11252,7 @@ static void variant_panel_layout(RataWinState* ws) {
     /* Between the library and the inspector, when they are open */
     RECT room = get_base_vp(ws);
     if (ws->left_open) room.left += RATA_LEFT_W;
-    if (get_active_insp_node(ws) >= 0) room.right -= RATA_RIGHT_W;
+    if (get_active_insp_node(ws) >= 0) room.right -= insp_width(ws);
     if (room.right - room.left < 360) room = get_base_vp(ws);
     rata_varpanel_layout(&ws->vpanel, room, &st->variants[st->map_scope - 1], ws->surf.hdc, ws->f_bold, ws->f_reg);
 }
@@ -9066,7 +11530,7 @@ static void variant_create_ui(HWND hwnd, RataWinState* ws) {
 
 /* Position keys: with Ctrl / Alt / Shift, F-keys or the numpad they are global (registered
    with Windows); a bare letter or digit works while RATA has the focus */
-#define RATA_VHOTKEY_BASE 0x5400
+#define RATA_VHOTKEY_BASE (RATA_HOTKEY_BASE + RATA_MAX_WIRES)   /* right after the Layout views' */
 
 static void vhotkeys_sync(HWND hwnd, RataWinState* ws) {
     bool capturing = ws->vhk_cap >= 0 || ws->hk_cap_wire >= 0;
@@ -9174,11 +11638,134 @@ static bool vhotkey_local(HWND hwnd, RataWinState* ws, WPARAM vk) {
     return false;
 }
 
+/* The mouse was taken away in the middle of a drag (another window, Alt+Tab, a Windows prompt),
+   or Esc was pressed (revert: back to how the drag began). Without this the drag would go on
+   with no button held. */
+static void end_drags(HWND hwnd, RataWinState* ws, bool revert) {
+    RataAppState* st = ws->app;
+    bool insp = ws->insp_drag_slider != 0 || ws->eq_drag_pt >= 0 || ws->scr_crop_drag_mode >= 0 || ws->lay_drag_wire >= 0;
+    bool map  = ws->dragging_nodes || ws->note_drag >= 0;
+    bool any  = insp || map || ws->panel_drag_pending || ws->wiring || ws->marquee || ws->panning;
+    ws->note_title_te.mouse_sel = false;
+    ws->note_mouse_sel          = false;
+    ws->modal_te.mouse_sel      = false;
+    ws->lib.search_te.mouse_sel = false;
+    if (!any) return;
+    if (revert && insp) {
+        int n = ws->drag0_node;
+        if (n >= 0 && st->nodes[n].used && st->nodes[n].kind == ws->drag0_nd.kind) st->nodes[n] = ws->drag0_nd;
+        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+            RataWire* a = &st->wires[w];
+            const RataWire* b = &ws->drag0_wires[w];
+            if (a->used && b->used && a->src_node == b->src_node && a->dst_node == b->dst_node) *a = *b;
+        }
+    }
+    if (revert && ws->dragging_nodes) {
+        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+            if (st->nodes[i].used && ws->sel_nodes[i]) { st->nodes[i].x = ws->drag_start_x[i]; st->nodes[i].y = ws->drag_start_y[i]; }
+        }
+    }
+    if (revert && map) {
+        for (int n = 0; n < RATA_MAX_NOTES; ++n) {
+            if (st->notes[n].used && ws->sel_notes[n] && !ws->note_resizing) { st->notes[n].x = ws->note_start_x[n]; st->notes[n].y = ws->note_start_y[n]; }
+        }
+        if (ws->note_resizing && ws->note_drag >= 0) { st->notes[ws->note_drag].w = ws->note_drag_w0; st->notes[ws->note_drag].h = ws->note_drag_h0; }
+    }
+    ws->insp_drag_slider   = 0;
+    ws->eq_drag_pt         = -1;
+    ws->scr_crop_drag_mode = -1;
+    ws->lay_drag_wire      = -1;
+    ws->panel_drag_pending = false;
+    ws->panel_dragging     = false;
+    ws->wiring             = false;
+    ws->hov_pin_node       = -1;
+    ws->note_drag          = -1;
+    ws->note_resizing      = false;
+    ws->dragging_nodes     = false;
+    ws->panning            = false;
+    ws->marquee            = false;
+    if (GetCapture() == hwnd) release_mouse(ws);
+    if (insp) {
+        int sni = get_active_insp_node(ws);
+        if (sni >= 0 && st->nodes[sni].kind == RATA_NODE_SCREEN)          sync_screen_node_preview_and_layouts(st, sni);
+        else if (sni >= 0 && st->nodes[sni].kind == RATA_NODE_VIDEO_PROC) refresh_video_node(st, sni);
+        else if (sni >= 0 && st->nodes[sni].kind == RATA_NODE_LAYOUT)     rata_screen_preview_sync(sni, st);
+        rata_export_update_live(st);
+        rata_audio_sync(ws->audio);
+    }
+    rata_config_save(st);
+    SetCursor(LoadCursor(NULL, IDC_ARROW));
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* 0 nothing is being recorded or sent, 1 sound only, 2 with video (the display has to stay on) */
+static int recording_or_live(const RataWinState* ws) {
+    const RataAppState* st = ws->app;
+    int act = 0;
+    for (int k = 0; k < RATA_MAX_NODES; ++k) {
+        if (!st->nodes[k].used) continue;
+        bool on = false;
+        if (st->nodes[k].kind == RATA_NODE_EXPORT) {
+            RataExportStatus es;
+            rata_export_get_status(k, &es);
+            on = es.recording || es.finishing;
+        } else if (st->nodes[k].kind == RATA_NODE_STREAM) {
+            on = rata_stream_is_live(k);
+        }
+        if (!on) continue;
+        if (act < 1) act = 1;
+        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+            const RataWire* wr = &st->wires[w];
+            if (wr->used && wr->dst_node == k && wr->src_node >= 0 && st->nodes[wr->src_node].kind == RATA_NODE_VIDEO_ENC) act = 2;
+        }
+    }
+    return act;
+}
+
+/* A recording or a stream that fails says so at once, whatever the inspector is showing */
+static bool tell_failures(RataWinState* ws) {
+    static bool told[RATA_MAX_NODES];
+    const RataAppState* st = ws->app;
+    bool said = false;
+    for (int k = 0; k < RATA_MAX_NODES; ++k) {
+        const RataNode* nd = &st->nodes[k];
+        bool err = false;
+        char why[160] = "";
+        if (nd->used && nd->kind == RATA_NODE_EXPORT) {
+            RataExportStatus es;
+            rata_export_get_status(k, &es);
+            err = es.has_error;
+            snprintf(why, sizeof(why), "%s", es.status_text);
+        } else if (nd->used && nd->kind == RATA_NODE_STREAM) {
+            RataStreamStatus ss;
+            rata_stream_get_status(k, &ss);
+            err = ss.has_error;
+            snprintf(why, sizeof(why), "%s", ss.status_text);
+        }
+        if (err && !told[k] && get_active_insp_node(ws) != k) {
+            char    line[240];
+            wchar_t wl[128];
+            snprintf(line, sizeof(line), "%.60s: %.60s", nd->name, why[0] ? why : "failed");
+            if (MultiByteToWideChar(CP_UTF8, 0, line, -1, wl, 128) > 0) { set_toast(ws, wl, 10000); said = true; }
+        }
+        told[k] = err;
+    }
+    return said;
+}
+
+/* Windows must not go to sleep in the middle of a recording nobody is touching */
+static void keep_awake(RataWinState* ws, int act) {
+    if (act == ws->awake) return;
+    ws->awake = act;
+    SetThreadExecutionState(ES_CONTINUOUS | (act >= 1 ? ES_SYSTEM_REQUIRED : 0u) | (act >= 2 ? ES_DISPLAY_REQUIRED : 0u));
+}
+
 static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     RataWinState* ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
     /* Any message other than the animation tick and the paint it triggers is a real change, so it
        cancels the animation-only repaint: the next WM_PAINT redraws the whole window. */
+    if (ws && msg == WM_MOUSEMOVE) ws->anim_was = ws->paint_anim && GetUpdateRect(hwnd, NULL, FALSE);
     if (ws && msg != WM_TIMER && msg != WM_PAINT) { ws->paint_anim = false; ws->paint_from_timer = false; }
 
     switch (msg) {
@@ -9221,11 +11808,20 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->watcher = rata_devices_watch_start(hwnd, RATA_MSG_DEV_CHANGE);
             rata_screen_init_all();
             ws->audio   = rata_audio_start(ws->app);
-            start_async_dev_enum(hwnd, &ws->dev_enum_busy);
+            start_async_dev_enum(hwnd, ws, RATA_ENUM_ALL);
             if (ws->app->cfg.bg_image_path[0]) {
                 load_bg_image_file(ws, ws->app->cfg.bg_image_path);
             }
             rata_undo_init(&ws->undo, ws->app);
+            rata_diagnosis_map(ws->app);
+    rata_match_view_map(ws->app);
+            ws->drag0_node = -1;
+            switch (rata_config_load_notice()) {
+            case RATA_CFG_FROM_BACKUP: set_toast(ws, L"The last save was damaged: its backup was opened", 8000); break;
+            case RATA_CFG_DAMAGED:     set_toast(ws, L"The last save was damaged: opened what was left (copy kept as rata.ini.damaged)", 8000); break;
+            case RATA_CFG_NEWER:       set_toast(ws, L"Saved by a newer RATA: some settings may be missing (a copy was kept)", 8000); break;
+            default: break;
+            }
             SetTimer(hwnd, RATA_TIMER_ANIM, 16, NULL);
             return 0;
         }
@@ -9257,10 +11853,31 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             RataDeviceList* dl = (RataDeviceList*)lp;
             if (ws) {
                 InterlockedExchange(&ws->dev_enum_busy, 0);
+                bool audio_devs = wp == RATA_ENUM_ALL;
+                if (dl && !audio_devs) {
+                    /* Sources only: the audio devices stay as they are */
+                    const RataDeviceList* d = ws->devs_pending ? ws->devs_pending : &ws->app->devs;
+                    memcpy(dl->inputs, d->inputs, sizeof(dl->inputs));
+                    memcpy(dl->outputs, d->outputs, sizeof(dl->outputs));
+                    dl->num_inputs  = d->num_inputs;
+                    dl->num_outputs = d->num_outputs;
+                }
+                if (dl && ws->menu.open && (uint32_t)(GetTickCount() - ws->menu_open_ms) > 400u) {
+                    /* An open menu keeps the rows being pointed at; the list waits for it to close */
+                    free(ws->devs_pending);
+                    ws->devs_pending = dl;
+                    dl = NULL;
+                }
                 if (dl) {
-                    memcpy(&ws->app->devs, dl, sizeof(ws->app->devs));
-                    rata_audio_sync(ws->audio);
-                    InvalidateRect(hwnd, NULL, FALSE);
+                    bool changed = take_device_list(ws, dl);
+                    if (audio_devs) rata_audio_sync(ws->audio);
+                    if (changed && ws->menu.open) rata_menu_relayout(&ws->menu, ws->app);
+                    if (changed) InvalidateRect(hwnd, NULL, FALSE);
+                }
+                if (ws->dev_enum_again) {
+                    LONG what = ws->dev_enum_again;
+                    ws->dev_enum_again = 0;
+                    start_async_dev_enum(hwnd, ws, what);
                 }
             }
             free(dl);
@@ -9333,7 +11950,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_TIMER:
             if (ws && wp == RATA_TIMER_DEV_REFRESH) {
                 KillTimer(hwnd, RATA_TIMER_DEV_REFRESH);
-                start_async_dev_enum(hwnd, &ws->dev_enum_busy);
+                start_async_dev_enum(hwnd, ws, RATA_ENUM_ALL);
                 return 0;
             }
             if (ws && wp == RATA_TIMER_ANIM) {
@@ -9341,13 +11958,26 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 hotkeys_sync(hwnd, ws);
                 vhotkeys_sync(hwnd, ws);
                 bool redraw = rata_canvas_tick_anim(&ws->app->cfg, &ws->anim);
+                if (ws->devs_pending && !ws->menu.open) {
+                    if (take_device_list(ws, ws->devs_pending)) { rata_audio_sync(ws->audio); redraw = true; }
+                    free(ws->devs_pending);
+                    ws->devs_pending = NULL;
+                }
+                if (rata_config_flush(ws->app, false)) {
+                    ws->save_fail_told = false;
+                } else if (!ws->save_fail_told) {
+                    ws->save_fail_told = true;
+                    set_toast(ws, L"RATA can't save its settings file (disk full or in use?). It keeps trying.", 8000);
+                    redraw = true;
+                }
                 bool redraw_insp = false;   /* only an inspector meter/graph animates */
                 if (ws->toast[0] && GetTickCount() >= ws->toast_until) {
                     ws->toast[0] = L'\0';
                     redraw = true;
                 }
                 int sni = get_active_insp_node(ws);
-                if (sni >= 0 && (ws->app->nodes[sni].tuner_on ||
+                if (sni >= 0 && (ws->app->nodes[sni].tuner_on || ws->underlay ||
+                                 rata_node_is_wasapi(ws->app->nodes[sni].kind) || ws->app->nodes[sni].kind == RATA_NODE_BUS ||
                                  (ws->app->nodes[sni].kind == RATA_NODE_AUDIO_PROC && rata_node_is_analyzer(&ws->app->nodes[sni])) ||
                                  (dyn_is_graph_node(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on) ||
                                  (ws->app->nodes[sni].at_on && ws->app->nodes[sni].at_mode >= RATA_AT_MIDI_FILE))) {
@@ -9362,7 +11992,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     rata_undo_poll(&ws->undo, ws->app, busy, now_ms, ws->undo_was_busy && !busy);
                     ws->undo_was_busy = busy;
                 }
-                if (lib_poll_sources(ws, false)) redraw = true;
+                if (lib_poll_sources(hwnd, ws, false)) redraw = true;
                 {
                     /* Caret blink of the focused text field */
                     static DWORD last_blink = 0;
@@ -9372,30 +12002,25 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 uint32_t pv_seq = rata_screen_preview_seq();
                 if (pv_seq != ws->last_scr_pv_seq) {
-                    ws->last_scr_pv_seq = pv_seq;
-                    redraw = true;
+                    redraw_insp = true;   /* the picture is in the inspector: taken as seen when painted */
                 }
                 static DWORD last_rec_ui_ms = 0;
                 if ((uint32_t)(now_ms - last_rec_ui_ms) >= 200u) {
-                    for (int k = 0; k < RATA_MAX_NODES; ++k) {
-                        RataExportStatus es;
-                        if (ws->app->nodes[k].used &&
-                            ((ws->app->nodes[k].kind == RATA_NODE_EXPORT && (rata_export_get_status(k, &es), es.recording || es.finishing)) ||
-                             (ws->app->nodes[k].kind == RATA_NODE_STREAM && rata_stream_is_live(k)))) {
-                            last_rec_ui_ms = now_ms;
-                            redraw = true;
-                            break;
-                        }
-                    }
+                    last_rec_ui_ms = now_ms;
+                    int act = recording_or_live(ws);
+                    keep_awake(ws, act);
+                    if (tell_failures(ws) || act) redraw = true;
                 }
                 if (redraw) {
+                    ws->last_scr_pv_seq = pv_seq;
                     ws->paint_anim = false;
                     ws->paint_from_timer = true;
                     InvalidateRect(hwnd, NULL, FALSE);
                 } else if (redraw_insp && (uint32_t)(now_ms - ws->last_anim_paint) >= 30u) {
                     /* Inspector-only animation: ~33 fps, and paint_window keeps the map/library */
                     ws->last_anim_paint = now_ms;
-                    ws->paint_anim = true;
+                    ws->last_scr_pv_seq = pv_seq;
+                    ws->paint_anim = !GetUpdateRect(hwnd, NULL, FALSE) || ws->paint_anim;
                     ws->paint_from_timer = true;
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
@@ -9407,6 +12032,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if ((ws->modal_mode != MODAL_NONE && PtInRect(&ws->r_modal_input, pt)) ||
                     (ws->modal_mode == MODAL_NONE && ws->left_open && PtInRect(&ws->lib.r_search, pt))) {
                     SetCursor(LoadCursor(NULL, IDC_IBEAM));
+                } else if (ws->insp_drag_slider == 33 || (ws->modal_mode == MODAL_NONE && !ws->menu.open && GetCapture() != hwnd &&
+                           PtInRect(&ws->r_insp_panel, pt) && pt.x < ws->r_insp_panel.left + 5)) {
+                    SetCursor(LoadCursor(NULL, IDC_SIZEWE));
+                } else if (ws->insp_drag_slider >= FX_DRAG_VALUE || (ws->modal_mode == MODAL_NONE && GetCapture() != hwnd && fx_over_number(ws, pt))) {
+                    SetCursor(LoadCursor(NULL, IDC_SIZEWE));   /* numbers can be dragged */
                 } else if (ws->modal_mode == MODAL_NOTE &&
                            (PtInRect(&ws->r_note_title, pt) || PtInRect(&ws->r_modal_input, pt))) {
                     SetCursor(LoadCursor(NULL, IDC_IBEAM));
@@ -9441,18 +12071,31 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
+            if (ws->insp_drag_slider != 0 || ws->eq_drag_pt >= 0) vdrag_move(ws, x, y);
             if (ws->insp_drag_slider != 0) {
                 int sni = get_active_insp_node(ws);
-                if (sni >= 0 && ws->insp_drag_slider == 32) {
-                    rvb_room_drag(ws, &ws->app->nodes[sni], (POINT){ x, y }, false);
-                    fx_notify(ws, sni);
+                if (ws->insp_drag_slider == 33) {   /* the inspector's left edge */
+                    int iw = ws->w - x;
+                    ws->app->cfg.insp_w = iw < RATA_RIGHT_MIN_W ? RATA_RIGHT_MIN_W : (iw > RATA_RIGHT_MAX_W ? RATA_RIGHT_MAX_W : iw);
+                    ws->insp_bg_valid = false;
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
-                if (sni >= 0 && ws->insp_drag_slider == 31) {
-                    dyn_graph_drag(ws, &ws->app->nodes[sni], (POINT){ x, y }, false);
-                    fx_notify(ws, sni);
+                if (ws->insp_drag_slider == 34) {
+                    if (sni >= 0) tuner_ref_drag(ws, &ws->app->nodes[sni]);
                     InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (sni >= 0 && ws->insp_drag_slider == 32) {
+                    rvb_room_drag(ws, &ws->app->nodes[sni], false);
+                    fx_notify(ws, sni);
+                    repaint_insp(hwnd, ws);
+                    return 0;
+                }
+                if (sni >= 0 && ws->insp_drag_slider == 31) {
+                    dyn_graph_drag(ws, &ws->app->nodes[sni], false);
+                    fx_notify(ws, sni);
+                    repaint_insp(hwnd, ws);
                     return 0;
                 }
                 if (sni >= 0 && ws->insp_drag_slider == 30) {
@@ -9471,9 +12114,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if (sni >= 0 && ws->insp_drag_slider >= 100) {
-                    fx_insp_drag_slider(ws, &ws->app->nodes[sni], (POINT){ x, y });
+                    fx_insp_drag_slider(ws, &ws->app->nodes[sni]);
                     fx_notify(ws, sni);
-                    InvalidateRect(hwnd, NULL, FALSE);
+                    repaint_insp(hwnd, ws);
                 } else if (sni >= 0) {
                     RataNode* nd = &ws->app->nodes[sni];
                     RECT tr;
@@ -9495,10 +12138,13 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 25: tr = ws->ih.r_insp_vp_sat_slider; break;
                         case 26: tr = ws->ih.r_insp_vp_light_slider; break;
                         case 27: tr = ws->ih.r_insp_venc_q; break;
+                        case 40: tr = ws->ih.r_insp_venc_speed; break;
+                        case 41: tr = ws->ih.r_insp_aenc_off; break;
                         default: insp_mix_rects(ws, ws->insp_drag_slider - 9, &tr, NULL); break;
                     }
                     int tw = tr.right - tr.left;
-                    float t = (tw > 1) ? ((float)(x - tr.left) / (float)tw) : 0.0f;
+                    vdrag_keep_in(ws, tr);
+                    float t = (tw > 1) ? ((ws->vd_x - (float)tr.left) / (float)tw) : 0.0f;
                     if (t < 0.0f) t = 0.0f;
                     if (t > 1.0f) t = 1.0f;
                     switch (ws->insp_drag_slider) {
@@ -9563,7 +12209,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             nd->vp_light = -100.0f + t * 200.0f;
                             break;
                         case 27:
-                            nd->venc_jpeg_q = (uint8_t)(1 + lroundf(t * 99.0f));
+                        case 40:
+                        case 41:
+                            enc_slider_set(nd, ws->insp_drag_slider, t, (wp & MK_SHIFT) != 0);
                             break;
                         default: {
                             float* mp = insp_mix_ptr(nd, ws->insp_drag_slider - 9);
@@ -9584,7 +12232,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ws->eq_drag_pt >= 0) {
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && ws->eq_drag_kind >= 10) {
-                    fx_insp_drag_point(ws, &ws->app->nodes[sni], x, y);
+                    fx_insp_drag_point(ws, &ws->app->nodes[sni]);
                     fx_notify(ws, sni);
                     InvalidateRect(hwnd, NULL, FALSE);
                 } else if (sni >= 0) {
@@ -9853,6 +12501,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             RECT vp = get_canvas_vp(ws);
+            int o_pin = ws->hov_pin_node, o_wire = ws->hov_wire, o_pw = ws->hov_pwire, o_tab = ws->hov_tab_node, o_zone = ws->hov_zone;
+            ws->hov_zone = 0;
             if (ws->modal_mode == MODAL_NONE && PtInRect(&vp, (POINT){ x, y }) &&
                 !PtInRect(&ws->r_bus_panel, (POINT){ x, y }) &&
                 !PtInRect(&ws->r_insp_panel, (POINT){ x, y })) {
@@ -9877,7 +12527,26 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->vp_hov.part = RATA_VP_NONE;
             if (ws->app->map_scope && ws->modal_mode == MODAL_NONE) ws->vp_hov = rata_varpanel_hit(&ws->vpanel, (POINT){ x, y });
 
-            InvalidateRect(hwnd, NULL, FALSE);
+            /* Repaint what the move can have changed */
+            POINT mp = { x, y };
+            if (ws->modal_mode == MODAL_NONE && !ws->app->map_scope && !ws->wiring && GetCapture() != hwnd) {
+                if (get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, mp)) {
+                    ws->hov_zone = PtInRect(&ws->r_insp_content, mp) ? 2 : 0;
+                } else if (PtInRect(&vp, mp) && !(ws->left_open && PtInRect(&ws->r_bus_panel, mp)) && y < ws->h - RATA_SB_H && y >= RATA_TB_H) {
+                    bool hov = ws->hov_pin_node >= 0 || ws->hov_wire >= 0 || ws->hov_pwire >= 0 || ws->hov_tab_node >= 0 || rata_notes_hit(&ws->notes_ui, mp, 0);
+                    ws->hov_zone = hov ? 0 : 1;
+                }
+            }
+            bool calm = o_pin < 0 && o_wire < 0 && o_pw < 0 && o_tab < 0 && ws->hov_zone == o_zone;
+            if (calm && ws->hov_zone == 1) {
+                RECT sb = { 0, ws->h - RATA_SB_H, ws->w, ws->h };
+                if (ws->anim_was) ws->paint_anim = true;   /* a meter waiting to be painted stays just that */
+                InvalidateRect(hwnd, &sb, FALSE);
+            } else if (calm && ws->hov_zone == 2) {
+                repaint_insp(hwnd, ws);
+            } else {
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
@@ -9887,6 +12556,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->mouse_y = pt.y;
             if (ws->modal_mode == MODAL_NOTE) {
                 note_editor_click(hwnd, ws, pt, true);
+                return 0;
+            }
+            if (ws->modal_mode == MODAL_DSP_VAL && ws->modal_inline && ws->modal_param_id == DSP_PARAM_TUNER_REF &&
+                PtInRect(&ws->ih.r_insp_tuner_ref, pt) && strcmp(ws->modal_buf, ws->modal_init) == 0) {
+                /* the first click opened the number: the second one puts 440 back */
+                ws->modal_mode = MODAL_NONE;
+                tuner_ref_set(ws, &ws->app->nodes[ws->modal_node_idx], 440.0f);
+                InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
             if (ws->modal_mode != MODAL_NONE && PtInRect(&ws->r_modal_input, pt)) {
@@ -9953,8 +12630,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt) && PtInRect(&ws->r_insp_content, pt)) {
                     RataNode* nd = &ws->app->nodes[sni];
                     if (rata_node_fx_def(nd)) {
-                        if (ws->modal_mode == MODAL_NONE) fx_insp_dblclk(hwnd, ws, nd, pt);
-                        return 0;
+                        bool did = ws->modal_mode == MODAL_NONE && fx_insp_dblclk(hwnd, ws, nd, pt);
+                        if (did || nd->kind != RATA_NODE_SCREEN) return 0;   /* a Screen has buttons of its own, clicked fast */
                     }
                     if (nd->kind == RATA_NODE_VIDEO_PROC) {
                         bool sc_chg = false;
@@ -10134,9 +12811,19 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             rata_undo_poll(&ws->undo, ws->app, false, GetTickCount(), true);   /* a new action starts a new step */
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             POINT pt = { x, y };
+            ws->mouse_x = x;
+            ws->mouse_y = y;
+            vdrag_begin(ws, (float)x, (float)y);
+            ws->press_insp = false;
+            if (!PtInRect(&ws->r_modal_input, pt)) modal_leave_inline(hwnd, ws);   /* and the click goes on */
             if (ws->vhk_cap >= 0) { ws->vhk_cap = -1; set_toast(ws, L"Key not changed", 1200); InvalidateRect(hwnd, NULL, FALSE); }
             int hk_was_cap = ws->hk_cap_wire;
             if (hk_was_cap >= 0) { ws->hk_cap_wire = -1; InvalidateRect(hwnd, NULL, FALSE); }
+            ws->drag0_node = get_active_insp_node(ws);
+            if (ws->drag0_node >= 0) {
+                ws->drag0_nd = ws->app->nodes[ws->drag0_node];
+                memcpy(ws->drag0_wires, ws->app->wires, sizeof(ws->drag0_wires));
+            }
 
             if (ws->modal_mode == MODAL_NOTE) {
                 note_editor_click(hwnd, ws, pt, false);
@@ -10155,6 +12842,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
+            if (!ws->menu.open) ws->loose = false;
             if (ws->menu.open) {
                 int target_idx = ws->menu.target_idx;
                 /* An Add action picked from a selection menu is a Replace of its node */
@@ -10206,6 +12894,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int sni = get_active_insp_node(ws);
             if (sni >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
                 RataNode* nd = &ws->app->nodes[sni];
+                if (pt.x < ws->r_insp_panel.left + 5) {
+                    ws->insp_drag_slider = 33;
+                    SetCapture(hwnd);
+                    return 0;
+                }
                 if (PtInRect(&ws->r_insp_close, pt)) {
                     ws->insp_node_idx = -1;
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -10219,8 +12912,22 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if (!PtInRect(&ws->r_insp_content, pt)) return 0;
+                ws->press_insp = true;
 
                 if (nd->kind == RATA_NODE_SCREEN) {
+                    if (PtInRect(&ws->ih.r_insp_src_font, pt)) {
+                        src_font_pick(hwnd, ws, sni);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->ih.r_insp_src, pt)) {
+                        if (wcsncmp(nd->dev_id, L"TXT:", 4) == 0) {
+                            src_text_edit(ws, sni);
+                        } else if (src_image_pick(hwnd, ws, nd->dev_id)) {
+                            sync_screen_node_preview_and_layouts(ws->app, sni);
+                            rata_config_save(ws->app);
+                        }
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
                     if (PtInRect(&ws->ih.r_insp_scr_cursor, pt)) {
                         nd->scr_cursor = !nd->scr_cursor;
                         sync_screen_node_preview_and_layouts(ws->app, sni);
@@ -10307,10 +13014,42 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             return 0;
                         }
                     }
+                    if (rata_node_fx_def(nd)) fx_insp_lbutton(hwnd, ws, sni, nd, pt);
                     return 0;
                 }
 
                 if (nd->kind == RATA_NODE_VIDEO_PROC) {
+                    if (PtInRect(&ws->ih.r_insp_vc_lut_clr, pt)) {
+                        nd->vc_lut_path[0] = 0;
+                        rata_export_update_live(ws->app);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->ih.r_insp_vc_lut, pt)) {
+                        wchar_t fbuf[260];
+                        wcscpy(fbuf, nd->vc_lut_path);
+                        OPENFILENAMEW ofn;
+                        memset(&ofn, 0, sizeof(ofn));
+                        ofn.lStructSize = sizeof(ofn);
+                        ofn.hwndOwner   = hwnd;
+                        ofn.lpstrFilter = L"LUT files (*.cube)\0*.cube\0All Files (*.*)\0*.*\0";
+                        ofn.lpstrFile   = fbuf;
+                        ofn.nMaxFile    = 260;
+                        ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                        if (GetOpenFileNameW(&ofn)) {
+                            rata_lut_refresh(fbuf);      /* it may have been edited since it was loaded */
+                            if (rata_lut_load(fbuf)) {
+                                wcscpy(nd->vc_lut_path, fbuf);
+                                rata_export_update_live(ws->app);
+                                rata_config_save(ws->app);
+                            } else {
+                                set_toast(ws, L"Not a readable .cube file", 2200);
+                            }
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
+                        return 0;
+                    }
                     if (PtInRect(&ws->ih.r_insp_vp_type, pt)) {
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_VPROC_TYPE, sni, ws->ih.r_insp_vp_type, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
@@ -10426,6 +13165,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
+                for (int i = 0; i < 2; ++i) {
+                    if (!PtInRect(&ws->ih.r_insp_level[i], pt)) continue;
+                    rata_audio_node_level(ws->audio, sni, i == 1, NULL, &s_clip_seen[sni][i]);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 if (nd->kind == RATA_NODE_AUDIO_PROC && PtInRect(&ws->ih.r_insp_proc_type, pt)) {
                     rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_APROC_TYPE, sni, ws->ih.r_insp_proc_type, ws->w, ws->h, ws->app);
                     InvalidateRect(hwnd, NULL, FALSE); return 0;
@@ -10434,6 +13179,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     fx_insp_lbutton(hwnd, ws, sni, nd, pt);
                     return 0;
                 }
+                if ((nd->kind == RATA_NODE_AUDIO_ENC || nd->kind == RATA_NODE_VIDEO_ENC) && handle_encoder_click(hwnd, ws, sni, pt)) return 0;
                 if (nd->kind == RATA_NODE_AUDIO_ENC) {
                     struct { RECT* r; int grp; } dd[6] = {
                         { &ws->ih.r_insp_aenc_codec, RATA_GRP_AENC_CODEC }, { &ws->ih.r_insp_aenc_sr, RATA_GRP_AENC_SR },
@@ -10467,22 +13213,6 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         else rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_VENC_JPEG_SUB, sni, ws->ih.r_insp_venc_sub, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
                     }
-                    if (nd->kind == RATA_NODE_VIDEO_ENC && ws->ih.r_insp_venc_q.right > ws->ih.r_insp_venc_q.left) {
-                        RECT hit = ws->ih.r_insp_venc_q;
-                        InflateRect(&hit, 0, 5);
-                        if (PtInRect(&hit, pt)) {
-                            if (locked) { set_toast(ws, L"Stop recording before changing the codec", 1800); InvalidateRect(hwnd, NULL, FALSE); return 0; }
-                            int tw = hit.right - hit.left;
-                            float t = (tw > 1) ? (float)(pt.x - hit.left) / (float)tw : 0.0f;
-                            if (t < 0.0f) t = 0.0f;
-                            if (t > 1.0f) t = 1.0f;
-                            nd->venc_jpeg_q = (uint8_t)(1 + lroundf(t * 99.0f));
-                            ws->insp_drag_slider = 27;
-                            SetCapture(hwnd);
-                            InvalidateRect(hwnd, NULL, FALSE);
-                            return 0;
-                        }
-                    }
 
                     if (PtInRect(&ws->ih.r_insp_scr_res, pt)) {
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_RES, sni, ws->ih.r_insp_scr_res, ws->w, ws->h, ws->app);
@@ -10506,6 +13236,20 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     if (PtInRect(&ws->ih.r_insp_scr_fit, pt)) {
                         rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_FIT, sni, ws->ih.r_insp_scr_fit, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->ih.r_insp_scr_filter, pt)) {
+                        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_SCR_FILTER, sni, ws->ih.r_insp_scr_filter, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->ih.r_insp_lay_trans, pt)) {
+                        rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_LAY_TRANS, sni, ws->ih.r_insp_lay_trans, ws->w, ws->h, ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE); return 0;
+                    }
+                    if (PtInRect(&ws->ih.r_insp_lay_trans_var, pt)) {
+                        nd->lay_trans_variant = !nd->lay_trans_variant;
+                        rata_export_update_live(ws->app);
+                        rata_config_save(ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
                     }
                     if (PtInRect(&ws->ih.r_insp_scr_fps, pt)) {
@@ -10625,6 +13369,13 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             InvalidateRect(hwnd, NULL, FALSE);
                             return 0;
                         }
+                        if (PtInRect(&sl->btn_blend, pt) || PtInRect(&sl->btn_filter, pt)) {
+                            bool bm = PtInRect(&sl->btn_blend, pt);
+                            rata_menu_open_node_dropdown(&ws->menu, bm ? RATA_GRP_LAYER_BLEND : RATA_GRP_LAYER_FILTER, wi,
+                                                         bm ? sl->btn_blend : sl->btn_filter, ws->w, ws->h, ws->app);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
                         if (PtInRect(&sl->btn_lock_pos, pt)) {
                             wr->vid_lock_pos = !wr->vid_lock_pos;
                             rata_config_save(ws->app);
@@ -10713,6 +13464,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
                     }
+                    for (int i = 0; i < 17; ++i) {
+                        if (!PtInRect(&ws->ih.r_insp_ch_pair[i], pt)) continue;
+                        nd->ch_pair = (uint8_t)i;
+                        rata_audio_sync(ws->audio);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
                 }
 
                 /* Dry/Wet sliders and percentage boxes (0..6 = Auto-Tune, Pitch, Corr EQ, Comp, Tonal EQ, Limiter, Vibrato) */
@@ -10741,6 +13500,13 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
 
                 /* 1) Tuner */
+                if (PtInRect(&ws->ih.r_insp_tuner_ref, pt)) {
+                    vdrag_begin(ws, (float)pt.x, (float)pt.y);
+                    ws->fx_scrubbing     = false;
+                    ws->insp_drag_slider = 34;
+                    SetCapture(hwnd);
+                    return 0;
+                }
                 if (PtInRect(&ws->ih.r_insp_tuner_btn, pt)) {
                     nd->tuner_on = !nd->tuner_on;
                     rata_audio_sync(ws->audio);
@@ -10786,6 +13552,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     ws->insp_drag_slider = 4;
                     SetCapture(hwnd);
                     rata_audio_sync(ws->audio);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if ((nd->at_mode == RATA_AT_MIDI_FILE || nd->at_mode == RATA_AT_MIDI_IN) && PtInRect(&ws->ih.r_insp_at_midi_ch, pt)) {
+                    rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_AT_MIDI_CH, sni, ws->ih.r_insp_at_midi_ch, ws->w, ws->h, ws->app);
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
@@ -11480,6 +14251,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
+        case WM_CAPTURECHANGED:
+            if (ws && (HWND)lp != hwnd && !ws->releasing_mouse) end_drags(hwnd, ws, false);
+            return 0;
         case WM_LBUTTONUP: {
             if (!ws) break;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
@@ -11487,7 +14261,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->scr_crop_drag_mode >= 0) {
                 ws->scr_crop_drag_mode = -1;
-                ReleaseCapture();
+                release_mouse(ws);
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0) sync_screen_node_preview_and_layouts(ws->app, sni);
                 rata_config_save(ws->app);
@@ -11497,7 +14271,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->lay_drag_wire >= 0) {
                 ws->lay_drag_wire = -1;
-                ReleaseCapture();
+                release_mouse(ws);
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0) rata_export_update_live(ws->app);
                 rata_config_save(ws->app);
@@ -11505,10 +14279,26 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
+            if (ws->insp_drag_slider == 34 && !ws->fx_scrubbing) {
+                int sni = get_active_insp_node(ws);
+                ws->insp_drag_slider = 0;
+                release_mouse(ws);
+                if (sni >= 0) open_dsp_modal(ws, sni, DSP_PARAM_TUNER_REF, "Reference A4 (Hz)", ws->app->nodes[sni].tuner_ref, 2);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (ws->insp_drag_slider >= FX_DRAG_VALUE && !ws->fx_scrubbing) {   /* pressed and let go: typed */
+                int i = ws->insp_drag_slider - FX_DRAG_VALUE, sni = get_active_insp_node(ws);
+                ws->insp_drag_slider = 0;
+                release_mouse(ws);
+                if (sni >= 0 && rata_node_fx_def(&ws->app->nodes[sni])) fx_open_value(hwnd, ws, sni, &ws->app->nodes[sni], i, 0);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if (ws->insp_drag_slider != 0 || ws->eq_drag_pt >= 0) {
                 ws->insp_drag_slider = 0;
                 ws->eq_drag_pt       = -1;
-                ReleaseCapture();
+                release_mouse(ws);
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && ws->app->nodes[sni].kind == RATA_NODE_SCREEN) {
                     sync_screen_node_preview_and_layouts(ws->app, sni);
@@ -11524,7 +14314,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 bool drop = ws->panel_dragging;
                 ws->panel_drag_pending = false;
                 ws->panel_dragging     = false;
-                ReleaseCapture();
+                release_mouse(ws);
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
                 RECT vp = get_canvas_vp(ws);
                 POINT pt = { x, y };
@@ -11568,8 +14358,38 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 ws->wiring       = false;
                 ws->hov_pin_node = -1;
-                ReleaseCapture();
+                release_mouse(ws);
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
+                {
+                    /* Let go over the empty map: what can be added at its end */
+                    POINT pt = { x, y };
+                    float px = 0.0f, py = 0.0f;
+                    rata_canvas_get_pin_pos(ws->app, vp, ws->wire_src_node, ws->wire_src_is_in, ws->wire_src_pin, &px, &py);
+                    const RataNode* sn = &ws->app->nodes[ws->wire_src_node];
+                    RataMedia md = rata_graph_pin_media(ws->app, ws->wire_src_node, ws->wire_src_is_in, ws->wire_src_pin);
+                    if (pn < 0 && md != RATA_MEDIA_NONE && PtInRect(&vp, pt) && !(ws->left_open && PtInRect(&ws->r_bus_panel, pt)) &&
+                        !(get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, pt)) &&
+                        rata_canvas_hit_node(ws->app, vp, x, y) < 0 && hypotf((float)x - px, (float)y - py) > 40.0f) {
+                        int off = (int)(40.0f * ws->app->cfg.zoom);
+                        ws->ctx_menu_x   = x;
+                        ws->ctx_menu_y   = ws->wire_src_is_in ? y - off : y + off;   /* its pins near the wire's end */
+                        ws->replace_node = -1;
+                        int grp = (md == RATA_MEDIA_AUDIO) ? RATA_GRP_ADD_AUDIO : RATA_GRP_ADD_VIDEO;
+                        bool to_export = !ws->wire_src_is_in && rata_node_is_encoder(sn->kind), enc = ws->wire_src_is_in && rata_node_is_export(sn->kind);
+                        if (enc) {   /* an export takes encoders only */
+                            RataMenuResult add = { md == RATA_MEDIA_AUDIO ? RATA_ACT_ADD_AUDIO_ENC : RATA_ACT_ADD_VIDEO_ENC, 0 };
+                            ws->loose = true;
+                            apply_menu_action(hwnd, ws, add, -1);
+                            ws->loose = false;
+                        } else {
+                            ws->loose = true;
+                            rata_menu_open_ctx(&ws->menu, to_export ? RATA_GRP_ADD_EXPORT : grp, -1, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
+                            ws->menu.wire_from = ws->wire_src_is_in ? 2 : 1;
+                            rata_menu_relayout(&ws->menu, ws->app);
+                            ws->menu_open_ms = GetTickCount();
+                        }
+                    }
+                }
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
@@ -11577,7 +14397,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ws->note_drag >= 0) {
                 ws->note_drag     = -1;
                 ws->note_resizing = false;
-                ReleaseCapture();
+                release_mouse(ws);
                 rata_config_save(ws->app);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -11585,7 +14405,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->dragging_nodes) {
                 ws->dragging_nodes = false;
-                ReleaseCapture();
+                release_mouse(ws);
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
                 rata_config_save(ws->app);
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -11594,7 +14414,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             if (ws->panning) {
                 ws->panning = false;
-                ReleaseCapture();
+                release_mouse(ws);
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
                 rata_config_save(ws->app);
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -11633,7 +14453,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                 }
                 ws->marquee = false;
-                ReleaseCapture();
+                release_mouse(ws);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
@@ -11643,16 +14463,18 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!ws) break;
             if (ws->panning) {
                 ws->panning = false;
-                ReleaseCapture();
+                release_mouse(ws);
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
                 rata_config_save(ws->app);
             }
             return 0;
         }
         case WM_RBUTTONDOWN: {
+            if (ws) modal_leave_inline(hwnd, ws);
             if (!ws || ws->modal_mode != MODAL_NONE || ws->panning || ws->dragging_nodes || ws->wiring || ws->marquee) break;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             POINT pt = { x, y };
+            ws->menu_open_ms = GetTickCount();
             ws->ctx_menu_x = x;
             ws->ctx_menu_y = y;
 
@@ -11862,7 +14684,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         }
                         /* Replace lists devices: refresh them like the Add menu does */
                         RataNodeKind k = ws->app->nodes[single_n].kind;
-                        if (!repl_mixed && (rata_node_is_wasapi(k) || k == RATA_NODE_SCREEN)) rata_devices_enum(&ws->app->devs);
+                        if (!repl_mixed && (rata_node_is_wasapi(k) || k == RATA_NODE_SCREEN)) start_async_dev_enum(hwnd, ws, RATA_ENUM_ALL);
                     }
                     int ins_media = sel_insert_media(ws);
                     int sel_m_cnt = notes_selected_count(ws);
@@ -11921,6 +14743,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         }
                         ws->menu.sel_cam = (ns == 0 || !rata_stream_vcam_supported(NULL, 0)) ? -1 : (reg == ns ? 1 : 0);
                     }
+                    ws->menu.can_copy_set  = sel_n_cnt == 1 && single_n >= 0 && settings_kind(&ws->app->nodes[single_n]);
+                    for (int i = 0; i < RATA_MAX_NODES && !ws->menu.can_paste_set; ++i) ws->menu.can_paste_set = ws->sel_nodes[i] && settings_fit(ws, i);
                     ws->menu.replace_node  = single_n;
                     ws->menu.replace_mixed = repl_mixed;
                     {
@@ -11932,13 +14756,17 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
 
-                rata_devices_enum(&ws->app->devs);
+                start_async_dev_enum(hwnd, ws, RATA_ENUM_ALL);   /* usually changes nothing: drivers tell when they do */
+                ws->loose = false;
                 rata_menu_open(&ws->menu, x, y, ws->w, ws->h - RATA_SB_H, ws->app);
+                ws->menu.can_paste = IsClipboardFormatAvailable(clip_format()) != 0;
+                if (ws->menu.can_paste) rata_menu_relayout(&ws->menu, ws->app);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
         }
         case WM_MOUSEWHEEL: {
+            if (ws) modal_leave_inline(hwnd, ws);
             if (!ws || ws->modal_mode != MODAL_NONE) break;
             if (ws->menu.open) rata_menu_close(&ws->menu);
 
@@ -11946,7 +14774,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ScreenToClient(hwnd, &pt);
             short delta = GET_WHEEL_DELTA_WPARAM(wp);
             if (ws->left_open && PtInRect(&ws->r_bus_panel, pt)) {
-                rata_library_scroll(&ws->lib, (delta > 0) ? -64 : 64);
+                ws->wheel_rest += (float)delta * 64.0f / (float)WHEEL_DELTA;
+                int px = (int)ws->wheel_rest;
+                ws->wheel_rest -= (float)px;
+                rata_library_scroll(&ws->lib, -px);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
@@ -11966,9 +14797,25 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
             }
+            if (get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_content, pt) && GetCapture() != hwnd) {
+                int sni = get_active_insp_node(ws);
+                RataNode* nd = &ws->app->nodes[sni];
+                float notches = (float)delta / (float)WHEEL_DELTA;
+                if (delta != 0 && PtInRect(&ws->ih.r_insp_tuner_ref, pt)) {
+                    tuner_ref_set(ws, nd, roundf((nd->tuner_ref + notches * (key_down(VK_SHIFT) ? 0.1f : 1.0f)) * 100.0f) / 100.0f);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (delta != 0 && rata_node_fx_def(nd)) {
+                    if (key_down(VK_CONTROL) && fx_wheel_at(hwnd, ws, nd, pt, notches, key_down(VK_SHIFT))) return 0;
+                    if (eq_band_wheel(hwnd, ws, nd, pt, notches, key_down(VK_SHIFT))) return 0;
+                }
+            }
             if (get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, pt)) {
-                int step = (delta > 0) ? -42 : 42;
-                ws->insp_scroll += step;
+                ws->wheel_rest += (float)delta * 42.0f / (float)WHEEL_DELTA;
+                int px = (int)ws->wheel_rest;
+                ws->wheel_rest -= (float)px;
+                ws->insp_scroll -= px;
                 if (ws->insp_scroll < 0) ws->insp_scroll = 0;
                 if (ws->insp_scroll > ws->insp_max_scroll) ws->insp_scroll = ws->insp_max_scroll;
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -11980,13 +14827,30 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 pt.y = (vp.top  + vp.bottom) / 2;
             }
 
-            float step = (GetKeyState(VK_SHIFT) & 0x8000) ? 0.05f : 0.10f;
-            float new_z = ws->app->cfg.zoom + ((delta > 0) ? step : -step);
-            new_z = roundf(new_z / step) * step;
+            /* The same proportion at every zoom, as far as the wheel (or the touchpad) turned */
+            float n = (float)delta / (float)WHEEL_DELTA, old_z = ws->app->cfg.zoom;
+            float new_z = old_z * powf((GetKeyState(VK_SHIFT) & 0x8000) ? 1.03f : 1.1f, n);
+            if (delta % WHEEL_DELTA == 0) {
+                new_z = roundf(new_z * 100.0f) / 100.0f;
+                if ((old_z < 1.0f && new_z > 1.0f) || (old_z > 1.0f && new_z < 1.0f)) new_z = 1.0f;   /* never past 100 % */
+            }
             rata_canvas_zoom_at_screen(&ws->app->cfg, &ws->anim, vp, (float)pt.x, (float)pt.y, new_z);
             rata_config_save(ws->app);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
+        }
+        case WM_MOUSEHWHEEL: {
+            if (!ws || ws->modal_mode != MODAL_NONE || GetCapture() == hwnd) break;
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            ScreenToClient(hwnd, &pt);
+            RECT vp = get_canvas_vp(ws);
+            if (!PtInRect(&vp, pt) || (ws->left_open && PtInRect(&ws->r_bus_panel, pt)) ||
+                (get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, pt))) break;
+            if (ws->menu.open) rata_menu_close(&ws->menu);
+            rata_canvas_pan_by_pixels(&ws->app->cfg, &ws->anim, -(float)GET_WHEEL_DELTA_WPARAM(wp) * 60.0f / (float)WHEEL_DELTA, 0.0f);
+            rata_config_save(ws->app);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return TRUE;
         }
         case WM_HOTKEY:
             if (ws && wp >= RATA_HOTKEY_BASE && wp < (WPARAM)(RATA_HOTKEY_BASE + RATA_MAX_WIRES)) {
@@ -12028,7 +14892,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ws->modal_mode == MODAL_NONE && (GetKeyState(VK_CONTROL) & 0x8000) && wp == 'F') {
                 ws->left_open = true;
                 ws->lib.search_focus = true;
-                lib_poll_sources(ws, true);
+                lib_poll_sources(hwnd, ws, true);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
@@ -12036,6 +14900,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (wp == VK_ESCAPE) {
                     ws->modal_mode = MODAL_NONE; ws->replace_node = -1;
                     ws->modal_te.mouse_sel = false;
+                } else if (ws->modal_mode == MODAL_DSP_VAL && wp == VK_TAB) {
+                    modal_tab(hwnd, ws, key_down(VK_SHIFT) ? -1 : 1);
+                } else if (ws->modal_mode == MODAL_DSP_VAL && (wp == VK_UP || wp == VK_DOWN)) {
+                    modal_nudge(ws, wp == VK_UP ? 1 : -1);
                 } else {
                     modal_field_key(hwnd, ws, (UINT)wp);
                 }
@@ -12052,9 +14920,60 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         return 0;
                     }
                     if (wp == 'A') { map_select_all(hwnd, ws); return 0; }
+                    if (wp == 'O' || wp == 'S') {
+                        if (GetCapture() != hwnd && !(lp & (1 << 30))) {
+                            if (ws->menu.open) rata_menu_close(&ws->menu);
+                            project_dialog(hwnd, ws, wp == 'S');
+                        }
+                        return 0;
+                    }
+                    bool edit = GetCapture() != hwnd && !(lp & (1 << 30));
+                    if (wp == 'C' || wp == 'V' || wp == 'X' || wp == 'D') {
+                        if (!edit) return 0;
+                        if (ws->menu.open) rata_menu_close(&ws->menu);
+                        if (wp == 'C' && shift)      settings_copy(hwnd, ws);
+                        else if (wp == 'V' && shift) settings_paste(hwnd, ws);
+                        else if (wp == 'C')          sel_copy(hwnd, ws);
+                        else if (wp == 'D')          sel_duplicate(hwnd, ws);
+                        else if (wp == 'X') {
+                            RataMenuResult cut = { RATA_ACT_SEL_CUT, 0 };
+                            apply_menu_action(hwnd, ws, cut, -1);
+                        } else {
+                            /* at the mouse when it is over the map */
+                            RECT vp = get_canvas_vp(ws);
+                            POINT mp = { ws->mouse_x, ws->mouse_y };
+                            int cx = mp.x, cy = mp.y;
+                            if (!PtInRect(&vp, mp) || (ws->left_open && PtInRect(&ws->r_bus_panel, mp)) ||
+                                (get_active_insp_node(ws) >= 0 && PtInRect(&ws->r_insp_panel, mp))) visible_map_center(ws, &cx, &cy);
+                            sel_paste(hwnd, ws, cx, cy);
+                        }
+                        return 0;
+                    }
+                    if (wp == 'L') {
+                        if (!edit) return 0;
+                        if (ws->menu.open) rata_menu_close(&ws->menu);
+                        map_arrange(hwnd, ws, !shift);   /* the selection; with Shift, or without one, everything */
+                        return 0;
+                    }
+                    if (wp == '0' || wp == VK_NUMPAD0) {
+                        RataMenuResult z = { RATA_ACT_ZOOM_100, 0 };
+                        apply_menu_action(hwnd, ws, z, -1);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                }
+                if (wp == VK_F2 && GetCapture() != hwnd && !ws->menu.open) { node_rename_open(hwnd, ws); return 0; }
+                if (wp == VK_HOME && GetCapture() != hwnd) { map_fit(hwnd, ws, key_down(VK_SHIFT)); return 0; }
+                if (wp >= VK_LEFT && wp <= VK_DOWN && GetCapture() != hwnd && !ws->menu.open) {
+                    float st = key_down(VK_SHIFT) ? 1.0f : 8.0f;
+                    if (sel_nudge(hwnd, ws, wp == VK_LEFT ? -st : wp == VK_RIGHT ? st : 0.0f, wp == VK_UP ? -st : wp == VK_DOWN ? st : 0.0f)) return 0;
                 }
                 if (!(lp & (1 << 30)) && vhotkey_local(hwnd, ws, wp)) return 0;   /* a position key */
                 if (handle_kbd_midi_key(hwnd, ws, wp, lp, true)) {
+                    return 0;
+                }
+                if (wp == VK_TAB && !ws->menu.open && GetCapture() != hwnd && get_active_insp_node(ws) >= 0) {
+                    modal_tab(hwnd, ws, key_down(VK_SHIFT) ? -1 : 1);
                     return 0;
                 }
                 if (wp == VK_DELETE) {
@@ -12079,15 +14998,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if (wp == VK_ESCAPE) {
-                    if (ws->panel_drag_pending) {
-                        ws->panel_drag_pending = false;
-                        ws->panel_dragging = false;
-                        ReleaseCapture();
-                        InvalidateRect(hwnd, NULL, FALSE);
-                        return 0;
-                    }
-                    if (ws->wiring)  { ws->wiring = false; ReleaseCapture(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
-                    if (ws->marquee) { ws->marquee = false; ReleaseCapture(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                    if (GetCapture() == hwnd) { end_drags(hwnd, ws, true); return 0; }   /* as if the drag never was */
                     if (ws->menu.open) { rata_menu_close(&ws->menu); InvalidateRect(hwnd, NULL, FALSE); return 0; }
                     if (ws->notes_ui.open_node >= 0 || ws->notes_ui.open_param_node >= 0) {
                         ws->notes_ui.open_node       = -1;
@@ -12101,7 +15012,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         case WM_KEYUP: {
-            if (ws && ws->modal_mode == MODAL_NONE) {
+            if (ws) {   /* with a dialog open too: the key may have been held when it opened */
                 if (handle_kbd_midi_key(hwnd, ws, wp, lp, false)) {
                     return 0;
                 }
@@ -12137,8 +15048,30 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_CLOSE:
+            if (ws && !ws->close_ok && recording_or_live(ws)) {
+                if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                end_drags(hwnd, ws, false);
+                if (ws->menu.open) rata_menu_close(&ws->menu);
+                open_modal(ws, MODAL_CONFIRM_CLOSE, -1, "");
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if (ws) save_window_placement(hwnd, ws->app);
             DestroyWindow(hwnd);
+            return 0;
+        case WM_QUERYENDSESSION:
+            /* Shutting down or signing out: everything is finished in WM_ENDSESSION. The reason is
+               what Windows shows if that takes longer than it likes to wait. */
+            if (ws && recording_or_live(ws)) ShutdownBlockReasonCreate(hwnd, L"RATA is finishing a recording");
+            return TRUE;
+        case WM_ENDSESSION:
+            if (ws && wp) {
+                save_window_placement(hwnd, ws->app);
+                rata_config_flush(ws->app, true);
+                rata_stream_shutdown_all();
+                rata_export_shutdown_all();
+            }
+            ShutdownBlockReasonDestroy(hwnd);
             return 0;
         case WM_DESTROY:
             if (ws) {
@@ -12150,6 +15083,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 while (PeekMessageW(&dm, hwnd, RATA_MSG_DEV_READY, RATA_MSG_DEV_READY, PM_REMOVE)) {
                     free((void*)dm.lParam);
                 }
+                free(ws->devs_pending);
+                keep_awake(ws, 0);
+                rata_config_flush(ws->app, true);   /* before anything below can hang or fail */
                 rata_stream_shutdown_all();
                 rata_export_shutdown_all();
                 rata_screen_shutdown_all();
@@ -12157,9 +15093,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (ws->watcher) { rata_devices_watch_stop(ws->watcher); ws->watcher = NULL; }
                 rata_config_save(ws->app);
                 free_bg_images(ws);
-                free(ws->insp_bg); ws->insp_bg = NULL;
-                free(ws->lib_cache); ws->lib_cache = NULL;
                 rata_surface_free(&ws->surf);
+                rata_canvas_free_fonts();
                 if (ws->f_title) DeleteObject(ws->f_title);
                 if (ws->f_bold)  DeleteObject(ws->f_bold);
                 if (ws->f_reg)   DeleteObject(ws->f_reg);

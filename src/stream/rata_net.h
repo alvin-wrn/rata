@@ -16,6 +16,10 @@ typedef struct RataNet RataNet;
 RataNet* rata_net_connect(const char* host, uint16_t port, bool tls, int timeout_ms, volatile long* abort,
                           char* err, size_t err_cap);
 
+/* Bytes Windows holds back for this connection: what is in there is already late for the
+   viewer, and a slow link only shows once it is full */
+void rata_net_send_buffer(RataNet* n, uint32_t bytes);
+
 /* Sends everything or fails (false: the connection is gone). */
 bool rata_net_send(RataNet* n, const void* data, size_t len);
 

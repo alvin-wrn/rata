@@ -27,10 +27,11 @@ bool rata_graph_can_connect_any_scope(const RataAppState* st, int src_node, int 
 /* Removes every wire that is no longer valid (bad indices, rules). Returns removed count. */
 int  rata_graph_prune_invalid(RataAppState* st);
 
-/* Processing order of all used nodes so that every node comes after the nodes feeding it.
-   Wires into a Bus do not order (a Bus is read at the start of a step and written at the end).
-   Works on bare arrays so engines can run it on their snapshots. Returns the node count. */
-int  rata_graph_topo_order(const RataNode* nodes, const RataWire* wires, int* out_order);
+/* Processing order of nodes 0 .. n-1 so that every node comes after the nodes feeding it, from
+   the edges src[e] -> dst[e] that order them (leave out wires into a Bus: it is read at the start
+   of a step and written at the end). Works on bare arrays so engines can run it on their
+   snapshots. out_order takes n entries, work 2 * n. */
+void rata_graph_topo_order(int n, const int* src, const int* dst, int n_edges, int* out_order, int* work);
 
 /* Walks upstream from src_node through Video Processors. Writes the processors in
    processing order (closest to the root first) and returns the root node (Screen or

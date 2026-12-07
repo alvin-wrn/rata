@@ -47,14 +47,25 @@ void   rata_pcm_quantize(RataPcmConv* c, const float* in, size_t frames, int bit
 /* Writes the WAVEFORMATEX(TENSIBLE) of a PCM stream (also used by AVI). Returns its size. */
 size_t rata_pcm_waveformat(uint8_t out[40], uint32_t rate, int channels, RataPcmFormat fmt);
 
+/* What a file says about its recording (Broadcast WAV and iXML chunks, FLAC tags). `start` is
+   the local time of its first sample: the time stamp editors and recorders line files up with. */
+typedef struct RataMediaInfo {
+    const char* title;       /* UTF-8, may be NULL */
+    SYSTEMTIME  start;
+} RataMediaInfo;
+
 typedef struct RataWavWriter RataWavWriter;
 
-RataWavWriter* rata_wav_open(const wchar_t* path, uint32_t rate, int channels, RataPcmFormat fmt, RataDither dither);
+/* info may be NULL: no recording information */
+RataWavWriter* rata_wav_open(const wchar_t* path, uint32_t rate, int channels, RataPcmFormat fmt, RataDither dither,
+                             const RataMediaInfo* info);
 bool           rata_wav_write(RataWavWriter* w, const float* interleaved, size_t frames);
 uint64_t       rata_wav_frames(const RataWavWriter* w);
+uint64_t       rata_wav_size(const RataWavWriter* w);
 /* Puts the true sizes in the header now (and flushes), so a crash leaves a playable file */
 bool           rata_wav_refresh(RataWavWriter* w);
-/* Finalizes sizes (RF64 past 4 GB) and frees; false if any write failed */
+/* Finalizes sizes (RF64 past 4 GB) and frees; false if any write failed (what reached the disk
+   is left as a playable file) */
 bool           rata_wav_close(RataWavWriter* w);
 
 #endif

@@ -17,6 +17,7 @@
 #define CS_VIDEO    6
 #define CS_AUDIO    7
 #define IN_SLOTS    64
+#define IN_MSG_MAX  (16u * 1024u * 1024u)   /* a message length has 24 bits */
 
 #define MSG_SET_CHUNK  1
 #define MSG_ABORT      2
@@ -34,6 +35,7 @@
 typedef struct Buf { uint8_t* p; size_t n, cap; } Buf;
 
 typedef struct InChunk {
+    uint32_t csid;        /* chunk stream of this slot, 0 = free */
     uint32_t ts, ts_delta, len, sid, got;
     uint8_t  type;
     bool     ext;
@@ -158,9 +160,9 @@ static bool amf_read(Rd* r, int depth, char* str, size_t str_cap, double* num, R
             bool is_str = r->i < r->n && r->p[r->i] == 0x02;
             if (!amf_read(r, depth + 1, sv, sizeof(sv), NULL, rep)) return false;
             if (rep && is_str) {
-                if (strcmp(key, "code") == 0)        snprintf(rep->code, sizeof(rep->code), "%s", sv);
-                else if (strcmp(key, "level") == 0)  snprintf(rep->level, sizeof(rep->level), "%s", sv);
-                else if (strcmp(key, "description") == 0) snprintf(rep->desc, sizeof(rep->desc), "%s", sv);
+                if (strcmp(key, "code") == 0)        snprintf(rep->code, sizeof(rep->code), "%.*s", (int)sizeof(rep->code) - 1, sv);
+                else if (strcmp(key, "level") == 0)  snprintf(rep->level, sizeof(rep->level), "%.*s", (int)sizeof(rep->level) - 1, sv);
+                else if (strcmp(key, "description") == 0) snprintf(rep->desc, sizeof(rep->desc), "%.*s", (int)sizeof(rep->desc) - 1, sv);
             }
         }
     }
@@ -271,7 +273,13 @@ static void handle_message(RataRtmp* r, uint8_t type, const uint8_t* p, uint32_t
     case MSG_SET_CHUNK:
         if (n >= 4) {
             uint32_t c = (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) & 0x7FFFFFFFu;
-            if (c >= 1) r->in_chunk = c;
+            if (c >= 1) r->in_chunk = c > IN_MSG_MAX ? IN_MSG_MAX : c;
+        }
+        break;
+    case MSG_ABORT:          /* the rest of a half sent message never comes */
+        if (n >= 4) {
+            uint32_t id = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+            for (int i = 0; i < IN_SLOTS; ++i) if (id && r->in[i].csid == id) r->in[i].got = 0;
         }
         break;
     case MSG_WIN_ACK:
@@ -297,6 +305,23 @@ static void handle_message(RataRtmp* r, uint8_t type, const uint8_t* p, uint32_t
     }
 }
 
+/* State of a chunk stream. The ids go up to 65599: each one takes a slot of its own, and when
+   all are taken one that is not in the middle of a message is given away. */
+static InChunk* in_slot(RataRtmp* r, uint32_t csid, bool full_header) {
+    InChunk* idle = NULL;
+    for (int i = 0; i < IN_SLOTS; ++i) {
+        InChunk* c = &r->in[i];
+        if (c->csid == csid) return c;
+        if (c->got == 0 && (!idle || (idle->csid && !c->csid))) idle = c;
+    }
+    if (!idle || !full_header) return NULL;     /* a new stream starts with a full header */
+    idle->csid = csid;
+    idle->ts = idle->ts_delta = idle->len = idle->sid = 0;
+    idle->type = 0;
+    idle->ext  = false;
+    return idle;
+}
+
 /* Reads one chunk; 1 when it completed a message (handled), 0 when more chunks are needed,
    -1 on error */
 static int read_chunk(RataRtmp* r, int timeout_ms) {
@@ -306,7 +331,8 @@ static int read_chunk(RataRtmp* r, int timeout_ms) {
     uint32_t csid = b0 & 0x3F;
     if (csid == 0) { uint8_t x; if (!rd_bytes(r, &x, 1, timeout_ms)) return -1; csid = 64u + x; }
     else if (csid == 1) { uint8_t x[2]; if (!rd_bytes(r, x, 2, timeout_ms)) return -1; csid = 64u + x[0] + 256u * x[1]; }
-    InChunk* c = &r->in[csid % IN_SLOTS];
+    InChunk* c = in_slot(r, csid, fmt <= 1);    /* some servers open with the short header */
+    if (!c) return -1;
 
     uint8_t h[11];
     uint32_t tsf = 0;
@@ -315,7 +341,9 @@ static int read_chunk(RataRtmp* r, int timeout_ms) {
         if (!rd_bytes(r, h, hl, timeout_ms)) return -1;
         tsf = ((uint32_t)h[0] << 16) | ((uint32_t)h[1] << 8) | h[2];
         if (fmt <= 1) {
-            c->len  = ((uint32_t)h[3] << 16) | ((uint32_t)h[4] << 8) | h[5];
+            uint32_t len = ((uint32_t)h[3] << 16) | ((uint32_t)h[4] << 8) | h[5];
+            if (c->got && len != c->len) c->got = 0;     /* another message: the unfinished one is dropped */
+            c->len  = len;
             c->type = h[6];
         }
         if (fmt == 0) c->sid = (uint32_t)h[7] | ((uint32_t)h[8] << 8) | ((uint32_t)h[9] << 16) | ((uint32_t)h[10] << 24);
@@ -331,7 +359,7 @@ static int read_chunk(RataRtmp* r, int timeout_ms) {
         else if (fmt <= 2) { c->ts_delta = tsf; c->ts += tsf; }
         else               { c->ts += c->ts_delta; }
     }
-    if (c->len > 16u * 1024u * 1024u) return -1;
+    if (c->len > IN_MSG_MAX || c->got > c->len) return -1;
     if (c->buf_cap < c->len) {
         uint8_t* nb = (uint8_t*)realloc(c->buf, c->len ? c->len : 1);
         if (!nb) return -1;
@@ -402,34 +430,53 @@ bool rata_rtmp_parse_url(const char* url, const char* key, RataRtmpUrl* out, cha
     if (hl == 0 || hl >= sizeof(hostport)) { snprintf(err, err_cap, "The server URL has no host"); return false; }
     memcpy(hostport, p, hl);
     hostport[hl] = '\0';
+    if (strchr(hostport, '@')) { snprintf(err, err_cap, "A user and password in the server URL are not supported"); return false; }
+    /* [IPv6]:port or host:port */
+    char* name  = hostport;
     char* colon = strrchr(hostport, ':');
-    if (colon && !strchr(hostport, ']')) {
+    bool  v6    = hostport[0] == '[';
+    if (v6) {
+        char* end = strchr(hostport, ']');
+        if (!end || end == hostport + 1 || (end[1] && end[1] != ':')) { snprintf(err, err_cap, "The server address is not valid"); return false; }
+        colon = end[1] ? end + 1 : NULL;
+        *end  = '\0';
+        name  = hostport + 1;
+    }
+    if (colon) {
         long pv = strtol(colon + 1, NULL, 10);
         if (pv <= 0 || pv > 65535) { snprintf(err, err_cap, "The server port is not valid"); return false; }
         out->port = (uint16_t)pv;
         *colon = '\0';
     }
-    snprintf(out->host, sizeof(out->host), "%s", hostport);
+    if (!name[0]) { snprintf(err, err_cap, "The server URL has no host"); return false; }
+    snprintf(out->host, sizeof(out->host), "%s", name);
 
-    /* Path: app is the first segment; the rest (if any) is the stream key */
+    /* Path: with a separate key all of it is the application (some servers use several levels);
+       without one, the application is the first segment and the rest is the key */
     char path[900] = "";
+    if (slash && strlen(slash + 1) >= sizeof(path)) { snprintf(err, err_cap, "The server URL is too long"); return false; }
     if (slash) snprintf(path, sizeof(path), "%s", slash + 1);
     size_t pl = strlen(path);
     while (pl > 0 && (path[pl - 1] == ' ' || path[pl - 1] == '\r' || path[pl - 1] == '\n')) path[--pl] = '\0';
-    char* rest = strchr(path, '/');
-    if (rest) *rest++ = '\0';
+    while (key && *key == ' ') key++;
+    char* rest = NULL;
+    if (key && key[0]) while (pl > 0 && path[pl - 1] == '/') path[--pl] = '\0';
+    else if ((rest = strchr(path, '/')) != NULL) *rest++ = '\0';
     if (!path[0]) { snprintf(err, err_cap, "The server URL has no application (rtmp://host/app)"); return false; }
-    snprintf(out->app, sizeof(out->app), "%s", path);
+    if (strlen(path) >= sizeof(out->app)) { snprintf(err, err_cap, "The application in the server URL is too long"); return false; }
+    memcpy(out->app, path, strlen(path) + 1);
     const char* k = (key && key[0]) ? key : (rest && rest[0] ? rest : "");
     while (*k == ' ') k++;
+    if (strlen(k) >= sizeof(out->key)) { snprintf(err, err_cap, "The stream key is too long"); return false; }
     snprintf(out->key, sizeof(out->key), "%s", k);
     size_t kl = strlen(out->key);
     while (kl > 0 && (out->key[kl - 1] == ' ' || out->key[kl - 1] == '\r' || out->key[kl - 1] == '\n')) out->key[--kl] = '\0';
     if (!out->key[0]) { snprintf(err, err_cap, "Set the stream key"); return false; }
 
     bool def_port = out->port == (out->tls ? 443 : 1935);
-    if (def_port) snprintf(out->tc_url, sizeof(out->tc_url), "%s://%s/%s", out->tls ? "rtmps" : "rtmp", out->host, out->app);
-    else          snprintf(out->tc_url, sizeof(out->tc_url), "%s://%s:%u/%s", out->tls ? "rtmps" : "rtmp", out->host, (unsigned)out->port, out->app);
+    const char *b0 = v6 ? "[" : "", *b1 = v6 ? "]" : "";
+    if (def_port) snprintf(out->tc_url, sizeof(out->tc_url), "%s://%s%s%s/%s", out->tls ? "rtmps" : "rtmp", b0, out->host, b1, out->app);
+    else          snprintf(out->tc_url, sizeof(out->tc_url), "%s://%s%s%s:%u/%s", out->tls ? "rtmps" : "rtmp", b0, out->host, b1, (unsigned)out->port, out->app);
     return true;
 }
 
@@ -570,6 +617,11 @@ bool rata_rtmp_poll(RataRtmp* r, char* err, size_t err_cap) {
 }
 
 uint64_t rata_rtmp_bytes_sent(const RataRtmp* r) { return r ? rata_net_bytes_sent(r->net) : 0; }
+
+void rata_rtmp_set_rate(RataRtmp* r, uint32_t kbps) {
+    uint32_t b = kbps * 1000u / 16u;
+    if (r) rata_net_send_buffer(r->net, b < 131072u ? 131072u : (b > 4194304u ? 4194304u : b));
+}
 
 void rata_rtmp_close(RataRtmp* r) {
     if (!r) return;

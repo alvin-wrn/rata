@@ -187,6 +187,51 @@ static bool tls_handshake(RataNet* n, const char* host, int timeout_ms, char* er
     return n->enc != NULL;
 }
 
+/* ---- Name lookup ---------------------------------------------------------------------- */
+typedef INT (WSAAPI *AddrCancelFn)(LPHANDLE);
+typedef INT (WSAAPI *AddrResultFn)(LPOVERLAPPED);
+
+/* Finds the addresses of a host; gives up on the timeout or as soon as *abort is set (a plain
+   lookup can block for many seconds without a network). The caller frees *res. */
+static int lookup(const char* host, uint16_t port, int timeout_ms, volatile long* abort, ADDRINFOEXW** res) {
+    wchar_t wh[256], wp[8];
+    *res = NULL;
+    if (!MultiByteToWideChar(CP_UTF8, 0, host, -1, wh, 256)) return WSAHOST_NOT_FOUND;
+    swprintf(wp, 8, L"%u", (unsigned)port);
+    HMODULE m = GetModuleHandleW(L"ws2_32.dll");
+    FARPROC fp = m ? GetProcAddress(m, "GetAddrInfoExCancel") : NULL;
+    AddrCancelFn cancel = NULL;
+    if (fp) memcpy(&cancel, &fp, sizeof(cancel));
+    fp = m ? GetProcAddress(m, "GetAddrInfoExOverlappedResult") : NULL;
+    AddrResultFn result = NULL;
+    if (fp) memcpy(&result, &fp, sizeof(result));
+    ADDRINFOEXW hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return WSA_NOT_ENOUGH_MEMORY;
+    HANDLE op = NULL;
+    int r = GetAddrInfoExW(wh, wp, NS_DNS, NULL, &hints, res, NULL, &ov, NULL, &op);
+    if (r == WSA_IO_PENDING) {
+        ULONGLONG t0 = GetTickCount64();
+        bool gave_up = false;
+        while (WaitForSingleObject(ov.hEvent, 50) == WAIT_TIMEOUT) {
+            if (!gave_up && cancel && ((abort && *abort) || GetTickCount64() - t0 > (ULONGLONG)timeout_ms)) {
+                cancel(&op);        /* completes the lookup: the event is still waited for */
+                gave_up = true;
+            }
+        }
+        r = result ? result(&ov) : NO_ERROR;
+        if (r == NO_ERROR && !*res) r = WSAHOST_NOT_FOUND;
+    }
+    CloseHandle(ov.hEvent);
+    return r;
+}
+
 /* ---- Public --------------------------------------------------------------------------- */
 RataNet* rata_net_connect(const char* host, uint16_t port, bool tls, int timeout_ms, volatile long* abort,
                           char* err, size_t err_cap) {
@@ -203,18 +248,12 @@ RataNet* rata_net_connect(const char* host, uint16_t port, bool tls, int timeout
         if (!n->in || !n->out) { rata_net_close(n); return NULL; }
     }
 
-    char ps[8];
-    snprintf(ps, sizeof(ps), "%u", (unsigned)port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    int gr = getaddrinfo(host, ps, &hints, &res);
+    ADDRINFOEXW* res = NULL;
+    int gr = lookup(host, port, timeout_ms, abort, &res);
     if (gr != 0 || !res) { set_err(err, err_cap, "Cannot find the server (error %lu)", (unsigned long)gr); rata_net_close(n); return NULL; }
 
     unsigned long last = 0;
-    for (struct addrinfo* a = res; a && n->sock == INVALID_SOCKET; a = a->ai_next) {
+    for (ADDRINFOEXW* a = res; a && n->sock == INVALID_SOCKET && !(abort && *abort); a = a->ai_next) {
         SOCKET s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == INVALID_SOCKET) continue;
         u_long nb = 1;
@@ -235,11 +274,11 @@ RataNet* rata_net_connect(const char* host, uint16_t port, bool tls, int timeout
         /* stays non-blocking: every wait goes through sock_wait (timeouts, abort) */
         BOOL nd = TRUE;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
-        int sb = 1 << 20;
+        int sb = 1 << 20;            /* until the bitrate is known: rata_net_send_buffer */
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&sb, sizeof(sb));
         n->sock = s;
     }
-    freeaddrinfo(res);
+    FreeAddrInfoExW(res);
     if (n->sock == INVALID_SOCKET) {
         if (last == WSAETIMEDOUT) set_msg(err, err_cap, "The server did not answer (timeout)");
         else                      set_err(err, err_cap, "Cannot connect to the server (error %lu)", last);
@@ -251,6 +290,11 @@ RataNet* rata_net_connect(const char* host, uint16_t port, bool tls, int timeout
         return NULL;
     }
     return n;
+}
+
+void rata_net_send_buffer(RataNet* n, uint32_t bytes) {
+    int sb = (int)bytes;
+    if (n && n->sock != INVALID_SOCKET) setsockopt(n->sock, SOL_SOCKET, SO_SNDBUF, (const char*)&sb, sizeof(sb));
 }
 
 bool rata_net_send(RataNet* n, const void* data, size_t len) {

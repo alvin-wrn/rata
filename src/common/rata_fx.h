@@ -30,7 +30,7 @@ typedef struct RataFxParamDesc {
     const char*        label;      /* Inspector label */
     const char*        unit;       /* Display unit ("dB", "Hz", "ms", "%" ...) */
     uint8_t            kind;       /* RataFxParamKind */
-    uint8_t            log;        /* Slider maps logarithmically (both bounds must be > 0) */
+    uint8_t            log;        /* Slider maps logarithmically; from a minimum of 0, by a cube (fine near 0) */
     int8_t             dec;        /* Display decimals */
     float              def, lo, hi;          /* Default value and default slider range */
     float              hard_lo, hard_hi;     /* Limits any value or bound is clamped to */
@@ -53,14 +53,21 @@ typedef struct RataFxParamDesc {
      one point on a 2D field (position, white balance, mic placement).
    - WHEEL: color wheel for a master value and its R, G, B offsets (the next three
      parameters, marked WHEEL_CH): the wheel sets the balance between channels, a slider
-     the master. Consecutive wheels share a grid. */
+     the master. Consecutive wheels share a grid.
+   - RANGE: two consecutive parameters, the low and the high end of one span (this one = low,
+     the next = high, marked RANGE_HI), on one track with two handles that cannot cross; the
+     part between them moves both.
+   - STEPS: a whole number (voices, colors): minus / plus buttons; never holds a fraction. */
 typedef enum RataFxWidget {
     RATA_FXW_SLIDER = 0,
     RATA_FXW_DIAL,
     RATA_FXW_PAD,
     RATA_FXW_PAD_Y,
     RATA_FXW_WHEEL,
-    RATA_FXW_WHEEL_CH
+    RATA_FXW_WHEEL_CH,
+    RATA_FXW_RANGE,
+    RATA_FXW_RANGE_HI,
+    RATA_FXW_STEPS
 } RataFxWidget;
 
 typedef struct RataFxCurveDesc {
@@ -147,7 +154,7 @@ enum {
     /* Modulation */
     RATA_RVB_MOD_RATE, RATA_RVB_MOD_DEPTH,
     /* Output */
-    RATA_RVB_LATE_LEVEL, RATA_RVB_LOWCUT, RATA_RVB_HICUT, RATA_RVB_WIDTH, RATA_RVB_DUCK, RATA_RVB_DUCK_REL,
+    RATA_RVB_LATE_LEVEL, RATA_RVB_LOWCUT, RATA_RVB_HICUT, RATA_RVB_WIDTH, RATA_RVB_DUCK, RATA_RVB_DUCK_THRESH, RATA_RVB_DUCK_REL,
     RATA_RVB_FREEZE, RATA_RVB_OUTPUT, RATA_RVB_MIX, RATA_RVB_COUNT
 };
 enum { RATA_RVB_C_WET = 0, RATA_RVB_C_COUNT };
@@ -179,17 +186,69 @@ enum { RATA_TRS_C_COUNT = 0 };
    cut, stereo link, lookahead) and output (makeup, auto makeup, parallel mix) */
 enum {
     RATA_CMP_THRESH = 0, RATA_CMP_RATIO, RATA_CMP_KNEE, RATA_CMP_RANGE,
-    RATA_CMP_ATTACK, RATA_CMP_HOLD, RATA_CMP_RELEASE,
-    RATA_CMP_DETECT, RATA_CMP_RMS_TIME, RATA_CMP_SC_HPF, RATA_CMP_LINK, RATA_CMP_LOOKAHEAD,
+    RATA_CMP_ATTACK, RATA_CMP_HOLD, RATA_CMP_RELEASE, RATA_CMP_ADAPT,
+    RATA_CMP_DETECT, RATA_CMP_RMS_TIME, RATA_CMP_SC_HPF, RATA_CMP_SC_LPF, RATA_CMP_LINK, RATA_CMP_LOOKAHEAD, RATA_CMP_LISTEN,
+    RATA_CMP_UP_RANGE, RATA_CMP_UP_THRESH, RATA_CMP_UP_RATIO,
     RATA_CMP_MAKEUP, RATA_CMP_AUTO_MAKEUP, RATA_CMP_MIX, RATA_CMP_COUNT
 };
 /* Limiter: input gain into a ceiling with a soft knee; lookahead brickwall (no sample above
    the ceiling), release, stereo link */
 enum {
-    RATA_LIM_INPUT = 0, RATA_LIM_CEILING, RATA_LIM_KNEE, RATA_LIM_RELEASE, RATA_LIM_LOOKAHEAD,
-    RATA_LIM_LINK, RATA_LIM_COUNT
+    RATA_LIM_INPUT = 0, RATA_LIM_CEILING, RATA_LIM_KNEE, RATA_LIM_RELEASE, RATA_LIM_ADAPT, RATA_LIM_LOOKAHEAD,
+    RATA_LIM_LINK, RATA_LIM_TRUE_PEAK, RATA_LIM_COUNT
 };
 #define RATA_DYN_MAX_LOOKAHEAD_MS 20.0f
+
+/* EQ: a drawn curve plus RATA_EQ_NB parametric bands. Each band is any filter type, works on the
+   stereo signal or only on mid, side, left or right, and can be dynamic (its gain moves with the
+   level inside the band), so one EQ is also a de-esser, a dynamic EQ and a multiband compressor
+   or expander. The parameters of band b are RATA_EQ_BAND(b, RATA_EQB_...). */
+#define RATA_EQ_NB 8
+enum {
+    RATA_EQB_TYPE = 0, RATA_EQB_FREQ, RATA_EQB_GAIN, RATA_EQB_Q, RATA_EQB_SLOPE, RATA_EQB_CHAN,
+    RATA_EQB_DYN, RATA_EQB_THRESH, RATA_EQB_RATIO, RATA_EQB_RANGE, RATA_EQB_ATTACK, RATA_EQB_RELEASE,
+    RATA_EQB_COUNT
+};
+enum { RATA_EQT_OFF = 0, RATA_EQT_BELL, RATA_EQT_LOW_SHELF, RATA_EQT_HIGH_SHELF, RATA_EQT_LOW_CUT, RATA_EQT_HIGH_CUT,
+       RATA_EQT_NOTCH, RATA_EQT_BAND_PASS, RATA_EQT_TILT, RATA_EQT_COUNT };
+enum { RATA_EQCH_STEREO = 0, RATA_EQCH_MID, RATA_EQCH_SIDE, RATA_EQCH_LEFT, RATA_EQCH_RIGHT };
+enum { RATA_EQD_OFF = 0, RATA_EQD_ABOVE, RATA_EQD_BELOW };
+enum { RATA_EQ_EDIT = 0, RATA_EQ_LISTEN, RATA_EQ_B0,
+       RATA_EQ_OUTPUT = RATA_EQ_B0 + RATA_EQ_NB * RATA_EQB_COUNT, RATA_EQ_MIX, RATA_EQ_COUNT };
+#define RATA_EQ_BAND(b, p) (RATA_EQ_B0 + (b) * RATA_EQB_COUNT + (p))
+enum { RATA_EQ_C_DRAWN = 0, RATA_EQ_C_COUNT };
+/* A type whose Gain parameter does something / one that is always on at its frequency */
+static inline bool rata_eqt_has_gain(int t) { return t == RATA_EQT_BELL || t == RATA_EQT_LOW_SHELF || t == RATA_EQT_HIGH_SHELF || t == RATA_EQT_TILT; }
+static inline bool rata_eqt_has_slope(int t) { return t == RATA_EQT_LOW_CUT || t == RATA_EQT_HIGH_CUT; }
+
+/* Gain: everything done to a signal's level, channels and timing without changing its tone */
+enum {
+    RATA_GAI_LEVEL = 0, RATA_GAI_PAN, RATA_GAI_PAN_LAW, RATA_GAI_CHANNELS, RATA_GAI_WIDTH, RATA_GAI_MONO_BELOW,
+    RATA_GAI_INV_L, RATA_GAI_INV_R, RATA_GAI_DELAY, RATA_GAI_DELAY_LR, RATA_GAI_DC, RATA_GAI_COUNT
+};
+enum { RATA_GCH_STEREO = 0, RATA_GCH_SWAP, RATA_GCH_MONO, RATA_GCH_LEFT, RATA_GCH_RIGHT, RATA_GCH_MID, RATA_GCH_SIDE };
+#define RATA_GAI_MAX_DELAY_MS 1000.0f
+
+/* Normalize: rides the level toward a target, measured as loudness (K-weighted), RMS or peak */
+enum {
+    RATA_NRM_TARGET = 0, RATA_NRM_MEASURE, RATA_NRM_WINDOW, RATA_NRM_RISE, RATA_NRM_FALL,
+    RATA_NRM_MAX_GAIN, RATA_NRM_MAX_CUT, RATA_NRM_GATE, RATA_NRM_CEILING, RATA_NRM_COUNT
+};
+enum { RATA_NRMM_LOUDNESS = 0, RATA_NRMM_RMS, RATA_NRMM_PEAK };
+
+/* Noise Reduction: learns or follows the noise and removes it through a zero-latency filter
+   redesigned from the spectrum; hum has its own notches */
+enum {
+    RATA_DNS_PROFILE = 0, RATA_DNS_REDUCE, RATA_DNS_THRESH, RATA_DNS_KNEE, RATA_DNS_ATTACK, RATA_DNS_RELEASE, RATA_DNS_ONSET,
+    RATA_DNS_SMOOTH, RATA_DNS_ADAPT, RATA_DNS_LO, RATA_DNS_HI, RATA_DNS_LOOKAHEAD,
+    RATA_DNS_HUM, RATA_DNS_HUM_FREQ, RATA_DNS_HUM_HARM, RATA_DNS_HUM_WIDTH,
+    RATA_DNS_LISTEN, RATA_DNS_MIX, RATA_DNS_COUNT
+};
+enum { RATA_DNSP_FOLLOW = 0, RATA_DNSP_LEARN, RATA_DNSP_HOLD };
+enum { RATA_DNS_C_WEIGHT = 0, RATA_DNS_C_COUNT };
+
+/* Pitch Experimental: moves the partials of the spectrum; formants can stay or move on their own */
+enum { RATA_PTX_SHIFT = 0, RATA_PTX_KEEP, RATA_PTX_FORMANT, RATA_PTX_DELAY, RATA_PTX_MIX, RATA_PTX_COUNT };
 
 /* Gate: downward expander (threshold, ratio, knee, range) with a hysteresis that keeps it open,
    attack / hold / release, filtered detector, lookahead. A high ratio is a gate, a low one a
@@ -197,7 +256,7 @@ enum {
 enum {
     RATA_GTE_THRESH = 0, RATA_GTE_RATIO, RATA_GTE_KNEE, RATA_GTE_RANGE, RATA_GTE_HYST,
     RATA_GTE_ATTACK, RATA_GTE_HOLD, RATA_GTE_RELEASE,
-    RATA_GTE_DET_LOWCUT, RATA_GTE_DET_HICUT, RATA_GTE_LINK, RATA_GTE_LOOKAHEAD,
+    RATA_GTE_DET_LOWCUT, RATA_GTE_DET_HICUT, RATA_GTE_LINK, RATA_GTE_LOOKAHEAD, RATA_GTE_LISTEN,
     RATA_GTE_MIX, RATA_GTE_COUNT
 };
 
@@ -233,6 +292,8 @@ float rata_comp_curve_gr(float in_db, float thresh, float ratio, float knee, flo
 /* Gain (dB, <= 0) of the gate's static curve for a detector level in dB, with the gate closed */
 float rata_gate_curve_gr(float in_db, float thresh, float ratio, float knee, float range);
 /* Auto makeup of a compressor setting (dB) */
+/* Upward compression: gain (dB, >= 0) of a level under its threshold, up to range */
+float rata_comp_curve_up(float in_db, float thresh, float ratio, float knee, float range);
 float rata_comp_auto_makeup(float thresh, float ratio, float knee, float range);
 /* Limiter static curve: output level (dB) of an input level (dB, after input gain); never
    above the ceiling, the knee starts knee / 2 below it */
@@ -252,11 +313,17 @@ enum {
     RATA_VCC_GAIN, RATA_VCC_GAIN_R, RATA_VCC_GAIN_G, RATA_VCC_GAIN_B,
     RATA_VCC_OFFSET, RATA_VCC_OFFSET_R, RATA_VCC_OFFSET_G, RATA_VCC_OFFSET_B,
     RATA_VCC_SAT, RATA_VCC_VIBRANCE, RATA_VCC_HUE,
-    RATA_VCC_RANGE, RATA_VCC_MIX, RATA_VCC_COUNT
+    RATA_VCC_RANGE, RATA_VCC_MIX,
+    RATA_VCC_SH_RANGE, RATA_VCC_HL_RANGE,
+    RATA_VCC_MIX_RR, RATA_VCC_MIX_RG, RATA_VCC_MIX_RB,   /* channel mixer: output R from R, G, B ... */
+    RATA_VCC_MIX_GR, RATA_VCC_MIX_GG, RATA_VCC_MIX_GB,
+    RATA_VCC_MIX_BR, RATA_VCC_MIX_BG, RATA_VCC_MIX_BB,
+    RATA_VCC_LUT_POS, RATA_VCC_LUT_MIX, RATA_VCC_COUNT
 };
 enum {
     RATA_VCC_C_RGB = 0, RATA_VCC_C_R, RATA_VCC_C_G, RATA_VCC_C_B,
-    RATA_VCC_C_HUE_SAT, RATA_VCC_C_HUE_HUE, RATA_VCC_C_LUMA_SAT, RATA_VCC_C_COUNT
+    RATA_VCC_C_HUE_SAT, RATA_VCC_C_HUE_HUE, RATA_VCC_C_LUMA_SAT,
+    RATA_VCC_C_HUE_LUMA, RATA_VCC_C_SAT_SAT, RATA_VCC_C_LUMA_LUMA, RATA_VCC_C_COUNT
 };
 
 /* Detail: denoise, blur, local contrast, sharpening */
@@ -276,10 +343,13 @@ enum {
     RATA_VKY_CHOKE, RATA_VKY_FEATHER, RATA_VKY_MATTE_GAMMA, RATA_VKY_INVERT,
     RATA_VKY_SPILL, RATA_VKY_SPILL_RANGE,
     RATA_VKY_VIEW, RATA_VKY_BG, RATA_VKY_BG_R, RATA_VKY_BG_G, RATA_VKY_BG_B,
-    RATA_VKY_MIX, RATA_VKY_COUNT
+    RATA_VKY_MIX,
+    RATA_VKY_SAT_SOFT, RATA_VKY_CLIP_BLACK, RATA_VKY_CLIP_WHITE,
+    RATA_VKY_SHAPE, RATA_VKY_SHAPE_X, RATA_VKY_SHAPE_Y, RATA_VKY_SHAPE_W, RATA_VKY_SHAPE_H, RATA_VKY_SHAPE_ROT,
+    RATA_VKY_SHAPE_ROUND, RATA_VKY_SHAPE_FEATHER, RATA_VKY_SHAPE_INVERT, RATA_VKY_COUNT
 };
 enum { RATA_VKY_C_COUNT = 0 };
-enum { RATA_VKY_MODE_CHROMA = 0, RATA_VKY_MODE_LUMA };
+enum { RATA_VKY_MODE_CHROMA = 0, RATA_VKY_MODE_LUMA, RATA_VKY_MODE_NONE /* shape only */ };
 enum { RATA_VKY_VIEW_COMPOSITE = 0, RATA_VKY_VIEW_MATTE, RATA_VKY_VIEW_SOURCE };
 
 /* Stylize: lens and film character */
@@ -308,22 +378,59 @@ enum { RATA_VTR_EDGE_BLACK = 0, RATA_VTR_EDGE_TRANSPARENT, RATA_VTR_EDGE_CLAMP, 
 enum { RATA_AWF_CHANNELS = 0, RATA_AWF_TIME, RATA_AWF_GAIN, RATA_AWF_TRIGGER, RATA_AWF_FREEZE, RATA_AWF_COUNT };
 enum { RATA_AWF_CH_OVERLAY = 0, RATA_AWF_CH_SPLIT, RATA_AWF_CH_MIDSIDE, RATA_AWF_CH_MONO };
 enum { RATA_ASPC_CHANNELS = 0, RATA_ASPC_SIZE, RATA_ASPC_SMOOTH, RATA_ASPC_SLOPE, RATA_ASPC_FALL, RATA_ASPC_PEAK,
-       RATA_ASPC_F_LO, RATA_ASPC_F_HI, RATA_ASPC_FLOOR, RATA_ASPC_CEIL, RATA_ASPC_FREEZE, RATA_ASPC_VIEW, RATA_ASPC_COUNT };
+       RATA_ASPC_F_LO, RATA_ASPC_F_HI, RATA_ASPC_FLOOR, RATA_ASPC_CEIL, RATA_ASPC_FREEZE, RATA_ASPC_VIEW,
+       RATA_ASPC_WINDOW, RATA_ASPC_AVG, RATA_ASPC_PEAK_FALL, RATA_ASPC_SG_LEN, RATA_ASPC_REF, RATA_ASPC_COUNT };
+enum { RATA_ASPC_WIN_HANN = 0, RATA_ASPC_WIN_BH, RATA_ASPC_WIN_FLAT, RATA_ASPC_WIN_RECT };
 enum { RATA_ASPC_CH_SUM = 0, RATA_ASPC_CH_LR, RATA_ASPC_CH_MIDSIDE };
 enum { RATA_ASPC_VIEW_CURVE = 0, RATA_ASPC_VIEW_SPECTROGRAM, RATA_ASPC_VIEW_BOTH };
-enum { RATA_AST_GAIN = 0, RATA_AST_AUTO, RATA_AST_DECAY, RATA_AST_COUNT };
-enum { RATA_ALD_TARGET = 0, RATA_ALD_PEAK_WARN, RATA_ALD_HOLD, RATA_ALD_COUNT };
+enum { RATA_AST_GAIN = 0, RATA_AST_AUTO, RATA_AST_DECAY, RATA_AST_VIEW, RATA_AST_TIME, RATA_AST_BANDS, RATA_AST_COUNT };
+enum { RATA_AST_VIEW_GONIO = 0, RATA_AST_VIEW_POLAR };
+enum { RATA_ALD_TARGET = 0, RATA_ALD_PEAK_WARN, RATA_ALD_HOLD, RATA_ALD_SPAN, RATA_ALD_RMS, RATA_ALD_COUNT };
 enum { RATA_ATON_MODE = 0, RATA_ATON_MICRO, RATA_ATON_SIZE, RATA_ATON_SMOOTH, RATA_ATON_WINDOW, RATA_ATON_REF, RATA_ATON_FREEZE, RATA_ATON_COUNT };
 enum { RATA_ATON_MODE_LIVE = 0, RATA_ATON_MODE_TEMPORAL };
+enum { RATA_ADG_CONTENT = 0, RATA_ADG_LUFS, RATA_ADG_CEILING, RATA_ADG_STRENGTH, RATA_ADG_SPEAKER, RATA_ADG_TRAVEL, RATA_ADG_COUNT };
+enum { RATA_AMT_BASE = 0, RATA_AMT_EQ, RATA_AMT_DRIVE, RATA_AMT_DYN, RATA_AMT_SPACE, RATA_AMT_LEVEL, RATA_AMT_COUNT };
 enum { RATA_VHS_MODE = 0, RATA_VHS_SCALE, RATA_VHS_COUNT };
 enum { RATA_VHS_RGB = 0, RATA_VHS_LUMA, RATA_VHS_PARADE };
-enum { RATA_VWF_MODE = 0, RATA_VWF_INTENSITY, RATA_VWF_GUIDES, RATA_VWF_COUNT };
-enum { RATA_VWF_LUMA = 0, RATA_VWF_PARADE, RATA_VWF_OVERLAY };
-enum { RATA_VVS_ZOOM = 0, RATA_VVS_INTENSITY, RATA_VVS_TARGETS, RATA_VVS_SKIN, RATA_VVS_COUNT };
+enum { RATA_VWF_MODE = 0, RATA_VWF_INTENSITY, RATA_VWF_GUIDES, RATA_VWF_LO, RATA_VWF_HI, RATA_VWF_UNIT, RATA_VWF_TALL, RATA_VWF_COUNT };
+enum { RATA_VWF_LUMA = 0, RATA_VWF_PARADE, RATA_VWF_OVERLAY, RATA_VWF_YCBCR };
+enum { RATA_VVS_ZOOM = 0, RATA_VVS_INTENSITY, RATA_VVS_TARGETS, RATA_VVS_SKIN, RATA_VVS_FINE, RATA_VVS_LEVEL, RATA_VVS_VIEW, RATA_VVS_GAMUTS, RATA_VVS_COUNT };
+enum { RATA_VVS_CBCR = 0, RATA_VVS_XY, RATA_VVS_UV };
 enum { RATA_VPL_MODE = 0, RATA_VPL_COLORS, RATA_VPL_NEUTRALS, RATA_VPL_COUNT };
 enum { RATA_VPL_MEASURED = 0, RATA_VPL_MONO, RATA_VPL_ANALOGOUS, RATA_VPL_COMPLEMENTARY, RATA_VPL_SPLIT, RATA_VPL_TRIADIC, RATA_VPL_TETRADIC, RATA_VPL_MODE_COUNT };
-enum { RATA_VAT_VIEW = 0, RATA_VAT_FIXATIONS, RATA_VAT_CENTER, RATA_VAT_THIRDS, RATA_VAT_COUNT };
+enum { RATA_VAT_VIEW = 0, RATA_VAT_FIXATIONS, RATA_VAT_CENTER, RATA_VAT_THIRDS, RATA_VAT_BALANCE, RATA_VAT_LEVEL, RATA_VAT_COUNT };
 enum { RATA_VAT_BOTH = 0, RATA_VAT_HEAT, RATA_VAT_PATH };
+/* Monitor. Levels are luma (Rec. 709) in percent of full scale. */
+enum { RATA_VAS_ZOOM = 0, RATA_VAS_MONO, RATA_VAS_CLIP, RATA_VAS_CLIP_LO, RATA_VAS_CLIP_HI, RATA_VAS_ZEBRA, RATA_VAS_ZEBRA_LO, RATA_VAS_ZEBRA_HI,
+       RATA_VAS_FALSE, RATA_VAS_FC_BLACK, RATA_VAS_FC_DARK, RATA_VAS_FC_GREY_LO, RATA_VAS_FC_GREY_HI, RATA_VAS_FC_SKIN_LO, RATA_VAS_FC_SKIN_HI,
+       RATA_VAS_FC_BRIGHT, RATA_VAS_FC_CLIP,
+       RATA_VAS_PEAKING, RATA_VAS_PEAK_SENS, RATA_VAS_PEAK_COLOR,
+       RATA_VAS_THIRDS, RATA_VAS_GOLDEN, RATA_VAS_SPIRAL, RATA_VAS_DIAGONALS, RATA_VAS_CENTER, RATA_VAS_SAFE, RATA_VAS_SAFE_ACTION, RATA_VAS_SAFE_TITLE,
+       RATA_VAS_MASK, RATA_VAS_MASK_RATIO, RATA_VAS_MASK_DIM, RATA_VAS_GUIDE_ALPHA,
+       RATA_VAS_PROBE_X, RATA_VAS_PROBE_Y, RATA_VAS_PROBE_SIZE, RATA_VAS_WHITE_NITS, RATA_VAS_COUNT };
+/* Settings of a Screen node, by the kind of its source (rata_fx_def_source). Camera: the mode (0 = the
+   camera's own choice), then a switch and a value for each control, in this order. A value is in percent of
+   the camera's own range; with its switch off a control is left as the driver has it. */
+enum { RATA_CAM_RES = 0, RATA_CAM_FPS, RATA_CAM_FMT, RATA_CAM_CTL };
+enum { RATA_CAMC_EXPOSURE = 0, RATA_CAMC_IRIS, RATA_CAMC_GAIN, RATA_CAMC_BACKLIGHT, RATA_CAMC_FOCUS, RATA_CAMC_WHITE, RATA_CAMC_BRIGHTNESS,
+       RATA_CAMC_CONTRAST, RATA_CAMC_SATURATION, RATA_CAMC_HUE, RATA_CAMC_GAMMA, RATA_CAMC_SHARPNESS, RATA_CAMC_ZOOM, RATA_CAMC_PAN,
+       RATA_CAMC_TILT, RATA_CAMC_COUNT };
+enum { RATA_CAM_COUNT = RATA_CAM_CTL + 2 * RATA_CAMC_COUNT };
+enum { RATA_CAMF_AUTO = 0, RATA_CAMF_NV12, RATA_CAMF_YUY2, RATA_CAMF_MJPG, RATA_CAMF_RGB, RATA_CAMF_H264, RATA_CAMF_COUNT };
+#define RATA_CAM_RES_N 14
+#define RATA_CAM_FPS_N 12
+extern const uint16_t rata_cam_res[RATA_CAM_RES_N][2];   /* width, height of each RATA_CAM_RES; 0 = auto */
+extern const uint16_t rata_cam_fps[RATA_CAM_FPS_N];
+/* Color ("COL:") and text ("TXT:font|text", \n in the text = new line) sources. Sizes are pixels of the picture. */
+enum { RATA_COL_FILL = 0, RATA_COL_H, RATA_COL_S, RATA_COL_V, RATA_COL_A, RATA_COL_H2, RATA_COL_S2, RATA_COL_V2, RATA_COL_A2, RATA_COL_ANGLE,
+       RATA_COL_W, RATA_COL_HT, RATA_COL_COUNT };
+enum { RATA_COLF_SOLID = 0, RATA_COLF_LINEAR, RATA_COLF_RADIAL };
+enum { RATA_TXT_SIZE = 0, RATA_TXT_BOLD, RATA_TXT_ITALIC, RATA_TXT_ALIGN, RATA_TXT_SPACING, RATA_TXT_LINE, RATA_TXT_WRAP,
+       RATA_TXT_H, RATA_TXT_S, RATA_TXT_V, RATA_TXT_A,
+       RATA_TXT_OUTLINE, RATA_TXT_OH, RATA_TXT_OS, RATA_TXT_OV,
+       RATA_TXT_BACK, RATA_TXT_BH, RATA_TXT_BS, RATA_TXT_BV, RATA_TXT_ROUND, RATA_TXT_PAD, RATA_TXT_COUNT };
+#define RATA_SRC_V 40                      /* the most any source uses */
+enum { RATA_VAS_MASK_OFF = 0, RATA_VAS_MASK_CUSTOM = 9 };
 
 /* An audio type with a table that runs DSP (analyzers have a table but no DSP) */
 bool             rata_fx_is_fx(int proc_type);
@@ -331,6 +438,7 @@ const RataFxDef* rata_fx_def(int proc_type);           /* Audio; NULL for other 
 const RataFxDef* rata_fx_def_video(int vproc_type);    /* Video; NULL for other types */
 /* Table of a node: video = processor of a Video Processor node, else of an Audio Processor */
 const RataFxDef* rata_fx_def_for(bool video, int proc_type);
+const RataFxDef* rata_fx_def_source(const wchar_t* dev_id);   /* NULL: a source without settings */
 
 /* Defaults of every parameter and curve of a table (def may be NULL; fx->on is left false) */
 void  rata_fx_init_defaults_def(RataFxSettings* fx, const RataFxDef* def);
@@ -358,6 +466,10 @@ void  rata_fx_set_value(RataFxSettings* fx, const RataFxDef* def, int i, float v
 void  rata_fx_set_bound(RataFxSettings* fx, const RataFxDef* def, int i, int which, float v);
 /* Double-click: back to the default value (the range widens if it no longer contains it) */
 void  rata_fx_reset_value(RataFxSettings* fx, const RataFxDef* def, int i);
+
+/* A typed value in the unit of a parameter: "2.5k", "1,2 s", "-6 dB", "2x", "4:1", "3/4", a note
+   for a frequency ("A4", "F#2"). Without a unit it is in the parameter's own. */
+bool  rata_fx_parse_text(const char* unit, const char* text, float* out);
 
 /* "18.00 dB", "1.25 kHz", "Tube Triode" ... */
 void  rata_fx_format_value(const RataFxParamDesc* d, float v, wchar_t* out, int cap);

@@ -15,6 +15,7 @@ void          rata_autotune_set_params(RataAutotune* at, RataAtMode mode, int ke
                                        RataAtScale scale, float strictness, uint16_t note_mask);
 void          rata_autotune_set_midi_cfg(RataAutotune* at, float trig_db, float wait_s);
 void          rata_autotune_set_midi_seq(RataAutotune* at, const RataMidiSeq* seq);
+void          rata_autotune_set_midi_ch(RataAutotune* at, int ch);   /* MIDI file: 1 .. 16, 0 = all but the drums */
 void          rata_autotune_process_stereo_ext(RataAutotune* at, float* lr, uint32_t frames, const uint32_t ext_notes[4]);
 void          rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames);
 void          rata_autotune_get_status(const RataAutotune* at, bool* out_playing, int* out_target_midi, bool* out_has_file);

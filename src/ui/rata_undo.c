@@ -295,3 +295,16 @@ bool rata_undo_redo(RataUndo* u, RataAppState* st) {
     restore(next, st);
     return true;
 }
+
+bool rata_undo_load(RataUndo* u, RataAppState* st, const RataAppState* from) {
+    rata_undo_poll(u, st, false, GetTickCount(), true);
+    if (!u->base) return false;
+    size_t n = capture(u, from);
+    RataUndoSnap* s = n ? snap_dup(u->scratch, n) : NULL;
+    if (!s) return false;
+    stack_push(u, u->undo, &u->n_undo, u->base);
+    stack_clear(u, u->redo, &u->n_redo);
+    u->base = s;
+    restore(s, st);
+    return true;
+}

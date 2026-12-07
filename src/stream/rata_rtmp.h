@@ -18,7 +18,8 @@ typedef struct RataRtmpUrl {
     char     tc_url[640];     /* rtmp[s]://host[:port]/app */
 } RataRtmpUrl;
 
-/* Splits a server URL; `key` (may be empty) is used when the URL carries none after the app.
+/* Splits a server URL. With a `key` the whole path is the application; without one the
+   application is the first part of the path and the rest is the key.
    False with a reason when the URL is not usable. */
 bool rata_rtmp_parse_url(const char* url, const char* key, RataRtmpUrl* out, char* err, size_t err_cap);
 
@@ -54,6 +55,9 @@ bool rata_rtmp_send_audio(RataRtmp* r, uint32_t ts_ms, bool seq_header, const ui
 bool rata_rtmp_poll(RataRtmp* r, char* err, size_t err_cap);
 
 uint64_t rata_rtmp_bytes_sent(const RataRtmp* r);
+
+/* Total rate about to be sent: keeps at most half a second of it waiting in Windows */
+void rata_rtmp_set_rate(RataRtmp* r, uint32_t kbps);
 
 /* Unpublishes (FCUnpublish, deleteStream) and closes */
 void rata_rtmp_close(RataRtmp* r);

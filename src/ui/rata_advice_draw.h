@@ -1,0 +1,42 @@
+#ifndef RATA_ADVICE_DRAW_H
+#define RATA_ADVICE_DRAW_H
+
+/* Small pieces the analyzers that give advice (Diagnosis, Match) draw with */
+
+#include "ui/rata_draw.h"
+#include "ui/rata_theme.h"
+
+static const COLORREF kOk = RGB(86, 200, 128), kWarn = RGB(240, 170, 60), kBlue = RGB(92, 176, 255);
+
+static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static inline void text(RataSurface* s, RECT r, const wchar_t* t, COLORREF c, HFONT f, UINT fmt)
+{
+    GdiFlush();
+    rata_draw_text(s->hdc, r, t, c, f, fmt);
+    GdiFlush();
+}
+
+static inline int para(RataSurface* s, int x0, int x1, int y, const wchar_t* t, COLORREF c, HFONT f)
+{
+    GdiFlush();
+    int h = rata_measure_text_wrap(s->hdc, t, f, x1 - x0);
+    rata_draw_text_wrap(s->hdc, (RECT){ x0, y, x1, y + h + 2 }, t, c, f);
+    GdiFlush();
+    return y + h;
+}
+
+static inline void button(RataSurface* s, const RataTheme* th, HFONT f, RECT r, const wchar_t* t, bool on, POINT m)
+{
+    bool hov = PtInRect(&r, m) != 0;
+    rata_fill_round_rect(s, r, 5.0f, on ? (hov ? th->accent_hi : th->accent) : hov ? th->bg_hover : th->bg_chrome, th->border, on ? 0.0f : 0.7f);
+    text(s, r, t, on ? th->accent_text : th->text_soft, f, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+}
+
+static inline void caption(RataSurface* s, const RataTheme* th, HFONT f, int x0, int x1, int y, const wchar_t* l, const wchar_t* r)
+{
+    text(s, (RECT){ x0, y, x1, y + 16 }, l, th->text_muted, f, DT_LEFT | DT_VCENTER);
+    if (r) text(s, (RECT){ x0, y, x1, y + 16 }, r, th->text_muted, f, DT_RIGHT | DT_VCENTER);
+}
+
+#endif

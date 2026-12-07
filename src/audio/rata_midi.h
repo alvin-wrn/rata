@@ -8,13 +8,15 @@
 typedef struct RataMidiEvent {
     double  time_sec;
     uint8_t note;
-    bool    on;
+    uint8_t ch;             /* 0 .. 15 */
+    bool    on;             /* every On has its Off: holders can count */
 } RataMidiEvent;
 
 typedef struct RataMidiSeq {
     uint32_t       count;
     double         duration_sec;
     double         loop_sec;
+    bool           only_drums;      /* no notes outside channel 10 */
     wchar_t        path[260];
     RataMidiEvent* events;
 } RataMidiSeq;

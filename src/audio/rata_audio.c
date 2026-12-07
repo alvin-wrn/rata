@@ -1,16 +1,14 @@
-#define COBJMACROS
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 
 #include <windows.h>
 #include <objbase.h>
-#include <initguid.h>
-#include <mmdeviceapi.h>
-#include <audioclient.h>
 #include <avrt.h>
 #include <mmsystem.h>
+#include <float.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +16,7 @@
 #include "rata_audio.h"
 #include "rata_midi.h"
 #include "rata_devices.h"
+#include "rata_wasapi.h"
 #include "processors/rata_proc.h"
 #include "../video/rata_export.h"
 #include "../common/rata_asio_ipc.h"
@@ -25,425 +24,251 @@
 #include "../common/rata_node.h"
 #include "../common/rata_fx.h"
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+/* How the engine is put together
+   - The thread that owns RataAppState copies its audio part into a Snap and hands it over.
+   - The control thread turns the newest Snap into a Graph (order, wires, processor instances,
+     delays) and gives it to the audio thread, one at a time. What an old graph used is released
+     once the audio thread has taken the next one.
+   - The device thread opens and closes WASAPI streams and MIDI inputs and looks for the programs
+     of App nodes: those calls can take seconds.
+   - The audio thread runs blocks from its current graph. It never waits, allocates or locks. */
 
-#define RATA_DEFAULT_SR     48000u
-#define RATA_RING_FRAMES    16384u
-#define RATA_RING_MASK      (RATA_RING_FRAMES - 1u)
-#define RATA_MAX_STEP       1024u
-
-/* Process-loopback activation structs & GUIDs for MinGW compatibility. */
-#ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
-#define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
-#endif
-
-#ifndef AUDIOCLNT_STREAMFLAGS_AUTOCONVERTPCM
-#define AUDIOCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000u
-#endif
-#ifndef AUDIOCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-#define AUDIOCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000u
-#endif
-
-#ifndef AUDIOCLNT_E_BUFFER_SIZE_NOT_ALIGNED
-#define AUDIOCLNT_E_BUFFER_SIZE_NOT_ALIGNED ((HRESULT)0x88890019L)
-#endif
-
-#ifndef WAVE_FORMAT_IEEE_FLOAT
-#define WAVE_FORMAT_IEEE_FLOAT 0x0003
-#endif
-#ifndef WAVE_FORMAT_EXTENSIBLE
-#define WAVE_FORMAT_EXTENSIBLE 0xFFFE
-#endif
+#define RATA_DEFAULT_SR 48000u
+#define RATA_MAX_STEP   1024u
+#define ENG_RAMP_S      0.005        /* mutes, wires and nodes coming in or going out */
+#define ENG_STALL_S     0.040        /* later than this the engine goes on from now instead of catching up */
+#define WIRE_RING       4096u        /* shortest wire delay line (power of two) */
+#define WIRE_RING_MAX   65536u
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
-typedef enum RataProcessLoopbackMode {
-    RATA_PROC_LOOPBACK_INCLUDE = 0,
-    RATA_PROC_LOOPBACK_EXCLUDE = 1
-} RataProcessLoopbackMode;
+/* ---- the copy of the app's state ------------------------------------------------------------- */
 
-typedef struct RataProcessLoopbackParams {
-    DWORD                   TargetProcessId;
-    RataProcessLoopbackMode ProcessLoopbackMode;
-} RataProcessLoopbackParams;
+typedef struct SnapWire {
+    int32_t src, dst;                /* index in the snapshot */
+    uint8_t src_ch;                  /* 0 L, 1 R */
+    uint8_t dst_in;                  /* WIRE_* */
+    uint8_t muted;
+    uint8_t pad;
+} SnapWire;
 
-typedef enum RataActivationType {
-    RATA_ACTIVATION_DEFAULT          = 0,
-    RATA_ACTIVATION_PROCESS_LOOPBACK = 1
-} RataActivationType;
+/* Where a wire arrives */
+enum { WIRE_L = 0, WIRE_R = 1, WIRE_SC_BOTH = 2, WIRE_SC_L = 3, WIRE_SC_R = 4 };
 
-typedef struct RataAudioActivationParams {
-    RataActivationType ActivationType;
-    union {
-        RataProcessLoopbackParams ProcessLoopbackParams;
-    };
-} RataAudioActivationParams;
+typedef struct Snap {
+    int      refs;                   /* graphs made from it (control thread only) */
+    uint32_t bytes;                  /* of everything, to compare two of them from `cfg_sr` on */
+    uint32_t cfg_sr;                 /* 0 = Auto */
+    uint32_t cfg_buf;
+    uint32_t out_sr;                 /* rate of the first Output's device, 0 = unknown */
+    int32_t  n_nodes, n_wires;
+    RataBus  buses[RATA_MAX_BUSES];
+    int32_t  slot[RATA_MAX_NODES];
+    uint32_t uid[RATA_MAX_NODES];    /* another node (or type of processor) in a slot has another uid */
+    /* n_nodes RataNode and n_wires SnapWire follow */
+} Snap;
 
-/* Standard WASAPI / MMDevAPI / AgileObject GUIDs (file-local). */
-static const CLSID r_CLSID_MMDeviceEnumerator =
-    {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
-static const IID r_IID_IMMDeviceEnumerator =
-    {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
-static const IID r_IID_IAudioClient =
-    {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
-static const IID r_IID_IAudioCaptureClient =
-    {0xC8ADBD64, 0xE71E, 0x48A0, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
-static const IID r_IID_IAudioRenderClient =
-    {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
-static const IID r_IID_IActivateCompletion =
-    {0x41D949AB, 0x9862, 0x444A, {0x80, 0xF6, 0xC2, 0x61, 0x33, 0x4D, 0xA5, 0xEB}};
-static const IID r_IID_IAgileObject =
-    {0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
-static const GUID r_SUBTYPE_IEEE_FLOAT =
-    {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+#define SNAP_HEAD ((sizeof(Snap) + 15u) & ~(size_t)15u)
+static RataNode* snap_nodes(const Snap* s) { return (RataNode*)(void*)((char*)(void*)(size_t)s + SNAP_HEAD); }
+static SnapWire* snap_wires(const Snap* s) { return (SnapWire*)(void*)(snap_nodes(s) + s->n_nodes); }
 
-typedef HRESULT (WINAPI *PFN_ActivateAudioInterfaceAsync)(
-    LPCWSTR, REFIID, PROPVARIANT*, IActivateAudioInterfaceCompletionHandler*,
-    IActivateAudioInterfaceAsyncOperation**);
+/* ---- things graphs share --------------------------------------------------------------------- */
 
-/* Minimal COM completion handler for ActivateAudioInterfaceAsync. */
-typedef struct RataActivateHandler {
-    IActivateAudioInterfaceCompletionHandler iface;
-    LONG   ref_count;
-    HANDLE done_event;
-} RataActivateHandler;
+typedef struct StreamObj {
+    volatile LONG     refs;
+    volatile LONG     stale;         /* Windows means another device now: replace it */
+    RataWaStream*     s;
+    struct StreamObj* next;          /* waiting to be closed */
+} StreamObj;
 
-static HRESULT STDMETHODCALLTYPE ah_query_interface(
-    IActivateAudioInterfaceCompletionHandler* This, REFIID riid, void** ppv)
-{
-    if (!ppv) return E_POINTER;
-    if (IsEqualIID(riid, &IID_IUnknown) ||
-        IsEqualIID(riid, &r_IID_IActivateCompletion) ||
-        IsEqualIID(riid, &r_IID_IAgileObject)) {
-        *ppv = This;
-        This->lpVtbl->AddRef(This);
-        return S_OK;
-    }
-    *ppv = NULL;
-    return E_NOINTERFACE;
-}
+typedef struct MidiDev {
+    volatile LONG   refs;
+    HMIDIIN         h;
+    char            name[64];
+    bool            pedal[16];       /* callback thread */
+    uint32_t        keys[16][4];
+    volatile LONG   on[16][4];       /* sounding: pressed, or held by the pedal */
+    struct MidiDev* next;
+} MidiDev;
 
-static ULONG STDMETHODCALLTYPE ah_add_ref(IActivateAudioInterfaceCompletionHandler* This)
-{
-    RataActivateHandler* h = (RataActivateHandler*)This;
-    return (ULONG)InterlockedIncrement(&h->ref_count);
-}
+typedef struct NodeDsp {             /* heavy instances of one Audio Processor node */
+    int           refs;
+    uint32_t      uid, sr;
+    int           type;
+    RataAutotune* at;
+    RataPitch    *pitch_l, *pitch_r, *vib_l, *vib_r;
+    RataFxDsp*    fx;
+    float*        tuner;
+} NodeDsp;
 
-static ULONG STDMETHODCALLTYPE ah_release(IActivateAudioInterfaceCompletionHandler* This)
-{
-    RataActivateHandler* h = (RataActivateHandler*)This;
-    ULONG rc = (ULONG)InterlockedDecrement(&h->ref_count);
-    if (rc == 0) {
-        if (h->done_event) CloseHandle(h->done_event);
-        free(h);
-    }
-    return rc;
-}
+typedef struct SeqObj {
+    int          refs;
+    wchar_t      path[260];
+    RataMidiSeq* seq;                /* NULL: not a MIDI file */
+} SeqObj;
 
-static HRESULT STDMETHODCALLTYPE ah_activate_completed(
-    IActivateAudioInterfaceCompletionHandler* This,
-    IActivateAudioInterfaceAsyncOperation* op)
-{
-    RataActivateHandler* h = (RataActivateHandler*)This;
-    (void)op;
-    if (h->done_event) SetEvent(h->done_event);
-    return S_OK;
-}
+typedef struct BusObj {
+    int             refs;
+    uint32_t        id;
+    RataAsioBusShm* p;
+    HANDLE          h;
+    RataShmReader   rd;              /* audio thread */
+    LONG            owner;           /* the run of the program rd belongs to */
+} BusObj;
 
-static IActivateAudioInterfaceCompletionHandlerVtbl g_ah_vtbl = {
-    ah_query_interface,
-    ah_add_ref,
-    ah_release,
-    ah_activate_completed
-};
+/* A wire while it plays: its level and the last samples that went through (for delays) */
+typedef struct WireRt {
+    int      refs;
+    float    gain;
+    uint32_t wp, len;
+    uint32_t delay, delay_to;        /* different while one fades into the other */
+    uint32_t fade;
+    float*   ring;
+} WireRt;
 
-typedef struct RataStreamSlot {
-    bool                active;
-    bool                started;
-    RataNodeKind        kind;
-    wchar_t             dev_id[256];
-    IAudioClient*       client;
-    IAudioCaptureClient* cap;
-    IAudioRenderClient*  ren;
-    UINT32              buf_frames;
-    uint32_t            hw_sr;
-    uint32_t            hw_ch;
-    uint16_t            hw_bits;
-    bool                hw_float;
-    uint32_t            open_buf;
-    RataAudioMode       open_mode;
-    uint32_t            open_req_sr;   /* Node's requested rate (0 = device default) */
-    bool                is_exclusive;
+typedef struct GNode {
+    const RataNode* nd;
+    int             slot;
+    uint32_t        uid;
+    int             w0, wn;          /* its input wires */
+    StreamObj*      so;
+    NodeDsp*        dsp;
+    SeqObj*         seq;
+    MidiDev*        md;
+    int             bus;             /* bus slot, -1 = none */
+    bool            mono;
+    bool            sc;              /* something is wired to its Sidechain */
+    uint32_t        lat;             /* samples it delays the signal */
+    bool            live;            /* reaches an Output or a Bus: somebody listens */
+    bool            rec;             /* reaches an Audio Encoder */
+    bool            use_live, use_deep;  /* captures: how its wires read it */
+    int32_t         age, deep_age;   /* samples from when the sound happened to its output */
+    double          src_age[2];      /* sources: what those were found with, seconds */
+} GNode;
 
-    /* Stereo capture ring buffer (written at hw_sr, read at eng_sr). */
-    float*              ring;
-    uint32_t            wp;
-    uint32_t            rp;
-    double              src_frac;
-    bool                cap_priming;
-    bool                cap_have_last;
-    float               cap_last[2];
-    uint32_t            cap_fade;
-    /* Continuous 4-point Hermite render resampler state (eng_sr -> hw_sr). */
-    double              ren_phase;
-    float               ren_hist[4][2];
-    bool                ren_have_hist;
-    uint32_t            app_pid;
-} RataStreamSlot;
+typedef struct GWire {
+    int      src;
+    uint8_t  src_ch, dst_in;
+    bool     on;
+    bool     deep;                   /* reads a capture RATA_WA_DEEP_S behind */
+    uint32_t delay;
+    WireRt*  rt;
+} GWire;
 
-typedef struct RataMidiInCtx {
-    struct RataAudioEngine* eng;
-    int                     node_idx;
-} RataMidiInCtx;
+typedef struct Graph {
+    Snap*    snap;
+    uint32_t sr, step;
+    int      n, nw;
+    GNode*   nodes;
+    int*     order;
+    GWire*   wires;                  /* grouped by destination */
+    BusObj*  bus[RATA_MAX_BUSES];
+    int      idx[RATA_MAX_NODES];    /* slot -> node, -1 */
+    int32_t  rec_age;                /* samples from when a sound happened to the Audio Encoders */
+    int32_t* path;                   /* [node * n + source]: samples from a source to the node's output, -1 = not reached */
+    /* What of the graph before this one is not in it: goes silent before this one starts */
+    uint8_t* old_node_out;
+    uint8_t* old_wire_out;
+    bool     has_out;
+} Graph;
+
+typedef struct IoSlot {              /* what a node wants from the device thread, under io_lock */
+    bool       want, hold;
+    uint32_t   rev;
+    RataWaKey  key;
+    int        why;                  /* RataStreamState while there is no stream */
+    DWORD      retry_at;
+    StreamObj* so;
+    bool       want_midi;
+    char       midi_name[64];
+    MidiDev*   md;
+} IoSlot;
 
 struct RataAudioEngine {
-    RataAppState*   st;
-    HANDLE          thread;
-    HANDLE          wake_ev;
-    volatile LONG   stop_req;
-    volatile LONG   sync_req;
-    volatile LONG   refs;
+    volatile LONG refs, stop_req;
+    HANDLE        th_audio, th_ctl, th_io;
+    HANDLE        ev_audio, ev_ctl, ev_io, ev_ack;
 
-    IMMDeviceEnumerator* enum_dev;
-    PFN_ActivateAudioInterfaceAsync pfn_activate_async;
-    HMODULE         mmdev_mod;
+    /* Owner of the state (UI thread) */
+    RataAppState* st;
+    UINT_PTR      timer;
+    Snap*         ui_last;
+    uint32_t      ui_uid[RATA_MAX_NODES], ui_next_uid;
+    int           ui_kind[RATA_MAX_NODES], ui_type[RATA_MAX_NODES];   /* kind -1: slot empty */
+    Snap* volatile pending;                                          /* -> control thread */
 
-    RataStreamSlot  slots[RATA_MAX_NODES];
-    RataProcState   dsp[RATA_MAX_NODES];
-    /* Pre-allocated DSP instances staged by UI/init before activation in audio thread */
-    RataPitch*      staged_pitch_l[RATA_MAX_NODES];
-    RataPitch*      staged_pitch_r[RATA_MAX_NODES];
-    RataPitch*      staged_vib_l[RATA_MAX_NODES];
-    RataPitch*      staged_vib_r[RATA_MAX_NODES];
-    RataAutotune*   staged_at[RATA_MAX_NODES];
-    float*          staged_tuner[RATA_MAX_NODES];
-    RataPitch*      retire_pitch_l[RATA_MAX_NODES];
-    RataPitch*      retire_pitch_r[RATA_MAX_NODES];
-    RataPitch*      retire_vib_l[RATA_MAX_NODES];
-    RataPitch*      retire_vib_r[RATA_MAX_NODES];
-    RataAutotune*   retire_at[RATA_MAX_NODES];
-    float*          retire_tuner[RATA_MAX_NODES];
-    RataMidiSeq*    staged_midi[RATA_MAX_NODES];
-    volatile LONG   staged_midi_dirty[RATA_MAX_NODES];
-    RataMidiSeq*    active_midi[RATA_MAX_NODES];
-    RataMidiSeq*    retire_midi[RATA_MAX_NODES];
-    wchar_t         loaded_midi_path[RATA_MAX_NODES][260];
-    /* Table-driven processors: staged / retired instances, and the type and rate of the last
-       instance prepared for a slot (the UI thread never reads the live pointer) */
-    RataFxDsp*      staged_fx[RATA_MAX_NODES];
-    RataFxDsp*      retire_fx[RATA_MAX_NODES];
-    volatile LONG   fx_made_type[RATA_MAX_NODES];
-    volatile LONG   fx_made_sr[RATA_MAX_NODES];
+    /* Control thread */
+    Snap*         snap;
+    Graph*        pub;               /* the graph the audio thread has */
+    SRWLOCK       bus_lock;          /* bus_keep: changed here, read by the status calls */
+    BusObj*       bus_keep[RATA_MAX_BUSES];
+    RataProcState* lat_state;
+    uint32_t      auto_sr, seen_out_sr;
+    volatile LONG io_changed;
 
-    volatile LONG   kbd_notes[RATA_MAX_NODES][4];
-    volatile LONG   midi_in_notes[RATA_MAX_NODES][4];
-    HMIDIIN         midi_in_h[RATA_MAX_NODES];
-    char            midi_in_open_name[RATA_MAX_NODES][64];
-    RataMidiInCtx   midi_cb_ctx[RATA_MAX_NODES];
+    /* Device thread */
+    SRWLOCK       io_lock;           /* never taken by the audio thread */
+    IoSlot        io[RATA_MAX_NODES];
+    StreamObj*    close_s;
+    MidiDev*      close_m;
+    MidiDev*      midi[RATA_MAX_MIDI_IN];
+    volatile LONG io_poke;
 
-    float           node_buf[RATA_MAX_NODES][RATA_MAX_STEP * 2u];
-    float           dry_tmp[RATA_MAX_STEP * 2u];
+    /* Audio thread */
+    Graph* volatile next;            /* control -> audio: taken and cleared */
+    Graph*        cur;
+    RataProcState dsp[RATA_MAX_NODES];
+    uint32_t      a_uid[RATA_MAX_NODES];
+    NodeDsp*      a_dsp[RATA_MAX_NODES];
+    StreamObj*    a_so[RATA_MAX_NODES];
+    float         gain[RATA_MAX_NODES], g0[RATA_MAX_NODES], g1[RATA_MAX_NODES];
+    float         env[RATA_MAX_NODES][2][2];
+    float         node_buf[RATA_MAX_NODES][RATA_MAX_STEP * 2u];
+    float         deep_buf[RATA_MAX_NODES][RATA_MAX_STEP * 2u];       /* captures, for what is only recorded */
+    float         dry_tmp[RATA_MAX_STEP * 2u];
+    float         sc_buf[RATA_MAX_STEP * 2u];
+    float         bus_to_app[RATA_MAX_BUSES][RATA_MAX_STEP * 2u];
+    float         bus_from_app[RATA_MAX_BUSES][RATA_MAX_STEP * 2u];
+
+    /* Audio thread -> anybody */
+    volatile LONG cur_sr, cur_step;
+    volatile LONG lv_on[RATA_MAX_NODES];
+    volatile LONG lv_peak[RATA_MAX_NODES][2][2];                      /* [node][to app][L R], float bits */
+    volatile LONG lv_clip[RATA_MAX_NODES][2];
+    volatile LONG load_x1000, load_peak_x1000, overloads, stalls;
+
+    volatile LONG kbd_notes[RATA_MAX_NODES][4];
     /* Analyzer tap: the node whose analyzer is on screen copies what reaches it here, the UI
        reads the newest frames (single writer: the audio thread; positions only grow) */
-    volatile LONG   tap_node;                         /* -1 none */
-    volatile LONG   tap_wpos;                         /* stereo frames written (wraps) */
-    float           tap_ring[RATA_AUDIO_TAP_FRAMES * 2u];
-    float           ren_tmp[RATA_MAX_STEP * 12u];
-
-    RataAsioBusShm* shm_bus[RATA_MAX_BUSES];
-    HANDLE          shm_h[RATA_MAX_BUSES];
-    uint32_t        shm_bus_id[RATA_MAX_BUSES];
-    float           bus_to_app[RATA_MAX_BUSES][RATA_MAX_STEP * 2u];
-    float           bus_from_app[RATA_MAX_BUSES][RATA_MAX_STEP * 2u];
-
-    /* Cached snapshot so mute/wire edits do not restart open streams. */
-    uint32_t        last_seq;
-    uint32_t        cur_buf_samples;
-    RataAudioMode   cur_mode;
-    uint32_t        dsp_sr;
-    volatile LONG   cur_sr;
-    RataNode        nodes_snap[RATA_MAX_NODES];
-    RataWire        wires_snap[RATA_MAX_WIRES];
-    RataBus         buses_snap[RATA_MAX_BUSES];
-    int             order[RATA_MAX_NODES]; /* Graph processing order (rata_graph_topo_order) */
-    int             order_n;
-    DWORD           last_app_probe;
+    float         match_side[RATA_MAX_NODES];       /* 0 the inputs, 1 the ring: what a Match lets through */
+    volatile LONG tap_node;                         /* -1 none */
+    volatile LONG tap_wpos;                         /* stereo frames written (wraps) */
+    float         tap_ring[RATA_AUDIO_TAP_FRAMES * 2u];
+    volatile LONG tap_has_ref;                      /* something is wired to its Sidechain pin */
+    float         tap_ref[RATA_AUDIO_TAP_FRAMES * 2u];
 };
 
-static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
+static LONG lget(const volatile LONG* v) { return InterlockedCompareExchange((volatile LONG*)v, 0, 0); }
+static LONG fbits(float f) { LONG l; memcpy(&l, &f, sizeof(l)); return l; }
+static float bitsf(LONG l) { float f; memcpy(&f, &l, sizeof(f)); return f; }
+
+static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static int64_t now_hns(void)         /* QPC in 100 ns units, as WASAPI counts it */
 {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
+    static int64_t freq;
+    LARGE_INTEGER q;
+    if (!freq) { QueryPerformanceFrequency(&q); freq = q.QuadPart; }
+    QueryPerformanceCounter(&q);
+    return (q.QuadPart / freq) * 10000000 + (q.QuadPart % freq) * 10000000 / freq;
 }
 
-static float clamp_f32(float v, float lo, float hi)
+static bool node_carries_audio(RataNodeKind k)
 {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-static bool fmt_is_float(const WAVEFORMATEX* wf)
-{
-    if (!wf) return false;
-    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
-    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-        wf->cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) {
-        const WAVEFORMATEXTENSIBLE* ext = (const WAVEFORMATEXTENSIBLE*)wf;
-        return IsEqualGUID(&ext->SubFormat, &r_SUBTYPE_IEEE_FLOAT) != 0;
-    }
-    return false;
-}
-
-static float decode_sample(const uint8_t* p, bool is_float, uint16_t bits)
-{
-    if (is_float && bits == 32) {
-        float v;
-        memcpy(&v, p, sizeof(float));
-        return clamp_f32(v, -2.0f, 2.0f);
-    }
-    if (!is_float && bits == 16) {
-        int16_t v;
-        memcpy(&v, p, sizeof(int16_t));
-        return (float)v / 32768.0f;
-    }
-    if (!is_float && bits == 24) {
-        int32_t v = ((int32_t)p[0] << 8) | ((int32_t)p[1] << 16) | ((int32_t)p[2] << 24);
-        return (float)(v >> 8) / 8388608.0f;
-    }
-    if (!is_float && bits == 32) {
-        int32_t v;
-        memcpy(&v, p, sizeof(int32_t));
-        return (float)v / 2147483648.0f;
-    }
-    return 0.0f;
-}
-
-static void encode_sample(uint8_t* p, float s, bool is_float, uint16_t bits)
-{
-    s = clamp_f32(s, -1.0f, 1.0f);
-    if (is_float && bits == 32) {
-        memcpy(p, &s, sizeof(float));
-        return;
-    }
-    if (!is_float && bits == 16) {
-        int32_t q = (int32_t)lrintf(s * 32767.0f);
-        if (q < -32768) q = -32768;
-        if (q >  32767) q =  32767;
-        int16_t v = (int16_t)q;
-        memcpy(p, &v, sizeof(int16_t));
-        return;
-    }
-    if (!is_float && bits == 24) {
-        int32_t q = (int32_t)lrintf(s * 8388607.0f);
-        if (q < -8388608) q = -8388608;
-        if (q >  8388607) q =  8388607;
-        p[0] = (uint8_t)(q & 0xFF);
-        p[1] = (uint8_t)((q >> 8) & 0xFF);
-        p[2] = (uint8_t)((q >> 16) & 0xFF);
-        return;
-    }
-    if (!is_float && bits == 32) {
-        int64_t q = (int64_t)llround((double)s * 2147483647.0);
-        if (q < -2147483648LL) q = -2147483648LL;
-        if (q >  2147483647LL) q =  2147483647LL;
-        int32_t v = (int32_t)q;
-        memcpy(p, &v, sizeof(int32_t));
-    }
-}
-
-static void slot_close(RataStreamSlot* s)
-{
-    if (s->started && s->client) {
-        IAudioClient_Stop(s->client);
-    }
-    if (s->cap) { IAudioCaptureClient_Release(s->cap); s->cap = NULL; }
-    if (s->ren) { IAudioRenderClient_Release(s->ren); s->ren = NULL; }
-    if (s->client) { IAudioClient_Release(s->client); s->client = NULL; }
-    if (s->ring) { free(s->ring); s->ring = NULL; }
-    memset(s, 0, sizeof(*s));
-}
-
-static IAudioClient* open_process_loopback_client(RataAudioEngine* eng, DWORD target_pid, bool exclude_mode)
-{
-    if (!eng->pfn_activate_async || target_pid == 0) return NULL;
-
-    RataActivateHandler* h = (RataActivateHandler*)calloc(1, sizeof(*h));
-    if (!h) return NULL;
-    h->iface.lpVtbl = &g_ah_vtbl;
-    h->ref_count    = 1;
-    h->done_event   = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!h->done_event) { free(h); return NULL; }
-
-    RataAudioActivationParams ap;
-    memset(&ap, 0, sizeof(ap));
-    ap.ActivationType = RATA_ACTIVATION_PROCESS_LOOPBACK;
-    ap.ProcessLoopbackParams.TargetProcessId     = target_pid;
-    ap.ProcessLoopbackParams.ProcessLoopbackMode = exclude_mode ? RATA_PROC_LOOPBACK_EXCLUDE : RATA_PROC_LOOPBACK_INCLUDE;
-
-    PROPVARIANT pv;
-    memset(&pv, 0, sizeof(pv));
-    pv.vt               = VT_BLOB;
-    pv.blob.cbSize      = sizeof(ap);
-    pv.blob.pBlobData   = (BYTE*)&ap;
-
-    IActivateAudioInterfaceAsyncOperation* op = NULL;
-    HRESULT hr = eng->pfn_activate_async(
-        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-        &r_IID_IAudioClient,
-        &pv,
-        &h->iface,
-        &op);
-
-    IAudioClient* client = NULL;
-    if (SUCCEEDED(hr) && op) {
-        if (WaitForSingleObject(h->done_event, 3000) == WAIT_OBJECT_0) {
-            HRESULT hr_act = E_FAIL;
-            IUnknown* unk = NULL;
-            if (SUCCEEDED(IActivateAudioInterfaceAsyncOperation_GetActivateResult(op, &hr_act, &unk)) &&
-                SUCCEEDED(hr_act) && unk) {
-                IUnknown_QueryInterface(unk, &r_IID_IAudioClient, (void**)&client);
-                IUnknown_Release(unk);
-            }
-        }
-        IActivateAudioInterfaceAsyncOperation_Release(op);
-    }
-
-    ah_release(&h->iface);
-    return client;
-}
-
-static IMMDevice* get_mmdevice_for_node(IMMDeviceEnumerator* en, RataNodeKind kind, const wchar_t* dev_id)
-{
-    IMMDevice* dev = NULL;
-    if (dev_id && dev_id[0] != L'\0' && wcscmp(dev_id, L"SYSTEM_LOOPBACK") != 0) {
-        if (SUCCEEDED(IMMDeviceEnumerator_GetDevice(en, dev_id, &dev)) && dev) {
-            return dev;
-        }
-    }
-    EDataFlow flow = (kind == RATA_NODE_INPUT) ? eCapture : eRender;
-    IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, flow, eConsole, &dev);
-    return dev;
-}
-
-static void fill_float_stereo_wf(WAVEFORMATEXTENSIBLE* ext, uint32_t sr)
-{
-    memset(ext, 0, sizeof(*ext));
-    ext->Format.wFormatTag           = WAVE_FORMAT_EXTENSIBLE;
-    ext->Format.nChannels            = 2;
-    ext->Format.nSamplesPerSec       = sr;
-    ext->Format.wBitsPerSample       = 32;
-    ext->Format.nBlockAlign          = 8;
-    ext->Format.nAvgBytesPerSec      = sr * 8u;
-    ext->Format.cbSize               = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-    ext->Samples.wValidBitsPerSample = 32;
-    ext->dwChannelMask               = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-    ext->SubFormat                   = r_SUBTYPE_IEEE_FLOAT;
+    return k == RATA_NODE_INPUT || k == RATA_NODE_LOOPBACK || k == RATA_NODE_APP || k == RATA_NODE_BUS ||
+           k == RATA_NODE_OUTPUT || k == RATA_NODE_AUDIO_PROC || k == RATA_NODE_AUDIO_ENC;
 }
 
 static uint32_t clamp_valid_sr(uint32_t sr)
@@ -455,1485 +280,1622 @@ static uint32_t clamp_valid_sr(uint32_t sr)
     return RATA_DEFAULT_SR;
 }
 
-static bool slot_open(RataAudioEngine* eng, RataStreamSlot* s, const RataNode* nd,
-                      uint32_t eng_sr, uint32_t buf_samples, RataAudioMode mode)
+/* ---- owner of the state ---------------------------------------------------------------------- */
+
+static uint32_t first_output_rate(const RataAppState* st)
 {
-    slot_close(s);
-    if (!eng->enum_dev || !nd->used) return false;
-    if (nd->kind == RATA_NODE_BUS) return false;
-
-    bool is_app_loop = (nd->kind == RATA_NODE_APP);
-    bool is_sys_loop = (nd->kind == RATA_NODE_LOOPBACK &&
-                        (nd->dev_id[0] == L'\0' || wcscmp(nd->dev_id, L"SYSTEM_LOOPBACK") == 0));
-    bool is_capture  = (nd->kind == RATA_NODE_INPUT || nd->kind == RATA_NODE_LOOPBACK || is_app_loop);
-    DWORD flags      = (nd->kind == RATA_NODE_LOOPBACK || is_app_loop) ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0u;
-
-    IMMDevice* dev = NULL;
-    IAudioClient* client = NULL;
-    WAVEFORMATEX* mix = NULL;
-    WAVEFORMATEXTENSIBLE proc_wf;
-    const WAVEFORMATEX* use_wf = NULL;
-    uint32_t resolved_pid = 0;
-
-    if (is_app_loop) {
-        const wchar_t* exe = (wcsncmp(nd->dev_id, L"APP:", 4) == 0) ? (nd->dev_id + 4) : nd->dev_id;
-        resolved_pid = rata_devices_find_root_pid(exe);
-        if (resolved_pid == 0) {
-            return false; /* Target app is currently not running */
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (!nd->used || nd->kind != RATA_NODE_OUTPUT) continue;
+        if (nd->sample_rate) return nd->sample_rate;
+        uint32_t def = 0u;
+        for (uint32_t d = 0; d < st->devs.num_outputs && d < RATA_MAX_DEVICES; ++d) {
+            const RataAudioDevice* dv = &st->devs.outputs[d];
+            if (nd->dev_id[0] && wcscmp(dv->id, nd->dev_id) == 0) return dv->sample_rate;
+            if (dv->is_default) def = dv->sample_rate;
         }
-        client = open_process_loopback_client(eng, (DWORD)resolved_pid, false);
-        if (!client) return false;
-        fill_float_stereo_wf(&proc_wf, nd->sample_rate ? nd->sample_rate : eng_sr);
-        use_wf = &proc_wf.Format;
-    } else if (is_sys_loop) {
-        client = open_process_loopback_client(eng, GetCurrentProcessId(), true);
-        if (client) {
-            fill_float_stereo_wf(&proc_wf, nd->sample_rate ? nd->sample_rate : eng_sr);
-            use_wf = &proc_wf.Format;
-        }
+        return nd->dev_id[0] ? 0u : def;
     }
+    return 0u;
+}
 
-    if (!client) {
-        /* Either standard endpoint, per-device loopback, or older Win10 loopback fallback */
-        dev = get_mmdevice_for_node(eng->enum_dev, nd->kind, nd->dev_id);
-        if (!dev) return false;
-        if (FAILED(IMMDevice_Activate(dev, &r_IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&client)) || !client) {
-            IMMDevice_Release(dev);
-            return false;
-        }
-        if (FAILED(IAudioClient_GetMixFormat(client, &mix)) || !mix) {
-            IAudioClient_Release(client);
-            IMMDevice_Release(dev);
-            return false;
-        }
-        use_wf = mix;
+static Snap* snap_take(RataAudioEngine* eng)
+{
+    const RataAppState* st = eng->st;
+    int map[RATA_MAX_NODES], nn = 0, nw = 0;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        bool on   = nd->used && node_carries_audio(nd->kind);
+        int  kind = on ? (int)nd->kind : -1;
+        int  type = (on && nd->kind == RATA_NODE_AUDIO_PROC) ? nd->proc_type : 0;
+        if (on && (kind != eng->ui_kind[i] || type != eng->ui_type[i])) eng->ui_uid[i] = ++eng->ui_next_uid;
+        eng->ui_kind[i] = kind;
+        eng->ui_type[i] = type;
+        map[i] = on ? nn++ : -1;
     }
-
-    /* Requested node rate on a device endpoint. Exclusive: the mix format at that rate
-       (falls back below if the device refuses). Shared: float stereo at that rate, converted
-       by Windows (AUTOCONVERTPCM). */
-    WAVEFORMATEXTENSIBLE ex_req_wf, sh_req_wf;
-    const WAVEFORMATEX* ex_wf = use_wf;
-    const WAVEFORMATEX* sh_wf = use_wf;
-    if (mix && nd->sample_rate >= 8000u && nd->sample_rate != mix->nSamplesPerSec) {
-        size_t mlen = sizeof(WAVEFORMATEX) + mix->cbSize;
-        if (mlen > sizeof(ex_req_wf)) mlen = sizeof(ex_req_wf);
-        memset(&ex_req_wf, 0, sizeof(ex_req_wf));
-        memcpy(&ex_req_wf, mix, mlen);
-        ex_req_wf.Format.nSamplesPerSec  = nd->sample_rate;
-        ex_req_wf.Format.nAvgBytesPerSec = nd->sample_rate * ex_req_wf.Format.nBlockAlign;
-        ex_wf = &ex_req_wf.Format;
-        fill_float_stereo_wf(&sh_req_wf, nd->sample_rate);
-        sh_wf = &sh_req_wf.Format;
-        flags |= AUDIOCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDIOCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        if (st->wires[w].used) nw++;
     }
-
-    uint32_t sr = ex_wf->nSamplesPerSec ? ex_wf->nSamplesPerSec : eng_sr;
-    /* Shared-mode WASAPI needs >= 60ms kernel ring capacity so 10ms audio-engine bursts never drop packets;
-     * real latency is governed by our ring read offset / render target padding, not bframes. */
-    REFERENCE_TIME dur = (REFERENCE_TIME)((10000000ULL * clamp_u32(buf_samples * 4u, 256u, 4096u)) / sr);
-    if (dur < 600000LL) dur = 600000LL; /* >= 60ms shared ring capacity */
-
-    AUDCLNT_SHAREMODE share = AUDCLNT_SHAREMODE_SHARED;
-    HRESULT hr = E_FAIL;
-
-    /* Try Exclusive mode when requested on direct Input/Output nodes with a hardware IMMDevice. */
-    if (mode == RATA_MODE_EXCLUSIVE && dev && nd->kind != RATA_NODE_LOOPBACK) {
-        REFERENCE_TIME def_per = 0, min_per = 0;
-        IAudioClient_GetDevicePeriod(client, &def_per, &min_per);
-        REFERENCE_TIME ex_dur = (REFERENCE_TIME)((10000000ULL * buf_samples) / sr);
-        if (ex_dur < min_per) ex_dur = min_per;
-        hr = IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_EXCLUSIVE, 0, ex_dur, ex_dur, ex_wf, NULL);
-        if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
-            UINT32 aligned = 0;
-            if (SUCCEEDED(IAudioClient_GetBufferSize(client, &aligned)) && aligned > 0) {
-                REFERENCE_TIME aligned_hns = (REFERENCE_TIME)((10000000ULL * aligned + sr - 1u) / sr);
-                IAudioClient_Release(client);
-                client = NULL;
-                if (SUCCEEDED(IMMDevice_Activate(dev, &r_IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&client)) && client) {
-                    hr = IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_EXCLUSIVE, 0,
-                                                 aligned_hns, aligned_hns, ex_wf, NULL);
-                }
-            }
-        }
-        if (SUCCEEDED(hr)) {
-            share  = AUDCLNT_SHAREMODE_EXCLUSIVE;
-            use_wf = ex_wf;
-        } else {
-            /* Re-activate clean IAudioClient for Shared fallback */
-            if (client) { IAudioClient_Release(client); client = NULL; }
-            if (SUCCEEDED(IMMDevice_Activate(dev, &r_IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&client)) && client) {
-                hr = E_FAIL;
+    size_t bytes = SNAP_HEAD + (size_t)nn * sizeof(RataNode) + (size_t)nw * sizeof(SnapWire);
+    Snap* s = (Snap*)calloc(1, bytes);
+    if (!s) return NULL;
+    s->cfg_sr  = st->cfg.sample_rate;
+    s->cfg_buf = st->cfg.buffer_samples;
+    s->out_sr  = first_output_rate(st);
+    s->n_nodes = nn;
+    memcpy(s->buses, st->buses, sizeof(s->buses));
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        int k = map[i];
+        if (k < 0) continue;
+        s->slot[k] = i;
+        s->uid[k]  = eng->ui_uid[i];
+        RataNode* nd = &snap_nodes(s)[k];
+        memcpy(nd, &st->nodes[i], sizeof(*nd));
+        nd->x = nd->y = nd->w = nd->h = 0.0f;        /* moving a node is not a change */
+    }
+    SnapWire* out = snap_wires(s);
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        const RataWire* wr = &st->wires[w];
+        if (!wr->used || wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES || wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) continue;
+        int a = map[wr->src_node], b = map[wr->dst_node];
+        if (a < 0 || b < 0) continue;
+        const RataNode* dn = &snap_nodes(s)[b];
+        if (wr->dst_pin > 1 && !rata_node_has_sidechain(dn)) continue;
+        SnapWire* o = &out[s->n_wires++];
+        o->src    = a;
+        o->dst    = b;
+        o->src_ch = wr->src_pin == 1 ? 1u : 0u;
+        o->dst_in = wr->dst_pin > 1 ? WIRE_SC_BOTH : wr->dst_pin == 1 ? WIRE_R : WIRE_L;
+        o->muted  = wr->muted ? 1u : 0u;
+    }
+    /* Sidechain: one side of a source reaches both channels, L and R together each its own */
+    for (int a = 0; a < s->n_wires; ++a) {
+        if (out[a].dst_in != WIRE_SC_BOTH) continue;
+        for (int b = a + 1; b < s->n_wires; ++b) {
+            if (out[b].dst_in == WIRE_SC_BOTH && out[b].src == out[a].src && out[b].dst == out[a].dst && out[b].src_ch != out[a].src_ch) {
+                out[a].dst_in = out[a].src_ch ? WIRE_SC_R : WIRE_SC_L;
+                out[b].dst_in = out[b].src_ch ? WIRE_SC_R : WIRE_SC_L;
+                break;
             }
         }
     }
+    s->bytes = (uint32_t)(SNAP_HEAD + (size_t)nn * sizeof(RataNode) + (size_t)s->n_wires * sizeof(SnapWire));
+    return s;
+}
 
-    if (share == AUDCLNT_SHAREMODE_SHARED && client) {
-        use_wf = sh_wf;
-        sr     = use_wf->nSamplesPerSec ? use_wf->nSamplesPerSec : eng_sr;
-        dur    = (REFERENCE_TIME)((10000000ULL * clamp_u32(buf_samples * 4u, 256u, 4096u)) / sr);
-        if (dur < 600000LL) dur = 600000LL;
-        hr = IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, use_wf, NULL);
-    }
-
-    if (FAILED(hr) || !client) {
-        if (mix) CoTaskMemFree(mix);
-        if (client) IAudioClient_Release(client);
-        if (dev) IMMDevice_Release(dev);
+/* Hands a fresh copy over when something changed. Returns false when nothing did. */
+static bool snap_send(RataAudioEngine* eng)
+{
+    Snap* s = snap_take(eng);
+    if (!s) return false;
+    const size_t from = offsetof(Snap, cfg_sr);
+    if (eng->ui_last && eng->ui_last->bytes == s->bytes &&
+        memcmp((const char*)eng->ui_last + from, (const char*)s + from, s->bytes - from) == 0) {
+        free(s);
         return false;
     }
-
-    UINT32 bframes = 0;
-    IAudioClient_GetBufferSize(client, &bframes);
-
-    bool is_excl = (share == AUDCLNT_SHAREMODE_EXCLUSIVE);
-    bool ok = false;
-    if (is_capture) {
-        ok = SUCCEEDED(IAudioClient_GetService(client, &r_IID_IAudioCaptureClient, (void**)&s->cap)) && s->cap;
-        if (ok) {
-            s->ring = (float*)calloc(RATA_RING_FRAMES * 2u, sizeof(float));
-            if (!s->ring) ok = false;
-        }
-    } else {
-        ok = SUCCEEDED(IAudioClient_GetService(client, &r_IID_IAudioRenderClient, (void**)&s->ren)) && s->ren;
-        if (ok && bframes > 0) {
-            /* Pre-fill silence equal to target_pad so the 10ms Windows mixer tick never starves on start. */
-            uint32_t pre = is_excl ? buf_samples : ((sr * 20u) / 1000u);
-            if (!is_excl && buf_samples * 2u > pre) pre = buf_samples * 2u;
-            if (pre > bframes / 2u) pre = bframes / 2u;
-            if (pre == 0u) pre = bframes / 4u;
-            BYTE* dst = NULL;
-            if (pre > 0 && SUCCEEDED(IAudioRenderClient_GetBuffer(s->ren, pre, &dst)) && dst) {
-                memset(dst, 0, pre * use_wf->nBlockAlign);
-                IAudioRenderClient_ReleaseBuffer(s->ren, pre, AUDCLNT_BUFFERFLAGS_SILENT);
-            }
-        }
-    }
-
-    if (!ok || FAILED(IAudioClient_Start(client))) {
-        if (mix) CoTaskMemFree(mix);
-        if (s->cap) { IAudioCaptureClient_Release(s->cap); s->cap = NULL; }
-        if (s->ren) { IAudioRenderClient_Release(s->ren); s->ren = NULL; }
-        if (s->ring) { free(s->ring); s->ring = NULL; }
-        IAudioClient_Release(client);
-        if (dev) IMMDevice_Release(dev);
-        return false;
-    }
-
-    s->active        = true;
-    s->started       = true;
-    s->kind          = nd->kind;
-    s->app_pid       = resolved_pid;
-    wcsncpy(s->dev_id, nd->dev_id, 255);
-    s->dev_id[255]   = L'\0';
-    s->client        = client;
-    s->buf_frames    = bframes;
-    s->hw_sr         = sr;
-    s->hw_ch         = use_wf->nChannels ? use_wf->nChannels : 2u;
-    s->hw_bits       = use_wf->wBitsPerSample ? use_wf->wBitsPerSample : 32u;
-    s->hw_float      = fmt_is_float(use_wf);
-    s->open_buf      = buf_samples;
-    s->open_mode     = mode;
-    s->open_req_sr   = nd->sample_rate;
-    s->is_exclusive  = is_excl;
-    s->cap_priming   = is_capture;
-    s->cap_have_last = false;
-    s->cap_last[0]   = 0.0f;
-    s->cap_last[1]   = 0.0f;
-    s->cap_fade      = 0u;
-    s->ren_phase     = -1.0;
-    s->ren_have_hist = false;
-
-    if (mix) CoTaskMemFree(mix);
-    if (dev) IMMDevice_Release(dev);
+    Snap* give = (Snap*)malloc(s->bytes);
+    if (!give) { free(s); return false; }
+    memcpy(give, s, s->bytes);
+    free(eng->ui_last);
+    eng->ui_last = s;
+    free(InterlockedExchangePointer((PVOID volatile*)&eng->pending, give));
+    SetEvent(eng->ev_ctl);
     return true;
 }
 
-static void drain_node_capture(RataStreamSlot* s)
+static RataAudioEngine* g_timer_eng;
+
+static void CALLBACK state_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD t)
 {
-    if (!s->active || !s->cap || !s->ring) return;
-
-    UINT32 pkt = 0;
-    uint32_t ch = s->hw_ch ? s->hw_ch : 2u;
-    uint32_t stride = (s->hw_bits / 8u) * ch;
-    if (stride == 0) return;
-
-    while (SUCCEEDED(IAudioCaptureClient_GetNextPacketSize(s->cap, &pkt)) && pkt > 0) {
-        BYTE* data = NULL;
-        UINT32 nf = 0;
-        DWORD flags = 0;
-        HRESULT hr = IAudioCaptureClient_GetBuffer(s->cap, &data, &nf, &flags, NULL, NULL);
-        if (FAILED(hr) || nf == 0) break;
-
-        bool silent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || !data;
-        uint32_t bps = s->hw_bits / 8u;
-
-        for (UINT32 i = 0; i < nf; i++) {
-            float l = 0.0f, r = 0.0f;
-            if (!silent) {
-                const uint8_t* frame = data + i * stride;
-                l = decode_sample(frame, s->hw_float, s->hw_bits);
-                r = (ch >= 2u) ? decode_sample(frame + bps, s->hw_float, s->hw_bits) : l;
-            }
-            uint32_t idx = (s->wp & RATA_RING_MASK) * 2u;
-            s->ring[idx]      = l;
-            s->ring[idx + 1u] = r;
-            s->wp++;
-        }
-
-        IAudioCaptureClient_ReleaseBuffer(s->cap, nf);
-    }
-
-    /* Drop stale overflow if UI or consumer paused briefly */
-    int32_t avail = (int32_t)(s->wp - s->rp);
-    if (avail > (int32_t)(RATA_RING_FRAMES / 2u)) {
-        s->rp = s->wp - 2048u;
-    }
+    (void)hwnd; (void)msg; (void)t;
+    if (g_timer_eng && g_timer_eng->timer == id) snap_send(g_timer_eng);
 }
 
-static inline float hermite4(float ym1, float y0, float y1, float y2, float t)
+/* ---- references ------------------------------------------------------------------------------ */
+
+static void stream_put(RataAudioEngine* eng, StreamObj* o)       /* control and device threads */
 {
-    float c0 = y0;
-    float c1 = 0.5f * (y1 - ym1);
-    float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
-    float c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
-    return ((c3 * t + c2) * t + c1) * t + c0;
+    if (!o || InterlockedDecrement(&o->refs) > 0) return;
+    AcquireSRWLockExclusive(&eng->io_lock);
+    o->next = eng->close_s;
+    eng->close_s = o;
+    ReleaseSRWLockExclusive(&eng->io_lock);
+    SetEvent(eng->ev_io);
 }
 
-static inline void ren_fetch_sample(const float hist[4][2], const float* in_lr, int idx, float* out_l, float* out_r)
+static void midi_put(RataAudioEngine* eng, MidiDev* m)
 {
-    if (idx < 0) {
-        int hi = 4 + idx;
-        if (hi < 0) hi = 0;
-        if (hi > 3) hi = 3;
-        *out_l = hist[hi][0];
-        *out_r = hist[hi][1];
-    } else {
-        uint32_t ui = (uint32_t)idx * 2u;
-        *out_l = in_lr[ui];
-        *out_r = in_lr[ui + 1u];
-    }
+    if (!m || InterlockedDecrement(&m->refs) > 0) return;
+    AcquireSRWLockExclusive(&eng->io_lock);
+    m->next = eng->close_m;
+    eng->close_m = m;
+    ReleaseSRWLockExclusive(&eng->io_lock);
+    SetEvent(eng->ev_io);
 }
 
-static double calc_drift_scale(double avail_err, double target)
+static void dsp_put(NodeDsp* d)
 {
-    double deadband = target * 0.45;
-    if (deadband < 192.0) deadband = 192.0;
-    if (avail_err > deadband) {
-        double d = (avail_err - deadband) / (target * 4.0 + 1.0);
-        if (d > 0.0025) d = 0.0025;
-        return 1.0 + d;
-    }
-    if (avail_err < -deadband) {
-        double d = (-avail_err - deadband) / (target * 4.0 + 1.0);
-        if (d > 0.0025) d = 0.0025;
-        return 1.0 - d;
-    }
-    return 1.0;
+    if (!d || --d->refs > 0) return;
+    if (d->at)      rata_autotune_destroy(d->at);
+    if (d->pitch_l) rata_pitch_destroy(d->pitch_l);
+    if (d->pitch_r) rata_pitch_destroy(d->pitch_r);
+    if (d->vib_l)   rata_pitch_destroy(d->vib_l);
+    if (d->vib_r)   rata_pitch_destroy(d->vib_r);
+    if (d->fx)      rata_fx_dsp_destroy(d->fx);
+    free(d->tuner);
+    free(d);
 }
 
-static void pull_capture_resampled(RataStreamSlot* s, float* out_lr, uint32_t frames, uint32_t eng_sr, bool muted)
+static void seq_put(SeqObj* q)
 {
-    if (muted || !s->active || !s->ring) {
-        memset(out_lr, 0, frames * 2u * sizeof(float));
-        if (s->active && s->ring) {
-            s->rp            = s->wp;
-            s->src_frac      = 0.0;
-            s->cap_priming   = true;
-            s->cap_have_last = false;
-            s->cap_last[0]   = 0.0f;
-            s->cap_last[1]   = 0.0f;
-            s->cap_fade      = 0u;
-        }
-        return;
-    }
-
-    uint32_t target_lat = s->open_buf * 2u;
-    if (frames * 2u > target_lat) target_lat = frames * 2u;
-    if (!s->is_exclusive) {
-        /* Shared WASAPI / Process Loopback arrives in 10ms (~441-480f) bursts with up to ~4ms OS jitter.
-         * Keep an ~22ms capture jitter cushion so consecutive jitter spikes never starve the read pointer. */
-        uint32_t shared_cush = (s->hw_sr * 22u) / 1000u;
-        if (shared_cush > target_lat) target_lat = shared_cush;
-    }
-    if (target_lat < 64u) target_lat = 64u;
-    if (target_lat > 3072u) target_lat = 3072u;
-
-    uint32_t max_lat = target_lat + (s->hw_sr * 45u) / 1000u;
-    if (max_lat > RATA_RING_FRAMES / 2u - 512u) max_lat = RATA_RING_FRAMES / 2u - 512u;
-
-    int32_t avail = (int32_t)(s->wp - s->rp);
-
-    if (s->cap_priming) {
-        if (avail < (int32_t)target_lat) {
-            for (uint32_t i = 0; i < frames; i++) {
-                s->cap_last[0] *= 0.88f;
-                s->cap_last[1] *= 0.88f;
-                out_lr[i * 2u]      = s->cap_last[0];
-                out_lr[i * 2u + 1u] = s->cap_last[1];
-            }
-            return;
-        }
-        s->cap_priming = false;
-        s->src_frac    = 0.0;
-        s->cap_fade    = 0u;
-    }
-
-    if (avail > (int32_t)max_lat) {
-        s->rp          = s->wp - target_lat;
-        s->src_frac    = 0.0;
-        s->cap_fade    = 0u;
-        avail          = (int32_t)(s->wp - s->rp);
-    }
-
-    double base_ratio = (double)s->hw_sr / (double)eng_sr;
-    double scale      = s->is_exclusive ? 1.0 : calc_drift_scale((double)avail - (double)target_lat, (double)target_lat);
-    double ratio      = base_ratio * scale;
-
-    /* Fast path: 1:1 bit-exact copy when sample rate matches and clock drift is inside healthy deadband. */
-    if (s->hw_sr == eng_sr && scale == 1.0 && s->src_frac == 0.0 && avail >= (int32_t)frames && s->cap_fade >= 48u) {
-        for (uint32_t i = 0; i < frames; i++) {
-            uint32_t i0 = (s->rp & RATA_RING_MASK) * 2u;
-            float l = s->ring[i0];
-            float r = s->ring[i0 + 1u];
-            out_lr[i * 2u]      = l;
-            out_lr[i * 2u + 1u] = r;
-            s->rp++;
-        }
-        s->cap_last[0]   = out_lr[(frames - 1u) * 2u];
-        s->cap_last[1]   = out_lr[(frames - 1u) * 2u + 1u];
-        s->cap_have_last = true;
-        return;
-    }
-
-    for (uint32_t i = 0; i < frames; i++) {
-        avail = (int32_t)(s->wp - s->rp);
-        if (avail <= 2) {
-            s->cap_last[0] *= 0.88f;
-            s->cap_last[1] *= 0.88f;
-            out_lr[i * 2u]      = s->cap_last[0];
-            out_lr[i * 2u + 1u] = s->cap_last[1];
-            s->cap_priming      = true;
-            s->cap_fade         = 0u;
-            continue;
-        }
-
-        uint32_t im1 = ((s->rp - 1u) & RATA_RING_MASK) * 2u;
-        uint32_t i0  = (s->rp & RATA_RING_MASK) * 2u;
-        uint32_t i1  = ((s->rp + 1u) & RATA_RING_MASK) * 2u;
-        uint32_t i2  = ((s->rp + 2u) & RATA_RING_MASK) * 2u;
-        float t = (float)s->src_frac;
-
-        float lm1 = s->cap_have_last ? s->ring[im1]      : s->ring[i0];
-        float rm1 = s->cap_have_last ? s->ring[im1 + 1u] : s->ring[i0 + 1u];
-        float l = hermite4(lm1, s->ring[i0],      s->ring[i1],      s->ring[i2],      t);
-        float r = hermite4(rm1, s->ring[i0 + 1u], s->ring[i1 + 1u], s->ring[i2 + 1u], t);
-
-        if (s->cap_fade < 48u) {
-            float fg = (float)(s->cap_fade + 1u) / 48.0f;
-            l = s->cap_last[0] + fg * (l - s->cap_last[0]);
-            r = s->cap_last[1] + fg * (r - s->cap_last[1]);
-            s->cap_fade++;
-        }
-
-        out_lr[i * 2u]      = l;
-        out_lr[i * 2u + 1u] = r;
-        s->cap_last[0]      = l;
-        s->cap_last[1]      = r;
-        s->cap_have_last    = true;
-
-        s->src_frac += ratio;
-        while (s->src_frac >= 1.0) {
-            s->src_frac -= 1.0;
-            s->rp++;
-        }
-    }
+    if (!q || --q->refs > 0) return;
+    rata_midi_free_seq(q->seq);
+    free(q);
 }
 
-static void push_render_resampled(RataStreamSlot* s, const float* in_lr, uint32_t frames,
-                                  uint32_t eng_sr, float* scratch, bool muted)
+static void bus_put(BusObj* b)
 {
-    if (!s->active || !s->client || !s->ren || s->buf_frames == 0 || frames == 0u) return;
-
-    UINT32 pad = 0;
-    if (FAILED(IAudioClient_GetCurrentPadding(s->client, &pad))) return;
-    if (pad >= s->buf_frames) return;
-    UINT32 space = s->buf_frames - pad;
-
-    uint32_t target_pad = s->is_exclusive ? s->open_buf : ((s->hw_sr * 20u) / 1000u);
-    if (!s->is_exclusive && s->open_buf * 2u > target_pad) target_pad = s->open_buf * 2u;
-    if (target_pad > s->buf_frames / 2u) target_pad = s->buf_frames / 2u;
-    if (target_pad < 32u) target_pad = 32u;
-
-    double scale = s->is_exclusive ? 1.0 : calc_drift_scale((double)pad - (double)target_pad, (double)target_pad);
-
-    uint32_t max_out = space;
-    if (max_out > RATA_MAX_STEP * 5u) max_out = RATA_MAX_STEP * 5u;
-
-    uint32_t out_frames = 0u;
-    if (s->hw_sr == eng_sr && scale == 1.0 && (!s->ren_have_hist || fabs(s->ren_phase + 1.0) < 1e-6)) {
-        out_frames = (frames <= max_out) ? frames : max_out;
-        if (!muted) {
-            for (uint32_t i = 0; i < out_frames; i++) {
-                scratch[i * 2u]      = clamp_f32(in_lr[i * 2u],      -1.0f, 1.0f);
-                scratch[i * 2u + 1u] = clamp_f32(in_lr[i * 2u + 1u], -1.0f, 1.0f);
-            }
-        }
-        s->ren_phase = -1.0;
-    } else {
-        if (!s->ren_have_hist) {
-            float l0 = muted ? 0.0f : in_lr[0];
-            float r0 = muted ? 0.0f : in_lr[1];
-            for (int k = 0; k < 4; k++) {
-                s->ren_hist[k][0] = l0;
-                s->ren_hist[k][1] = r0;
-            }
-            s->ren_phase     = -1.0;
-            s->ren_have_hist = true;
-        }
-
-        double step_in = ((double)eng_sr / (double)s->hw_sr) * scale;
-        double phase   = s->ren_phase;
-        double end_pos = (double)frames - 2.0;
-
-        while (phase < end_pos && out_frames < max_out) {
-            int p0 = (int)floor(phase);
-            float t = (float)(phase - (double)p0);
-            if (!muted) {
-                float lm1, rm1, l0, r0, l1, r1, l2, r2;
-                ren_fetch_sample(s->ren_hist, in_lr, p0 - 1, &lm1, &rm1);
-                ren_fetch_sample(s->ren_hist, in_lr, p0,     &l0,  &r0);
-                ren_fetch_sample(s->ren_hist, in_lr, p0 + 1, &l1,  &r1);
-                ren_fetch_sample(s->ren_hist, in_lr, p0 + 2, &l2,  &r2);
-                scratch[out_frames * 2u]      = clamp_f32(hermite4(lm1, l0, l1, l2, t), -1.0f, 1.0f);
-                scratch[out_frames * 2u + 1u] = clamp_f32(hermite4(rm1, r0, r1, r2, t), -1.0f, 1.0f);
-            }
-            out_frames++;
-            phase += step_in;
-        }
-        s->ren_phase = phase - (double)frames;
-        if (s->ren_phase < -2.0) s->ren_phase = -2.0;
-    }
-
-    for (int k = 0; k < 4; k++) {
-        int src_idx = (int)frames - 4 + k;
-        if (muted) {
-            s->ren_hist[k][0] = 0.0f;
-            s->ren_hist[k][1] = 0.0f;
-        } else {
-            ren_fetch_sample(s->ren_hist, in_lr, src_idx, &s->ren_hist[k][0], &s->ren_hist[k][1]);
-        }
-    }
-    s->ren_have_hist = true;
-
-    if (out_frames == 0u) return;
-
-    BYTE* dst = NULL;
-    if (FAILED(IAudioRenderClient_GetBuffer(s->ren, out_frames, &dst)) || !dst) return;
-
-    if (muted) {
-        IAudioRenderClient_ReleaseBuffer(s->ren, out_frames, AUDCLNT_BUFFERFLAGS_SILENT);
-        return;
-    }
-
-    uint32_t ch = s->hw_ch ? s->hw_ch : 2u;
-    uint32_t bps = s->hw_bits / 8u;
-    uint32_t stride = bps * ch;
-
-    for (uint32_t i = 0; i < out_frames; i++) {
-        uint8_t* frame = dst + i * stride;
-        float l = scratch[i * 2u];
-        float r = scratch[i * 2u + 1u];
-        if (ch == 1u) {
-            encode_sample(frame, 0.5f * (l + r), s->hw_float, s->hw_bits);
-        } else {
-            encode_sample(frame,       l, s->hw_float, s->hw_bits);
-            encode_sample(frame + bps, r, s->hw_float, s->hw_bits);
-            for (uint32_t c = 2u; c < ch; c++) {
-                encode_sample(frame + c * bps, 0.0f, s->hw_float, s->hw_bits);
-            }
-        }
-    }
-
-    IAudioRenderClient_ReleaseBuffer(s->ren, out_frames, 0);
+    if (!b || --b->refs > 0) return;
+    rata_shm_close(b->p, b->h);
+    free(b);
 }
 
-static int find_bus_slot_by_id(const RataAudioEngine* eng, uint32_t bus_id)
+static void wire_put(WireRt* r)
 {
-    for (int b = 0; b < RATA_MAX_BUSES; b++) {
-        if (eng->buses_snap[b].used && eng->buses_snap[b].id == bus_id) {
-            return b;
-        }
-    }
-    return -1;
+    if (!r || --r->refs > 0) return;
+    free(r->ring);
+    free(r);
 }
 
-static bool node_carries_audio(RataNodeKind k)
+static void snap_put(Snap* s)
 {
-    return k != RATA_NODE_SCREEN && k != RATA_NODE_LAYOUT && k != RATA_NODE_VIDEO_PROC &&
-           k != RATA_NODE_VIDEO_ENC && !rata_node_is_export(k);
+    if (s && --s->refs <= 0) free(s);
 }
 
-/* Sums every unmuted audio wire into dst's buffer. Pin 1 is the right channel on both ends;
-   a mono destination (mono Bus) folds both channels into the left one. */
-static void sum_incoming_audio_wires(RataAudioEngine* eng, int dst_idx, float* db, bool mono_dst, uint32_t step)
+static void graph_free(RataAudioEngine* eng, Graph* g)
 {
-    for (int w = 0; w < RATA_MAX_WIRES; w++) {
-        const RataWire* wr = &eng->wires_snap[w];
-        if (!wr->used || wr->muted || wr->dst_node != dst_idx) continue;
-        int sn = wr->src_node;
-        if (sn < 0 || sn >= RATA_MAX_NODES || !eng->nodes_snap[sn].used) continue;
-        if (eng->nodes_snap[sn].muted || !node_carries_audio(eng->nodes_snap[sn].kind)) continue;
-
-        uint32_t sch = (wr->src_pin == 1) ? 1u : 0u;
-        uint32_t dch = (!mono_dst && wr->dst_pin == 1) ? 1u : 0u;
-        const float* sb = eng->node_buf[sn];
-        for (uint32_t f = 0; f < step; f++) {
-            db[f * 2u + dch] += sb[f * 2u + sch];
-        }
+    if (!g) return;
+    for (int i = 0; g->nodes && i < g->n; ++i) {
+        stream_put(eng, g->nodes[i].so);
+        midi_put(eng, g->nodes[i].md);
+        dsp_put(g->nodes[i].dsp);
+        seq_put(g->nodes[i].seq);
     }
+    for (int w = 0; g->wires && w < g->nw; ++w) wire_put(g->wires[w].rt);
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) bus_put(g->bus[b]);
+    snap_put(g->snap);
+    free(g->nodes);
+    free(g->order);
+    free(g->wires);
+    free(g->path);
+    free(g->old_node_out);
+    free(g->old_wire_out);
+    free(g);
 }
 
-static void process_audio_proc_node(RataAudioEngine* eng, int i, uint32_t step, uint32_t eng_sr)
+/* ---- control thread: graphs ------------------------------------------------------------------ */
+
+static NodeDsp* dsp_make(const RataNode* nd, uint32_t uid, uint32_t sr)
 {
-    const RataNode* nd = &eng->nodes_snap[i];
-    RataProcCtx ctx;
-    ctx.sr      = eng_sr;
-    ctx.dry_tmp = eng->dry_tmp;
-    for (int w = 0; w < 4; ++w) {
-        ctx.ext_notes[w] = 0u;
-        if (nd->proc_type == RATA_APROC_AUTOTUNE) {
-            if (nd->at_mode == RATA_AT_MIDI_IN) {
-                ctx.ext_notes[w] = (uint32_t)InterlockedCompareExchange(&eng->midi_in_notes[i][w], 0, 0);
-            } else if (nd->at_mode == RATA_AT_KEYBOARD) {
-                ctx.ext_notes[w] = (uint32_t)InterlockedCompareExchange(&eng->kbd_notes[i][w], 0, 0);
-            }
-        }
+    NodeDsp* d = (NodeDsp*)calloc(1, sizeof(*d));
+    if (!d) return NULL;
+    d->refs = 1;
+    d->uid  = uid;
+    d->sr   = sr;
+    d->type = nd->proc_type;
+    switch (nd->proc_type) {
+    case RATA_APROC_AUTOTUNE: d->at = rata_autotune_create(sr); break;
+    case RATA_APROC_VIBRATO:  d->vib_l   = rata_pitch_create(sr); d->vib_r   = rata_pitch_create(sr); break;
+    case RATA_APROC_PITCH:    d->pitch_l = rata_pitch_create(sr); d->pitch_r = rata_pitch_create(sr); break;
+    case RATA_APROC_TUNER:    d->tuner = (float*)calloc(RATA_PROC_TUNER_RING, sizeof(float)); break;
+    default:
+        if (rata_fx_is_fx(nd->proc_type)) d->fx = rata_fx_dsp_create(nd->proc_type, sr, &nd->fx);
+        break;
     }
-    rata_proc_process(&eng->dsp[i], nd, eng->node_buf[i], step, &ctx);
-    if (InterlockedCompareExchange(&eng->tap_node, 0, 0) == (LONG)i) {
-        uint32_t w = (uint32_t)InterlockedCompareExchange(&eng->tap_wpos, 0, 0);
-        const float* src = eng->node_buf[i];
-        for (uint32_t f = 0; f < step; ++f) {
-            uint32_t k = ((w + f) & (RATA_AUDIO_TAP_FRAMES - 1u)) * 2u;
-            eng->tap_ring[k]      = src[f * 2u];
-            eng->tap_ring[k + 1u] = src[f * 2u + 1u];
-        }
-        InterlockedExchangeAdd(&eng->tap_wpos, (LONG)step);
-    }
+    return d;
 }
 
-/* One engine block:
-   1. sources (WASAPI capture, Bus returns from ASIO apps) fill their buffers;
-   2. every other node runs in graph order: sum its input wires, then process
-      (Audio Processor), hand the block to the export (Audio Encoder) or play it (Output);
-   3. wires into Bus nodes are sent to the ASIO apps. */
-static void process_audio_graph_step(RataAudioEngine* eng, uint32_t step)
+static uint32_t node_latency(RataAudioEngine* eng, const NodeDsp* d, const RataNode* nd, uint32_t sr)
 {
-    uint32_t eng_sr = eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
-    DWORD now_tick = GetTickCount();
+    if (!d || !d->fx || !eng->lat_state || nd->muted) return 0u;
+    eng->lat_state->fx = d->fx;
+    uint32_t l = rata_proc_latency(eng->lat_state, nd, sr);
+    return l < WIRE_RING_MAX / 2u ? l : WIRE_RING_MAX / 2u;
+}
 
-    for (int b = 0; b < RATA_MAX_BUSES; b++) {
-        memset(eng->bus_to_app[b], 0, step * 2u * sizeof(float));
-        RataAsioBusShm* sh = eng->shm_bus[b];
-        if (sh && eng->buses_snap[b].used &&
-            InterlockedCompareExchange(&sh->app_active, 0, 0) > 0 &&
-            (uint32_t)(now_tick - (uint32_t)InterlockedCompareExchange(&sh->app_hb_tick, 0, 0)) < 500u) {
-            rata_shm_read_ring(&sh->fr_wp, &sh->fr_rp, sh->fr_ring, eng->bus_from_app[b], step);
-        } else {
-            memset(eng->bus_from_app[b], 0, step * 2u * sizeof(float));
-        }
+/* The same source reaching a node by several paths (dry beside processed, sidechain, the other
+   channel) has to arrive at one time: the early ones wait. Wires without a source in common are
+   left alone, so a live input is never delayed because of somebody else's lookahead.
+   off[w] (from 0) is how long input w of node i waits. */
+static void align_inputs(Graph* g, const GNode* n, int* off, int* comp)
+{
+    const int N = g->n;
+    for (int w = 0; w < n->wn; ++w) {
+        comp[w] = -1;
+        off[w]  = 0;
     }
-
-    for (int k = 0; k < eng->order_n; k++) {
-        int i = eng->order[k];
-        const RataNode* nd = &eng->nodes_snap[i];
-        float* buf = eng->node_buf[i];
-        memset(buf, 0, step * 2u * sizeof(float));
-
-        switch (nd->kind) {
-        case RATA_NODE_INPUT:
-        case RATA_NODE_LOOPBACK:
-        case RATA_NODE_APP:
-            pull_capture_resampled(&eng->slots[i], buf, step, eng_sr, nd->muted);
-            break;
-
-        case RATA_NODE_BUS: {
-            int b = find_bus_slot_by_id(eng, nd->bus_id);
-            if (b >= 0 && !nd->muted) {
-                memcpy(buf, eng->bus_from_app[b], step * 2u * sizeof(float));
-                if (eng->buses_snap[b].routing == RATA_ROUTING_MONO) {
-                    for (uint32_t f = 0; f < step; f++) buf[f * 2u + 1u] = buf[f * 2u];
+    for (int c = 0; c < n->wn; ++c) {
+        const GWire* gw = &g->wires[n->w0 + c];
+        if (comp[c] >= 0 || !gw->on || g->nodes[gw->src].nd->muted) continue;
+        comp[c] = c;
+        int lo = 0;
+        bool more = true;
+        while (more) {
+            more = false;
+            for (int u = c + 1; u < n->wn; ++u) {
+                const GWire* uw = &g->wires[n->w0 + u];
+                if (comp[u] >= 0 || !uw->on || g->nodes[uw->src].nd->muted) continue;
+                const int32_t* pu = g->path + (size_t)uw->src * (size_t)N;
+                for (int v = c; v < n->wn && comp[u] < 0; ++v) {
+                    if (comp[v] != c) continue;
+                    const int32_t* pv = g->path + (size_t)g->wires[n->w0 + v].src * (size_t)N;
+                    for (int s = 0; s < N; ++s) {
+                        if (pu[s] < 0 || pv[s] < 0) continue;
+                        comp[u] = c;
+                        off[u]  = off[v] + pv[s] - pu[s];
+                        if (off[u] < lo) lo = off[u];
+                        more = true;
+                        break;
+                    }
                 }
             }
-            break;
         }
-
-        case RATA_NODE_AUDIO_PROC:
-            if (nd->muted) break;
-            sum_incoming_audio_wires(eng, i, buf, false, step);
-            process_audio_proc_node(eng, i, step, eng_sr); /* a bypassed node passes its input through */
-            break;
-
-        case RATA_NODE_AUDIO_ENC:
-            if (!nd->muted) sum_incoming_audio_wires(eng, i, buf, false, step);
-            rata_export_push_audio(i, buf, step, eng_sr, nd->muted);
-            break;
-
-        case RATA_NODE_OUTPUT:
-            if (!nd->muted) sum_incoming_audio_wires(eng, i, buf, false, step);
-            push_render_resampled(&eng->slots[i], buf, step, eng_sr, eng->ren_tmp, nd->muted);
-            break;
-
-        default:
-            break;
-        }
+        for (int u = c; u < n->wn; ++u) if (comp[u] == c) off[u] -= lo;
     }
-
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        const RataNode* nd = &eng->nodes_snap[i];
-        if (!nd->used || nd->kind != RATA_NODE_BUS || nd->muted) continue;
-        int b = find_bus_slot_by_id(eng, nd->bus_id);
-        if (b < 0) continue;
-        bool mono = (eng->buses_snap[b].routing == RATA_ROUTING_MONO);
-        float* tb = eng->bus_to_app[b];
-        sum_incoming_audio_wires(eng, i, tb, mono, step);
-        if (mono) {
-            for (uint32_t f = 0; f < step; f++) tb[f * 2u + 1u] = tb[f * 2u];
-        }
-    }
-    for (int b = 0; b < RATA_MAX_BUSES; b++) {
-        RataAsioBusShm* sh = eng->shm_bus[b];
-        if (sh && eng->buses_snap[b].used) {
-            InterlockedExchange(&sh->rata_hb_tick, (LONG)now_tick);
-            rata_shm_write_ring(&sh->to_wp, &sh->to_rp, sh->to_ring, eng->bus_to_app[b], step);
-        }
-    }
-    rata_export_audio_step_end(step, eng_sr);
 }
 
-/* Heavy instances an Audio Processor node needs, from its type (created even while bypassed
-   so switching the processor on never allocates in the audio thread). */
-static void node_proc_needs(const RataNode* nd, bool* at, bool* vib, bool* pitch, bool* tuner)
+static bool is_capture(const RataNode* nd)
 {
-    bool p = nd && nd->used && nd->kind == RATA_NODE_AUDIO_PROC;
-    *at    = p && nd->proc_type == RATA_APROC_AUTOTUNE;
-    *vib   = p && nd->proc_type == RATA_APROC_VIBRATO;
-    *pitch = p && nd->proc_type == RATA_APROC_PITCH;
-    *tuner = p && nd->proc_type == RATA_APROC_TUNER;
+    return nd->kind == RATA_NODE_INPUT || nd->kind == RATA_NODE_LOOPBACK || nd->kind == RATA_NODE_APP;
 }
+
+/* Seconds from when the sound of a source happened to its block. What an ASIO program sends
+   happens when it sends it. */
+static double source_age(const Graph* g, const GNode* n, bool deep)
+{
+    if (n->so && is_capture(n->nd)) return rata_wa_age(n->so->s, deep);
+    if (n->nd->kind != RATA_NODE_BUS || n->bus < 0 || deep) return 0.0;
+    BusObj* o  = g->bus[n->bus];
+    LONG    hs = rata_shm_get(&o->p->host_sample_rate), hb = rata_shm_get(&o->p->host_block);
+    return (double)rata_shm_get(&o->rd.level) / (double)g->sr + (hs >= 8000 ? 0.5 * (double)hb / (double)hs : 0.0);
+}
+
+/* Who is listened to and who is only recorded (mutes do not count: they come and go). What is only
+   recorded reads its captures deep, unless the same capture also gets to an encoder through
+   something that is listened to: the two readings would not match to the sample. */
+static void find_listeners(Graph* g)
+{
+    for (int i = 0; i < g->n; ++i) {
+        GNode* n = &g->nodes[i];
+        if (n->nd->kind == RATA_NODE_OUTPUT || n->nd->kind == RATA_NODE_BUS) n->live = true;
+        if (n->nd->kind == RATA_NODE_AUDIO_ENC) n->rec = true;
+        for (int w = n->w0; n->nd->kind == RATA_NODE_BUS && w < n->w0 + n->wn; ++w) g->nodes[g->wires[w].src].live = true;
+    }
+    for (int k = g->n - 1; k >= 0; --k) {
+        const GNode* n = &g->nodes[g->order[k]];
+        for (int w = n->w0; n->nd->kind != RATA_NODE_BUS && w < n->w0 + n->wn; ++w) {
+            GNode* src = &g->nodes[g->wires[w].src];
+            src->live = src->live || n->live;
+            src->rec  = src->rec || n->rec;
+        }
+    }
+    for (int i = 0; i < g->n; ++i) g->nodes[i].use_deep = is_capture(g->nodes[i].nd);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < g->n; ++i) {
+            const GNode* n = &g->nodes[i];
+            for (int w = n->w0; w < n->w0 + n->wn; ++w) {
+                GNode* src = &g->nodes[g->wires[w].src];
+                if (pass == 0) {
+                    if (n->live && n->rec && n->nd->kind != RATA_NODE_BUS) src->use_deep = false;
+                } else {
+                    g->wires[w].deep = src->use_deep && n->rec && !n->live;
+                    if (!g->wires[w].deep) src->use_live = true;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < g->n; ++i) {
+        GNode* n = &g->nodes[i];
+        bool any = false;
+        for (int w = 0; w < g->nw; ++w) any = any || (g->wires[w].src == i && g->wires[w].deep);
+        n->use_deep = any;
+        if (!any) n->use_live = true;
+        for (int d = 0; d < 2; ++d) n->src_age[d] = source_age(g, n, d == 1);
+        n->age      = (int32_t)lrint(n->src_age[0] * (double)g->sr);
+        n->deep_age = (int32_t)lrint(n->src_age[1] * (double)g->sr);
+    }
+}
+
+static int32_t wire_age(const Graph* g, const GWire* gw)
+{
+    return gw->deep ? g->nodes[gw->src].deep_age : g->nodes[gw->src].age;
+}
+
+static int32_t oldest_input(const Graph* g, const GNode* n, const int* off, const int* comp)
+{
+    int32_t to = INT32_MIN;
+    for (int w = 0; w < n->wn; ++w) {
+        int32_t a = wire_age(g, &g->wires[n->w0 + w]) + off[w];
+        if (comp[w] >= 0 && a > to) to = a;
+    }
+    return to;
+}
+
+/* Inputs that share no source: where nobody listens they all wait until their sound is `to`
+   samples old, so everything recorded keeps the time it happened at */
+static void align_recorded(const Graph* g, const GNode* n, int* off, const int* comp, int32_t to)
+{
+    for (int c = 0; c < n->wn; ++c) {
+        if (comp[c] != c) continue;
+        int32_t a = INT32_MIN;
+        for (int w = c; w < n->wn; ++w) {
+            if (comp[w] == c && wire_age(g, &g->wires[n->w0 + w]) + off[w] > a) a = wire_age(g, &g->wires[n->w0 + w]) + off[w];
+        }
+        for (int w = c + 1; w < n->wn; ++w) if (comp[w] == c) off[w] += to - a;
+        off[c] += to - a;
+    }
+}
+
+static void find_delays(RataAudioEngine* eng, Graph* g)
+{
+    const int N = g->n;
+    int* off = (int*)calloc((size_t)(g->nw + 1) * 2u, sizeof(int));
+    g->path  = (int32_t*)malloc((size_t)(N ? N * N : 1) * sizeof(int32_t));
+    if (!off || !g->path) { free(off); return; }
+    for (int k = 0; k < N * N; ++k) g->path[k] = -1;
+    g->rec_age = (int32_t)(RATA_AUDIO_REC_MS * g->sr / 1000u);
+    for (int pass = 0; pass < 2; ++pass) {                  /* the inputs of a Bus come last, and the encoders: all wait for the oldest sound */
+        for (int k = 0; k < N; ++k) {
+            int      i  = g->order[k];
+            GNode*   n  = &g->nodes[i];
+            int32_t* pi = g->path + (size_t)i * (size_t)N;
+            bool     is_bus = n->nd->kind == RATA_NODE_BUS, is_enc = n->nd->kind == RATA_NODE_AUDIO_ENC;
+            if (pass == 0) {
+                n->lat = node_latency(eng, n->dsp, n->nd, g->sr);
+                if (is_bus || rata_node_is_audio_source(n->nd->kind)) { pi[i] = 0; continue; }
+            } else if (!is_bus && !is_enc) {
+                continue;
+            }
+            align_inputs(g, n, off, off + g->nw + 1);
+            if (n->rec && !n->live) {
+                int32_t to = oldest_input(g, n, off, off + g->nw + 1);
+                if (is_enc && pass == 0) {
+                    if (to > g->rec_age) g->rec_age = to;
+                    continue;
+                }
+                align_recorded(g, n, off, off + g->nw + 1, is_enc ? g->rec_age : to);
+            }
+            if (!is_bus) n->age = INT32_MIN;
+            for (int w = 0; w < n->wn; ++w) {
+                GWire* gw = &g->wires[n->w0 + w];
+                gw->delay = off[w] < (int)(WIRE_RING_MAX - RATA_MAX_STEP) ? (uint32_t)off[w] : WIRE_RING_MAX - RATA_MAX_STEP;
+                if (is_bus || gw->dst_in >= WIRE_SC_BOTH || !gw->on || g->nodes[gw->src].nd->muted) continue;
+                const int32_t* ps = g->path + (size_t)gw->src * (size_t)N;
+                int32_t age = wire_age(g, gw) + (int32_t)gw->delay;
+                if (age > n->age) n->age = age;
+                for (int s = 0; s < N; ++s) {
+                    int32_t t = ps[s] < 0 ? -1 : ps[s] + (int32_t)gw->delay + (int32_t)n->lat;
+                    if (t > pi[s]) pi[s] = t;
+                }
+            }
+            if (n->age == INT32_MIN) n->age = 0;
+            n->age += (int32_t)n->lat;
+        }
+    }
+    free(off);
+}
+
+static WireRt* wire_make(uint32_t delay, uint32_t room)
+{
+    WireRt* r = (WireRt*)calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    r->refs = 1;
+    r->len  = WIRE_RING;
+    while (r->len < (delay > room ? delay : room) + RATA_MAX_STEP) r->len *= 2u;
+    r->ring = (float*)calloc(r->len, sizeof(float));
+    r->delay = r->delay_to = delay;
+    if (!r->ring) { free(r); return NULL; }
+    return r;
+}
+
+/* Asks the device thread for what node nd of a slot needs; returns the stream it has now */
+static StreamObj* io_request(RataAudioEngine* eng, int slot, const RataWaKey* key, const char* midi_name, MidiDev** md)
+{
+    IoSlot* s = &eng->io[slot];
+    StreamObj* old = NULL;
+    MidiDev*   old_md = NULL;
+    AcquireSRWLockExclusive(&eng->io_lock);
+    bool bad = s->so && (rata_wa_lost(s->so->s) || lget(&s->so->stale));
+    if (s->want != (key != NULL) || (key && memcmp(&s->key, key, sizeof(*key)) != 0) || bad) {
+        old = s->so;
+        s->so       = NULL;
+        s->want     = key != NULL;
+        s->why      = key ? RATA_STREAM_OPENING : RATA_STREAM_NONE;
+        s->hold     = true;                  /* until the audio thread has let go of the old one */
+        s->retry_at = GetTickCount();
+        s->rev++;
+        if (key) s->key = *key;
+    }
+    StreamObj* so = s->so;
+    if (so) InterlockedIncrement(&so->refs);
+    if (s->want_midi != (midi_name != NULL) || (midi_name && strcmp(s->midi_name, midi_name) != 0)) {
+        old_md = s->md;
+        s->md = NULL;
+        s->want_midi = midi_name != NULL;
+        snprintf(s->midi_name, sizeof(s->midi_name), "%s", midi_name ? midi_name : "");
+        InterlockedExchange(&eng->io_poke, 1);
+    }
+    *md = s->md;
+    if (*md) InterlockedIncrement(&(*md)->refs);
+    ReleaseSRWLockExclusive(&eng->io_lock);
+    stream_put(eng, old);
+    midi_put(eng, old_md);
+    return so;
+}
+
+static void bus_set(RataAudioEngine* eng, int b, BusObj* o)
+{
+    BusObj* old = eng->bus_keep[b];
+    if (old == o) return;
+    AcquireSRWLockExclusive(&eng->bus_lock);
+    eng->bus_keep[b] = o;
+    ReleaseSRWLockExclusive(&eng->bus_lock);
+    bus_put(old);
+}
+
+static BusObj* bus_get(RataAudioEngine* eng, int b, uint32_t id)
+{
+    BusObj* o = eng->bus_keep[b];
+    if (!o || o->id != id) {
+        o = (BusObj*)calloc(1, sizeof(*o));
+        if (o) {
+            o->refs = 1;
+            o->id   = id;
+            o->p    = rata_shm_open_or_create(id, &o->h);
+            if (!o->p) { free(o); o = NULL; }
+        }
+        bus_set(eng, b, o);
+        if (!o) return NULL;
+    }
+    o->refs++;
+    return o;
+}
+
+static uint32_t live_host_sr(RataAudioEngine* eng)
+{
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+        BusObj* o = eng->bus_keep[b];
+        if (!o || !rata_shm_app_running(o->p)) continue;
+        LONG sr = rata_shm_get(&o->p->host_sample_rate);
+        if (sr >= 8000) return clamp_valid_sr((uint32_t)sr);
+    }
+    return 0u;
+}
+
+/* Auto: the rate of the ASIO program that is running; without one, 44.1 or 48 kHz, whichever the
+   first output's device is a multiple of. It stays when the program stops. */
+static uint32_t wanted_sr(RataAudioEngine* eng, const Snap* s)
+{
+    if (s->cfg_sr) return clamp_valid_sr(s->cfg_sr);
+    uint32_t host = live_host_sr(eng);
+    if (host) {
+        eng->auto_sr = host;
+    } else if (s->out_sr && s->out_sr != eng->seen_out_sr) {
+        eng->auto_sr = (s->out_sr % 11025u == 0u) ? 44100u : 48000u;
+    }
+    if (s->out_sr) eng->seen_out_sr = s->out_sr;
+    return eng->auto_sr ? eng->auto_sr : RATA_DEFAULT_SR;
+}
+
+static Graph* graph_build(RataAudioEngine* eng, Snap* snap, uint32_t sr)
+{
+    const Graph* prev = eng->pub;
+    Graph* g = (Graph*)calloc(1, sizeof(*g));
+    if (!g) return NULL;
+    const int n = snap->n_nodes, nw = snap->n_wires;
+    const SnapWire* sw = snap_wires(snap);
+    g->snap = snap;
+    snap->refs++;
+    g->sr     = sr;
+    g->nodes  = (GNode*)calloc((size_t)n + 1u, sizeof(GNode));
+    g->wires  = (GWire*)calloc((size_t)nw + 1u, sizeof(GWire));
+    g->order  = (int*)calloc((size_t)n + 1u, sizeof(int));
+    g->old_node_out = (uint8_t*)calloc((size_t)(prev ? prev->n : 0) + 1u, 1);
+    g->old_wire_out = (uint8_t*)calloc((size_t)(prev ? prev->nw : 0) + 1u, 1);
+    int* tmp = (int*)calloc((size_t)(2 * n + 2 * nw) + 1u, sizeof(int));
+    if (!g->nodes || !g->wires || !g->order || !g->old_node_out || !g->old_wire_out || !tmp) {
+        free(tmp);
+        graph_free(eng, g);
+        return NULL;
+    }
+    g->n = n;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) g->idx[i] = -1;
+
+    uint32_t min_buf = 0u;
+    for (int i = 0; i < n; ++i) {
+        const RataNode* nd = &snap_nodes(snap)[i];
+        g->idx[snap->slot[i]] = i;
+        if (rata_node_is_wasapi(nd->kind) && nd->buf_samples >= 32u) {
+            uint32_t b = clamp_u32(nd->buf_samples, 32u, RATA_MAX_STEP);
+            if (min_buf == 0u || b < min_buf) min_buf = b;
+        }
+    }
+    g->step = min_buf ? min_buf : clamp_u32(snap->cfg_buf, 32u, RATA_MAX_STEP);
+
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+        const RataBus* bus = &snap->buses[b];
+        if (!bus->used) {
+            bus_set(eng, b, NULL);
+            continue;
+        }
+        BusObj* o = g->bus[b] = bus_get(eng, b, bus->id);
+        if (!o) continue;
+        snprintf(o->p->bus_name, sizeof(o->p->bus_name), "%s", bus->name);
+        InterlockedExchange(&o->p->channels, bus->routing == RATA_ROUTING_MONO ? 1 : 2);
+        InterlockedExchange(&o->p->buffer_samples, (LONG)g->step);
+    }
+
+    for (int i = 0; i < n; ++i) {
+        GNode* gn = &g->nodes[i];
+        const RataNode* nd = &snap_nodes(snap)[i];
+        const GNode* pn = NULL;
+        gn->nd   = nd;
+        gn->slot = snap->slot[i];
+        gn->uid  = snap->uid[i];
+        gn->bus  = -1;
+        if (prev && prev->idx[gn->slot] >= 0) {
+            pn = &prev->nodes[prev->idx[gn->slot]];
+            if (pn->uid != gn->uid) pn = NULL;
+        }
+        if (nd->kind == RATA_NODE_BUS) {
+            for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+                if (g->bus[b] && snap->buses[b].id == nd->bus_id) {
+                    gn->bus  = b;
+                    gn->mono = snap->buses[b].routing == RATA_ROUTING_MONO;
+                    break;
+                }
+            }
+        }
+        RataWaKey key;
+        const bool dev = rata_node_is_wasapi(nd->kind);
+        if (dev) {
+            memset(&key, 0, sizeof(key));
+            key.kind    = nd->kind;
+            key.mode    = nd->audio_mode;
+            key.buf     = clamp_u32(nd->buf_samples ? nd->buf_samples : g->step, 32u, RATA_MAX_STEP);
+            key.req_sr  = nd->sample_rate;
+            key.eng_sr  = sr;
+            key.ch_pair = nd->kind == RATA_NODE_APP ? 0u : nd->ch_pair;
+            wcsncpy(key.dev_id, nd->dev_id, 255);
+        }
+        const bool at   = nd->kind == RATA_NODE_AUDIO_PROC && nd->proc_type == RATA_APROC_AUTOTUNE;
+        const bool midi = at && nd->at_on && nd->at_mode == RATA_AT_MIDI_IN;
+        gn->so = io_request(eng, gn->slot, dev ? &key : NULL, midi ? nd->at_midi_in_name : NULL, &gn->md);
+
+        if (nd->kind == RATA_NODE_AUDIO_PROC) {
+            if (pn && pn->dsp && pn->dsp->sr == sr && pn->dsp->type == nd->proc_type) {
+                gn->dsp = pn->dsp;
+                gn->dsp->refs++;
+            } else {
+                gn->dsp = dsp_make(nd, gn->uid, sr);
+            }
+        }
+        if (at && nd->at_midi_path[0]) {
+            if (pn && pn->seq && wcscmp(pn->seq->path, nd->at_midi_path) == 0) {
+                gn->seq = pn->seq;
+                gn->seq->refs++;
+            } else if (nd->at_mode == RATA_AT_MIDI_FILE && (gn->seq = (SeqObj*)calloc(1, sizeof(SeqObj))) != NULL) {
+                gn->seq->refs = 1;
+                wcsncpy(gn->seq->path, nd->at_midi_path, 259);
+                gn->seq->seq = rata_midi_load_file(nd->at_midi_path);
+            }
+        }
+    }
+    for (int s = 0; s < RATA_MAX_NODES; ++s) {              /* slots that are empty now */
+        if (g->idx[s] >= 0) continue;
+        MidiDev* md = NULL;
+        io_request(eng, s, NULL, NULL, &md);
+    }
+
+    /* Wires grouped by destination, and the processing order */
+    int ne = 0;
+    for (int i = 0; i < n; ++i) {
+        GNode* gn = &g->nodes[i];
+        gn->w0 = g->nw;
+        for (int w = 0; w < nw; ++w) {
+            if (sw[w].dst != i) continue;
+            GWire* gw = &g->wires[g->nw++];
+            gw->src    = sw[w].src;
+            gw->src_ch = sw[w].src_ch;
+            gw->dst_in = (gn->mono && sw[w].dst_in == WIRE_R) ? WIRE_L : sw[w].dst_in;
+            gw->on     = !sw[w].muted;
+            if (gw->dst_in >= WIRE_SC_BOTH) gn->sc = true;
+            if (gn->nd->kind != RATA_NODE_BUS) {
+                tmp[2 * n + ne]      = sw[w].src;
+                tmp[2 * n + nw + ne] = i;
+                ne++;
+            }
+        }
+        gn->wn = g->nw - gn->w0;
+    }
+    rata_graph_topo_order(n, tmp + 2 * n, tmp + 2 * n + nw, ne, g->order, tmp);
+    free(tmp);
+    find_listeners(g);
+    find_delays(eng, g);
+
+    /* Wires that were already playing go on as they are */
+    for (int i = 0; i < n; ++i) {
+        GNode* gn = &g->nodes[i];
+        int pi = prev ? prev->idx[gn->slot] : -1;
+        const GNode* pn = (pi >= 0 && prev->nodes[pi].uid == gn->uid) ? &prev->nodes[pi] : NULL;
+        for (int w = gn->w0; w < gn->w0 + gn->wn; ++w) {
+            GWire* gw = &g->wires[w];
+            for (int k = pn ? pn->w0 : 0; pn && !gw->rt && k < pn->w0 + pn->wn; ++k) {
+                const GWire* pw = &prev->wires[k];
+                const GNode* ps = &prev->nodes[pw->src];
+                if (g->old_wire_out[k] || !pw->rt || pw->src_ch != gw->src_ch || pw->dst_in != gw->dst_in || pw->deep != gw->deep ||
+                    ps->slot != g->nodes[gw->src].slot || ps->uid != g->nodes[gw->src].uid ||
+                    gw->delay + RATA_MAX_STEP > pw->rt->len) continue;
+                gw->rt = pw->rt;
+                gw->rt->refs++;
+                g->old_wire_out[k] = 1;                     /* taken; turned around below */
+            }
+            if (!gw->rt) {                                  /* to an encoder: room for any change of its delay */
+                uint32_t room = gn->nd->kind == RATA_NODE_AUDIO_ENC ? 2u * RATA_AUDIO_REC_MS * sr / 1000u : 0u;
+                gw->rt = wire_make(gw->delay, room);
+            }
+        }
+    }
+    if (prev) {
+        for (int k = 0; k < prev->nw; ++k) {
+            g->old_wire_out[k] = !g->old_wire_out[k];
+            if (g->old_wire_out[k]) g->has_out = true;
+        }
+        for (int i = 0; i < prev->n; ++i) {
+            const GNode* pn = &prev->nodes[i];
+            int k = g->idx[pn->slot];
+            const GNode* gn = k >= 0 ? &g->nodes[k] : NULL;
+            g->old_node_out[i] = !gn || gn->uid != pn->uid || gn->so != pn->so || gn->dsp != pn->dsp || gn->bus != pn->bus;
+            if (g->old_node_out[i]) g->has_out = true;
+        }
+    }
+    return g;
+}
+
+/* Gives g to the audio thread and, once it plays, lets go of the graph before it */
+static void graph_publish(RataAudioEngine* eng, Graph* g)
+{
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+        if (g->bus[b]) InterlockedExchange(&g->bus[b]->p->sample_rate, (LONG)g->sr);
+    }
+    InterlockedExchangePointer((PVOID volatile*)&eng->next, g);
+    while (InterlockedCompareExchangePointer((PVOID volatile*)&eng->next, NULL, NULL) != NULL) {
+        HANDLE w[2] = { eng->ev_ack, eng->th_audio };
+        DWORD r = WaitForMultipleObjects(2, w, FALSE, 100);
+        if (r == WAIT_OBJECT_0 + 1 || r == WAIT_FAILED) break;
+    }
+    if (InterlockedExchangePointer((PVOID volatile*)&eng->next, NULL) != NULL) {     /* the audio thread ended first */
+        graph_free(eng, g);
+        return;
+    }
+    Graph* old = eng->pub;
+    eng->pub = g;
+    graph_free(eng, old);
+    AcquireSRWLockExclusive(&eng->io_lock);
+    bool held = false;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        held = held || eng->io[i].hold;
+        eng->io[i].hold = false;
+    }
+    ReleaseSRWLockExclusive(&eng->io_lock);
+    if (held || lget(&eng->io_poke)) SetEvent(eng->ev_io);
+}
+
+static double stream_latency(const GNode* n)
+{
+    if (!n->so) return 0.0;
+    RataAudioStreamInfo in;
+    memset(&in, 0, sizeof(in));
+    rata_wa_info(n->so->s, &in);
+    return (double)in.latency_ms * 1e-3;
+}
+
+/* What an ASIO program has to add for RATA: from the inputs that reach its bus, and to the
+   outputs its bus reaches. The longest of each. */
+static void tell_bus_latency(RataAudioEngine* eng)
+{
+    const Graph* g = eng->pub;
+    if (!g || !g->path) return;
+    double in[RATA_MAX_BUSES] = { 0 }, out[RATA_MAX_BUSES] = { 0 };
+    const double sr = (double)g->sr;
+    for (int i = 0; i < g->n; ++i) {
+        const GNode* n = &g->nodes[i];
+        if (n->nd->kind == RATA_NODE_BUS && n->bus >= 0) {
+            for (int w = n->w0; w < n->w0 + n->wn; ++w) {
+                const GWire* gw = &g->wires[w];
+                const int32_t* p = g->path + (size_t)gw->src * (size_t)g->n;
+                for (int s = 0; s < g->n && gw->on; ++s) {
+                    if (p[s] < 0 || g->nodes[s].nd->kind != RATA_NODE_INPUT) continue;
+                    double t = (double)(p[s] + (int32_t)gw->delay) / sr + stream_latency(&g->nodes[s]);
+                    if (t > in[n->bus]) in[n->bus] = t;
+                }
+            }
+        } else if (n->nd->kind == RATA_NODE_OUTPUT) {
+            const int32_t* p = g->path + (size_t)i * (size_t)g->n;
+            double dev = stream_latency(n);
+            for (int s = 0; s < g->n; ++s) {
+                int b = g->nodes[s].bus;
+                if (p[s] < 0 || b < 0) continue;
+                double t = (double)p[s] / sr + dev;
+                if (t > out[b]) out[b] = t;
+            }
+        }
+    }
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+        BusObj* o = g->bus[b];
+        if (!o) continue;
+        double wait = (double)rata_shm_get(&o->rd.level) / sr + 0.5 * (double)g->step / sr;   /* in the bridge itself */
+        InterlockedExchange(&o->p->rata_in_us, (LONG)(in[b] * 1e6));
+        InterlockedExchange(&o->p->rata_out_us, (LONG)((out[b] + wait) * 1e6));
+    }
+}
+
+/* Something a graph was built on has changed by itself: a device or an amount of oversampling */
+static bool graph_outdated(RataAudioEngine* eng)
+{
+    const Graph* g = eng->pub;
+    if (!g) return false;
+    for (int i = 0; i < g->n; ++i) {
+        const GNode* n = &g->nodes[i];
+        if (n->so && (rata_wa_lost(n->so->s) || lget(&n->so->stale))) return true;
+        if (n->dsp && node_latency(eng, n->dsp, n->nd, g->sr) != n->lat) return true;
+        if (n->rec && n->use_live && fabs(source_age(g, n, false) - n->src_age[0]) > 0.003) return true;
+        if (n->use_deep && fabs(source_age(g, n, true) - n->src_age[1]) > 0.0005) return true;
+    }
+    return false;
+}
+
+static DWORD WINAPI ctl_thread_proc(LPVOID param)
+{
+    RataAudioEngine* eng = (RataAudioEngine*)param;
+    DWORD last_lat = 0;
+    while (!lget(&eng->stop_req)) {
+        Snap* s = (Snap*)InterlockedExchangePointer((PVOID volatile*)&eng->pending, NULL);
+        bool build = InterlockedExchange(&eng->io_changed, 0) != 0;
+        if (s) {
+            snap_put(eng->snap);
+            eng->snap = s;
+            s->refs   = 1;
+            build     = true;
+        }
+        if (eng->snap) {
+            uint32_t sr = wanted_sr(eng, eng->snap);
+            if (build || !eng->pub || sr != eng->pub->sr || graph_outdated(eng)) {
+                Graph* g = graph_build(eng, eng->snap, sr);
+                if (g) graph_publish(eng, g);
+            }
+        }
+        DWORD t = GetTickCount();
+        if (t - last_lat >= 500u) {
+            last_lat = t;
+            tell_bus_latency(eng);
+        }
+        WaitForSingleObject(eng->ev_ctl, 100);
+    }
+    WaitForSingleObject(eng->th_audio, INFINITE);
+    graph_free(eng, eng->pub);
+    eng->pub = NULL;
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) bus_set(eng, b, NULL);
+    snap_put(eng->snap);
+    eng->snap = NULL;
+    return 0;
+}
+
+/* ---- device thread --------------------------------------------------------------------------- */
 
 static void CALLBACK midi_in_cb(HMIDIIN hmi, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
 {
     (void)hmi; (void)p2;
     if (msg != MIM_DATA) return;
-    RataMidiInCtx* ctx = (RataMidiInCtx*)(void*)inst;
-    if (!ctx || !ctx->eng || ctx->node_idx < 0 || ctx->node_idx >= RATA_MAX_NODES) return;
+    MidiDev* m  = (MidiDev*)(void*)inst;
+    uint32_t st = (uint32_t)(p1 & 0xF0u), ch = (uint32_t)(p1 & 0x0Fu);
+    uint32_t d1 = (uint32_t)(p1 >> 8) & 0x7Fu, d2 = (uint32_t)(p1 >> 16) & 0x7Fu;
+    uint32_t w  = d1 >> 5, bit = 1u << (d1 & 31u);
 
-    RataAudioEngine* eng = ctx->eng;
-    int i = ctx->node_idx;
-    uint8_t st = (uint8_t)(p1 & 0xFFu);
-    uint8_t d1 = (uint8_t)((p1 >> 8) & 0xFFu);
-    uint8_t d2 = (uint8_t)((p1 >> 16) & 0xFFu);
-    uint8_t hi = st & 0xF0u;
-
-    if (hi == 0x90u && d2 > 0u) {
-        uint8_t n = d1 & 0x7Fu;
-        InterlockedOr(&eng->midi_in_notes[i][n >> 5], (LONG)(1u << (n & 31u)));
-    } else if (hi == 0x80u || (hi == 0x90u && d2 == 0u)) {
-        uint8_t n = d1 & 0x7Fu;
-        InterlockedAnd(&eng->midi_in_notes[i][n >> 5], ~(LONG)(1u << (n & 31u)));
-    } else if (hi == 0xB0u && (d1 == 120u || d1 == 123u)) {
-        for (int w = 0; w < 4; ++w) InterlockedExchange(&eng->midi_in_notes[i][w], 0);
+    if (st == 0x90u && d2 > 0u) {
+        m->keys[ch][w] |= bit;
+        InterlockedOr(&m->on[ch][w], (LONG)bit);
+    } else if (st == 0x80u || st == 0x90u) {
+        m->keys[ch][w] &= ~bit;
+        if (!m->pedal[ch]) InterlockedAnd(&m->on[ch][w], ~(LONG)bit);
+    } else if (st == 0xB0u) {
+        if (d1 == 120u || d1 == 123u) memset(m->keys[ch], 0, sizeof(m->keys[ch]));   /* all sound / notes off */
+        if (d1 == 64u)                     m->pedal[ch] = d2 >= 64u;
+        else if (d1 == 120u || d1 == 121u) m->pedal[ch] = false;
+        if ((d1 == 64u || d1 == 120u || d1 == 121u || d1 == 123u) && !m->pedal[ch]) {
+            for (int k = 0; k < 4; ++k) InterlockedExchange(&m->on[ch][k], (LONG)m->keys[ch][k]);
+        }
     }
 }
 
-static void close_node_midi_in(RataAudioEngine* eng, int i)
+static void close_pending(RataAudioEngine* eng)
 {
-    if (!eng || i < 0 || i >= RATA_MAX_NODES) return;
-    if (eng->midi_in_h[i]) {
-        HMIDIIN h = eng->midi_in_h[i];
-        eng->midi_in_h[i] = NULL;
-        midiInStop(h);
-        midiInReset(h);
-        midiInClose(h);
+    AcquireSRWLockExclusive(&eng->io_lock);
+    StreamObj* s = eng->close_s;
+    MidiDev*   m = eng->close_m;
+    eng->close_s = NULL;
+    eng->close_m = NULL;
+    ReleaseSRWLockExclusive(&eng->io_lock);
+    while (s) {
+        StreamObj* n = s->next;
+        rata_wa_close(s->s);
+        free(s);
+        s = n;
     }
-    eng->midi_in_open_name[i][0] = '\0';
-    for (int w = 0; w < 4; ++w) InterlockedExchange(&eng->midi_in_notes[i][w], 0);
+    while (m) {
+        MidiDev* n = m->next;
+        midiInStop(m->h);
+        midiInReset(m->h);
+        midiInClose(m->h);
+        free(m);
+        m = n;
+    }
 }
 
-static void sync_node_midi_in(RataAudioEngine* eng, int i, const RataNode* nd)
+/* One handle per MIDI device however many nodes listen to it (Windows gives only one) */
+static void sync_midi(RataAudioEngine* eng)
 {
-    bool want = nd && nd->used && nd->kind == RATA_NODE_AUDIO_PROC && nd->proc_type == RATA_APROC_AUTOTUNE &&
-                nd->at_on && (nd->at_mode == RATA_AT_MIDI_IN);
-    if (!want) {
-        if (eng->midi_in_h[i]) close_node_midi_in(eng, i);
-        return;
-    }
-
     RataMidiInputInfo list[RATA_MAX_MIDI_IN];
-    int n_devs = rata_midi_enum_inputs(list, RATA_MAX_MIDI_IN);
-    if (n_devs <= 0) {
-        if (eng->midi_in_h[i]) close_node_midi_in(eng, i);
-        return;
+    int  want[RATA_MAX_NODES];                              /* index in list, -1 */
+    bool needed[RATA_MAX_MIDI_IN] = { false };
+    bool any = false;
+    char names[RATA_MAX_NODES][64];
+    AcquireSRWLockShared(&eng->io_lock);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        want[i] = eng->io[i].want_midi ? 0 : -1;
+        any = any || eng->io[i].want_midi;
+        memcpy(names[i], eng->io[i].midi_name, sizeof(names[i]));
     }
+    ReleaseSRWLockShared(&eng->io_lock);
+    for (int k = 0; k < RATA_MAX_MIDI_IN; ++k) any = any || eng->midi[k];
+    if (!any) return;
 
-    int target_idx = 0;
-    if (nd->at_midi_in_name[0]) {
-        bool found = false;
-        for (int k = 0; k < n_devs; ++k) {
-            if (_stricmp(list[k].name, nd->at_midi_in_name) == 0) {
-                target_idx = k;
-                found = true;
-                break;
-            }
+    int n = rata_midi_enum_inputs(list, RATA_MAX_MIDI_IN);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (want[i] < 0) continue;
+        want[i] = -1;
+        for (int k = 0; k < n && want[i] < 0; ++k) {
+            if (!names[i][0] || _stricmp(list[k].name, names[i]) == 0) want[i] = k;
         }
-        if (!found) {
-            if (eng->midi_in_h[i]) close_node_midi_in(eng, i);
-            return;
+        if (want[i] >= 0) needed[want[i]] = true;
+    }
+
+    MidiDev* dev[RATA_MAX_MIDI_IN] = { NULL };              /* open device of each list entry */
+    for (int o = 0; o < RATA_MAX_MIDI_IN; ++o) {
+        MidiDev* m = eng->midi[o];
+        if (!m) continue;
+        int k = 0;
+        while (k < n && (strcmp(list[k].name, m->name) != 0 || !needed[k] || dev[k])) k++;
+        if (k < n) { dev[k] = m; continue; }
+        eng->midi[o] = NULL;                                /* unplugged, or nobody listens */
+        midi_put(eng, m);
+    }
+    for (int k = 0; k < n; ++k) {
+        if (!needed[k] || dev[k]) continue;
+        MidiDev* m = (MidiDev*)calloc(1, sizeof(*m));
+        if (!m) continue;
+        m->refs = 1;
+        memcpy(m->name, list[k].name, sizeof(m->name));
+        if (midiInOpen(&m->h, (UINT)list[k].id, (DWORD_PTR)midi_in_cb, (DWORD_PTR)m, CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
+            free(m);
+            continue;
         }
+        midiInStart(m->h);
+        dev[k] = m;
+        for (int o = 0; o < RATA_MAX_MIDI_IN; ++o) if (!eng->midi[o]) { eng->midi[o] = m; break; }
     }
 
-    if (eng->midi_in_h[i] && strcmp(eng->midi_in_open_name[i], list[target_idx].name) == 0) {
-        return;
+    MidiDev* drop[RATA_MAX_NODES];
+    bool changed = false;
+    AcquireSRWLockExclusive(&eng->io_lock);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        IoSlot* s = &eng->io[i];
+        MidiDev* m = want[i] >= 0 ? dev[want[i]] : NULL;
+        drop[i] = NULL;
+        if (!s->want_midi || strcmp(s->midi_name, names[i]) != 0 || s->md == m) continue;
+        drop[i] = s->md;
+        s->md = m;
+        if (m) InterlockedIncrement(&m->refs);
+        changed = true;
     }
-
-    close_node_midi_in(eng, i);
-    eng->midi_cb_ctx[i].eng      = eng;
-    eng->midi_cb_ctx[i].node_idx = i;
-    HMIDIIN h = NULL;
-    if (midiInOpen(&h, (UINT)list[target_idx].id, (DWORD_PTR)midi_in_cb,
-                   (DWORD_PTR)&eng->midi_cb_ctx[i], CALLBACK_FUNCTION) == MMSYSERR_NOERROR && h) {
-        eng->midi_in_h[i] = h;
-        snprintf(eng->midi_in_open_name[i], sizeof(eng->midi_in_open_name[i]), "%s", list[target_idx].name);
-        midiInStart(h);
+    ReleaseSRWLockExclusive(&eng->io_lock);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) midi_put(eng, drop[i]);
+    if (changed) {
+        InterlockedExchange(&eng->io_changed, 1);
+        SetEvent(eng->ev_ctl);
     }
 }
 
-static void adopt_staged_dsp(RataAudioEngine* eng, int i)
+static const wchar_t* app_exe(const RataWaKey* k)
 {
-    RataProcState* d = &eng->dsp[i];
+    return wcsncmp(k->dev_id, L"APP:", 4) == 0 ? k->dev_id + 4 : k->dev_id;
+}
 
-    RataAutotune* sat = (RataAutotune*)InterlockedExchangePointer((PVOID*)&eng->staged_at[i], NULL);
-    if (sat) {
-        if (!d->autotune) {
-            d->autotune = sat;
-            if (eng->active_midi[i]) {
-                rata_autotune_set_midi_seq(d->autotune, eng->active_midi[i]);
-            }
-        } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_at[i], sat, NULL) != NULL) {
-            rata_autotune_destroy(sat);
+static void find_apps(RataAudioEngine* eng, uint32_t pids[RATA_MAX_NODES])
+{
+    static wchar_t exe[RATA_MAX_NODES][256];                /* device thread only */
+    const wchar_t* ptr[RATA_MAX_NODES];
+    uint32_t       pid[RATA_MAX_NODES];
+    int            node[RATA_MAX_NODES], n = 0;
+    AcquireSRWLockShared(&eng->io_lock);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        pids[i] = 0u;
+        if (!eng->io[i].want || eng->io[i].key.kind != RATA_NODE_APP) continue;
+        wcscpy(exe[n], app_exe(&eng->io[i].key));
+        ptr[n]    = exe[n];
+        node[n++] = i;
+    }
+    ReleaseSRWLockShared(&eng->io_lock);
+    rata_devices_find_root_pids(ptr, n, pid);
+    for (int k = 0; k < n; ++k) pids[node[k]] = pid[k];
+}
+
+static void open_streams(RataAudioEngine* eng, RataWaEnv* env, const uint32_t pids[RATA_MAX_NODES])
+{
+    for (int i = 0; i < RATA_MAX_NODES && !lget(&eng->stop_req); ++i) {
+        IoSlot* s = &eng->io[i];
+        RataWaKey key;
+        uint32_t  rev = 0;
+        AcquireSRWLockShared(&eng->io_lock);
+        bool go = s->want && !s->so && !s->hold && (LONG)(GetTickCount() - s->retry_at) >= 0;
+        if (go) { key = s->key; rev = s->rev; }
+        ReleaseSRWLockShared(&eng->io_lock);
+        if (!go) continue;
+        close_pending(eng);                                 /* the same device may still be open in there */
+
+        int why = RATA_STREAM_NO_DEVICE;
+        RataWaStream* ws = rata_wa_open(env, &key, pids[i], &why);
+        StreamObj* o = ws ? (StreamObj*)calloc(1, sizeof(*o)) : NULL;
+        if (o) {
+            o->refs = 1;
+            o->s    = ws;
+        }
+        AcquireSRWLockExclusive(&eng->io_lock);
+        bool keep = s->rev == rev;                          /* asked for something else meanwhile? */
+        if (keep) {
+            s->so       = o;
+            s->why      = why;
+            s->retry_at = GetTickCount() + 1000u;
+        }
+        ReleaseSRWLockExclusive(&eng->io_lock);
+        if (ws && (!keep || !o)) rata_wa_close(ws);
+        if (!keep) free(o);
+        if (keep && o) {
+            InterlockedExchange(&eng->io_changed, 1);
+            SetEvent(eng->ev_ctl);
         }
     }
+}
 
-    if (InterlockedExchange(&eng->staged_midi_dirty[i], 0) != 0) {
-        RataMidiSeq* nms = (RataMidiSeq*)InterlockedExchangePointer((PVOID*)&eng->staged_midi[i], NULL);
-        RataMidiSeq* old = eng->active_midi[i];
-        eng->active_midi[i] = nms;
+static DWORD WINAPI io_thread_proc(LPVOID param)
+{
+    RataAudioEngine* eng = (RataAudioEngine*)param;
+    HRESULT    hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    RataWaEnv* env    = rata_wa_env_create();
+    DWORD      last   = GetTickCount() - 1000u;
+    uint32_t   pids[RATA_MAX_NODES] = { 0 };
+
+    while (!lget(&eng->stop_req)) {
+        bool tick = GetTickCount() - last >= 1000u, app = false, due = false;
+        bool poke = InterlockedExchange(&eng->io_poke, 0) != 0;
+        close_pending(eng);
+        AcquireSRWLockExclusive(&eng->io_lock);
+        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+            IoSlot* s = &eng->io[i];
+            if (!s->want) continue;
+            /* Devices came or went: try before the second is over, but not in a row */
+            if (poke && GetTickCount() - (s->retry_at - 1000u) >= 250u) s->retry_at = GetTickCount();
+            if (!s->so && !s->hold && (LONG)(GetTickCount() - s->retry_at) >= 0) due = true;
+            if (s->key.kind == RATA_NODE_APP) app = true;
+        }
+        ReleaseSRWLockExclusive(&eng->io_lock);
+        if (app && (tick || due)) find_apps(eng, pids);
+        else if (!app) memset(pids, 0, sizeof(pids));
+        if (due) open_streams(eng, env, pids);
+        if (tick) {
+            last = GetTickCount();
+            bool stale = false;
+            for (int i = 0; i < RATA_MAX_NODES; ++i) {
+                AcquireSRWLockShared(&eng->io_lock);
+                StreamObj* o = eng->io[i].so;
+                if (o) InterlockedIncrement(&o->refs);
+                ReleaseSRWLockShared(&eng->io_lock);
+                if (!o) continue;
+                if (env && !rata_wa_check(env, o->s, pids[i])) {
+                    InterlockedExchange(&o->stale, 1);
+                    stale = true;
+                }
+                stream_put(eng, o);
+            }
+            if (stale) SetEvent(eng->ev_ctl);
+        }
+        if (tick || poke) sync_midi(eng);
+        WaitForSingleObject(eng->ev_io, 250);
+    }
+
+    WaitForSingleObject(eng->th_ctl, INFINITE);             /* after it nobody holds a stream but the slots */
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        stream_put(eng, eng->io[i].so);
+        midi_put(eng, eng->io[i].md);
+        eng->io[i].so = NULL;
+        eng->io[i].md = NULL;
+    }
+    for (int k = 0; k < RATA_MAX_MIDI_IN; ++k) { midi_put(eng, eng->midi[k]); eng->midi[k] = NULL; }
+    close_pending(eng);
+    rata_wa_env_destroy(env);
+    if (SUCCEEDED(hr_com)) CoUninitialize();
+    return 0;
+}
+
+/* ---- audio thread ---------------------------------------------------------------------------- */
+
+static void clear_instances(RataProcState* d)
+{
+    d->autotune = NULL;
+    d->pitch_l  = d->pitch_r = d->vib_pitch_l = d->vib_pitch_r = NULL;
+    d->fx         = NULL;
+    d->tuner_ring = NULL;
+}
+
+/* Another node in the slot: everything from zero. The loudness meter starts over by itself (the
+   inspector may be reading it). */
+static void reset_state(RataProcState* d)
+{
+    size_t a = offsetof(RataProcState, loud), b = a + sizeof(d->loud);
+    memset(d, 0, a);
+    memset((char*)d + b, 0, sizeof(*d) - b);
+    d->loud.armed = false;
+    d->last_midi  = -1;
+    InterlockedExchange(&d->tuner_midi, -1);
+    InterlockedExchange(&d->at_status_midi, -1);
+}
+
+static void adopt_graph(RataAudioEngine* eng, Graph* g)
+{
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        RataProcState* d = &eng->dsp[i];
+        const GNode*   n = g->idx[i] >= 0 ? &g->nodes[g->idx[i]] : NULL;
+        if (!n) {
+            if (eng->a_uid[i]) {
+                clear_instances(d);
+                reset_state(d);
+                eng->a_uid[i] = 0u;
+                eng->a_dsp[i] = NULL;
+                eng->a_so[i]  = NULL;
+                eng->gain[i]  = 0.0f;
+                memset(eng->env[i], 0, sizeof(eng->env[i]));
+                InterlockedExchange(&eng->lv_on[i], 0);
+            }
+            continue;
+        }
+        if (eng->a_uid[i] != n->uid) {
+            clear_instances(d);
+            reset_state(d);
+            eng->a_uid[i] = n->uid;
+            eng->a_dsp[i] = NULL;
+            eng->gain[i]  = 0.0f;
+            memset(eng->env[i], 0, sizeof(eng->env[i]));
+            InterlockedExchange(&eng->lv_on[i], 1);
+        }
+        if (eng->a_so[i] != n->so) {
+            eng->a_so[i] = n->so;
+            eng->gain[i] = 0.0f;
+        }
+        if (eng->a_dsp[i] != n->dsp) {
+            eng->a_dsp[i] = n->dsp;
+            eng->gain[i]  = 0.0f;
+            clear_instances(d);
+            if (n->dsp) {
+                d->autotune    = n->dsp->at;
+                d->pitch_l     = n->dsp->pitch_l;
+                d->pitch_r     = n->dsp->pitch_r;
+                d->vib_pitch_l = n->dsp->vib_l;
+                d->vib_pitch_r = n->dsp->vib_r;
+                d->fx          = n->dsp->fx;
+                d->tuner_ring  = n->dsp->tuner;
+            }
+        }
         if (d->autotune) {
-            rata_autotune_set_midi_seq(d->autotune, eng->active_midi[i]);
-        }
-        if (old) {
-            if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_midi[i], old, NULL) != NULL) {
-                rata_midi_free_seq(old);
-            }
+            rata_autotune_set_midi_seq(d->autotune, n->seq ? n->seq->seq : NULL);
+            rata_autotune_set_midi_ch(d->autotune, n->nd->at_midi_ch);
         }
     }
+    eng->cur = g;
+    InterlockedExchange(&eng->cur_sr, (LONG)g->sr);
+    InterlockedExchange(&eng->cur_step, (LONG)g->step);
+    InterlockedExchangePointer((PVOID volatile*)&eng->next, NULL);      /* from here on the old graph is not ours */
+    SetEvent(eng->ev_ack);
+}
 
-    RataPitch* spl = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->staged_pitch_l[i], NULL);
-    if (spl) {
-        if (!d->pitch_l) {
-            d->pitch_l = spl;
-        } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_l[i], spl, NULL) != NULL) {
-            rata_pitch_destroy(spl);
-        }
-    }
+static float ramp_to(float g, float target, float max_move)
+{
+    if (g < target) return g + max_move < target ? g + max_move : target;
+    return g - max_move > target ? g - max_move : target;
+}
 
-    RataPitch* spr = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->staged_pitch_r[i], NULL);
-    if (spr) {
-        if (!d->pitch_r) {
-            d->pitch_r = spr;
-        } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_r[i], spr, NULL) != NULL) {
-            rata_pitch_destroy(spr);
-        }
-    }
-
-    RataPitch* svl = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->staged_vib_l[i], NULL);
-    if (svl) {
-        if (!d->vib_pitch_l) {
-            d->vib_pitch_l = svl;
-        } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_l[i], svl, NULL) != NULL) {
-            rata_pitch_destroy(svl);
-        }
-    }
-
-    RataPitch* svr = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->staged_vib_r[i], NULL);
-    if (svr) {
-        if (!d->vib_pitch_r) {
-            d->vib_pitch_r = svr;
-        } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_r[i], svr, NULL) != NULL) {
-            rata_pitch_destroy(svr);
-        }
-    }
-
-    RataFxDsp* sfx = (RataFxDsp*)InterlockedExchangePointer((PVOID*)&eng->staged_fx[i], NULL);
-    if (sfx) {
-        RataFxDsp* old = d->fx;
-        d->fx = sfx;
-        if (old && InterlockedCompareExchangePointer((PVOID*)&eng->retire_fx[i], old, NULL) != NULL) {
-            rata_fx_dsp_destroy(old);
-        }
-    }
-
-    float* str = (float*)InterlockedExchangePointer((PVOID*)&eng->staged_tuner[i], NULL);
-    if (str) {
-        if (!d->tuner_ring) {
-            d->tuner_ring = str;
-            d->tuner_rpos = 0;
-            d->tuner_hop  = 0;
-            d->last_midi  = -1;
-            InterlockedExchange(&d->tuner_midi, -1);
-        } else if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_tuner[i], str, NULL) != NULL) {
-            free(str);
-        }
+static void apply_gain(float* lr, uint32_t n, float g0, float g1)
+{
+    if (g0 == 1.0f && g1 == 1.0f) return;
+    if (g0 == 0.0f && g1 == 0.0f) { memset(lr, 0, (size_t)n * 2u * sizeof(float)); return; }
+    const float d = (g1 - g0) / (float)n;
+    for (uint32_t i = 0; i < n; ++i) {
+        float g = g0 + d * (float)(i + 1u);
+        lr[i * 2u]      *= g;
+        lr[i * 2u + 1u] *= g;
     }
 }
 
-static void retire_node_fx(RataAudioEngine* eng, int i)
+/* Adds a wire to the stereo buffer db */
+static void mix_wire(const GWire* gw, const float* src, float* db, uint32_t n, float max_move, uint32_t fade_len, bool out)
 {
-    RataProcState* d = &eng->dsp[i];
-    if (d->fx) {
-        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_fx[i], d->fx, NULL) != NULL) {
-            rata_fx_dsp_destroy(d->fx);
-        }
-        d->fx = NULL;
-    }
-    InterlockedExchange(&eng->fx_made_type[i], -1);
-}
+    WireRt* r = gw->rt;
+    if (!r) return;
+    const uint32_t mask = r->len - 1u;
+    for (uint32_t i = 0; i < n; ++i) r->ring[(r->wp + i) & mask] = src[i * 2u + gw->src_ch];
 
-static void retire_node_dsp(RataAudioEngine* eng, int i)
-{
-    RataProcState* d = &eng->dsp[i];
-    retire_node_fx(eng, i);
-    if (d->tuner_ring) {
-        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_tuner[i], d->tuner_ring, NULL) != NULL) {
-            free(d->tuner_ring);
-        }
-        d->tuner_ring = NULL;
+    const float g0 = r->gain, g1 = ramp_to(g0, gw->on && !out ? 1.0f : 0.0f, max_move);
+    r->gain = g1;
+    if (r->delay == r->delay_to && gw->delay != r->delay) {
+        r->delay_to = gw->delay;
+        r->fade     = 0u;
     }
-    if (d->pitch_l) {
-        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_l[i], d->pitch_l, NULL) != NULL) {
-            rata_pitch_destroy(d->pitch_l);
-        }
-        d->pitch_l = NULL;
-    }
-    if (d->pitch_r) {
-        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_r[i], d->pitch_r, NULL) != NULL) {
-            rata_pitch_destroy(d->pitch_r);
-        }
-        d->pitch_r = NULL;
-    }
-    if (d->vib_pitch_l) {
-        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_l[i], d->vib_pitch_l, NULL) != NULL) {
-            rata_pitch_destroy(d->vib_pitch_l);
-        }
-        d->vib_pitch_l = NULL;
-    }
-    if (d->vib_pitch_r) {
-        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_r[i], d->vib_pitch_r, NULL) != NULL) {
-            rata_pitch_destroy(d->vib_pitch_r);
-        }
-        d->vib_pitch_r = NULL;
-    }
-    if (d->autotune) {
-        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_at[i], d->autotune, NULL) != NULL) {
-            rata_autotune_destroy(d->autotune);
-        }
-        d->autotune = NULL;
-    }
-    if (eng->active_midi[i]) {
-        if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_midi[i], eng->active_midi[i], NULL) != NULL) {
-            rata_midi_free_seq(eng->active_midi[i]);
-        }
-        eng->active_midi[i] = NULL;
-    }
-    eng->loaded_midi_path[i][0] = L'\0';
-    memset(d, 0, sizeof(*d));
-    d->at_status_midi = -1;
-}
-
-static void drain_retired_dsp(RataAudioEngine* eng)
-{
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        float* tr = (float*)InterlockedExchangePointer((PVOID*)&eng->retire_tuner[i], NULL);
-        if (tr) free(tr);
-        RataPitch* pl = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->retire_pitch_l[i], NULL);
-        if (pl) rata_pitch_destroy(pl);
-        RataPitch* pr = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->retire_pitch_r[i], NULL);
-        if (pr) rata_pitch_destroy(pr);
-        RataPitch* vl = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->retire_vib_l[i], NULL);
-        if (vl) rata_pitch_destroy(vl);
-        RataPitch* vr = (RataPitch*)InterlockedExchangePointer((PVOID*)&eng->retire_vib_r[i], NULL);
-        if (vr) rata_pitch_destroy(vr);
-        RataAutotune* at = (RataAutotune*)InterlockedExchangePointer((PVOID*)&eng->retire_at[i], NULL);
-        if (at) rata_autotune_destroy(at);
-        RataMidiSeq* ms = (RataMidiSeq*)InterlockedExchangePointer((PVOID*)&eng->retire_midi[i], NULL);
-        if (ms) rata_midi_free_seq(ms);
-        RataFxDsp* fx = (RataFxDsp*)InterlockedExchangePointer((PVOID*)&eng->retire_fx[i], NULL);
-        if (fx) rata_fx_dsp_destroy(fx);
-    }
-}
-
-static void audio_engine_free_resources(RataAudioEngine* eng)
-{
-    if (!eng) return;
-    drain_retired_dsp(eng);
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        close_node_midi_in(eng, i);
-        if (eng->staged_tuner[i])   { free(eng->staged_tuner[i]);                     eng->staged_tuner[i]   = NULL; }
-        if (eng->staged_pitch_l[i]) { rata_pitch_destroy(eng->staged_pitch_l[i]);     eng->staged_pitch_l[i] = NULL; }
-        if (eng->staged_pitch_r[i]) { rata_pitch_destroy(eng->staged_pitch_r[i]);     eng->staged_pitch_r[i] = NULL; }
-        if (eng->staged_vib_l[i])   { rata_pitch_destroy(eng->staged_vib_l[i]);       eng->staged_vib_l[i]   = NULL; }
-        if (eng->staged_vib_r[i])   { rata_pitch_destroy(eng->staged_vib_r[i]);       eng->staged_vib_r[i]   = NULL; }
-        if (eng->staged_at[i])      { rata_autotune_destroy(eng->staged_at[i]);       eng->staged_at[i]      = NULL; }
-        if (eng->staged_midi[i])    { rata_midi_free_seq(eng->staged_midi[i]);        eng->staged_midi[i]    = NULL; }
-        if (eng->staged_fx[i])      { rata_fx_dsp_destroy(eng->staged_fx[i]);         eng->staged_fx[i]      = NULL; }
-        if (eng->dsp[i].fx)         { rata_fx_dsp_destroy(eng->dsp[i].fx);            eng->dsp[i].fx         = NULL; }
-        if (eng->active_midi[i])    { rata_midi_free_seq(eng->active_midi[i]);        eng->active_midi[i]    = NULL; }
-
-        if (eng->dsp[i].tuner_ring) { free(eng->dsp[i].tuner_ring);                   eng->dsp[i].tuner_ring = NULL; }
-        if (eng->dsp[i].pitch_l)    { rata_pitch_destroy(eng->dsp[i].pitch_l);        eng->dsp[i].pitch_l    = NULL; }
-        if (eng->dsp[i].pitch_r)    { rata_pitch_destroy(eng->dsp[i].pitch_r);        eng->dsp[i].pitch_r    = NULL; }
-        if (eng->dsp[i].vib_pitch_l){ rata_pitch_destroy(eng->dsp[i].vib_pitch_l);    eng->dsp[i].vib_pitch_l= NULL; }
-        if (eng->dsp[i].vib_pitch_r){ rata_pitch_destroy(eng->dsp[i].vib_pitch_r);    eng->dsp[i].vib_pitch_r= NULL; }
-        if (eng->dsp[i].autotune)   { rata_autotune_destroy(eng->dsp[i].autotune);      eng->dsp[i].autotune   = NULL; }
-    }
-    if (eng->wake_ev) {
-        CloseHandle(eng->wake_ev);
-        eng->wake_ev = NULL;
-    }
-    free(eng);
-}
-
-static uint32_t detect_active_host_sr(RataAudioEngine* eng, DWORD now_tick)
-{
-    for (int b = 0; b < RATA_MAX_BUSES; b++) {
-        RataAsioBusShm* sh = eng->shm_bus[b];
-        if (!sh || !eng->buses_snap[b].used) continue;
-        if (InterlockedCompareExchange(&sh->app_active, 0, 0) > 0 &&
-            (uint32_t)(now_tick - (uint32_t)InterlockedCompareExchange(&sh->app_hb_tick, 0, 0)) < 500u) {
-            LONG hsr = InterlockedCompareExchange(&sh->host_sample_rate, 0, 0);
-            if (hsr >= 8000) return clamp_valid_sr((uint32_t)hsr);
-        }
-    }
-    return 0u;
-}
-
-static void sync_streams_if_needed(RataAudioEngine* eng)
-{
-    uint32_t cur_seq = (uint32_t)InterlockedCompareExchange((LONG*)&eng->st->seq, 0, 0);
-    DWORD now_tick = GetTickCount();
-    bool app_poll = (uint32_t)(now_tick - eng->last_app_probe) >= 1000u;
-    if (app_poll) eng->last_app_probe = now_tick;
-
-    uint32_t host_sr_probe = (eng->st->cfg.sample_rate == 0u) ? detect_active_host_sr(eng, now_tick) : 0u;
-    bool host_sr_changed = (eng->st->cfg.sample_rate == 0u && host_sr_probe != 0u && host_sr_probe != eng->dsp_sr);
-
-    if (cur_seq == eng->last_seq && InterlockedExchange(&eng->sync_req, 0) == 0 && !app_poll && !host_sr_changed) {
+    if (g0 == 0.0f && g1 == 0.0f) {
+        r->delay = r->delay_to = gw->delay;                 /* nobody hears it: no need to fade */
+        r->wp += n;
         return;
     }
-
-    uint32_t new_buf = clamp_u32(eng->st->cfg.buffer_samples, 32u, RATA_MAX_STEP);
-    RataAudioMode new_mode = eng->st->cfg.audio_mode;
-    uint32_t target_sr = eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
-    if (eng->st->cfg.sample_rate != 0u) {
-        target_sr = clamp_valid_sr(eng->st->cfg.sample_rate);
-    } else if (host_sr_probe != 0u) {
-        target_sr = host_sr_probe;
+    const float    d  = (g1 - g0) / (float)n;
+    const uint32_t lo = (gw->dst_in == WIRE_R || gw->dst_in == WIRE_SC_R) ? 1u : 0u;
+    const uint32_t hi = gw->dst_in == WIRE_SC_BOTH ? 1u : lo;
+    for (uint32_t i = 0; i < n; ++i) {
+        float v = r->ring[(r->wp + i - r->delay) & mask];
+        if (r->delay != r->delay_to) {
+            float t = (float)(++r->fade) / (float)fade_len;
+            v += t * (r->ring[(r->wp + i - r->delay_to) & mask] - v);
+            if (r->fade >= fade_len) r->delay = r->delay_to;
+        }
+        v *= g0 + d * (float)(i + 1u);
+        db[i * 2u + lo] += v;
+        if (hi != lo) db[i * 2u + hi] += v;
     }
-    bool sr_changed = (target_sr != eng->dsp_sr);
-    bool global_reopen = sr_changed;
+    r->wp += n;
+}
 
-    RataNode  new_nodes[RATA_MAX_NODES];
-    RataWire  new_wires[RATA_MAX_WIRES];
-    memcpy(new_nodes, eng->st->nodes, sizeof(new_nodes));
-    memcpy(new_wires, eng->st->wires, sizeof(new_wires));
+static void sum_wires(RataAudioEngine* eng, const Graph* g, const GNode* n, const Graph* next, float* db, float* sc, float max_move, uint32_t fade_len)
+{
+    for (int w = n->w0; w < n->w0 + n->wn; ++w) {
+        const GWire* gw = &g->wires[w];
+        mix_wire(gw, (gw->deep ? eng->deep_buf : eng->node_buf)[g->nodes[gw->src].slot], gw->dst_in >= WIRE_SC_BOTH ? sc : db, g->step,
+                 max_move, fade_len, next && next->old_wire_out[w]);
+    }
+}
 
-    /* Compute effective engine cadence from active endpoint nodes' Buf setting */
-    uint32_t min_node_buf = 0u;
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        if (new_nodes[i].used && rata_node_is_wasapi(new_nodes[i].kind) && new_nodes[i].buf_samples >= 32u) {
-            uint32_t nb = clamp_u32(new_nodes[i].buf_samples, 32u, RATA_MAX_STEP);
-            if (min_node_buf == 0u || nb < min_node_buf) min_node_buf = nb;
+static void meter(RataAudioEngine* eng, int slot, int side, const float* lr, uint32_t n, float fall)
+{
+    float pk[2] = { 0.0f, 0.0f };
+    for (uint32_t i = 0; i < n; ++i) {
+        float l = fabsf(lr[i * 2u]), r = fabsf(lr[i * 2u + 1u]);
+        if (l > pk[0]) pk[0] = l;
+        if (r > pk[1]) pk[1] = r;
+    }
+    for (int c = 0; c < 2; ++c) {
+        float* e = &eng->env[slot][side][c];
+        *e *= fall;
+        if (pk[c] > *e) *e = pk[c];
+        InterlockedExchange(&eng->lv_peak[slot][side][c], fbits(*e));
+    }
+    if (pk[0] >= 0.9999f || pk[1] >= 0.9999f) InterlockedIncrement(&eng->lv_clip[slot][side]);
+}
+
+static void process_proc(RataAudioEngine* eng, const Graph* g, const GNode* n, const float* sc)
+{
+    const int       i  = n->slot;
+    const RataNode* nd = n->nd;
+    float*          buf = eng->node_buf[i];
+    RataProcCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.sr      = g->sr;
+    ctx.dry_tmp = eng->dry_tmp;
+    ctx.sc      = sc;
+    if (nd->proc_type == RATA_APROC_AUTOTUNE) {
+        for (int w = 0; w < 4; ++w) {
+            if (nd->at_mode == RATA_AT_KEYBOARD) {
+                ctx.ext_notes[w] = (uint32_t)lget(&eng->kbd_notes[i][w]);
+            } else if (nd->at_mode == RATA_AT_MIDI_IN && n->md) {
+                for (int c = 0; c < 16; ++c) {
+                    if (nd->at_midi_ch == 0u || nd->at_midi_ch == c + 1) ctx.ext_notes[w] |= (uint32_t)lget(&n->md->on[c][w]);
+                }
+            }
         }
     }
-    if (min_node_buf > 0u) new_buf = min_node_buf;
-
-    if (sr_changed) {
-        eng->dsp_sr = target_sr;
-        InterlockedExchange(&eng->cur_sr, (LONG)target_sr);
+    rata_proc_process(&eng->dsp[i], nd, buf, g->step, &ctx);
+    if (lget(&eng->tap_node) == (LONG)i) {
+        uint32_t w = (uint32_t)lget(&eng->tap_wpos);
+        for (uint32_t f = 0; f < g->step; ++f) {
+            uint32_t k = ((w + f) & (RATA_AUDIO_TAP_FRAMES - 1u)) * 2u;
+            eng->tap_ring[k]      = buf[f * 2u];
+            eng->tap_ring[k + 1u] = buf[f * 2u + 1u];
+        }
+        if (sc) {
+            for (uint32_t f = 0; f < g->step; ++f) {
+                uint32_t k = ((w + f) & (RATA_AUDIO_TAP_FRAMES - 1u)) * 2u;
+                eng->tap_ref[k]      = sc[f * 2u];
+                eng->tap_ref[k + 1u] = sc[f * 2u + 1u];
+            }
+        }
+        InterlockedExchange(&eng->tap_has_ref, sc != NULL);
+        InterlockedExchangeAdd(&eng->tap_wpos, (LONG)g->step);
     }
+    /* A Match whose base comes in at the ring lets that one through (a change of sides is faded) */
+    if (nd->proc_type == RATA_APROC_MATCH) {
+        const float to = nd->fx.val[RATA_AMT_BASE] > 0.5f ? 1.0f : 0.0f, from = eng->match_side[i];
+        if (to > 0.0f || from > 0.0f) {
+            for (uint32_t f = 0; f < g->step; ++f) {
+                float k = from + (to - from) * (float)(f + 1u) / (float)g->step;
+                for (uint32_t c = 0; c < 2u; ++c) { float* v = &buf[f * 2u + c]; *v = *v * (1.0f - k) + (sc ? sc[f * 2u + c] : 0.0f) * k; }
+            }
+        }
+        eng->match_side[i] = to;
+    }
+}
 
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        if (sr_changed && new_nodes[i].used) {
-            /* Retire pitch/autotune instances calibrated for old sample rate; recreate cleanly for target_sr */
-            RataProcState* d = &eng->dsp[i];
-            if (d->autotune) {
-                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_at[i], d->autotune, NULL) != NULL) {
-                    rata_autotune_destroy(d->autotune);
-                }
-                d->autotune = NULL;
-            }
-            if (d->pitch_l) {
-                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_l[i], d->pitch_l, NULL) != NULL) {
-                    rata_pitch_destroy(d->pitch_l);
-                }
-                d->pitch_l = NULL;
-            }
-            if (d->pitch_r) {
-                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_pitch_r[i], d->pitch_r, NULL) != NULL) {
-                    rata_pitch_destroy(d->pitch_r);
-                }
-                d->pitch_r = NULL;
-            }
-            if (d->vib_pitch_l) {
-                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_l[i], d->vib_pitch_l, NULL) != NULL) {
-                    rata_pitch_destroy(d->vib_pitch_l);
-                }
-                d->vib_pitch_l = NULL;
-            }
-            if (d->vib_pitch_r) {
-                if (InterlockedCompareExchangePointer((PVOID*)&eng->retire_vib_r[i], d->vib_pitch_r, NULL) != NULL) {
-                    rata_pitch_destroy(d->vib_pitch_r);
-                }
-                d->vib_pitch_r = NULL;
-            }
-            retire_node_fx(eng, i);
+/* One engine block:
+   1. the buses take what their ASIO programs sent;
+   2. every node runs in graph order: sources fill their buffer, the others sum their input wires
+      and process (Audio Processor), hand the block to the export (Audio Encoder) or play it (Output);
+   3. the wires into Bus nodes are sent to the programs.
+   next: a graph waiting for what it does not keep to fade out. True when that has happened. */
+static bool process_block(RataAudioEngine* eng, const Graph* g, const Graph* next)
+{
+    const uint32_t step     = g->step;
+    const size_t   bytes    = (size_t)step * 2u * sizeof(float);
+    const float    dt       = (float)step / (float)g->sr;
+    const float    max_move = dt / (float)ENG_RAMP_S;
+    const uint32_t fade_len = (uint32_t)(2.0 * ENG_RAMP_S * (double)g->sr);
+    const float    fall     = expf(-2.302585f * dt / 0.6f);
+    const int64_t  now      = now_hns();
+    bool           silent   = true;
+
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+        BusObj* o = g->bus[b];
+        if (!o) continue;
+        memset(eng->bus_to_app[b], 0, bytes);
+        LONG hsr = rata_shm_get(&o->p->host_sample_rate), owner = rata_shm_get(&o->p->owner);
+        if (owner != o->owner) {                                /* every start has its own: learn the margin afresh */
+            o->owner = owner;
+            o->rd.armed = o->rd.primed = o->rd.gap = false;
+            o->rd.margin_us = 0u;
         }
-        /* A node slot reused by another node (or processor type) starts from clean state */
-        if (eng->nodes_snap[i].used && new_nodes[i].used &&
-            (eng->nodes_snap[i].kind != new_nodes[i].kind || eng->nodes_snap[i].proc_type != new_nodes[i].proc_type)) {
-            retire_node_dsp(eng, i);
-        }
-        adopt_staged_dsp(eng, i);
-        const RataNode* nd = &new_nodes[i];
-        /* An instance made for another processor type or rate is dropped (a new one is staged) */
-        if (eng->dsp[i].fx && (!nd->used || nd->kind != RATA_NODE_AUDIO_PROC ||
-                               rata_fx_dsp_type(eng->dsp[i].fx) != nd->proc_type ||
-                               rata_fx_dsp_sr(eng->dsp[i].fx) != target_sr)) {
-            retire_node_fx(eng, i);
-        }
-        if (!nd->used) {
-            retire_node_dsp(eng, i);
+        if (rata_shm_app_running(o->p) && hsr >= 8000) {
+            uint32_t hb = clamp_u32((uint32_t)rata_shm_get(&o->p->host_block), 1u, 2048u);
+            rata_shm_read(&o->rd, &o->p->fr_wp, o->p->fr_ring, eng->bus_from_app[b], step,
+                          (uint32_t)((uint64_t)hb * g->sr / (uint32_t)hsr) + 1u, g->sr);
         } else {
-            bool need_at, need_vib, need_pitch, need_tuner;
-            node_proc_needs(nd, &need_at, &need_vib, &need_pitch, &need_tuner);
-            if (sr_changed) {
-                if (need_at && !eng->dsp[i].autotune) {
-                    eng->dsp[i].autotune = rata_autotune_create(target_sr);
-                    if (eng->dsp[i].autotune && eng->active_midi[i]) {
-                        rata_autotune_set_midi_seq(eng->dsp[i].autotune, eng->active_midi[i]);
-                    }
-                }
-                if (need_vib) {
-                    if (!eng->dsp[i].vib_pitch_l) eng->dsp[i].vib_pitch_l = rata_pitch_create(target_sr);
-                    if (!eng->dsp[i].vib_pitch_r) eng->dsp[i].vib_pitch_r = rata_pitch_create(target_sr);
-                }
-                if (need_pitch) {
-                    if (!eng->dsp[i].pitch_l) eng->dsp[i].pitch_l = rata_pitch_create(target_sr);
-                    if (!eng->dsp[i].pitch_r) eng->dsp[i].pitch_r = rata_pitch_create(target_sr);
-                }
-                if (nd->kind == RATA_NODE_AUDIO_PROC && rata_fx_is_fx(nd->proc_type) && !eng->dsp[i].fx) {
-                    eng->dsp[i].fx = rata_fx_dsp_create(nd->proc_type, target_sr, &nd->fx);
-                    if (eng->dsp[i].fx) {
-                        InterlockedExchange(&eng->fx_made_type[i], nd->proc_type);
-                        InterlockedExchange(&eng->fx_made_sr[i], (LONG)target_sr);
-                    }
-                }
-            }
-            sync_node_midi_in(eng, i, nd);
-            if (nd->kind == RATA_NODE_AUDIO_PROC && nd->proc_type == RATA_APROC_EQ) {
-                rata_proc_eq_update(&eng->dsp[i], &nd->eq, target_sr);
-            }        }
-    }
-
-    /* Update node, wire & bus snapshot */
-    memcpy(eng->nodes_snap, new_nodes, sizeof(new_nodes));
-    memcpy(eng->wires_snap, new_wires, sizeof(new_wires));
-    memcpy(eng->buses_snap, eng->st->buses, sizeof(eng->buses_snap));
-    eng->order_n         = rata_graph_topo_order(eng->nodes_snap, eng->wires_snap, eng->order);
-    eng->cur_buf_samples = new_buf;
-    eng->cur_mode        = new_mode;
-    eng->last_seq        = cur_seq;
-
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        const RataNode* nd = &new_nodes[i];
-        RataStreamSlot* s  = &eng->slots[i];
-
-        bool want_stream = nd->used && rata_node_is_wasapi(nd->kind);
-        if (!want_stream) {
-            if (s->active) slot_close(s);
-            continue;
-        }
-
-        uint32_t nd_buf = clamp_u32(nd->buf_samples ? nd->buf_samples : new_buf, 32u, RATA_MAX_STEP);
-        RataAudioMode nd_mode = nd->audio_mode;
-        bool same_ep = s->active &&
-                       s->kind == nd->kind &&
-                       s->open_buf == nd_buf &&
-                       s->open_mode == nd_mode &&
-                       s->open_req_sr == nd->sample_rate &&
-                       wcscmp(s->dev_id, nd->dev_id) == 0;
-        if (nd->kind == RATA_NODE_APP && app_poll) {
-            const wchar_t* exe = (wcsncmp(nd->dev_id, L"APP:", 4) == 0) ? (nd->dev_id + 4) : nd->dev_id;
-            uint32_t live_pid = rata_devices_find_root_pid(exe);
-            if (live_pid == 0 && s->active) {
-                slot_close(s);
-                continue;
-            }
-            if (live_pid != 0 && (!s->active || s->app_pid != live_pid)) {
-                same_ep = false;
-            }
-        }
-        if (!same_ep || global_reopen) {
-            slot_open(eng, s, nd, target_sr, nd_buf, nd_mode);
+            memset(eng->bus_from_app[b], 0, bytes);
+            o->rd.armed = o->rd.primed = o->rd.gap = false;     /* it stopped: not a dropout */
         }
     }
-
-    for (int b = 0; b < RATA_MAX_BUSES; b++) {
-        const RataBus* bus = &eng->buses_snap[b];
-        if (!bus->used) {
-            if (eng->shm_bus[b]) {
-                rata_shm_close(eng->shm_bus[b], eng->shm_h[b]);
-                eng->shm_bus[b]    = NULL;
-                eng->shm_h[b]      = NULL;
-                eng->shm_bus_id[b] = 0;
-            }
-            continue;
-        }
-        if (!eng->shm_bus[b] || eng->shm_bus_id[b] != bus->id) {
-            if (eng->shm_bus[b]) {
-                rata_shm_close(eng->shm_bus[b], eng->shm_h[b]);
-            }
-            eng->shm_bus[b]    = rata_shm_open_or_create(bus->id, &eng->shm_h[b], true);
-            eng->shm_bus_id[b] = bus->id;
-        }
-        if (eng->shm_bus[b]) {
-            snprintf(eng->shm_bus[b]->bus_name, sizeof(eng->shm_bus[b]->bus_name), "%s", bus->name);
-            InterlockedExchange(&eng->shm_bus[b]->channels, (bus->routing == RATA_ROUTING_MONO) ? 1 : 2);
-            InterlockedExchange(&eng->shm_bus[b]->sample_rate, (LONG)target_sr);
-            InterlockedExchange(&eng->shm_bus[b]->buffer_samples, (LONG)new_buf);
-        }
+    for (int i = 0; i < g->n; ++i) {
+        const GNode* n = &g->nodes[i];
+        const int    s = n->slot;
+        const bool   out = next && next->old_node_out[i];
+        eng->g0[s] = eng->gain[s];
+        eng->g1[s] = eng->gain[s] = ramp_to(eng->gain[s], (out || n->nd->muted) ? 0.0f : 1.0f, max_move);
+        if (out && eng->g1[s] > 0.0f) silent = false;
     }
+
+    for (int k = 0; k < g->n; ++k) {
+        const GNode*    n  = &g->nodes[g->order[k]];
+        const RataNode* nd = n->nd;
+        const int       s  = n->slot;
+        const bool      off = eng->g0[s] == 0.0f && eng->g1[s] == 0.0f;
+        float* buf = eng->node_buf[s];
+
+        switch (nd->kind) {
+        case RATA_NODE_INPUT:
+        case RATA_NODE_LOOPBACK:
+        case RATA_NODE_APP:
+            if (n->so) rata_wa_pull(n->so->s, n->use_live ? buf : NULL, n->use_deep ? eng->deep_buf[s] : NULL, step, now);   /* muted too: it stays in step with the device */
+            if (!n->so || !n->use_live) memset(buf, 0, bytes);
+            if (!n->so) memset(eng->deep_buf[s], 0, bytes);
+            if (n->use_deep) {
+                apply_gain(eng->deep_buf[s], step, eng->g0[s], eng->g1[s]);
+                if (!n->use_live) {                                 /* for the meter; the gain is already in it */
+                    memcpy(buf, eng->deep_buf[s], bytes);
+                    meter(eng, s, 0, buf, step, fall);
+                    continue;
+                }
+            }
+            break;
+        case RATA_NODE_BUS:
+            if (n->bus < 0) { memset(buf, 0, bytes); break; }
+            memcpy(buf, eng->bus_from_app[n->bus], bytes);
+            if (n->mono) for (uint32_t f = 0; f < step; ++f) buf[f * 2u + 1u] = buf[f * 2u];
+            break;
+        default:
+            memset(buf, 0, bytes);
+            if (n->sc) memset(eng->sc_buf, 0, bytes);
+            sum_wires(eng, g, n, next, buf, eng->sc_buf, max_move, fade_len);
+            if (nd->kind == RATA_NODE_AUDIO_PROC && !off) process_proc(eng, g, n, n->sc ? eng->sc_buf : NULL);
+            break;
+        }
+        apply_gain(buf, step, eng->g0[s], eng->g1[s]);
+        meter(eng, s, 0, buf, step, fall);
+        if (nd->kind == RATA_NODE_AUDIO_ENC)         rata_export_push_audio(s, buf, step, g->sr, nd->muted && off, (uint32_t)g->rec_age);
+        else if (nd->kind == RATA_NODE_OUTPUT && n->so) rata_wa_push(n->so->s, buf, step, now);
+    }
+
+    for (int i = 0; i < g->n; ++i) {
+        const GNode* n = &g->nodes[i];
+        if (n->nd->kind != RATA_NODE_BUS || n->bus < 0) continue;
+        float* tmp = eng->dry_tmp;
+        memset(tmp, 0, bytes);
+        sum_wires(eng, g, n, next, tmp, tmp, max_move, fade_len);
+        if (n->mono) for (uint32_t f = 0; f < step; ++f) tmp[f * 2u + 1u] = tmp[f * 2u];
+        apply_gain(tmp, step, eng->g0[n->slot], eng->g1[n->slot]);
+        meter(eng, n->slot, 1, tmp, step, fall);
+        for (uint32_t f = 0; f < step * 2u; ++f) eng->bus_to_app[n->bus][f] += tmp[f];
+    }
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+        BusObj* o = g->bus[b];
+        if (!o) continue;
+        rata_shm_write(&o->p->to_wp, o->p->to_ring, eng->bus_to_app[b], step);
+        InterlockedExchange(&o->p->rata_hb_tick, (LONG)GetTickCount());
+    }
+    rata_export_audio_step_end(step, g->sr, (uint32_t)g->rec_age);
+
+    for (int w = 0; next && silent && w < g->nw; ++w) {
+        if (next->old_wire_out[w] && g->wires[w].rt && g->wires[w].rt->gain > 0.0f) silent = false;
+    }
+    return silent;
 }
 
 static DWORD WINAPI audio_thread_proc(LPVOID param)
 {
     RataAudioEngine* eng = (RataAudioEngine*)param;
     HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    DWORD   task_idx = 0;
+    HANDLE  avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+    bool    period_set = timeBeginPeriod(1) == TIMERR_NOERROR;
+    unsigned int fp = 0;
+    _controlfp_s(&fp, _DN_FLUSH, _MCW_DN);       /* tails that fade for minutes must not get 100 times slower */
 
-    DWORD task_idx = 0;
-    HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) timer = CreateWaitableTimerW(NULL, FALSE, NULL);
 
-    typedef UINT (WINAPI *PFN_TimePeriod)(UINT);
-    HMODULE winmm = LoadLibraryW(L"winmm.dll");
-    PFN_TimePeriod pfn_tbeg = winmm ? (PFN_TimePeriod)(void*)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
-    PFN_TimePeriod pfn_tend = winmm ? (PFN_TimePeriod)(void*)GetProcAddress(winmm, "timeEndPeriod") : NULL;
-    bool period_set = (pfn_tbeg && pfn_tbeg(1) == 0);
+    int64_t  t0 = now_hns();                     /* when block 0 of the current rate and size began */
+    int64_t  blocks = 0;
+    uint32_t sr = 0u, step = 0u;
+    float    load = 0.0f, load_peak = 0.0f;
 
-    eng->mmdev_mod = LoadLibraryW(L"Mmdevapi.dll");
-    if (eng->mmdev_mod) {
-        eng->pfn_activate_async = (PFN_ActivateAudioInterfaceAsync)(void*)
-            GetProcAddress(eng->mmdev_mod, "ActivateAudioInterfaceAsync");
-    }
-
-    CoCreateInstance(&r_CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
-                     &r_IID_IMMDeviceEnumerator, (void**)&eng->enum_dev);
-
-    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                          TIMER_ALL_ACCESS);
-    if (!timer) {
-        timer = CreateWaitableTimerW(NULL, FALSE, NULL);
-    }
-
-    LARGE_INTEGER freq, prev, now;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&prev);
-    double accum_frames = 0.0;
-
-    while (!InterlockedCompareExchange(&eng->stop_req, 0, 0)) {
-        sync_streams_if_needed(eng);
-
-        uint32_t step = clamp_u32(eng->cur_buf_samples, 32u, RATA_MAX_STEP);
-        uint32_t eng_sr = eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
-        QueryPerformanceCounter(&now);
-        double dt = (double)(now.QuadPart - prev.QuadPart) / (double)freq.QuadPart;
-        prev = now;
-        if (dt < 0.0) dt = 0.0;
-        if (dt > 0.04) dt = 0.04; /* Clamp stall catchup <= 40ms */
-        accum_frames += dt * (double)eng_sr;
-
-        while (accum_frames >= (double)step) {
-            for (int i = 0; i < RATA_MAX_NODES; i++) {
-                if (eng->slots[i].active && eng->slots[i].cap) {
-                    drain_node_capture(&eng->slots[i]);
-                }
-            }
-            process_audio_graph_step(eng, step);
-            accum_frames -= (double)step;
+    while (!lget(&eng->stop_req)) {
+        Graph* next = (Graph*)InterlockedCompareExchangePointer((PVOID volatile*)&eng->next, NULL, NULL);
+        if (next && (!eng->cur || !next->has_out)) {
+            adopt_graph(eng, next);
+            next = NULL;
         }
-
-        if (timer) {
-            int64_t wait_us = (int64_t)(((double)step * 1000000.0) / (double)eng_sr);
-            if (wait_us < 500) wait_us = 500;
-            if (wait_us > 15000) wait_us = 15000;
-            LARGE_INTEGER due;
-            due.QuadPart = -(wait_us * 10LL);
-            SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
-            HANDLE waits[2] = { timer, eng->wake_ev };
-            WaitForMultipleObjects(2, waits, FALSE, 20);
-        } else {
-            WaitForSingleObject(eng->wake_ev, 1);
+        if (!eng->cur) {
+            WaitForSingleObject(eng->ev_audio, 5);
+            continue;
         }
+        if (eng->cur->sr != sr || eng->cur->step != step) {
+            sr     = eng->cur->sr;
+            step   = eng->cur->step;
+            t0     = now_hns();
+            blocks = 0;
+        }
+        const double  dur = 1e7 * (double)step / (double)sr;
+        const int64_t due = t0 + (int64_t)((double)(blocks + 1) * dur);
+        int64_t now = now_hns();
+        if (now < due) {
+            LARGE_INTEGER rel;
+            rel.QuadPart = now - due;
+            HANDLE waits[2] = { timer, eng->ev_audio };
+            if (timer && SetWaitableTimer(timer, &rel, 0, NULL, NULL, FALSE)) WaitForMultipleObjects(2, waits, FALSE, 100);
+            else WaitForSingleObject(eng->ev_audio, 1);
+            continue;
+        }
+        if ((double)(now - due) > ENG_STALL_S * 1e7) {
+            t0 += now - due;
+            InterlockedIncrement(&eng->stalls);
+        }
+        bool done = process_block(eng, eng->cur, next);
+        blocks++;
+        float x = (float)((double)(now_hns() - now) / dur), dt = (float)(dur * 1e-7);
+        load     += (x - load) * (dt / (0.5f + dt));
+        load_peak = x > load_peak ? x : load_peak * expf(-dt / 2.0f);
+        InterlockedExchange(&eng->load_x1000, (LONG)(load * 1000.0f));
+        InterlockedExchange(&eng->load_peak_x1000, (LONG)(load_peak * 1000.0f));
+        if (x > 1.0f) InterlockedIncrement(&eng->overloads);
+        if (next && done) adopt_graph(eng, next);
     }
 
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        slot_close(&eng->slots[i]);
-        close_node_midi_in(eng, i);
-    }
-    for (int b = 0; b < RATA_MAX_BUSES; b++) {
-        if (eng->shm_bus[b]) {
-            rata_shm_close(eng->shm_bus[b], eng->shm_h[b]);
-            eng->shm_bus[b] = NULL;
-            eng->shm_h[b]   = NULL;
-        }
-    }
     if (timer) CloseHandle(timer);
-    if (period_set && pfn_tend) pfn_tend(1);
-    if (winmm) FreeLibrary(winmm);
-    if (eng->enum_dev) { IMMDeviceEnumerator_Release(eng->enum_dev); eng->enum_dev = NULL; }
-    if (eng->mmdev_mod) { FreeLibrary(eng->mmdev_mod); eng->mmdev_mod = NULL; }
+    if (period_set) timeEndPeriod(1);
     if (avrt) AvRevertMmThreadCharacteristics(avrt);
     if (SUCCEEDED(hr_com)) CoUninitialize();
-    if (InterlockedDecrement(&eng->refs) == 0) {
-        audio_engine_free_resources(eng);
-    }
     return 0;
 }
 
-static bool prepare_pitch_pair(RataPitch** live_l, RataPitch** live_r,
-                               RataPitch** staged_l, RataPitch** staged_r,
-                               uint32_t sr, bool direct_init)
+/* ---- start / stop ---------------------------------------------------------------------------- */
+
+static void engine_free(RataAudioEngine* eng)                /* every thread has ended */
 {
-    bool staged = false;
-    if (!*live_l && !*staged_l) {
-        RataPitch* pl = rata_pitch_create(sr);
-        if (pl) {
-            if (direct_init) {
-                *live_l = pl;
-            } else if (InterlockedCompareExchangePointer((PVOID*)staged_l, pl, NULL) == NULL) {
-                staged = true;
-            } else {
-                rata_pitch_destroy(pl);
-            }
-        }
-    }
-    if (!*live_r && !*staged_r) {
-        RataPitch* pr = rata_pitch_create(sr);
-        if (pr) {
-            if (direct_init) {
-                *live_r = pr;
-            } else if (InterlockedCompareExchangePointer((PVOID*)staged_r, pr, NULL) == NULL) {
-                staged = true;
-            } else {
-                rata_pitch_destroy(pr);
-            }
-        }
-    }
-    return staged;
+    free(eng->pending);
+    free(eng->ui_last);
+    free(eng->lat_state);
+    HANDLE h[7] = { eng->th_audio, eng->th_ctl, eng->th_io, eng->ev_audio, eng->ev_ctl, eng->ev_io, eng->ev_ack };
+    for (int i = 0; i < 7; ++i) if (h[i]) CloseHandle(h[i]);
+    free(eng);
 }
 
-static bool prepare_node_dsp_instances(RataAudioEngine* eng, int i, bool need_at, bool need_vib, bool need_pitch, bool need_tuner, bool direct_init)
+/* The device thread is the last to end: it waits for the control thread, and that one for the
+   audio thread. Whoever is later, it or the owner, frees the engine. */
+static DWORD WINAPI io_thread_entry(LPVOID param)
 {
-    if (!eng || i < 0 || i >= RATA_MAX_NODES) return false;
-    bool staged_any = false;
-    RataProcState* d = &eng->dsp[i];
-    uint32_t prep_sr = (uint32_t)InterlockedCompareExchange(&eng->cur_sr, 0, 0);
-    if (prep_sr < 8000u) prep_sr = RATA_DEFAULT_SR;
-
-    if (need_at && eng->st && eng->st->nodes[i].used && eng->st->nodes[i].at_mode == RATA_AT_MIDI_FILE) {
-        const wchar_t* want_path = eng->st->nodes[i].at_midi_path;
-        if (wcscmp(want_path, eng->loaded_midi_path[i]) != 0) {
-            wcsncpy(eng->loaded_midi_path[i], want_path, 259);
-            eng->loaded_midi_path[i][259] = L'\0';
-            RataMidiSeq* seq = want_path[0] ? rata_midi_load_file(want_path) : NULL;
-            if (direct_init) {
-                if (eng->active_midi[i]) rata_midi_free_seq(eng->active_midi[i]);
-                eng->active_midi[i] = seq;
-                if (d->autotune) rata_autotune_set_midi_seq(d->autotune, seq);
-            } else {
-                RataMidiSeq* prev_st = (RataMidiSeq*)InterlockedExchangePointer((PVOID*)&eng->staged_midi[i], seq);
-                if (prev_st) rata_midi_free_seq(prev_st);
-                InterlockedExchange(&eng->staged_midi_dirty[i], 1);
-                staged_any = true;
-            }
-        }
-    }
-
-    if (need_at && !d->autotune && !eng->staged_at[i]) {
-        RataAutotune* at = rata_autotune_create(prep_sr);
-        if (at) {
-            if (direct_init) {
-                d->autotune = at;
-                if (eng->active_midi[i]) rata_autotune_set_midi_seq(at, eng->active_midi[i]);
-            } else if (InterlockedCompareExchangePointer((PVOID*)&eng->staged_at[i], at, NULL) == NULL) {
-                staged_any = true;
-            } else {
-                rata_autotune_destroy(at);
-            }
-        }
-    }
-
-    if (need_vib) {
-        if (prepare_pitch_pair(&d->vib_pitch_l, &d->vib_pitch_r, &eng->staged_vib_l[i], &eng->staged_vib_r[i], prep_sr, direct_init)) {
-            staged_any = true;
-        }
-    }
-
-    if (need_pitch) {
-        if (prepare_pitch_pair(&d->pitch_l, &d->pitch_r, &eng->staged_pitch_l[i], &eng->staged_pitch_r[i], prep_sr, direct_init)) {
-            staged_any = true;
-        }
-    }
-
-    /* Table-driven processors (type and settings read from the shared state, like the MIDI path) */
-    if (eng->st && eng->st->nodes[i].used && eng->st->nodes[i].kind == RATA_NODE_AUDIO_PROC &&
-        rata_fx_is_fx(eng->st->nodes[i].proc_type)) {
-        const RataNode* fnd = &eng->st->nodes[i];
-        LONG mt = InterlockedCompareExchange(&eng->fx_made_type[i], 0, 0);
-        LONG ms = InterlockedCompareExchange(&eng->fx_made_sr[i], 0, 0);
-        bool have = direct_init ? (d->fx != NULL) : (mt == fnd->proc_type && (uint32_t)ms == prep_sr);
-        if (!have && !eng->staged_fx[i]) {
-            RataFxDsp* fx = rata_fx_dsp_create(fnd->proc_type, prep_sr, &fnd->fx);
-            if (fx) {
-                if (direct_init) {
-                    d->fx = fx;
-                } else if (InterlockedCompareExchangePointer((PVOID*)&eng->staged_fx[i], fx, NULL) == NULL) {
-                    staged_any = true;
-                } else {
-                    rata_fx_dsp_destroy(fx);
-                    fx = NULL;
-                }
-                if (fx) {
-                    InterlockedExchange(&eng->fx_made_type[i], fnd->proc_type);
-                    InterlockedExchange(&eng->fx_made_sr[i], (LONG)prep_sr);
-                }
-            }
-        }
-    }
-
-    if (need_tuner && !d->tuner_ring && !eng->staged_tuner[i]) {
-        float* tr = (float*)calloc(RATA_PROC_TUNER_RING, sizeof(float));
-        if (tr) {
-            if (direct_init) {
-                d->tuner_ring = tr;
-                d->tuner_rpos = 0;
-                d->tuner_hop  = 0;
-                d->last_midi  = -1;
-                d->tuner_midi = -1;
-            } else if (InterlockedCompareExchangePointer((PVOID*)&eng->staged_tuner[i], tr, NULL) == NULL) {
-                staged_any = true;
-            } else {
-                free(tr);
-            }
-        }
-    }
-    return staged_any;
+    RataAudioEngine* eng = (RataAudioEngine*)param;
+    io_thread_proc(eng);
+    if (InterlockedDecrement(&eng->refs) == 0) engine_free(eng);
+    return 0;
 }
 
 RataAudioEngine* rata_audio_start(RataAppState* st)
 {
     if (!st) return NULL;
     RataAudioEngine* eng = (RataAudioEngine*)calloc(1, sizeof(*eng));
-    if (eng) eng->tap_node = -1;
     if (!eng) return NULL;
-
-    uint32_t init_sr = (st->cfg.sample_rate != 0u) ? clamp_valid_sr(st->cfg.sample_rate) : RATA_DEFAULT_SR;
-    eng->st       = st;
-    eng->wake_ev  = CreateEventW(NULL, FALSE, FALSE, NULL);
-    eng->sync_req = 1;
-    eng->last_seq = 0;
-    eng->dsp_sr   = init_sr;
-    eng->cur_sr   = (LONG)init_sr;
-    eng->refs     = 2; /* 1 owner ref + 1 audio thread ref */
-
-    /* Prepare pre-enabled Pitch / Auto-Tune / Vibrato / Tuner instances before starting thread */
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        const RataNode* nd = &st->nodes[i];
-        if (!nd->used) continue;
-        bool at, vib, pitch, tuner;
-        node_proc_needs(nd, &at, &vib, &pitch, &tuner);
-        prepare_node_dsp_instances(eng, i, at, vib, pitch, tuner, true);
+    InitializeSRWLock(&eng->io_lock);
+    InitializeSRWLock(&eng->bus_lock);
+    eng->st        = st;
+    eng->tap_node  = -1;
+    eng->refs      = 1;
+    eng->cur_sr    = (LONG)(st->cfg.sample_rate ? clamp_valid_sr(st->cfg.sample_rate) : RATA_DEFAULT_SR);
+    eng->cur_step  = (LONG)clamp_u32(st->cfg.buffer_samples, 32u, RATA_MAX_STEP);
+    eng->lat_state = (RataProcState*)calloc(1, sizeof(RataProcState));
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        eng->ui_kind[i] = -1;
+        reset_state(&eng->dsp[i]);
     }
+    eng->ev_audio = CreateEventW(NULL, FALSE, FALSE, NULL);
+    eng->ev_ctl   = CreateEventW(NULL, FALSE, FALSE, NULL);
+    eng->ev_io    = CreateEventW(NULL, FALSE, FALSE, NULL);
+    eng->ev_ack   = CreateEventW(NULL, FALSE, FALSE, NULL);
+    (void)now_hns();                                         /* sets its constant before there are threads */
+    snap_send(eng);
 
-    eng->thread = CreateThread(NULL, 0, audio_thread_proc, eng, 0, NULL);
-    if (!eng->thread) {
-        audio_engine_free_resources(eng);
+    /* Each thread needs the handle of the one it outlives */
+    if (eng->ev_audio && eng->ev_ctl && eng->ev_io && eng->ev_ack) {
+        eng->th_audio = CreateThread(NULL, 0, audio_thread_proc, eng, 0, NULL);
+        if (eng->th_audio) eng->th_ctl = CreateThread(NULL, 0, ctl_thread_proc, eng, 0, NULL);
+        if (eng->th_ctl) {
+            eng->refs  = 2;
+            eng->th_io = CreateThread(NULL, 0, io_thread_entry, eng, 0, NULL);
+            if (!eng->th_io) eng->refs = 1;
+        }
+    }
+    if (!eng->th_io) {
+        rata_audio_stop(eng);
         return NULL;
     }
+    g_timer_eng = eng;
+    eng->timer  = SetTimer(NULL, 0, 1000, state_timer);
     return eng;
 }
 
+void rata_audio_stop(RataAudioEngine* eng)
+{
+    if (!eng) return;
+    if (eng->timer) KillTimer(NULL, eng->timer);
+    if (g_timer_eng == eng) g_timer_eng = NULL;
+    InterlockedExchange(&eng->stop_req, 1);
+    if (eng->ev_audio) SetEvent(eng->ev_audio);
+    if (eng->ev_ctl)   SetEvent(eng->ev_ctl);
+    if (eng->ev_io)    SetEvent(eng->ev_io);
+    if (eng->th_io) {
+        WaitForSingleObject(eng->th_io, 4000);               /* a device that does not answer: it ends by itself later */
+    } else {
+        if (eng->th_ctl)   WaitForSingleObject(eng->th_ctl, INFINITE);
+        if (eng->th_audio) WaitForSingleObject(eng->th_audio, INFINITE);
+    }
+    if (InterlockedDecrement(&eng->refs) == 0) engine_free(eng);
+}
+
+/* ---- calls of the rest of the app ------------------------------------------------------------ */
+
+static bool slot_ok(const RataAudioEngine* eng, int i) { return eng && i >= 0 && i < RATA_MAX_NODES; }
+
 uint32_t rata_audio_get_sr(RataAudioEngine* eng)
 {
-    if (!eng) return RATA_DEFAULT_SR;
-    uint32_t sr = (uint32_t)InterlockedCompareExchange(&eng->cur_sr, 0, 0);
-    return (sr >= 8000u) ? sr : RATA_DEFAULT_SR;
+    uint32_t sr = eng ? (uint32_t)lget(&eng->cur_sr) : 0u;
+    return sr >= 8000u ? sr : RATA_DEFAULT_SR;
+}
+
+void rata_audio_sync(RataAudioEngine* eng)
+{
+    if (!eng) return;
+    if (!snap_send(eng)) {                                   /* called with nothing new: devices came or went */
+        InterlockedExchange(&eng->io_poke, 1);
+        SetEvent(eng->ev_io);
+    }
 }
 
 void rata_audio_prepare_node(RataAudioEngine* eng, int node_idx)
 {
-    if (!eng || !eng->st || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
-    drain_retired_dsp(eng);
-    bool at, vib, pitch, tuner;
-    node_proc_needs(&eng->st->nodes[node_idx], &at, &vib, &pitch, &tuner);
-    if (prepare_node_dsp_instances(eng, node_idx, at, vib, pitch, tuner, false)) {
-        InterlockedExchange(&eng->sync_req, 1);
-        if (eng->wake_ev) SetEvent(eng->wake_ev);
-    }
+    if (slot_ok(eng, node_idx)) snap_send(eng);
 }
-void rata_audio_sync(RataAudioEngine* eng)
+
+bool rata_audio_node_level(RataAudioEngine* eng, int node_idx, bool to_app, float out_peak[2], uint32_t* out_clips)
 {
-    if (!eng || !eng->st) return;
-    drain_retired_dsp(eng);
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        const RataNode* nd = &eng->st->nodes[i];
-        if (!nd->used) {
-            InterlockedExchange(&eng->dsp[i].loud.reset_req, 1);   /* a node made later in this slot starts fresh */
-            continue;
-        }
-        bool at, vib, pitch, tuner;
-        node_proc_needs(nd, &at, &vib, &pitch, &tuner);
-        prepare_node_dsp_instances(eng, i, at, vib, pitch, tuner, false);
+    bool ok = slot_ok(eng, node_idx) && lget(&eng->lv_on[node_idx]);
+    int  s  = to_app ? 1 : 0;
+    for (int c = 0; out_peak && c < 2; ++c) out_peak[c] = ok ? bitsf(lget(&eng->lv_peak[node_idx][s][c])) : 0.0f;
+    if (out_clips) *out_clips = ok ? (uint32_t)lget(&eng->lv_clip[node_idx][s]) : 0u;
+    return ok;
+}
+
+void rata_audio_node_stream(RataAudioEngine* eng, int node_idx, RataAudioStreamInfo* out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!slot_ok(eng, node_idx)) return;
+    AcquireSRWLockShared(&eng->io_lock);
+    const IoSlot* s = &eng->io[node_idx];
+    if (s->so)        rata_wa_info(s->so->s, out);
+    else if (s->want) out->state = s->why;
+    ReleaseSRWLockShared(&eng->io_lock);
+}
+
+void rata_audio_bus_info(RataAudioEngine* eng, uint32_t bus_id, RataAudioBusInfo* out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!eng) return;
+    AcquireSRWLockShared(&eng->bus_lock);
+    for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+        BusObj* o = eng->bus_keep[b];
+        if (!o || o->id != bus_id) continue;
+        out->app_active = rata_shm_app_running(o->p);
+        out->app_sr     = (uint32_t)rata_shm_get(&o->p->host_sample_rate);
+        out->app_block  = (uint32_t)rata_shm_get(&o->p->host_block);
+        out->dropouts   = (uint32_t)rata_shm_get(&o->rd.gaps);
+        break;
     }
-    InterlockedIncrement((LONG*)&eng->st->seq);
-    InterlockedExchange(&eng->sync_req, 1);
-    if (eng->wake_ev) SetEvent(eng->wake_ev);
+    ReleaseSRWLockShared(&eng->bus_lock);
+}
+
+void rata_audio_engine_info(RataAudioEngine* eng, RataAudioEngineInfo* out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!eng) return;
+    out->sample_rate = rata_audio_get_sr(eng);
+    out->block       = (uint32_t)lget(&eng->cur_step);
+    out->load        = (float)lget(&eng->load_x1000) / 1000.0f;
+    out->load_peak   = (float)lget(&eng->load_peak_x1000) / 1000.0f;
+    out->overloads   = (uint32_t)lget(&eng->overloads);
+    out->stalls      = (uint32_t)lget(&eng->stalls);
 }
 
 void rata_audio_tap_set(RataAudioEngine* eng, int node_idx)
 {
     if (!eng) return;
-    LONG want = (node_idx >= 0 && node_idx < RATA_MAX_NODES) ? (LONG)node_idx : -1;
-    if (InterlockedCompareExchange(&eng->tap_node, 0, 0) != want) InterlockedExchange(&eng->tap_node, want);
+    InterlockedExchange(&eng->tap_node, slot_ok(eng, node_idx) ? (LONG)node_idx : -1);
 }
 
 uint32_t rata_audio_tap_read(RataAudioEngine* eng, float* dst, uint32_t frames, uint32_t* out_sr)
 {
-    if (out_sr) *out_sr = eng && eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
+    if (out_sr) *out_sr = rata_audio_get_sr(eng);
     if (!eng) { if (dst) memset(dst, 0, frames * 2u * sizeof(float)); return 0; }
     if (frames > RATA_AUDIO_TAP_FRAMES) frames = RATA_AUDIO_TAP_FRAMES;
-    uint32_t end = (uint32_t)InterlockedCompareExchange(&eng->tap_wpos, 0, 0);
+    uint32_t end = (uint32_t)lget(&eng->tap_wpos);
     if (dst) {
         uint32_t start = end - frames;
         for (uint32_t f = 0; f < frames; ++f) {
@@ -1945,13 +1907,24 @@ uint32_t rata_audio_tap_read(RataAudioEngine* eng, float* dst, uint32_t frames, 
     return end;
 }
 
+bool rata_audio_tap_ref(RataAudioEngine* eng, float* dst, uint32_t pos, uint32_t frames)
+{
+    if (!eng || !lget(&eng->tap_has_ref)) return false;
+    for (uint32_t f = 0; dst && f < frames; ++f) {
+        uint32_t k = ((pos + f) & (RATA_AUDIO_TAP_FRAMES - 1u)) * 2u;
+        dst[f * 2u]      = eng->tap_ref[k];
+        dst[f * 2u + 1u] = eng->tap_ref[k + 1u];
+    }
+    return true;
+}
+
 uint32_t rata_audio_tap_read_from(RataAudioEngine* eng, float* dst, uint32_t* pos, uint32_t max_frames,
                                   uint32_t* out_sr, uint32_t* out_lost)
 {
-    if (out_sr) *out_sr = eng && eng->dsp_sr ? eng->dsp_sr : RATA_DEFAULT_SR;
+    if (out_sr) *out_sr = rata_audio_get_sr(eng);
     if (out_lost) *out_lost = 0;
     if (!eng || !pos) return 0;
-    uint32_t end = (uint32_t)InterlockedCompareExchange(&eng->tap_wpos, 0, 0);
+    uint32_t end = (uint32_t)lget(&eng->tap_wpos);
     uint32_t avail = end - *pos;
     /* keep a block of margin: the writer may be filling the oldest slots right now */
     const uint32_t keep = RATA_AUDIO_TAP_FRAMES - 2u * RATA_PROC_MAX_STEP;
@@ -1974,21 +1947,19 @@ uint32_t rata_audio_tap_read_from(RataAudioEngine* eng, float* dst, uint32_t* po
 
 const struct RataLoudMeter* rata_audio_node_loudness(RataAudioEngine* eng, int node_idx)
 {
-    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return NULL;
-    return &eng->dsp[node_idx].loud;
+    return slot_ok(eng, node_idx) ? &eng->dsp[node_idx].loud : NULL;
 }
 
 void rata_audio_loudness_reset(RataAudioEngine* eng, int node_idx)
 {
-    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
-    InterlockedExchange(&eng->dsp[node_idx].loud.reset_req, 1);
+    if (slot_ok(eng, node_idx)) InterlockedExchange(&eng->dsp[node_idx].loud.reset_req, 1);
 }
 
 bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi, float* out_cents, float* out_hz)
 {
-    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return false;
+    if (!slot_ok(eng, node_idx)) return false;
     RataProcState* d = &eng->dsp[node_idx];
-    int m = (int)InterlockedCompareExchange(&d->tuner_midi, 0, 0);
+    int m = (int)lget(&d->tuner_midi);
     if (out_midi)  *out_midi  = m;
     if (out_cents) *out_cents = d->tuner_cents;
     if (out_hz)    *out_hz    = d->tuner_hz;
@@ -1997,26 +1968,18 @@ bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi
 
 bool rata_audio_get_node_autotune_status(RataAudioEngine* eng, int node_idx, bool* out_playing, int* out_target_midi, bool* out_has_file)
 {
-    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) {
-        if (out_playing)     *out_playing = false;
-        if (out_target_midi) *out_target_midi = -1;
-        if (out_has_file)    *out_has_file = false;
-        return false;
-    }
-    RataProcState* d = &eng->dsp[node_idx];
-    bool pl = (InterlockedCompareExchange(&d->at_status_playing, 0, 0) != 0);
-    int tm  = (int)InterlockedCompareExchange(&d->at_status_midi, 0, 0);
-    bool hf = (InterlockedCompareExchange(&d->at_status_has_file, 0, 0) != 0);
+    const RataProcState* d = slot_ok(eng, node_idx) ? &eng->dsp[node_idx] : NULL;
+    bool pl = d && lget(&d->at_status_playing) != 0;
+    int  tm = d ? (int)lget(&d->at_status_midi) : -1;
     if (out_playing)     *out_playing = pl;
     if (out_target_midi) *out_target_midi = tm;
-    if (out_has_file)    *out_has_file = hf;
+    if (out_has_file)    *out_has_file = d && lget(&d->at_status_has_file) != 0;
     return (tm >= 0 || pl);
 }
 
 void rata_audio_set_kbd_note(RataAudioEngine* eng, int node_idx, int midi_note, bool down)
 {
-    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) return;
-    if (midi_note < 0 || midi_note > 127) return;
+    if (!slot_ok(eng, node_idx) || midi_note < 0 || midi_note > 127) return;
     uint32_t w   = (uint32_t)midi_note >> 5;
     LONG     bit = (LONG)(1u << ((uint32_t)midi_note & 31u));
     if (down) InterlockedOr(&eng->kbd_notes[node_idx][w], bit);
@@ -2035,40 +1998,12 @@ void rata_audio_clear_kbd_notes(RataAudioEngine* eng)
 
 void rata_audio_get_node_dynamics(RataAudioEngine* eng, int node_idx, float* out_comp_gr_db, float* out_lim_gr_db)
 {
-    if (!eng || node_idx < 0 || node_idx >= RATA_MAX_NODES) {
-        if (out_comp_gr_db) *out_comp_gr_db = 0.0f;
-        if (out_lim_gr_db)  *out_lim_gr_db  = 0.0f;
-        return;
-    }
-    RataProcState* d = &eng->dsp[node_idx];
-    if (out_comp_gr_db) *out_comp_gr_db = d->comp_gr_db;
-    if (out_lim_gr_db)  *out_lim_gr_db  = d->lim_gr_db;
+    const RataProcState* d = slot_ok(eng, node_idx) ? &eng->dsp[node_idx] : NULL;
+    if (out_comp_gr_db) *out_comp_gr_db = d ? d->comp_gr_db : 0.0f;
+    if (out_lim_gr_db)  *out_lim_gr_db  = d ? d->lim_gr_db : 0.0f;
 }
 
 void rata_audio_get_node_dyn_level(RataAudioEngine* eng, int node_idx, float* out_in_db)
 {
-    if (!out_in_db) return;
-    *out_in_db = (eng && node_idx >= 0 && node_idx < RATA_MAX_NODES) ? eng->dsp[node_idx].dyn_in_db : -120.0f;
-}
-
-void rata_audio_stop(RataAudioEngine* eng)
-{
-    if (!eng) return;
-    InterlockedExchange(&eng->stop_req, 1);
-    if (eng->wake_ev) SetEvent(eng->wake_ev);
-    if (eng->thread) {
-        DWORD wr = WaitForSingleObject(eng->thread, 4000);
-        CloseHandle(eng->thread);
-        eng->thread = NULL;
-        if (wr != WAIT_OBJECT_0) {
-            /* Audio thread did not exit in 4s: release owner ref and let the thread free resources if/when it exits. */
-            if (InterlockedDecrement(&eng->refs) == 0) {
-                audio_engine_free_resources(eng);
-            }
-            return;
-        }
-    }
-    if (InterlockedDecrement(&eng->refs) == 0) {
-        audio_engine_free_resources(eng);
-    }
+    if (out_in_db) *out_in_db = slot_ok(eng, node_idx) ? eng->dsp[node_idx].dyn_in_db : -120.0f;
 }

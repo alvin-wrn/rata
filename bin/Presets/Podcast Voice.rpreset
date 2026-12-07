@@ -39,6 +39,15 @@ eq_pt4=0.56632,0.00
 eq_pt5=0.77407,3.00
 eq_pt6=0.84802,-1.00
 eq_pt7=0.92605,2.00
+fx_b5_type=1
+fx_b5_freq=6800.0,20,20000
+fx_b5_q=1.4,0.1,20
+fx_b5_dynamic=1
+fx_b5_threshold=-38,-80,0
+fx_b5_ratio=6,1,20
+fx_b5_range=-9,-24,24
+fx_b5_attack=1,0.1,200
+fx_b5_release=60,5,2000
 [node 3]
 kind=7
 proc_type=5
@@ -196,7 +205,7 @@ kind=1
 node=2
 color=2
 title=What it does
-text=Fuller around 120 Hz, less boxy at 320 Hz, clearer at 4 kHz, with a small dip at 7 kHz against harsh esses.
+text=Fuller around 120 Hz, less boxy at 320 Hz, clearer at 4 kHz, with a small dip at 7 kHz. Band 5 turns harsh esses down only when they happen.
 [note 6]
 kind=0
 color=0

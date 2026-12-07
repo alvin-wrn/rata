@@ -54,8 +54,7 @@ typedef struct Reverb {
     float    disp_a;
     RataBq   lc, hc;
     bool     lc_on, hc_on;
-    RataEqBiquad wet_eq[RATA_EQ_BANDS];
-    bool     wet_on;
+    RataEqBank wet_eq;
 
     /* State */
     float    len_cur[RV_N];
@@ -130,9 +129,7 @@ void rata_reverb_reset(void* p)
     memset(r->dsp_lp_y, 0, sizeof(r->dsp_lp_y));
     rata_bq_clear(&r->lc);
     rata_bq_clear(&r->hc);
-    for (int b = 0; b < RATA_EQ_BANDS; ++b) {
-        r->wet_eq[b].z1[0] = r->wet_eq[b].z1[1] = r->wet_eq[b].z2[0] = r->wet_eq[b].z2[1] = 0.0f;
-    }
+    rata_eq_bank_clear(&r->wet_eq);
     r->duck_env = 0.0f;
     r->len_init = false;
     r->s_init = false;
@@ -213,7 +210,7 @@ void rata_reverb_update(void* p, const RataFxSettings* fx, uint32_t sr)
     r->hc_on = hc < nyq && hc < 19990.0;
     if (r->lc_on) rata_bq_hp(&r->lc, lc, 0.7071, fs); else rata_bq_identity(&r->lc);
     if (r->hc_on) rata_bq_lp(&r->hc, hc, 0.7071, fs); else rata_bq_identity(&r->hc);
-    r->wet_on = rata_eq_bank_design(r->wet_eq, &fx->curve[RATA_RVB_C_WET], sr);
+    rata_eq_bank_design(&r->wet_eq, &fx->curve[RATA_RVB_C_WET], sr);
 }
 
 /* First-order allpass section (a + z^-1) / (1 + a z^-1) */
@@ -392,14 +389,14 @@ void rata_reverb_process(void* p, const RataFxSettings* fx, float* lr, uint32_t 
         float wr = r->s_er * er[1] + r->s_late * outr * 0.25f;
         if (r->lc_on) { wl = rata_bq_tick(&r->lc, 0, wl); wr = rata_bq_tick(&r->lc, 1, wr); }
         if (r->hc_on) { wl = rata_bq_tick(&r->hc, 0, wl); wr = rata_bq_tick(&r->hc, 1, wr); }
-        if (r->wet_on) { wl = rata_eq_bank_tick(r->wet_eq, 0, wl); wr = rata_eq_bank_tick(r->wet_eq, 1, wr); }
+        if (r->wet_eq.active) { wl = rata_eq_bank_tick(&r->wet_eq, 0, wl); wr = rata_eq_bank_tick(&r->wet_eq, 1, wr); }
         float m = 0.5f * (wl + wr), s = 0.5f * (wl - wr) * r->s_width;
         wl = m + s; wr = m - s;
         float g = r->s_out;
         if (duck > 0.0f) {
             float a = fmaxf(fabsf(inl), fabsf(inr));
             r->duck_env += ((a > r->duck_env) ? kda : kdr) * (a - r->duck_env);
-            g *= rata_db_to_lin(-duck * fminf(1.0f, r->duck_env * 4.0f));
+            g *= rata_db_to_lin(-duck * rata_proc_clampf((rata_lin_to_db(r->duck_env + 1e-9f) - v[RATA_RVB_DUCK_THRESH]) * (1.0f / 12.0f), 0.0f, 1.0f));
         }
         lr[f * 2u]      = inl + r->s_mix * (wl * g - inl);
         lr[f * 2u + 1u] = inr + r->s_mix * (wr * g - inr);
@@ -422,6 +419,6 @@ void rata_reverb_process(void* p, const RataFxSettings* fx, float* lr, uint32_t 
     }
     rata_bq_flush(&r->lc);
     rata_bq_flush(&r->hc);
-    if (r->wet_on) rata_eq_bank_flush(r->wet_eq);
+    if (r->wet_eq.active) rata_eq_bank_flush(&r->wet_eq);
     r->duck_env = rata_flush(r->duck_env);
 }

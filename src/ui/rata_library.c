@@ -8,7 +8,7 @@
 #include <wctype.h>
 
 enum {
-    G_INPUTS = 0, G_APPS, G_LOOPS, G_MONITORS, G_CAMERAS, G_WINDOWS,
+    G_INPUTS = 0, G_APPS, G_LOOPS, G_MONITORS, G_CAMERAS, G_WINDOWS, G_DRAWN,
     G_APROC, G_AANA, G_VPROC, G_VANA,
     G_BUSES, G_LAYOUTS,
     G_ENCODERS, G_EXPORTS, G_OUTPUTS,
@@ -19,7 +19,7 @@ enum {
 typedef char kChkGroups[(G_COUNT <= 32) ? 1 : -1];   /* one bit each in collapsed */
 
 static const int kGroupSection[G_PRESET_CAT] = {
-    RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES,
+    RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES, RATA_LIB_SOURCES,
     RATA_LIB_PROCESS, RATA_LIB_PROCESS, RATA_LIB_PROCESS, RATA_LIB_PROCESS,
     RATA_LIB_MIX, RATA_LIB_MIX,
     RATA_LIB_OUTPUT, RATA_LIB_OUTPUT, RATA_LIB_OUTPUT,
@@ -27,7 +27,7 @@ static const int kGroupSection[G_PRESET_CAT] = {
 };
 
 static const wchar_t* const kGroupTitle[G_PRESET_CAT] = {
-    L"Audio inputs", L"Apps", L"Loopbacks", L"Monitors", L"Cameras", L"App windows",
+    L"Audio inputs", L"Apps", L"Loopbacks", L"Monitors", L"Cameras", L"App windows", L"Image, color, text",
     L"Audio processors", L"Audio analyzers", L"Video processors", L"Video analyzers",
     L"App buses", L"Layouts",
     L"Encoders", L"Exports", L"Speakers & outputs",
@@ -36,7 +36,7 @@ static const wchar_t* const kGroupTitle[G_PRESET_CAT] = {
 
 static const wchar_t* const kGroupEmpty[G_PRESET_CAT] = {
     L"No input devices found", L"No app is playing audio", L"", L"No monitors found", L"No cameras found",
-    L"No open windows", L"", L"", L"", L"", L"", L"", L"", L"", L"No output devices found",
+    L"No open windows", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"No output devices found",
     L"Nothing saved yet. Select nodes on the map, right-click › Preset › New…"
 };
 
@@ -164,6 +164,16 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
         if (g == G_MONITORS && sc->w > 0 && sc->h > 0) swprintf(it->meta, 40, L"%d×%d", sc->w, sc->h);
         else wcscpy(it->meta, g == G_MONITORS ? L"Display" : g == G_CAMERAS ? L"Camera" : L"Window");
         it->on_map = count_nodes(st, RATA_NODE_SCREEN, sc->id, true, -1, 0);
+    }
+    static const struct { const char* name; const wchar_t *meta, *id; RataIconId ic; } kDrawn[3] = {
+        { "Image\xE2\x80\xA6", L"File", L"IMG:", RATA_ICON_LAYERS }, { "Color", L"Fill", L"COL:", RATA_ICON_AN_PALETTE }, { "Text", L"Title", L"TXT:", RATA_ICON_EDIT }
+    };
+    for (int i = 0; i < 3; ++i) {
+        it = new_item(lib, G_DRAWN, RATA_ACT_ADD_DRAWN, i, RATA_NODE_SCREEN, kDrawn[i].ic, kind_col(RATA_NODE_SCREEN, dark, th), kDrawn[i].name);
+        if (!it) break;
+        wcscpy(it->meta, kDrawn[i].meta);
+        for (int n = 0; n < RATA_MAX_NODES; ++n)
+            it->on_map += st->nodes[n].used && st->nodes[n].kind == RATA_NODE_SCREEN && wcsncmp(st->nodes[n].dev_id, kDrawn[i].id, 4) == 0;
     }
     /* Processors change the signal; analyzers only look at it (it passes unchanged) */
     for (int m = 0; m < 2; ++m) {

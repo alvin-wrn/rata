@@ -1,4 +1,6 @@
 #include "ui/rata_analyzer.h"
+#include "ui/rata_diagnosis.h"
+#include "ui/rata_match_view.h"
 #include "common/rata_fx.h"
 #include "common/rata_node.h"
 #include "audio/rata_audio.h"
@@ -13,14 +15,13 @@
 #define AN_PI      3.14159265358979323846
 #define FFT_MAX    65536                /* Tonality at 192 kHz; the others stop at 16384 */
 #define SPEC_COLS  1024
-#define SG_ROWS    200                  /* spectrogram history: 5 s at 40 rows a second */
-#define SG_RATE    40.0f
+#define SG_ROWS    200                  /* spectrogram history, whatever its length in seconds */
+#define POL_N      121                  /* polar level: directions over 180 degrees */
 #define SQ_MAX     280                  /* goniometer / vectorscope side, at most */
 #define TAP_MAX    RATA_AUDIO_TAP_FRAMES   /* g_tap holds the whole ring */
 #define TAP_READ   (RATA_AUDIO_TAP_FRAMES - 4096u)   /* read at most: clear of the block being written */
-#define LD_SHOW    300                  /* loudness history on screen: 30 s of 100 ms blocks */
 #define VW_MAX_W   1024
-#define VW_MAX_H   200
+#define VW_MAX_H   256
 #define SCR_COLS_MAX 1920                /* widest analysis frame (RATA_SCREEN_ANALYSIS_MAX_PX) */
 
 /* ---- state of the analyzer on screen ------------------------------------------------------ */
@@ -35,7 +36,10 @@ typedef struct AnState {
     float     spec[2][SPEC_COLS], peak[2][SPEC_COLS];
     bool      spec_live;
     uint8_t   sg[SG_ROWS][SPEC_COLS];  /* dB + 200, newest row at sg_head */
-    float     sg_cur[SPEC_COLS], sg_t;
+    float     sg_cur[SPEC_COLS], sg_max[SPEC_COLS], sg_t, sg_len;
+    float     avg[2][SPEC_COLS], avg_w;                 /* averaged power and how full the average is */
+    float     ref[2][SPEC_COLS], ref_lo, ref_hi, run_t; /* reference curve without slope, on its own axis */
+    int       ref_w, ref_ch;
     int       sg_head, sg_n;
     /* waveform */
     uint32_t  wf_n, wf_off, wf_sr;
@@ -44,6 +48,8 @@ typedef struct AnState {
     int       gon_side;
     float     gon[SQ_MAX * SQ_MAX];
     float     gon_env, s_lr, s_ll, s_rr;
+    float     pol[POL_N];
+    float     bz[2][4][2], b_lr[3], b_ll[3], b_rr[3];   /* band filters and their products */
     /* loudness (the meter runs in the audio thread; these are the display's ballistics) */
     LONG      ld_seen;
     float     pk[2], pk_hold[2], pk_hold_t[2];
@@ -63,10 +69,12 @@ static AnState  g_an = { .node = -1 };
 static bool     g_tap_used;            /* this paint pointed the tap at an analyzer */
 static bool     g_video_drawn;         /* this paint drew a video analyzer (keeps g_full alive) */
 static bool     g_audio_drawn;         /* this paint drew an audio analyzer */
+static bool     g_diag_drawn, g_match_drawn;   /* this paint drew Diagnosis / Match */
 static float    g_tap[TAP_MAX * 2u];
 static float    g_re[FFT_MAX], g_im[FFT_MAX];
 static float    g_win[FFT_MAX];
-static int      g_win_n;
+static int      g_win_n, g_win_type;
+static float    g_win_sum;             /* of the window: a full-scale sine reads 0 dB with any of them */
 static float    g_tw_c[FFT_MAX / 2], g_tw_s[FFT_MAX / 2];
 static bool     g_tw_ready;
 static float    g_pow[2][FFT_MAX / 2 + 1];
@@ -75,7 +83,7 @@ static uint32_t g_img[RATA_SCREEN_PREVIEW_MAX_W * RATA_SCREEN_PREVIEW_MAX_H];
 static uint32_t* g_full;               /* analysis frame at output resolution (allocated on first use) */
 static uint32_t g_full_seq = 0xFFFFFFFFu;   /* the frame g_full holds */
 static uint32_t g_frame_id;            /* bumped whenever the picture being measured changes */
-static float    g_acc[3][VW_MAX_W * VW_MAX_H];
+static float    g_acc[3][VW_MAX_W * (VW_MAX_H + 1)];   /* the last row takes what is outside the range shown */
 
 static const COLORREF kColB  = RGB(92, 176, 255);
 static const COLORREF kColR  = RGB(240, 86, 86);
@@ -105,10 +113,12 @@ static void vline(RataSurface* s, int x, int y0, int y1, COLORREF c, float a) {
 
 static void circle_outline(RataSurface* s, float cx, float cy, float r, COLORREF c, float a) {
     const int n = 96;
-    for (int i = 0; i < n; ++i) {
-        float a0 = (float)(2.0 * AN_PI * i / n), a1 = (float)(2.0 * AN_PI * (i + 1) / n);
-        rata_draw_line_aa(s, cx + r * cosf(a0), cy + r * sinf(a0), cx + r * cosf(a1), cy + r * sinf(a1), 1.0f, c, a);
+    rata_path_start();
+    for (int i = 0; i <= n; ++i) {
+        float t = (float)(2.0 * AN_PI * (i % n) / n);
+        rata_path_to(cx + r * cosf(t), cy + r * sinf(t));
     }
+    rata_path_stroke(s, 1.0f, c, a);
 }
 
 /* Starts over when another node (or another analyzer type) is on screen. */
@@ -199,7 +209,8 @@ static int parallel_for(int total, void (*fn)(int, int, int, void*), void* ctx) 
 
 /* ---- FFT --------------------------------------------------------------------------------- */
 
-static void fft_prepare(int n) {
+/* Window: cosine sums (Hann; 4-term Blackman-Harris, -92 dB side lobes; flat top, 0.01 dB), or none */
+static void fft_prepare_win(int n, int type) {
     if (!g_tw_ready) {
         for (int k = 0; k < FFT_MAX / 2; ++k) {
             g_tw_c[k] = (float)cos(2.0 * AN_PI * k / FFT_MAX);
@@ -207,11 +218,21 @@ static void fft_prepare(int n) {
         }
         g_tw_ready = true;
     }
-    if (g_win_n != n) {
-        for (int i = 0; i < n; ++i) g_win[i] = (float)(0.5 - 0.5 * cos(2.0 * AN_PI * i / n));
-        g_win_n = n;
+    if (g_win_n != n || g_win_type != type) {
+        static const double kW[4][5] = { { 0.5, 0.5, 0.0, 0.0, 0.0 }, { 0.35875, 0.48829, 0.14128, 0.01168, 0.0 },
+                                         { 0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368 }, { 1.0, 0.0, 0.0, 0.0, 0.0 } };
+        const double* k = kW[type];
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double a = 2.0 * AN_PI * i / n, w = k[0];
+            if (k[1] != 0.0) w += -k[1] * cos(a) + k[2] * cos(2.0 * a) - k[3] * cos(3.0 * a) + k[4] * cos(4.0 * a);
+            g_win[i] = (float)w;
+            sum += w;
+        }
+        g_win_n = n; g_win_type = type; g_win_sum = (float)sum;
     }
 }
+static void fft_prepare(int n) { fft_prepare_win(n, RATA_ASPC_WIN_HANN); }
 
 static void fft_run(float* re, float* im, int n) {
     for (int i = 1, j = 0; i < n; ++i) {
@@ -251,8 +272,8 @@ static COLORREF sg_color(float t) {
                (int)(kStop[i][3] + (kStop[i + 1][3] - kStop[i][3]) * u));
 }
 
-/* Spectrogram: the same frequency axis as the curve, newest row on top, the last 5 s down. */
-static void sg_draw(RataSurface* s, const RataTheme* th, HFONT f_sm, RECT r, int w, float dlo, float dhi, int px) {
+/* Spectrogram: the same frequency axis as the curve, newest row on top, the last len seconds down. */
+static void sg_draw(RataSurface* s, const RataTheme* th, HFONT f_sm, RECT r, int w, float dlo, float dhi, int px, float len) {
     frame_box(s, th, r);
     int H = r.bottom - r.top - 2;
     if (H < 4) return;
@@ -269,9 +290,11 @@ static void sg_draw(RataSurface* s, const RataTheme* th, HFONT f_sm, RECT r, int
             rata_blend_px(s, r.left + 1 + x, r.top + 1 + yy, lut[(int)(clampf(u, 0.0f, 1.0f) * 63.0f)], 1.0f);
         }
     }
-    int secs = (int)((float)SG_ROWS / SG_RATE);
-    for (int sc = 0; sc <= secs; ++sc) {
-        int gy = r.top + 1 + (int)((float)sc * SG_RATE * (float)H / (float)SG_ROWS);
+    static const int kStep[10] = { 1, 2, 5, 10, 20, 30, 60, 120, 300, 600 };
+    int st = 0;
+    while (st < 9 && len / (float)kStep[st] > 5.5f) ++st;
+    for (int sc = 0; sc <= (int)(len + 0.01f); sc += kStep[st]) {
+        int gy = r.top + 1 + (int)((float)sc * (float)H / len);
         if (gy > r.bottom - 2) gy = r.bottom - 2;
         hline(s, r.left - 4, r.left, gy, th->border_strong, 0.8f);
         wchar_t t[12];
@@ -308,19 +331,27 @@ static int spectrum_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
     int w = pr.right - pr.left - 2;
     if (w > SPEC_COLS) w = SPEC_COLS;
     if (w < 16) return y;
+    float sg_len = fmaxf(1.0f, v[RATA_ASPC_SG_LEN]);
+    if (g_an.sg_len != sg_len) { g_an.sg_len = sg_len; g_an.sg_n = 0; }
     if (g_an.spec_w != w) {
         g_an.spec_w = w;
         g_an.sg_n = 0;
+        g_an.avg_w = 0.0f;
         for (int c = 0; c < 2; ++c)
-            for (int x = 0; x < SPEC_COLS; ++x) g_an.spec[c][x] = g_an.peak[c][x] = -200.0f;
+            for (int x = 0; x < SPEC_COLS; ++x) g_an.spec[c][x] = g_an.peak[c][x] = g_an.sg_max[x] = -200.0f;
     }
 
     bool frozen = v[RATA_ASPC_FREEZE] >= 0.5f;
+    bool peaks = v[RATA_ASPC_PEAK] >= 0.5f;
     if (!frozen) {
         tap_fetch(audio, (uint32_t)n, &sr);
-        fft_prepare(n);
+        fft_prepare_win(n, (int)clampf(v[RATA_ASPC_WINDOW], 0.0f, 3.0f));
         float df = (float)sr / (float)n;
-        float norm = 4.0f / ((float)n * (float)n * 0.25f);   /* Hann: sum = n/2; full-scale sine = 0 dB */
+        float norm = 4.0f / (g_win_sum * g_win_sum);         /* full-scale sine = 0 dB */
+        /* average of the power, as if it had always run: the first frames weigh what they should */
+        float avg_t = v[RATA_ASPC_AVG] * 0.001f, aa = avg_t > 0.0f ? 1.0f - expf(-fmaxf(g_an.dt, 0.001f) / avg_t) : 1.0f;
+        if (avg_t <= 0.0f) g_an.avg_w = 0.0f;
+        float avg_w = g_an.avg_w + aa * (1.0f - g_an.avg_w);
         float oct = kOct[(int)clampf(v[RATA_ASPC_SMOOTH], 0.0f, 4.0f)];
         float lr = log2f(fhi / flo);
         float fall = 60.0f / fmaxf(0.02f, v[RATA_ASPC_FALL] * 0.001f) * g_an.dt;
@@ -361,31 +392,49 @@ static int spectrum_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
                         for (int k = a; k < b && k <= half; ++k) if (g_pow[c][k] > p) p = g_pow[c][k];
                     }
                 }
+                float* av = &g_an.avg[c][x];
+                *av = g_an.avg_w > 0.0f ? *av + aa * (p - *av) : aa * p;
+                p = *av / avg_w;
                 float d = 10.0f * log10f(p > 1e-20f ? p : 1e-20f) + slope * log2f(f / 1000.0f);
                 if (c == 0 || d > g_an.sg_cur[x]) g_an.sg_cur[x] = d;
                 float* sp = &g_an.spec[c][x];
                 *sp = d > *sp ? d : fmaxf(d, *sp - fall);
                 float* pk = &g_an.peak[c][x];
-                *pk = *sp > *pk ? *sp : *pk - 3.0f * g_an.dt;
+                *pk = *sp > *pk || !peaks ? *sp : fmaxf(*sp, *pk - v[RATA_ASPC_PEAK_FALL] * g_an.dt);
             }
         }
+        g_an.avg_w = avg_w;
+        g_an.run_t += g_an.dt;
         /* spectrogram rows at a fixed rate, whatever the paint rate */
+        float row_t = sg_len / (float)SG_ROWS;
+        for (int x = 0; x < w; ++x) if (g_an.sg_cur[x] > g_an.sg_max[x]) g_an.sg_max[x] = g_an.sg_cur[x];
         g_an.sg_t += g_an.dt;
-        if (g_an.sg_t > 0.5f) g_an.sg_t = 0.5f;
-        while (g_an.sg_t >= 1.0f / SG_RATE) {
-            g_an.sg_t -= 1.0f / SG_RATE;
+        if (g_an.sg_t > 0.5f + row_t) g_an.sg_t = 0.5f + row_t;
+        bool rows = g_an.sg_t >= row_t;
+        while (g_an.sg_t >= row_t) {
+            g_an.sg_t -= row_t;
             g_an.sg_head = (g_an.sg_head + 1) % SG_ROWS;
             uint8_t* row = g_an.sg[g_an.sg_head];
-            for (int x = 0; x < w; ++x) row[x] = (uint8_t)clampf(g_an.sg_cur[x] + 200.0f, 0.0f, 255.0f);
+            for (int x = 0; x < w; ++x) row[x] = (uint8_t)clampf(g_an.sg_max[x] + 200.0f, 0.0f, 255.0f);
             if (g_an.sg_n < SG_ROWS) g_an.sg_n++;
         }
+        if (rows) for (int x = 0; x < SPEC_COLS; ++x) g_an.sg_max[x] = -200.0f;
+    }
+    /* reference: the curves as they were when it was switched on (a second after opening at the earliest) */
+    bool ref = v[RATA_ASPC_REF] >= 0.5f;
+    if (!ref) g_an.ref_w = 0;
+    else if (!g_an.ref_w && g_an.run_t > 1.0f) {
+        g_an.ref_w = w; g_an.ref_lo = flo; g_an.ref_hi = fhi; g_an.ref_ch = chm;
+        float k = log2f(fhi / flo) / (float)(w - 1), k0 = log2f(flo / 1000.0f);
+        for (int c = 0; c < nch; ++c)
+            for (int x = 0; x < w; ++x) g_an.ref[c][x] = g_an.spec[c][x] - v[RATA_ASPC_SLOPE] * (k0 + k * (float)x);
     }
 
     /* grid */
     float lr = log2f(fhi / flo);
     float dstep = (dhi - dlo) > 60.0f ? 12.0f : 6.0f;
     if (show_curve) frame_box(s, th, pr);
-    else sg_draw(s, th, f_sm, pr, w, dlo, dhi, px);
+    else sg_draw(s, th, f_sm, pr, w, dlo, dhi, px, sg_len);
     for (float g = ceilf(dlo / dstep) * dstep; show_curve && g <= dhi + 0.01f; g += dstep) {
         int gy = pr.bottom - 1 - (int)((g - dlo) / (dhi - dlo) * (float)(pr.bottom - pr.top - 2));
         if (gy > pr.top && gy < pr.bottom - 1) hline(s, pr.left + 1, pr.right - 1, gy, th->border, 0.45f);
@@ -410,21 +459,44 @@ static int spectrum_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
 
     /* curves: the second one (R / S) under the first */
     float ys = (float)(pr.bottom - pr.top - 2) / (dhi - dlo);
-    bool peaks = v[RATA_ASPC_PEAK] >= 0.5f;
+    float ref_y[2] = { 0.0f, 0.0f };   /* of the reference at the pointer, dB */
+    bool ref_on = ref && g_an.ref_w > 1 && g_an.ref_ch == chm;
     for (int c = show_curve ? nch - 1 : -1; c >= 0; --c) {
         COLORREF col = c ? kColB : th->accent_hi;
-        float xp = 0.0f, yp = 0.0f, qx = 0.0f, qy = 0.0f;
+        static float xy[2 * SPEC_COLS];
+        if (ref_on) {
+            float rk = (float)(g_an.ref_w - 1) / log2f(g_an.ref_hi / g_an.ref_lo);
+            int k = 0;
+            for (int x = 0; x < w; ++x) {
+                float f = log2f(flo) + lr * (float)x / (float)(w - 1), rx = (f - log2f(g_an.ref_lo)) * rk;
+                if (rx < -0.01f || rx > (float)(g_an.ref_w - 1) + 0.01f) continue;
+                rx = clampf(rx, 0.0f, (float)(g_an.ref_w - 1) - 0.001f);
+                int i = (int)rx;
+                float t = rx - (float)i, d = g_an.ref[c][i] * (1.0f - t) + g_an.ref[c][i + 1] * t + v[RATA_ASPC_SLOPE] * (f - log2f(1000.0f));
+                if (pr.left + 1 + x == mpt.x) ref_y[c] = d;
+                xy[k * 2] = (float)(pr.left + 1 + x);
+                xy[k * 2 + 1] = (float)(pr.bottom - 1) - (clampf(d, dlo, dhi) - dlo) * ys;
+                k++;
+            }
+            if (k > 1) rata_draw_polyline(s, xy, k, 1.2f, th->text, c ? 0.4f : 0.65f);
+        }
+        rata_path_start();
         for (int x = 0; x < w; ++x) {
             float d = clampf(g_an.spec[c][x], dlo, dhi);
             float yy = (float)(pr.bottom - 1) - (d - dlo) * ys;
             if (nch == 1 || c == 0) rata_fill_rect(s, (RECT){ pr.left + 1 + x, (int)yy, pr.left + 2 + x, pr.bottom - 1 }, col, 0.10f);
-            if (x > 0) rata_draw_line_aa(s, xp, yp, (float)(pr.left + 1 + x), yy, 1.4f, col, 0.95f);
-            xp = (float)(pr.left + 1 + x); yp = yy;
-            if (peaks) {
-                float pd = clampf(g_an.peak[c][x], dlo, dhi);
-                float py = (float)(pr.bottom - 1) - (pd - dlo) * ys;
-                if (x > 0 && pd > dlo) rata_draw_line_aa(s, qx, qy, xp, py, 1.0f, col, 0.35f);
-                qx = xp; qy = py;
+            rata_path_to((float)(pr.left + 1 + x), yy);
+        }
+        rata_path_stroke(s, 1.4f, col, 0.95f);
+        for (int x = 0, k = 0; peaks && x <= w; ++x) {     /* only where the peak is above the floor */
+            bool on = x < w && g_an.peak[c][x] > dlo;
+            if (on) {
+                xy[k * 2] = (float)(pr.left + 1 + x);
+                xy[k * 2 + 1] = (float)(pr.bottom - 1) - (clampf(g_an.peak[c][x], dlo, dhi) - dlo) * ys;
+                k++;
+            } else {
+                if (k > 1) rata_draw_polyline(s, xy, k, 1.0f, col, 0.35f);
+                k = 0;
             }
         }
     }
@@ -441,10 +513,14 @@ static int spectrum_render(RataSurface* s, const RataTheme* th, HFONT f_sm, stru
         if (f >= 1000.0f) swprintf(info, 96, L"%.2f kHz  ·  %.1f dB  ·  %ls%d", (double)(f / 1000.0f), (double)g_an.spec[0][x], kN[ni], midi / 12 - 1);
         else swprintf(info, 96, L"%.0f Hz  ·  %.1f dB  ·  %ls%d", (double)f, (double)g_an.spec[0][x], kN[ni], midi / 12 - 1);
     }
+    if (info[0] && ref_on && show_curve && ref_y[0] != 0.0f) {
+        size_t L = wcslen(info);
+        swprintf(info + L, 96 - L, L"  \u00B7  ref %+.1f", (double)(g_an.spec[0][mpt.x - pr.left - 1] - ref_y[0]));
+    }
     int yt = pr.bottom + 18;
     if (view == RATA_ASPC_VIEW_BOTH) {
         RECT gr = { pr.left, yt, pr.right, yt + 110 };
-        sg_draw(s, th, f_sm, gr, w, dlo, dhi, px);
+        sg_draw(s, th, f_sm, gr, w, dlo, dhi, px, sg_len);
         for (int i = 0; i < (int)(sizeof(kF) / sizeof(kF[0])); ++i) {
             if (kF[i] < flo * 0.999f || kF[i] > fhi * 1.001f) continue;
             vline(s, pr.left + 1 + (int)(log2f(kF[i] / flo) / lr * (float)(w - 1)), gr.top + 1, gr.bottom - 1, th->border, 0.35f);
@@ -490,13 +566,13 @@ static void wf_lane(RataSurface* s, RECT lr, uint32_t off, uint32_t n, int sel, 
             rata_fill_rect(s, (RECT){ lr.left + x, y0, lr.left + x + 1, y1 }, col, alpha);
         }
     } else {
-        float xp = 0.0f, yp = 0.0f;
+        rata_path_start();
         for (uint32_t i = 0; i < n; ++i) {
             float xx = (float)lr.left + (float)i * (float)(w - 1) / (float)(n - 1);
             float yy = cy - clampf(WF_S(i) * gain, -1.0f, 1.0f) * hh;
-            if (i) rata_draw_line_aa(s, xp, yp, xx, yy, 1.4f, col, alpha);
-            xp = xx; yp = yy;
+            rata_path_to(xx, yy);
         }
+        rata_path_stroke(s, 1.4f, col, alpha);
     }
 #undef WF_S
 }
@@ -615,6 +691,55 @@ static void meter_bar(RataSurface* s, const RataTheme* th, HFONT f_sm, RECT r, f
     flush_text(s, (RECT){ r.right - 40, r.bottom + 1, r.right, r.bottom + 15 }, hi, th->text_muted, f_sm, DT_RIGHT | DT_VCENTER);
 }
 
+/* Second order Butterworth, low or high pass */
+static void band_coef(double fs, double f0, bool high, float* k) {
+    double K = tan(AN_PI * clampf((float)(f0 / fs), 0.0001f, 0.49f)), a0 = 1.0 + 1.4142135623730951 * K + K * K, b = (high ? 1.0 : K * K) / a0;
+    k[0] = (float)b; k[1] = (float)(high ? -2.0 * b : 2.0 * b); k[2] = (float)b;
+    k[3] = (float)(2.0 * (K * K - 1.0) / a0); k[4] = (float)((1.0 - 1.4142135623730951 * K + K * K) / a0);
+}
+static inline float band_run(const float* k, float* z, float x) {
+    float y = k[0] * x + z[0];
+    z[0] = k[1] * x - k[3] * y + z[1];
+    z[1] = k[2] * x - k[4] * y;
+    return y;
+}
+#define BAND_F1 250.0
+#define BAND_F2 4000.0
+
+/* Products of L and R per band (below 250 Hz, up to 4 kHz, above), over nn new frames */
+static void band_products(const float* lr, uint32_t nn, uint32_t sr, float keep) {
+    float k[4][5];
+    band_coef(sr, BAND_F1, false, k[0]);
+    band_coef(sr, BAND_F1, true, k[1]);
+    band_coef(sr, BAND_F2, false, k[2]);
+    band_coef(sr, BAND_F2, true, k[3]);
+    double p[3][3];
+    memset(p, 0, sizeof(p));
+    for (uint32_t i = 0; i < nn; ++i) {
+        float b[3][2];
+        for (int c = 0; c < 2; ++c) {
+            float x = lr[i * 2 + (uint32_t)c] + 1e-20f;        /* keeps denormals out of silence */
+            b[0][c] = band_run(k[0], g_an.bz[c][0], x);
+            b[1][c] = band_run(k[2], g_an.bz[c][2], band_run(k[1], g_an.bz[c][1], x));
+            b[2][c] = band_run(k[3], g_an.bz[c][3], x);
+        }
+        for (int q = 0; q < 3; ++q) { p[q][0] += (double)b[q][0] * b[q][1]; p[q][1] += (double)b[q][0] * b[q][0]; p[q][2] += (double)b[q][1] * b[q][1]; }
+    }
+    for (int q = 0; q < 3; ++q) {
+        g_an.b_lr[q] = g_an.b_lr[q] * keep + (float)p[q][0];
+        g_an.b_ll[q] = g_an.b_ll[q] * keep + (float)p[q][1];
+        g_an.b_rr[q] = g_an.b_rr[q] * keep + (float)p[q][2];
+    }
+}
+
+/* Direction of a stereo sample, as a bin: middle = mono, a quarter in = only L or only R, the ends
+   = opposite phase */
+static int polar_bin(float l, float r) {
+    if (l + r < 0.0f) { l = -l; r = -r; }
+    float a = atan2f(r - l, l + r) / (float)AN_PI + 0.5f;      /* 0..1 over 180 degrees */
+    return (int)clampf(a * (float)(POL_N - 1) + 0.5f, 0.0f, (float)(POL_N - 1));
+}
+
 static int stereo_render(RataSurface* s, const RataTheme* th, HFONT f_sm, struct RataAudioEngine* audio,
                          const RataNode* nd, int px, int pw, int y) {
     const float* v = nd->fx.val;
@@ -623,7 +748,8 @@ static int stereo_render(RataSurface* s, const RataTheme* th, HFONT f_sm, struct
     if (side > SQ_MAX) side = SQ_MAX;
     if (side < 60) return y;
     if (g_an.gon_side != side) { g_an.gon_side = side; memset(g_an.gon, 0, sizeof(g_an.gon)); }
-    RECT pr = { px + (pw - side) / 2, y, px + (pw - side) / 2 + side, y + side };
+    bool polar = (int)v[RATA_AST_VIEW] == RATA_AST_VIEW_POLAR;
+    RECT pr = { px + (pw - side) / 2, y, px + (pw - side) / 2 + side, y + (polar ? side * 11 / 20 : side) };
 
     /* in order from where the last frame left off; after a long pause only the newest 16384 */
     uint32_t sr = 48000;
@@ -640,36 +766,69 @@ static int stereo_render(RataSurface* s, const RataTheme* th, HFONT f_sm, struct
     float scale = 0.46f * (float)side / (1.41421356f * env) * powf(10.0f, v[RATA_AST_GAIN] / 20.0f);
     float cx = 0.5f * (float)side, cy = 0.5f * (float)side;
     double lr = 0.0, ll = 0.0, rr = 0.0;
+    float* pol = g_an.pol;
+    for (int i = 0; i < POL_N; ++i) pol[i] *= decay;
     for (uint32_t i = 0; i < nn; ++i) {
         float l = g_tap[i * 2], r = g_tap[i * 2 + 1];
         lr += (double)l * r; ll += (double)l * l; rr += (double)r * r;
+        if (polar) {
+            float m = sqrtf(l * l + r * r);
+            if (m > 1e-5f) { float* q = &pol[polar_bin(l, r)]; if (m > *q) *q = m; }
+            continue;
+        }
         int x = (int)(cx + (r - l) * 0.70710678f * scale), yy = (int)(cy - (l + r) * 0.70710678f * scale);
         if (x < 0 || yy < 0 || x >= side || yy >= side) continue;
         float* p = &g_an.gon[yy * side + x];
         *p = fminf(1.0f, *p + 0.18f);
     }
-    float a = expf(-g_an.dt / 0.3f);
+    float a = expf(-g_an.dt / fmaxf(0.01f, v[RATA_AST_TIME] * 0.001f));
+    bool bands = v[RATA_AST_BANDS] >= 0.5f;
+    if (bands) band_products(g_tap, nn, sr, a);
     g_an.s_lr = g_an.s_lr * a + (float)lr; g_an.s_ll = g_an.s_ll * a + (float)ll; g_an.s_rr = g_an.s_rr * a + (float)rr;
 
     frame_box(s, th, pr);
     float r0 = 0.46f * (float)side;
     float ccx = (float)pr.left + cx, ccy = (float)pr.top + cy;
+    if (polar) {
+        ccy = (float)pr.bottom - 12.0f;
+        for (int q = 1; q <= 4; ++q) {
+            rata_path_start();
+            for (int i = 0; i <= 48; ++i) { float t = (float)(AN_PI * i / 48.0); rata_path_to(ccx - r0 * 0.25f * (float)q * cosf(t), ccy - r0 * 0.25f * (float)q * sinf(t)); }
+            rata_path_stroke(s, 1.0f, th->border, q == 4 ? 0.8f : 0.4f);
+        }
+        for (int q = 0; q <= 4; ++q) {
+            float t = (float)(AN_PI * q / 4.0);
+            rata_draw_line_aa(s, ccx, ccy, ccx - r0 * cosf(t), ccy - r0 * sinf(t), 1.0f, th->border, 0.6f);
+        }
+        float sc = r0 / (1.41421356f * env) * powf(10.0f, v[RATA_AST_GAIN] / 20.0f);
+        for (int i = 0; i < POL_N; ++i) {
+            float rr_ = fminf(pol[i] * sc, r0), t = (float)(AN_PI * i / (POL_N - 1));
+            if (rr_ > 1.0f) rata_draw_line_aa(s, ccx, ccy, ccx - rr_ * cosf(t), ccy - rr_ * sinf(t), 2.0f, th->accent_hi, 0.35f);
+        }
+        rata_path_start();
+        for (int i = 0; i < POL_N; ++i) {
+            float rr_ = fminf(pol[i] * sc, r0), t = (float)(AN_PI * i / (POL_N - 1));
+            rata_path_to(ccx - rr_ * cosf(t), ccy - rr_ * sinf(t));
+        }
+        rata_path_stroke(s, 1.4f, th->accent_hi, 0.95f);
+    } else {
     circle_outline(s, ccx, ccy, r0, th->border, 0.6f);
     rata_draw_line_aa(s, ccx - r0 * 0.7071f, ccy - r0 * 0.7071f, ccx + r0 * 0.7071f, ccy + r0 * 0.7071f, 1.0f, th->border, 0.6f);
     rata_draw_line_aa(s, ccx + r0 * 0.7071f, ccy - r0 * 0.7071f, ccx - r0 * 0.7071f, ccy + r0 * 0.7071f, 1.0f, th->border, 0.6f);
     vline(s, (int)ccx, pr.top + 4, pr.bottom - 4, th->border, 0.6f);
     hline(s, pr.left + 4, pr.right - 4, (int)ccy, th->border, 0.6f);
-    COLORREF col = th->accent_hi;
+    const COLORREF col = th->accent_hi;
     for (int yy = 0; yy < side; ++yy)
         for (int x = 0; x < side; ++x) {
             float q = g_an.gon[yy * side + x];
             if (q > 0.004f) rata_blend_px(s, pr.left + x, pr.top + yy, col, sqrtf(q));
         }
+    }
     flush_text(s, (RECT){ (int)ccx - 10, pr.top + 2, (int)ccx + 10, pr.top + 16 }, L"M", th->text_muted, f_sm, DT_CENTER | DT_VCENTER);
     flush_text(s, (RECT){ (int)(ccx - r0 * 0.7071f) - 16, (int)(ccy - r0 * 0.7071f) - 16, (int)(ccx - r0 * 0.7071f), (int)(ccy - r0 * 0.7071f) }, L"L", th->text_muted, f_sm, DT_CENTER | DT_VCENTER);
     flush_text(s, (RECT){ (int)(ccx + r0 * 0.7071f), (int)(ccy - r0 * 0.7071f) - 16, (int)(ccx + r0 * 0.7071f) + 16, (int)(ccy - r0 * 0.7071f) }, L"R", th->text_muted, f_sm, DT_CENTER | DT_VCENTER);
-    flush_text(s, (RECT){ pr.left + 4, (int)ccy - 16, pr.left + 30, (int)ccy }, L"+S", th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
-    flush_text(s, (RECT){ pr.right - 30, (int)ccy - 16, pr.right - 4, (int)ccy }, L"−S", th->text_muted, f_sm, DT_RIGHT | DT_VCENTER);
+    if (!polar) flush_text(s, (RECT){ pr.left + 4, (int)ccy - 16, pr.left + 30, (int)ccy }, L"+S", th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
+    if (!polar) flush_text(s, (RECT){ pr.right - 30, (int)ccy - 16, pr.right - 4, (int)ccy }, L"−S", th->text_muted, f_sm, DT_RIGHT | DT_VCENTER);
 
     double den = sqrt((double)g_an.s_ll * (double)g_an.s_rr);
     bool sig = (g_an.s_ll + g_an.s_rr) > 1e-7f;
@@ -682,6 +841,17 @@ static int stereo_render(RataSurface* s, const RataTheme* th, HFONT f_sm, struct
     if (sig) swprintf(t, 24, L"%+.2f", (double)corr); else wcscpy(t, L"—");
     flush_text(s, (RECT){ cr.right + 6, cr.top - 3, px + pw - 12, cr.bottom + 3 }, t, th->text, f_sm, DT_RIGHT | DT_VCENTER);
     yb += 36;
+    for (int q = 0; bands && q < 3; ++q) {
+        static const wchar_t* kB[3] = { L"< 250 Hz", L"to 4 kHz", L"> 4 kHz" };
+        double dq = sqrt((double)g_an.b_ll[q] * (double)g_an.b_rr[q]);
+        bool on = g_an.b_ll[q] + g_an.b_rr[q] > 1e-7f && dq > 1e-12;
+        float cq = on ? (float)(g_an.b_lr[q] / dq) : 0.0f;
+        RECT r = { px + 96, yb, px + pw - 60, yb + 12 };
+        meter_bar(s, th, f_sm, r, cq, kB[q], L"", L"", cq < 0.0f ? th->danger : kColOk);
+        if (on) swprintf(t, 24, L"%+.2f", (double)cq); else wcscpy(t, L"\u2014");
+        flush_text(s, (RECT){ r.right + 6, r.top - 3, px + pw - 12, r.bottom + 3 }, t, th->text, f_sm, DT_RIGHT | DT_VCENTER);
+        yb += q == 2 ? 26 : 20;
+    }
     RECT br = { px + 96, yb, px + pw - 60, yb + 12 };
     meter_bar(s, th, f_sm, br, bal, L"Balance", L"L", L"R", th->accent_hi);
     if (sig) {
@@ -757,7 +927,8 @@ static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     }
     y += 58;
 
-    /* history (30 s) and peak meters */
+    /* history and peak meters */
+    int show = (int)clampf(v[RATA_ALD_SPAN] * 10.0f + 0.5f, 20.0f, (float)RATA_LOUD_HIST - 8.0f);   /* 100 ms blocks */
     float lo = -42.0f, hi = 0.0f;
     if (target - 12.0f < lo) lo = 6.0f * floorf((target - 12.0f) / 6.0f);
     RECT hr = { px + 44, y, px + pw - 62, y + 130 };
@@ -774,21 +945,25 @@ static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     for (int x = hr.left + 2; x < hr.right - 2; x += 8) hline(s, x, x + 4 < hr.right - 2 ? x + 4 : hr.right - 2, ty, kColOk, 0.85f);
     int hw = hr.right - hr.left - 2;
     for (int pass = 0; pass < 2; ++pass) {
-        float xp = 0.0f, yp = 0.0f;
-        bool on = false;
-        for (int i = 0; i < LD_SHOW; ++i) {
-            LONG b = seq - LD_SHOW + i;
-            float xx = (float)(hr.left + 1) + (float)i * (float)(hw - 1) / (float)(LD_SHOW - 1);
-            if (b < seq0 || b < 0) { on = false; continue; }
-            uint32_t k = (uint32_t)b % RATA_LOUD_HIST;
+        static float xy[2 * RATA_LOUD_HIST];
+        int np = 0;
+        for (int i = 0; i <= show; ++i) {
+            LONG b = seq - show + i;
+            uint32_t k = (uint32_t)(b < 0 ? 0 : b) % RATA_LOUD_HIST;
             float d = pass ? m->sht[k] : m->mom[k];
-            if (d <= lo) { on = false; continue; }
-            float yy = (float)(hr.bottom - 1) - (fminf(d, hi) - lo) * sc;
-            if (on) rata_draw_line_aa(s, xp, yp, xx, yy, pass ? 1.8f : 1.0f, pass ? th->accent_hi : th->text_soft, pass ? 1.0f : 0.5f);
-            xp = xx; yp = yy; on = true;
+            if (i == show || b < seq0 || b < 0 || d <= lo) {   /* a gap, or the end */
+                if (np > 1) rata_draw_polyline(s, xy, np, pass ? 1.8f : 1.0f, pass ? th->accent_hi : th->text_soft, pass ? 1.0f : 0.5f);
+                np = 0;
+                continue;
+            }
+            xy[np * 2] = (float)(hr.left + 1) + (float)i * (float)(hw - 1) / (float)(show - 1);
+            xy[np * 2 + 1] = (float)(hr.bottom - 1) - (fminf(d, hi) - lo) * sc;
+            np++;
         }
     }
-    flush_text(s, (RECT){ hr.left + 6, hr.top + 3, hr.right - 6, hr.top + 17 }, L"Last 30 s", th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
+    wchar_t ls[24];
+    swprintf(ls, 24, L"Last %d s", (show + 5) / 10);
+    flush_text(s, (RECT){ hr.left + 6, hr.top + 3, hr.right - 6, hr.top + 17 }, ls, th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
 
     float mlo = -60.0f;
     for (int c = 0; c < 2; ++c) {
@@ -823,6 +998,28 @@ static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     if (max_tp <= 1e-6f || integ <= -69.95f) wcscpy(pl, L"\u2014"); else swprintf(pl, 16, L"%.1f", (double)(db_of(max_tp) - integ));
     swprintf(t, 160, L"LRA %ls LU  \u00B7  PLR %ls LU  \u00B7  Sample peak max %ls dBFS", lr, pl, sp);
     flush_text(s, (RECT){ px + 12, y + 18, px + pw - 14, y + 36 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    /* highest values since the start, peak to short-term ratio (3 s), RMS over 600 ms */
+    wchar_t mm[16], mt[16], ps[16], rm[2][16];
+    if (m->max_mom <= -69.95f) wcscpy(mm, L"\u2014"); else swprintf(mm, 16, L"%.1f", (double)m->max_mom);
+    if (m->max_sht <= -69.95f) wcscpy(mt, L"\u2014"); else swprintf(mt, 16, L"%.1f", (double)m->max_sht);
+    float p3 = 0.0f;
+    for (LONG q = seq - 30; q < seq; ++q) if (q >= seq0 && q >= 0) p3 = fmaxf(p3, fmaxf(m->tp[0][(uint32_t)q % RATA_LOUD_HIST], m->tp[1][(uint32_t)q % RATA_LOUD_HIST]));
+    if (seq - seq0 < 30 || sht <= -69.95f || p3 <= 1e-6f) wcscpy(ps, L"\u2014"); else swprintf(ps, 16, L"%.1f", (double)(db_of(p3) - sht));
+    swprintf(t, 160, L"Max M %ls  \u00B7  Max S %ls LUFS  \u00B7  PSR %ls LU", mm, mt, ps);
+    flush_text(s, (RECT){ px + 12, y + 36, px + pw - 14, y + 54 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    static const float kK[4] = { 0.0f, 12.0f, 14.0f, 20.0f };
+    static const wchar_t* kKn[4] = { L"dBFS", L"K-12", L"K-14", L"K-20" };
+    int ks = (int)clampf(v[RATA_ALD_RMS], 0.0f, 3.0f);
+    for (int c = 0; c < 2; ++c) {
+        double e = 0.0;
+        int nb = 0;
+        for (LONG q = seq - 6; q < seq; ++q) if (q >= seq0 && q >= 0) { e += m->msq[c][(uint32_t)q % RATA_LOUD_HIST]; nb++; }
+        e = nb ? 2.0 * e / nb : 0.0;       /* AES17: a full-scale sine reads 0 */
+        if (e < 1e-12) wcscpy(rm[c], L"\u2014"); else swprintf(rm[c], 16, ks ? L"%+.1f" : L"%.1f", 10.0 * log10(e) + (double)kK[ks]);
+    }
+    swprintf(t, 160, L"RMS (AES17)  L %ls  \u00B7  R %ls  %ls", rm[0], rm[1], kKn[ks]);
+    flush_text(s, (RECT){ px + 12, y + 54, px + pw - 14, y + 72 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    y += 36;
     flush_text(s, (RECT){ px + 12, y + 36, px + pw - 14, y + 54 }, L"Measured all the time  \u00B7  click Integrated to reset",
                th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return y + 62;
@@ -839,8 +1036,642 @@ static int no_picture(RataSurface* s, const RataTheme* th, HFONT f_sm, int px, i
     return pr.bottom + 12;
 }
 
+/* ---- color measures --------------------------------------------------------------------------
+   The picture is sRGB / Rec. 709 primaries with a D65 white. Everything photometric is computed in
+   linear light, from the code values through g_lin. */
+
+static float g_lin[256];
+
+static void lin_prepare(void) {
+    if (g_lin[255] > 0.0f) return;
+    for (int i = 0; i < 256; ++i) {
+        double c = (double)i / 255.0;
+        g_lin[i] = (float)(c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4));
+    }
+}
+static float lin_to_code(float l) { l = clampf(l, 0.0f, 1.0f); return 255.0f * (l <= 0.0031308f ? 12.92f * l : 1.055f * powf(l, 1.0f / 2.4f) - 0.055f); }
+
+static void lin_to_xyz(const float* c, float* xyz) {
+    xyz[0] = 0.4123908f * c[0] + 0.3575843f * c[1] + 0.1804808f * c[2];
+    xyz[1] = 0.2126390f * c[0] + 0.7151687f * c[1] + 0.0721923f * c[2];
+    xyz[2] = 0.0193308f * c[0] + 0.1191948f * c[1] + 0.9505322f * c[2];
+}
+static void xyz_to_lab(const float* xyz, float* lab) {
+    static const float wp[3] = { 0.9504559f, 1.0f, 1.0890578f };
+    float f[3];
+    for (int i = 0; i < 3; ++i) {
+        float t = xyz[i] / wp[i];
+        f[i] = t > 216.0f / 24389.0f ? cbrtf(t) : (24389.0f / 27.0f * t + 16.0f) / 116.0f;
+    }
+    lab[0] = 116.0f * f[1] - 16.0f;
+    lab[1] = 500.0f * (f[0] - f[1]);
+    lab[2] = 200.0f * (f[1] - f[2]);
+}
+static void rgb_to_hsl(const float* c, float* hsl) {
+    float mx = fmaxf(c[0], fmaxf(c[1], c[2])), mn = fminf(c[0], fminf(c[1], c[2])), d = mx - mn;
+    hsl[2] = 0.5f * (mx + mn);
+    hsl[0] = hsl[1] = 0.0f;
+    if (d < 1e-6f) return;
+    hsl[1] = d / (1.0f - fabsf(2.0f * hsl[2] - 1.0f));
+    float h = mx == c[0] ? (c[1] - c[2]) / d : mx == c[1] ? 2.0f + (c[2] - c[0]) / d : 4.0f + (c[0] - c[1]) / d;
+    hsl[0] = h < 0.0f ? h * 60.0f + 360.0f : h * 60.0f;
+}
+
+/* Correlated color temperature and distance from the black body (Duv, + is greenish), in CIE 1960
+   u, v. The locus is Krystek's (1985), good from 1000 to 15000 K. False when the color is too far
+   from a white (more than 0.05) or beyond that range. */
+static void planck_uv(double T, double* u, double* v) {
+    *u = (0.860117757 + 1.54118254e-4 * T + 1.28641212e-7 * T * T) / (1.0 + 8.42420235e-4 * T + 7.08145163e-7 * T * T);
+    *v = (0.317398726 + 4.22806245e-5 * T + 4.20481691e-8 * T * T) / (1.0 - 2.89741816e-5 * T + 1.61456053e-7 * T * T);
+}
+static bool cct_of_xy(float x, float y, float* cct, float* duv) {
+    double den = -2.0 * (double)x + 12.0 * (double)y + 3.0;
+    if (den < 1e-6) return false;
+    double u = 4.0 * (double)x / den, v = 6.0 * (double)y / den;
+    double a = 1e6 / 15000.0, b = 1000.0;          /* reciprocal megakelvin: the locus is nearly even in it */
+    double pu, pv;
+    for (int i = 0; i < 60; ++i) {
+        double m1 = a + (b - a) / 3.0, m2 = b - (b - a) / 3.0, d1, d2;
+        planck_uv(1e6 / m1, &pu, &pv); d1 = (pu - u) * (pu - u) + (pv - v) * (pv - v);
+        planck_uv(1e6 / m2, &pu, &pv); d2 = (pu - u) * (pu - u) + (pv - v) * (pv - v);
+        if (d1 < d2) b = m2; else a = m1;
+    }
+    double m = 0.5 * (a + b);
+    planck_uv(1e6 / m, &pu, &pv);
+    double d = sqrt((pu - u) * (pu - u) + (pv - v) * (pv - v));
+    *cct = (float)(1e6 / m);
+    *duv = (float)(v >= pv ? d : -d);
+    return d <= 0.05 && m > 67.0 && m < 999.0;
+}
+
+/* Saturation, skin and white of the picture, from an even grid of about 130000 pixels */
+typedef struct ColorStats {
+    float sat_mean, sat_high;          /* mean chroma and share above half, of the most Rec. 709 reaches at that hue */
+    float skin_share, skin_off, skin_luma;   /* skin tones: share, degrees from the skin line, luma */
+    float white[3];                    /* x, y and share of the pixels that look neutral and bright */
+} ColorStats;
+
+static void ycc709(float r, float g, float b, float* cb, float* cr) {
+    float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    *cb = (b - y) / 1.8556f;
+    *cr = (r - y) / 1.5748f;
+}
+
+static void color_stats(const uint32_t* img, uint32_t iw, uint32_t ih, ColorStats* o) {
+    lin_prepare();
+    uint32_t step = 1;
+    while ((uint64_t)(iw / step) * (ih / step) > 130000u) ++step;
+    uint32_t n = 0, hi = 0, ns = 0, nw = 0;
+    double sat = 0.0, so = 0.0, sl = 0.0, wx[3] = { 0.0, 0.0, 0.0 };
+    for (uint32_t y = step / 2; y < ih; y += step)
+        for (uint32_t x = step / 2; x < iw; x += step) {
+            uint32_t p = img[(size_t)y * iw + x];
+            int ir = (int)((p >> 16) & 255u), ig = (int)((p >> 8) & 255u), ib = (int)(p & 255u);
+            float r = (float)ir / 255.0f, g = (float)ig / 255.0f, b = (float)ib / 255.0f;
+            float mx = fmaxf(r, fmaxf(g, b)), mn = fminf(r, fminf(g, b)), s = mx - mn;
+            n++;
+            sat += s;                  /* 1 only for a fully saturated color at full level */
+            if (s > 0.5f) hi++;
+            float cb, cr;
+            ycc709(r, g, b, &cb, &cr);
+            float ch = sqrtf(cb * cb + cr * cr), lu = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            if (ch > 0.03f && ch < 0.25f && lu > 0.12f && lu < 0.95f && cr > 0.0f) {
+                float off = atan2f(cr, cb) * 180.0f / (float)AN_PI - 123.0f;
+                if (fabsf(off) < 18.0f) { ns++; so += off; sl += lu; }
+            }
+            if (lu > 0.4f && mx < 0.998f && s < 0.18f * mx) {
+                float c[3] = { g_lin[ir], g_lin[ig], g_lin[ib] }, q[3];
+                lin_to_xyz(c, q);
+                wx[0] += q[0]; wx[1] += q[1]; wx[2] += q[2];
+                nw++;
+            }
+        }
+    memset(o, 0, sizeof(*o));
+    if (!n) return;
+    o->sat_mean = (float)(sat / n);
+    o->sat_high = (float)hi / (float)n;
+    o->skin_share = (float)ns / (float)n;
+    if (ns) { o->skin_off = (float)(so / ns); o->skin_luma = (float)(sl / ns); }
+    double t = wx[0] + wx[1] + wx[2];
+    if (nw && t > 1e-9) { o->white[0] = (float)(wx[0] / t); o->white[1] = (float)(wx[1] / t); o->white[2] = (float)nw / (float)n; }
+}
+
+/* ---- monitor ---------------------------------------------------------------------------------
+   The picture with the marks of a field monitor. Every mark is decided on the full-size pixels a
+   display pixel covers, not on the reduced picture: one clipped or sharp pixel is enough to show. */
+
+typedef struct MonOpt {
+    float zoom, cx, cy;                /* part shown: 1 / zoom of the picture around cx, cy (0..1, from the top left) */
+    bool  mono, clip, zebra, falsec, peaking;
+    float clip_lo, clip_hi, zebra_lo, zebra_hi, fc[8], sens;   /* levels in percent */
+    int   peak_col;
+} MonOpt;
+
+/* The part of the picture on screen */
+static void mon_view(const MonOpt* o, uint32_t iw, uint32_t ih, float* x0, float* y0, float* w, float* h) {
+    float z = fmaxf(1.0f, o->zoom);
+    *w = (float)iw / z; *h = (float)ih / z;
+    *x0 = clampf(o->cx * (float)iw - 0.5f * *w, 0.0f, (float)iw - *w);
+    *y0 = clampf(o->cy * (float)ih - 0.5f * *h, 0.0f, (float)ih - *h);
+}
+
+static const uint32_t kFalse[6] = { 0x8A2BE2u, 0x2F6BFFu, 0x35C759u, 0xFF8FB0u, 0xFFE03Au, 0xFF2D2Du };
+
+/* False color of a luma level in percent; -1: none, the picture stays grey there */
+static int false_band(const float* fc, float pct) {
+    if (pct >= fc[7]) return 5;
+    if (pct >= fc[6]) return 4;
+    if (pct <= fc[0]) return 0;
+    if (pct <= fc[1]) return 1;
+    if (pct >= fc[2] && pct <= fc[3]) return 2;
+    if (pct >= fc[4] && pct <= fc[5]) return 3;
+    return -1;
+}
+
+typedef struct MonJob {
+    const uint32_t* img;
+    uint32_t iw, ih;
+    int bw, bh;
+    const MonOpt* o;
+    uint32_t* out;
+} MonJob;
+
+static void mon_rows(int lo, int hi, int wi, void* ctx) {
+    (void)wi;
+    const MonJob* j = (const MonJob*)ctx;
+    const MonOpt* o = j->o;
+    static const uint32_t kPk[5] = { 0xFF3030u, 0x30FF50u, 0x40A0FFu, 0xFFE830u, 0xFFFFFFu };
+    int iw = (int)j->iw, ih = (int)j->ih;
+    int r0 = (lo + j->bw - 1) / j->bw, r1 = (hi + j->bw - 1) / j->bw;
+    float vx, vy, vw, vh;
+    mon_view(o, j->iw, j->ih, &vx, &vy, &vw, &vh);
+    int clo = (int)floorf(o->clip_lo * 2.55f + 0.001f), chi = (int)ceilf(o->clip_hi * 2.55f - 0.001f);
+    /* a second difference of luma, in code values: focus shows in it, a smooth ramp does not */
+    int thr = (int)(8.0f + 120.0f * (1.0f - o->sens * 0.01f) * (1.0f - o->sens * 0.01f));
+    for (int y = r0; y < r1 && y < j->bh; ++y) {
+        int sy0 = (int)(vy + (float)y * vh / (float)j->bh), sy1 = (int)(vy + (float)(y + 1) * vh / (float)j->bh);
+        if (sy0 > ih - 1) sy0 = ih - 1;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > ih) sy1 = ih;
+        uint32_t* out = j->out + (size_t)y * (size_t)j->bw;
+        for (int x = 0; x < j->bw; ++x) {
+            int sx0 = (int)(vx + (float)x * vw / (float)j->bw), sx1 = (int)(vx + (float)(x + 1) * vw / (float)j->bw);
+            if (sx0 > iw - 1) sx0 = iw - 1;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > iw) sx1 = iw;
+            uint32_t sr = 0, sg = 0, sb = 0, cnt = (uint32_t)((sx1 - sx0) * (sy1 - sy0));
+            int mxr = 0, mxg = 0, mxb = 0, mnr = 255, mng = 255, mnb = 255, pk = 0;
+            for (int yy = sy0; yy < sy1; ++yy) {
+                const uint32_t* row = j->img + (size_t)yy * (size_t)iw;
+                for (int xx = sx0; xx < sx1; ++xx) {
+                    int r, g, b;
+                    px_rgb(row[xx], &r, &g, &b);
+                    sr += (uint32_t)r; sg += (uint32_t)g; sb += (uint32_t)b;
+                    if (r > mxr) mxr = r;
+                    if (g > mxg) mxg = g;
+                    if (b > mxb) mxb = b;
+                    if (r < mnr) mnr = r;
+                    if (g < mng) mng = g;
+                    if (b < mnb) mnb = b;
+                }
+                if (o->peaking && yy > 0 && yy < ih - 1) {
+                    for (int xx = sx0 > 0 ? sx0 : 1; xx < sx1 && xx < iw - 1; ++xx) {
+                        /* luma with whole weights 54, 183, 19 of 256 */
+#define MON_L(p) ((int)((54u * (((p) >> 16) & 255u) + 183u * (((p) >> 8) & 255u) + 19u * ((p) & 255u)) >> 8))
+                        int c = 2 * MON_L(row[xx]);
+                        int dx = abs(c - MON_L(row[xx - 1]) - MON_L(row[xx + 1])), dy = abs(c - MON_L(row[xx - iw]) - MON_L(row[xx + iw]));
+#undef MON_L
+                        if (dx > pk) pk = dx;
+                        if (dy > pk) pk = dy;
+                    }
+                }
+            }
+            uint32_t r = (sr + cnt / 2) / cnt, g = (sg + cnt / 2) / cnt, b = (sb + cnt / 2) / cnt;
+            float pct = (0.2126f * (float)sr + 0.7152f * (float)sg + 0.0722f * (float)sb) / ((float)cnt * 2.55f);
+            uint32_t px = (r << 16) | (g << 8) | b;
+            uint32_t grey = (uint32_t)clampf(pct * 2.55f + 0.5f, 0.0f, 255.0f) * 0x010101u;
+            if (o->mono) px = grey;
+            if (o->falsec) {
+                int k = false_band(o->fc, pct);
+                px = k >= 0 ? kFalse[k] : grey;
+            }
+            if (o->zebra && pct >= o->zebra_lo && pct <= o->zebra_hi && ((x + y) & 7) < 3) px = pct > 50.0f ? 0x000000u : 0xFFFFFFu;
+            if (o->clip) {
+                /* the channels that clip: highlights in their own color, shadows in the opposite one */
+                uint32_t h = (mxr >= chi ? 0xFF0000u : 0u) | (mxg >= chi ? 0x00FF00u : 0u) | (mxb >= chi ? 0x0000FFu : 0u);
+                uint32_t l = (mnr <= clo ? 0xFF0000u : 0u) | (mng <= clo ? 0x00FF00u : 0u) | (mnb <= clo ? 0x0000FFu : 0u);
+                bool tick = ((x - y) & 7) < 4;
+                if (h == 0xFFFFFFu) px = tick ? 0xFF2D2Du : 0xFFFFFFu;
+                else if (l == 0xFFFFFFu) px = tick ? 0x2F6BFFu : 0x000000u;
+                else if (h && tick) px = h;
+                else if (l && !h && tick) px = ((0xFFFFFFu ^ l) >> 1) & 0x7F7F7Fu;
+            }
+            if (o->peaking && pk >= thr) px = kPk[o->peak_col];
+            out[x] = px;
+        }
+    }
+}
+
+static void mon_make(const uint32_t* img, uint32_t iw, uint32_t ih, int bw, int bh, const MonOpt* o, uint32_t* out) {
+    MonJob j = { img, iw, ih, bw, bh, o, out };
+    parallel_for(bw * bh, mon_rows, &j);
+}
+
+/* Mean of the pixels around fx, fy (0..1), size in percent of the width, averaged as light */
+typedef struct Probe { int x, y, side; float code[3], lin[3], luma, xyz[3], lab[3], hsl[3]; } Probe;
+
+static void probe_read(const uint32_t* img, uint32_t iw, uint32_t ih, float fx, float fy, float size, Probe* o) {
+    lin_prepare();
+    int side = (int)(size * 0.01f * (float)iw + 0.5f);
+    if (side < 1) side = 1;
+    int cx = (int)clampf(fx * (float)iw, 0.0f, (float)iw - 1.0f), cy = (int)clampf(fy * (float)ih, 0.0f, (float)ih - 1.0f);
+    int x0 = cx - side / 2, y0 = cy - side / 2, x1 = x0 + side, y1 = y0 + side;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)iw) x1 = (int)iw;
+    if (y1 > (int)ih) y1 = (int)ih;
+    uint32_t h[3][256];
+    memset(h, 0, sizeof(h));
+    for (int y = y0; y < y1; ++y) {
+        const uint32_t* row = img + (size_t)y * iw;
+        for (int x = x0; x < x1; ++x) { uint32_t p = row[x]; h[0][(p >> 16) & 255u]++; h[1][(p >> 8) & 255u]++; h[2][p & 255u]++; }
+    }
+    double n = (double)(x1 - x0) * (double)(y1 - y0);
+    float c[3];
+    for (int k = 0; k < 3; ++k) {
+        double s = 0.0;
+        for (int i = 0; i < 256; ++i) s += (double)h[k][i] * g_lin[i];
+        o->lin[k] = (float)(s / n);
+        o->code[k] = lin_to_code(o->lin[k]);
+        c[k] = o->code[k] / 255.0f;
+    }
+    o->x = cx; o->y = cy; o->side = side;
+    o->luma = 100.0f * (0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]);
+    lin_to_xyz(o->lin, o->xyz);
+    xyz_to_lab(o->xyz, o->lab);
+    rgb_to_hsl(c, o->hsl);
+}
+
+/* The golden spiral in a box of any shape: quarter turns through ever smaller squares, drawn from
+   the outside in. flip: bit 0 left-right, bit 1 up-down. Points as x, y pairs; returns how many. */
+static int spiral_points(RECT r, int flip, float* xy, int cap) {
+    const double PHI = 1.6180339887498949;
+    double x = 0.0, y = 0.0, w = PHI, h = 1.0;
+    int n = 0;
+    for (int q = 0; q < 9; ++q) {
+        double cx, cy, ax, ay, bx, by;
+        switch (q & 3) {
+        case 0:  ax = x;     ay = y + h; bx = x + h;     by = y;         cx = x + h;     cy = y + h;     x += h; w -= h; break;
+        case 1:  ax = x;     ay = y;     bx = x + w;     by = y + w;     cx = x;         cy = y + w;     y += w; h -= w; break;
+        case 2:  ax = x + w; ay = y;     bx = x + w - h; by = y + h;     cx = x + w - h; cy = y;         w -= h; break;
+        default: ax = x + w; ay = y + h; bx = x;         by = y + h - w; cx = x + w;     cy = y + h - w; h -= w; break;
+        }
+        for (int i = q ? 1 : 0; i <= 16 && n < cap; ++i) {
+            double t = AN_PI * 0.5 * i / 16.0;
+            double u = (cx + (ax - cx) * cos(t) + (bx - cx) * sin(t)) / PHI, v = cy + (ay - cy) * cos(t) + (by - cy) * sin(t);
+            if (flip & 1) u = 1.0 - u;
+            if (flip & 2) v = 1.0 - v;
+            xy[n * 2] = (float)(r.left + u * (r.right - r.left));
+            xy[n * 2 + 1] = (float)(r.top + v * (r.bottom - r.top));
+            n++;
+        }
+    }
+    return n;
+}
+
+static void box_lines(RataSurface* s, RECT r, COLORREF c, float a) {
+    hline(s, r.left, r.right, r.top, c, a);
+    hline(s, r.left, r.right, r.bottom - 1, c, a);
+    vline(s, r.left, r.top + 1, r.bottom - 1, c, a);
+    vline(s, r.right - 1, r.top + 1, r.bottom - 1, c, a);
+}
+
+/* A box of the given share (0..1) of r, centered */
+static RECT inner_box(RECT r, float k) {
+    int w = r.right - r.left, h = r.bottom - r.top;
+    int dx = (int)(0.5f * (1.0f - k) * (float)w + 0.5f), dy = (int)(0.5f * (1.0f - k) * (float)h + 0.5f);
+    return (RECT){ r.left + dx, r.top + dy, r.right - dx, r.bottom - dy };
+}
+
+/* The part of r an aspect mask leaves open */
+static RECT mask_box(RECT r, float ratio) {
+    float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
+    if (ratio <= 0.0f) return r;
+    if (w / h > ratio) { int d = (int)(0.5f * (w - h * ratio) + 0.5f); r.left += d; r.right -= d; }
+    else               { int d = (int)(0.5f * (h - w / ratio) + 0.5f); r.top += d; r.bottom -= d; }
+    return r;
+}
+
+#define MON_MAX_W 1024
+#define MON_MAX_H 300
+static uint32_t g_mon[MON_MAX_W * MON_MAX_H];
+
+static int monitor_render(RataSurface* s, const RataTheme* th, HFONT f_sm, const RataNode* nd,
+                          const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y, POINT mpt) {
+    const float* v = nd->fx.val;
+    static const float kRatio[9] = { 0.0f, 9.0f / 16.0f, 0.8f, 1.0f, 4.0f / 3.0f, 16.0f / 9.0f, 1.85f, 2.0f, 2.39f };
+    int bw = pw - 26;
+    if (bw > MON_MAX_W) bw = MON_MAX_W;
+    int bh = (int)((float)bw * (float)ih / (float)iw + 0.5f);
+    if (bh > MON_MAX_H) { bh = MON_MAX_H; bw = (int)((float)bh * (float)iw / (float)ih + 0.5f); }
+    if (bw < 16 || bh < 4) return y;
+    int x0 = px + 12 + (pw - 26 - bw) / 2;
+    RECT pr = { x0, y, x0 + bw, y + bh };
+
+    MonOpt o;
+    memset(&o, 0, sizeof(o));          /* compared whole below */
+    o.zoom = v[RATA_VAS_ZOOM];
+    o.cx = clampf(v[RATA_VAS_PROBE_X] * 0.01f, 0.0f, 1.0f);
+    o.cy = 1.0f - clampf(v[RATA_VAS_PROBE_Y] * 0.01f, 0.0f, 1.0f);
+    o.mono = v[RATA_VAS_MONO] >= 0.5f;
+    o.clip = v[RATA_VAS_CLIP] >= 0.5f;
+    o.zebra = v[RATA_VAS_ZEBRA] >= 0.5f;
+    o.falsec = v[RATA_VAS_FALSE] >= 0.5f;
+    o.peaking = v[RATA_VAS_PEAKING] >= 0.5f;
+    o.clip_lo = v[RATA_VAS_CLIP_LO]; o.clip_hi = v[RATA_VAS_CLIP_HI];
+    o.zebra_lo = v[RATA_VAS_ZEBRA_LO]; o.zebra_hi = v[RATA_VAS_ZEBRA_HI];
+    for (int i = 0; i < 8; ++i) o.fc[i] = v[RATA_VAS_FC_BLACK + i];
+    o.sens = v[RATA_VAS_PEAK_SENS];
+    o.peak_col = (int)clampf(v[RATA_VAS_PEAK_COLOR], 0.0f, 4.0f);
+    static MonOpt c_o;
+    static uint32_t c_frame;
+    static int c_w, c_h;
+    if (c_frame != g_frame_id || c_w != bw || c_h != bh || memcmp(&c_o, &o, sizeof(o)) != 0) {
+        mon_make(img, iw, ih, bw, bh, &o, g_mon);
+        c_frame = g_frame_id; c_w = bw; c_h = bh; c_o = o;
+    }
+    int stride = 0;
+    uint32_t* d = rata_surface_pixels(s, pr, &stride);
+    if (d) {
+        for (int yy = 0; yy < bh; ++yy) memcpy(d + (ptrdiff_t)yy * stride, g_mon + (size_t)yy * (size_t)bw, (size_t)bw * sizeof(uint32_t));
+        rata_surface_pixels_draw(s, pr);
+    }
+
+    /* guides: they belong to the whole frame, so a zoomed picture hides them */
+    const COLORREF wh = RGB(255, 255, 255);
+    float ga = v[RATA_VAS_GUIDE_ALPHA] * 0.01f;
+    if (o.zoom < 1.001f) {
+        int mk = (int)clampf(v[RATA_VAS_MASK], 0.0f, (float)RATA_VAS_MASK_CUSTOM);
+        RECT fr = mask_box(pr, mk == RATA_VAS_MASK_CUSTOM ? v[RATA_VAS_MASK_RATIO] : kRatio[mk]);
+        float dim = v[RATA_VAS_MASK_DIM] * 0.01f;
+        if (mk) {
+            if (fr.left > pr.left) {
+                rata_fill_rect(s, (RECT){ pr.left, pr.top, fr.left, pr.bottom }, RGB(0, 0, 0), dim);
+                rata_fill_rect(s, (RECT){ fr.right, pr.top, pr.right, pr.bottom }, RGB(0, 0, 0), dim);
+            }
+            if (fr.top > pr.top) {
+                rata_fill_rect(s, (RECT){ pr.left, pr.top, pr.right, fr.top }, RGB(0, 0, 0), dim);
+                rata_fill_rect(s, (RECT){ pr.left, fr.bottom, pr.right, pr.bottom }, RGB(0, 0, 0), dim);
+            }
+            box_lines(s, fr, wh, ga);
+        }
+        float fw = (float)(fr.right - fr.left), fh = (float)(fr.bottom - fr.top);
+        for (int g = 0; g < 2; ++g) {
+            if (v[g ? RATA_VAS_GOLDEN : RATA_VAS_THIRDS] < 0.5f) continue;
+            float a = g ? 0.38196601f : 1.0f / 3.0f;
+            for (int q = 0; q < 2; ++q) {
+                float k = q ? 1.0f - a : a;
+                vline(s, fr.left + (int)(k * fw + 0.5f), fr.top + 1, fr.bottom - 1, wh, ga);
+                hline(s, fr.left + 1, fr.right - 1, fr.top + (int)(k * fh + 0.5f), wh, ga);
+            }
+        }
+        if (v[RATA_VAS_DIAGONALS] >= 0.5f) {
+            rata_draw_line_aa(s, (float)fr.left, (float)fr.top, (float)fr.right, (float)fr.bottom, 1.0f, wh, ga);
+            rata_draw_line_aa(s, (float)fr.right, (float)fr.top, (float)fr.left, (float)fr.bottom, 1.0f, wh, ga);
+        }
+        int sp = (int)clampf(v[RATA_VAS_SPIRAL], 0.0f, 4.0f);
+        if (sp) {
+            /* unflipped, the spiral winds in towards the lower right */
+            static const int kFlip[5] = { 0, 2, 3, 0, 1 };
+            float xy[2 * 160];
+            int n = spiral_points(fr, kFlip[sp], xy, 160);
+            rata_draw_polyline(s, xy, n, 1.2f, wh, ga);
+        }
+        if (v[RATA_VAS_CENTER] >= 0.5f) {
+            int cx = (fr.left + fr.right) / 2, cy = (fr.top + fr.bottom) / 2;
+            hline(s, cx - 9, cx + 10, cy, wh, ga);
+            vline(s, cx, cy - 9, cy + 10, wh, ga);
+        }
+        if (v[RATA_VAS_SAFE] >= 0.5f) {
+            box_lines(s, inner_box(fr, v[RATA_VAS_SAFE_ACTION] * 0.01f), wh, ga);
+            box_lines(s, inner_box(fr, v[RATA_VAS_SAFE_TITLE] * 0.01f), wh, ga * 0.7f);
+        }
+    }
+
+    /* probe: under the pointer while it is on the picture, otherwise where the node keeps it */
+    float vx, vy, vw, vh;
+    mon_view(&o, iw, ih, &vx, &vy, &vw, &vh);
+    float fx = o.cx, fy = o.cy;
+    bool hov = PtInRect(&pr, mpt) != 0;
+    if (hov) {
+        fx = (vx + ((float)(mpt.x - pr.left) + 0.5f) * vw / (float)bw) / (float)iw;
+        fy = (vy + ((float)(mpt.y - pr.top) + 0.5f) * vh / (float)bh) / (float)ih;
+    }
+    Probe p;
+    probe_read(img, iw, ih, fx, fy, v[RATA_VAS_PROBE_SIZE], &p);
+    {
+        float k = (float)bw / vw, half = fmaxf(4.0f, 0.5f * (float)p.side * k);
+        float cx = (float)pr.left + (((float)p.x + 0.5f) - vx) * k, cy = (float)pr.top + (((float)p.y + 0.5f) - vy) * (float)bh / vh;
+        RECT b = { (int)(cx - half), (int)(cy - half), (int)(cx + half) + 1, (int)(cy + half) + 1 }, c;
+        if (IntersectRect(&c, &b, &pr)) {
+            RECT b2 = { c.left + 1, c.top + 1, c.right - 1, c.bottom - 1 };
+            box_lines(s, c, RGB(0, 0, 0), 0.8f);
+            if (b2.right > b2.left && b2.bottom > b2.top) box_lines(s, b2, th->accent_hi, 1.0f);
+        }
+    }
+    int yt = pr.bottom + 6;
+    if (o.falsec) {
+        /* the scale, as it is drawn on the picture */
+        RECT br = { px + 12, yt, px + pw - 14, yt + 10 };
+        int W = br.right - br.left;
+        for (int x = 0; x < W; ++x) {
+            float pct = 100.0f * (float)x / (float)(W - 1);
+            int k = false_band(o.fc, pct), g = (int)(pct * 2.55f);
+            uint32_t c = k >= 0 ? kFalse[k] : (uint32_t)g * 0x010101u;
+            rata_fill_rect(s, (RECT){ br.left + x, br.top, br.left + x + 1, br.bottom }, RGB((c >> 16) & 255u, (c >> 8) & 255u, c & 255u), 1.0f);
+        }
+        for (int q = 0; q <= 4; ++q) {
+            wchar_t n[8];
+            swprintf(n, 8, L"%d", q * 25);
+            int gx = br.left + W * q / 4;
+            RECT lr = { q == 0 ? gx : q == 4 ? gx - 40 : gx - 20, br.bottom, q == 0 ? gx + 40 : q == 4 ? gx : gx + 20, br.bottom + 14 };
+            flush_text(s, lr, n, th->text_muted, f_sm, (q == 0 ? DT_LEFT : q == 4 ? DT_RIGHT : DT_CENTER) | DT_VCENTER);
+        }
+        yt += 28;
+    }
+    RECT sw = { px + 12, yt + 1, px + 46, yt + 35 };
+    rata_fill_round_rect(s, sw, 4.0f, RGB((int)(p.code[0] + 0.5f), (int)(p.code[1] + 0.5f), (int)(p.code[2] + 0.5f)), th->border_strong, 1.0f);
+    wchar_t t[160];
+    const UINT f = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+    swprintf(t, 160, L"RGB %.0f  %.0f  %.0f  ·  HSL %.0f°  %.0f  %.0f %%", (double)p.code[0], (double)p.code[1], (double)p.code[2],
+             (double)p.hsl[0], (double)(p.hsl[1] * 100.0f), (double)(p.hsl[2] * 100.0f));
+    flush_text(s, (RECT){ px + 54, yt, px + pw - 14, yt + 18 }, t, th->text, f_sm, f);
+    swprintf(t, 160, L"Lab %.1f  %.1f  %.1f  ·  Luma %.1f %%  ·  %.1f nits", (double)p.lab[0], (double)p.lab[1], (double)p.lab[2],
+             (double)p.luma, (double)(p.xyz[1] * v[RATA_VAS_WHITE_NITS]));
+    flush_text(s, (RECT){ px + 54, yt + 18, px + pw - 14, yt + 36 }, t, th->text_soft, f_sm, f);
+    yt += 38;
+    float sum = p.xyz[0] + p.xyz[1] + p.xyz[2], cct, duv;
+    if (sum < 1e-5f) wcscpy(t, L"Black: no chromaticity");
+    else {
+        float x = p.xyz[0] / sum, yy = p.xyz[1] / sum;
+        if (cct_of_xy(x, yy, &cct, &duv)) swprintf(t, 160, L"xy %.4f  %.4f  ·  %.0f K  ·  Duv %+.3f", (double)x, (double)yy, (double)cct, (double)duv);
+        else swprintf(t, 160, L"xy %.4f  %.4f  ·  not a white", (double)x, (double)yy);
+    }
+    flush_text(s, (RECT){ px + 12, yt, px + pw - 14, yt + 18 }, t, th->text_soft, f_sm, f);
+    swprintf(t, 160, L"%ls at %d, %d  ·  %d×%d px  ·  %ls%u×%u picture", hov ? L"Pointer" : L"Probe", p.x, p.y, p.side, p.side, full ? L"" : L"preview, ", iw, ih);
+    flush_text(s, (RECT){ px + 12, yt + 18, px + pw - 14, yt + 36 }, t, th->text_muted, f_sm, f);
+    return yt + 44;
+}
+
+/* ---- CIE chromaticity (Vectorscope views) ------------------------------------------------------ */
+
+static const float kLocus[32][2] = {   /* CIE 1931 2 degree observer, 380 to 700 nm */
+    { .1741f, .0050f }, { .1733f, .0048f }, { .1726f, .0048f }, { .1714f, .0051f }, { .1689f, .0069f }, { .1644f, .0109f }, { .1566f, .0177f }, { .1440f, .0297f },
+    { .1241f, .0578f }, { .1096f, .0868f }, { .0913f, .1327f }, { .0687f, .2007f }, { .0454f, .2950f }, { .0235f, .4127f }, { .0082f, .5384f }, { .0039f, .6548f },
+    { .0139f, .7502f }, { .0389f, .8120f }, { .0743f, .8338f }, { .1142f, .8262f }, { .1547f, .8059f }, { .2296f, .7543f }, { .3016f, .6923f }, { .3731f, .6245f },
+    { .4441f, .5547f }, { .5125f, .4866f }, { .5752f, .4242f }, { .6270f, .3725f }, { .6658f, .3340f }, { .6915f, .3083f }, { .7190f, .2809f }, { .7347f, .2653f }
+};
+
+/* Where a chromaticity goes on the square display */
+typedef struct CieMap { bool uv; float ox, oy, k; } CieMap;   /* column = ox + k * a, row = oy - k * b */
+
+static void cie_ab(bool uv, float x, float y, float* a, float* b) {
+    if (!uv) { *a = x; *b = y; return; }
+    float d = -2.0f * x + 12.0f * y + 3.0f;
+    *a = 4.0f * x / d; *b = 9.0f * y / d;
+}
+static CieMap cie_map(bool uv, int side, float zoom) {
+    CieMap m;
+    float span = uv ? 0.66f : 0.88f, a, b;
+    m.uv = uv;
+    m.k = (float)side / span * zoom;
+    if (zoom <= 1.001f) { m.ox = 0.03f * m.k; m.oy = (float)side - 0.03f * m.k; return m; }
+    cie_ab(uv, 0.3127f, 0.3290f, &a, &b);      /* closer: around the white */
+    m.ox = 0.5f * (float)side - a * m.k;
+    m.oy = 0.5f * (float)side + b * m.k;
+    return m;
+}
+
+typedef struct CieJob { const uint32_t* img; int side; CieMap m; uint32_t* n; } CieJob;   /* n: one count field per worker */
+
+static void cie_count(int lo, int hi, int wi, void* ctx) {
+    const CieJob* j = (const CieJob*)ctx;
+    uint32_t* n = j->n + (size_t)wi * (size_t)(j->side * j->side);
+    bool uv = j->m.uv;
+    for (int i = lo; i < hi; ++i) {
+        uint32_t p = j->img[i];
+        float r = g_lin[(p >> 16) & 255u], g = g_lin[(p >> 8) & 255u], b = g_lin[p & 255u];
+        float X = 0.4123908f * r + 0.3575843f * g + 0.1804808f * b;
+        float Y = 0.2126390f * r + 0.7151687f * g + 0.0721923f * b;
+        float Z = 0.0193308f * r + 0.1191948f * g + 0.9505322f * b;
+        if (Y < 0.0005f) continue;     /* nearly black: its chromaticity is only rounding */
+        float d = 1.0f / (uv ? X + 15.0f * Y + 3.0f * Z : X + Y + Z);
+        float a = (uv ? 4.0f * X : X) * d, bb = (uv ? 9.0f * Y : Y) * d;
+        int x = (int)(j->m.ox + j->m.k * a), y = (int)(j->m.oy - j->m.k * bb);
+        if ((unsigned)x < (unsigned)j->side && (unsigned)y < (unsigned)j->side) n[y * j->side + x]++;
+    }
+}
+
+static void clip_line(RataSurface* s, RECT r, float x0, float y0, float x1, float y1, float w, COLORREF c, float a) {
+    float t0 = 0.0f, t1 = 1.0f, dx = x1 - x0, dy = y1 - y0;
+    const float p[4] = { -dx, dx, -dy, dy };
+    const float q[4] = { x0 - (float)r.left - 1.0f, (float)r.right - 1.0f - x0, y0 - (float)r.top - 1.0f, (float)r.bottom - 1.0f - y0 };
+    for (int i = 0; i < 4; ++i) {
+        if (fabsf(p[i]) < 1e-9f) { if (q[i] < 0.0f) return; continue; }
+        float t = q[i] / p[i];
+        if (p[i] < 0.0f) { if (t > t0) t0 = t; } else if (t < t1) t1 = t;
+    }
+    if (t0 < t1) rata_draw_line_aa(s, x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy, w, c, a);
+}
+
+static void cie_draw(RataSurface* s, const RataTheme* th, HFONT f_sm, RECT pr, int side, const uint32_t* img, uint32_t np,
+                     bool uv, float zoom, float intensity, bool gamuts, const ColorStats* cs) {
+    static uint32_t* n;                /* TP_MAX fields; the first holds the sum */
+    static uint32_t c_frame;
+    static int c_side;
+    static CieMap c_m;
+    lin_prepare();
+    CieMap m = cie_map(uv, side, zoom);
+    if (!n) n = (uint32_t*)malloc(sizeof(uint32_t) * SQ_MAX * SQ_MAX * TP_MAX);
+    if (!n) return;
+    size_t cells = (size_t)(side * side);
+    if (c_frame != g_frame_id || c_side != side || c_m.uv != m.uv || c_m.k != m.k) {
+        memset(n, 0, sizeof(uint32_t) * cells * TP_MAX);
+        CieJob j = { img, side, m, n };
+        int used = parallel_for((int)np, cie_count, &j);
+        for (int w = 1; w < used; ++w) for (size_t i = 0; i < cells; ++i) n[i] += n[(size_t)w * cells + i];
+        c_frame = g_frame_id; c_side = side; c_m = m;
+    }
+    float kk = intensity * (float)cells / fmaxf(1.0f, (float)np) * 0.25f;
+    for (int yy = 0; yy < side; ++yy)
+        for (int x = 0; x < side; ++x) {
+            uint32_t c = n[yy * side + x];
+            if (!c) continue;
+            /* the color of that chromaticity, as bright as Rec. 709 shows it */
+            float a = ((float)x + 0.5f - m.ox) / m.k, b = (m.oy - (float)yy - 0.5f) / m.k, cx = a, cy = b;
+            if (uv) { float d = 6.0f * a - 16.0f * b + 12.0f; cx = 9.0f * a / d; cy = 4.0f * b / d; }
+            if (cy < 1e-4f) continue;
+            float X = cx / cy, Z = (1.0f - cx - cy) / cy;
+            float l[3] = { 3.2409699f * X - 1.5373832f - 0.4986108f * Z, -0.9692436f * X + 1.8759675f + 0.0415551f * Z, 0.0556301f * X - 0.2039770f + 1.0569715f * Z };
+            float mx = fmaxf(l[0], fmaxf(l[1], l[2]));
+            if (mx < 1e-6f) continue;
+            rata_blend_px(s, pr.left + x, pr.top + yy, RGB((int)lin_to_code(l[0] / mx), (int)lin_to_code(l[1] / mx), (int)lin_to_code(l[2] / mx)), 1.0f - expf(-(float)c * kk));
+        }
+#define CIE_PT(x, y, sx, sy) do { float a_, b_; cie_ab(uv, (x), (y), &a_, &b_); sx = (float)pr.left + m.ox + m.k * a_; sy = (float)pr.top + m.oy - m.k * b_; } while (0)
+    for (int i = 0; i < 32; ++i) {
+        float x0, y0, x1, y1;
+        int q = (i + 1) % 32;
+        CIE_PT(kLocus[i][0], kLocus[i][1], x0, y0);
+        CIE_PT(kLocus[q][0], kLocus[q][1], x1, y1);
+        clip_line(s, pr, x0, y0, x1, y1, 1.0f, th->text_muted, 0.8f);
+    }
+    if (gamuts) {
+        static const float kG[3][3][2] = { { { .640f, .330f }, { .300f, .600f }, { .150f, .060f } }, { { .680f, .320f }, { .265f, .690f }, { .150f, .060f } },
+                                           { { .708f, .292f }, { .170f, .797f }, { .131f, .046f } } };
+        static const wchar_t* kN[3] = { L"709", L"P3", L"2020" };
+        const COLORREF gc[3] = { th->text, kColOk, kColB };
+        for (int g = 2; g >= 0; --g) {
+            for (int i = 0; i < 3; ++i) {
+                float x0, y0, x1, y1;
+                CIE_PT(kG[g][i][0], kG[g][i][1], x0, y0);
+                CIE_PT(kG[g][(i + 1) % 3][0], kG[g][(i + 1) % 3][1], x1, y1);
+                clip_line(s, pr, x0, y0, x1, y1, 1.0f, gc[g], 0.75f);
+            }
+            flush_text(s, (RECT){ pr.right - 46, pr.top + 4 + g * 14, pr.right - 6, pr.top + 18 + g * 14 }, kN[g], gc[g], f_sm, DT_RIGHT | DT_VCENTER);
+        }
+    }
+    /* white bodies from 2000 to 15000 K, D65, and the white of the picture */
+    float px_ = 0.0f, py_ = 0.0f;
+    for (int i = 0; i <= 24; ++i) {
+        double pu, pv;
+        planck_uv(1e6 / (500.0 + (1e6 / 15000.0 - 500.0) * i / 24.0), &pu, &pv);
+        double d = 2.0 * pu - 8.0 * pv + 4.0;
+        float sx, sy;
+        CIE_PT((float)(3.0 * pu / d), (float)(2.0 * pv / d), sx, sy);
+        if (i) clip_line(s, pr, px_, py_, sx, sy, 1.0f, th->text_soft, 0.6f);
+        px_ = sx; py_ = sy;
+    }
+    float sx, sy;
+    CIE_PT(0.3127f, 0.3290f, sx, sy);
+    rata_draw_line_aa(s, sx - 5.0f, sy, sx + 5.0f, sy, 1.0f, th->text, 0.9f);
+    rata_draw_line_aa(s, sx, sy - 5.0f, sx, sy + 5.0f, 1.0f, th->text, 0.9f);
+    if (cs->white[2] > 0.002f) {
+        CIE_PT(cs->white[0], cs->white[1], sx, sy);
+        if (sx > (float)pr.left + 5.0f && sx < (float)pr.right - 5.0f && sy > (float)pr.top + 5.0f && sy < (float)pr.bottom - 5.0f)
+            circle_outline(s, sx, sy, 4.0f, th->accent_hi, 1.0f);
+    }
+#undef CIE_PT
+}
+
+/* Contrast ratio between two luma code values, in light. A low end of 0 counts as code 1: the result
+   is then "more than". */
+static float contrast_ratio(int lo, int hi) {
+    lin_prepare();
+    return g_lin[hi] / g_lin[lo < 1 ? 1 : lo];
+}
+
 static int histogram_render(RataSurface* s, const RataTheme* th, HFONT f_sm, const RataNode* nd,
-                            const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y) {
+                            const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y, POINT mpt) {
     const float* v = nd->fx.val;
     int mode = (int)v[RATA_VHS_MODE];
     bool logs = v[RATA_VHS_SCALE] >= 0.5f;
@@ -888,6 +1719,17 @@ static int histogram_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
     int yt = pr.bottom + 4;
     flush_text(s, (RECT){ pr.left, yt, pr.left + 40, yt + 14 }, L"0", th->text_muted, f_sm, DT_LEFT | DT_VCENTER);
     flush_text(s, (RECT){ pr.right - 40, yt, pr.right, yt + 14 }, L"255", th->text_muted, f_sm, DT_RIGHT | DT_VCENTER);
+    if (PtInRect(&pr, mpt) && mpt.x > pr.left && mpt.x < pr.left + 1 + W) {
+        int sct = (mpt.x - pr.left - 1) * sections / W, x0 = pr.left + 1 + W * sct / sections, x1 = pr.left + 1 + W * (sct + 1) / sections;
+        int b = (int)clampf((float)((mpt.x - x0) * 256 / (x1 - x0)), 0.0f, 255.0f);
+        vline(s, mpt.x, pr.top + 1, pr.bottom - 1, th->text_soft, 0.6f);
+        wchar_t hv[96];
+        const double k = 100.0 / (double)(np ? np : 1);
+        if (mode == RATA_VHS_LUMA) swprintf(hv, 96, L"%d (%.1f %%)  \u00B7  %.2f %%", b, b / 2.55, h[3][b] * k);
+        else if (mode == RATA_VHS_PARADE) swprintf(hv, 96, L"%ls %d (%.1f %%)  \u00B7  %.2f %%", sct == 0 ? L"R" : sct == 1 ? L"G" : L"B", b, b / 2.55, h[sct][b] * k);
+        else swprintf(hv, 96, L"%d (%.1f %%)  \u00B7  R %.2f  G %.2f  B %.2f %%", b, b / 2.55, h[0][b] * k, h[1][b] * k, h[2][b] * k);
+        flush_text(s, (RECT){ pr.left + 30, yt, pr.right - 34, yt + 14 }, hv, th->text, f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+    }
     /* per channel: a channel at 0 or 255 is clipped even when the luma is not */
     float hi_c[3], lo_c[3];
     bool warn_hi = false, warn_lo = false;
@@ -925,6 +1767,18 @@ static int histogram_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
                  mean / 2.55, sd / 255.0, (int)(p1 / 2.55 + 0.5), (int)(p99 / 2.55 + 0.5), key);
         flush_text(s, (RECT){ px + 12, yt + 70, px + pw - 14, yt + 88 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     }
+    if (np) {
+        uint32_t acc = 0;
+        int lo = 0, hi = 255, at = 0;
+        while (at < 255 && (acc += h[3][at]) * 1000ull < np) ++at;       /* the darkest and brightest 0.1 % set aside */
+        lo = at;
+        for (at = 255, acc = 0; at > 0 && (acc += h[3][at]) * 1000ull < np; ) --at;
+        hi = at > lo ? at : lo;
+        float cr = contrast_ratio(lo, hi);
+        swprintf(t, 128, L"Contrast ratio %ls%.0f:1  \u00B7  %.1f stops", lo < 1 && hi > 0 ? L"over " : L"", (double)(cr < 1.0f ? 1.0f : cr), (double)log2f(cr < 1.0f ? 1.0f : cr));
+        flush_text(s, (RECT){ px + 12, yt + 88, px + pw - 14, yt + 106 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        yt += 18;
+    }
     if (full) swprintf(t, 128, L"Measured on the full %u×%u picture", iw, ih);
     else swprintf(t, 128, L"Measured on the %u×%u preview  ·  full size on the way", iw, ih);
     flush_text(s, (RECT){ px + 12, yt + 88, px + pw - 14, yt + 106 }, t, th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
@@ -939,55 +1793,74 @@ static void acc_show(RataSurface* s, const float* acc, int W, int H, int ox, int
         }
 }
 
+/* Counts the picture into g_acc. Each worker has its own columns of the scope, so none waits. */
+typedef struct VwJob { const uint32_t* img; uint32_t iw, ih; int mode, sw; const int* colx; const int* roff; } VwJob;
+
+static void vw_count(int lo, int hi, int wi, void* ctx) {
+    (void)wi;
+    const VwJob* j = (const VwJob*)ctx;
+    uint32_t iw = j->iw, total = iw * j->ih;
+    int c0 = (int)((uint64_t)lo * (uint32_t)j->sw / total), c1 = (int)((uint64_t)hi * (uint32_t)j->sw / total);
+    uint32_t x0 = 0, x1;
+    while (x0 < iw && j->colx[x0] < c0) ++x0;
+    for (x1 = x0; x1 < iw && j->colx[x1] < c1; ) ++x1;
+    const int* roff = j->roff;
+    const int* colx = j->colx;
+    int p = j->mode == RATA_VWF_OVERLAY ? 0 : j->sw;
+    for (uint32_t y = 0; y < j->ih; ++y) {
+        const uint32_t* row = j->img + (size_t)y * iw;
+        for (uint32_t x = x0; x < x1; ++x) {
+            int r, g, b, col = colx[x];
+            px_rgb(row[x], &r, &g, &b);
+            if (j->mode == RATA_VWF_LUMA) { g_acc[0][roff[luma709(r, g, b)] + col] += 1.0f; continue; }
+            if (j->mode == RATA_VWF_YCBCR) {           /* Y, then Cb and Cr with their zero in the middle */
+                int l = luma709(r, g, b), cb = (b - l) * 35318 / 65536 + 128, cr = (r - l) * 41615 / 65536 + 128;
+                r = l; g = cb; b = cr;
+            }
+            g_acc[0][roff[r] + col] += 1.0f;
+            g_acc[1][roff[g] + col + p] += 1.0f;
+            g_acc[2][roff[b] + col + 2 * p] += 1.0f;
+        }
+    }
+}
+
 static int vwaveform_render(RataSurface* s, const RataTheme* th, HFONT f_sm, const RataNode* nd,
-                            const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y) {
+                            const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y, POINT mpt) {
     const float* v = nd->fx.val;
     int mode = (int)v[RATA_VWF_MODE];
     static uint32_t c_frame;
     static int c_mode = -1, c_w, c_h;
-    RECT pr = { px + 40, y, px + pw - 14, y + 170 };
+    static float c_lo, c_hi;
+    float lo = clampf(v[RATA_VWF_LO], 0.0f, 99.0f), hi = clampf(v[RATA_VWF_HI], lo + 1.0f, 100.0f);   /* percent shown */
+    RECT pr = { px + 40, y, px + pw - 14, y + (v[RATA_VWF_TALL] >= 0.5f ? 260 : 170) };
     frame_box(s, th, pr);
     int W = pr.right - pr.left - 2, H = pr.bottom - pr.top - 4;
     if (W > VW_MAX_W) W = VW_MAX_W;
     if (H > VW_MAX_H) H = VW_MAX_H;
     if (W < 12 || H < 12) return pr.bottom + 8;
-    int sections = mode == RATA_VWF_PARADE ? 3 : 1;
+    bool parade = mode == RATA_VWF_PARADE || mode == RATA_VWF_YCBCR;
+    int sections = parade ? 3 : 1;
     int sw = W / sections;
     int nacc = mode == RATA_VWF_LUMA ? 1 : 3;
-    bool redo = c_frame != g_frame_id || c_mode != mode || c_w != W || c_h != H;
-    c_frame = g_frame_id; c_mode = mode; c_w = W; c_h = H;
-    if (redo) for (int c = 0; c < nacc; ++c) memset(g_acc[c], 0, sizeof(float) * (size_t)(W * H));
+    bool redo = c_frame != g_frame_id || c_mode != mode || c_w != W || c_h != H || c_lo != lo || c_hi != hi;
+    c_frame = g_frame_id; c_mode = mode; c_w = W; c_h = H; c_lo = lo; c_hi = hi;
+    if (redo) for (int c = 0; c < nacc; ++c) memset(g_acc[c], 0, sizeof(float) * (size_t)(W * (H + 1)));
     if (redo && iw <= SCR_COLS_MAX) {
         /* tables: picture column -> scope column, level -> scope row offset (no per-pixel divisions) */
         static int colx[SCR_COLS_MAX], roff[256];
         for (uint32_t x = 0; x < iw; ++x) colx[x] = (int)((x * (uint32_t)sw) / iw);
-        for (int q = 0; q < 256; ++q) roff[q] = (255 - q) * (H - 1) / 255 * W;
-        int pofs[3] = { 0, mode == RATA_VWF_PARADE ? sw : 0, mode == RATA_VWF_PARADE ? 2 * sw : 0 };
-        for (uint32_t yy = 0; yy < ih; ++yy) {
-            const uint32_t* row = img + (size_t)yy * iw;
-            if (mode == RATA_VWF_LUMA) {
-                for (uint32_t x = 0; x < iw; ++x) {
-                    int r, g, b;
-                    px_rgb(row[x], &r, &g, &b);
-                    g_acc[0][roff[luma709(r, g, b)] + colx[x]] += 1.0f;
-                }
-            } else {
-                for (uint32_t x = 0; x < iw; ++x) {
-                    int r, g, b;
-                    px_rgb(row[x], &r, &g, &b);
-                    int col = colx[x];
-                    g_acc[0][roff[r] + col + pofs[0]] += 1.0f;
-                    g_acc[1][roff[g] + col + pofs[1]] += 1.0f;
-                    g_acc[2][roff[b] + col + pofs[2]] += 1.0f;
-                }
-            }
+        for (int q = 0; q < 256; ++q) {
+            float p = (hi * 2.55f - (float)q) / ((hi - lo) * 2.55f);
+            roff[q] = (p < -0.0001f || p > 1.0001f ? H : (int)(clampf(p, 0.0f, 1.0f) * (float)(H - 1) + 0.001f)) * W;
         }
+        VwJob j = { img, iw, ih, mode, sw, colx, roff };
+        parallel_for((int)(iw * ih), vw_count, &j);
     }
     float expect = fmaxf(1.0f, (float)iw * (float)ih / (float)sw / (float)H);
     float k = (0.15f + 3.0f * v[RATA_VWF_INTENSITY] * 0.01f) / expect;
     if (mode == RATA_VWF_LUMA) acc_show(s, g_acc[0], W, H, pr.left + 1, pr.top + 2, k, RGB(150, 235, 170));
     else {
-        const COLORREF cols[3] = { kColR, kColG, kColBl };
+        const COLORREF cols[3] = { mode == RATA_VWF_YCBCR ? RGB(150, 235, 170) : kColR, mode == RATA_VWF_YCBCR ? kColBl : kColG, mode == RATA_VWF_YCBCR ? kColR : kColBl };
         for (int c = 0; c < 3; ++c) acc_show(s, g_acc[c], W, H, pr.left + 1, pr.top + 2, k, cols[c]);
         if (sections == 3) for (int sct = 1; sct < 3; ++sct) vline(s, pr.left + 1 + sct * sw, pr.top + 1, pr.bottom - 1, th->border_strong, 0.8f);
     }
@@ -995,22 +1868,43 @@ static int vwaveform_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
         for (int g = 0; g <= 100; g += 25) {
             int gy = pr.top + 2 + (100 - g) * (H - 1) / 100;
             hline(s, pr.left + 1, pr.right - 1, gy, th->text_soft, g == 0 || g == 100 ? 0.45f : 0.25f);
-            wchar_t t[8];
-            swprintf(t, 8, L"%d", g);
+            wchar_t t[16];
+            int un = (int)clampf(v[RATA_VWF_UNIT], 0.0f, 2.0f);
+            float lv = lo + (hi - lo) * (float)g * 0.01f;
+            lv = un == 2 ? 16.0f + 2.19f * lv : un == 1 ? 2.55f * lv : lv;
+            swprintf(t, 16, hi - lo < 20.0f && !un ? L"%.1f" : L"%.0f", (double)lv);
             flush_text(s, (RECT){ px + 4, gy - 8, pr.left - 4, gy + 8 }, t, th->text_muted, f_sm, DT_RIGHT | DT_VCENTER);
         }
     }
-    const wchar_t* lab = mode == RATA_VWF_LUMA ? L"Luma (Rec. 709)  ·  0–100 %" : mode == RATA_VWF_PARADE ? L"R  ·  G  ·  B parade  ·  0–100 %" : L"RGB overlaid  ·  0–100 %";
+    const wchar_t* lab = mode == RATA_VWF_YCBCR ? L"Y  \u00B7  Cb  \u00B7  Cr parade" : mode == RATA_VWF_LUMA ? L"Luma (Rec. 709)"
+                       : mode == RATA_VWF_PARADE ? L"R  \u00B7  G  \u00B7  B parade" : L"RGB overlaid";
     wchar_t t[128];
-    swprintf(t, 128, L"%ls  ·  %u×%u%ls", lab, iw, ih, full ? L"" : L" preview");
+    swprintf(t, 128, L"%ls  \u00B7  %.4g\u2013%.4g %%  \u00B7  %u\u00D7%u%ls", lab, (double)lo, (double)hi, iw, ih, full ? L"" : L" preview");
+    if (PtInRect(&pr, mpt) && mpt.y >= pr.top + 2 && mpt.y < pr.top + 2 + H) {
+        float lv = hi - (hi - lo) * (float)(mpt.y - pr.top - 2) / (float)(H - 1);
+        hline(s, pr.left + 1, pr.right - 1, mpt.y, th->text_soft, 0.6f);
+        swprintf(t, 128, L"%.1f %%  \u00B7  code %.0f  \u00B7  video level %.0f", (double)lv, (double)(lv * 2.55f), (double)(16.0f + 2.19f * lv));
+    }
     flush_text(s, (RECT){ px + 12, pr.bottom + 4, px + pw - 14, pr.bottom + 22 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return pr.bottom + 30;
 }
 
-static void ycc709(float r, float g, float b, float* cb, float* cr) {
-    float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-    *cb = (b - y) / 1.8556f;
-    *cr = (r - y) / 1.5748f;
+/* The lines under the Vectorscope, the same for its three views */
+static int color_lines(RataSurface* s, const RataTheme* th, HFONT f_sm, const ColorStats* c, int px, int pw, int y) {
+    wchar_t t[160];
+    const UINT f = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+    float cct, duv;
+    swprintf(t, 160, L"Saturation %.0f %%  \u00B7  %.0f %% of the picture above half", (double)(c->sat_mean * 100.0f), (double)(c->sat_high * 100.0f));
+    flush_text(s, (RECT){ px + 12, y, px + pw - 14, y + 18 }, t, th->text_soft, f_sm, f);
+    if (c->skin_share < 0.005f) wcscpy(t, L"Skin tones: none to speak of");
+    else swprintf(t, 160, L"Skin tones %.0f %%  \u00B7  %+.1f\u00B0 from the line  \u00B7  luma %.0f %%", (double)(c->skin_share * 100.0f), (double)c->skin_off, (double)(c->skin_luma * 100.0f));
+    flush_text(s, (RECT){ px + 12, y + 18, px + pw - 14, y + 36 }, t, th->text_soft, f_sm, f);
+    if (c->white[2] <= 0.002f) wcscpy(t, L"White: no bright neutral area");
+    else if (cct_of_xy(c->white[0], c->white[1], &cct, &duv))
+        swprintf(t, 160, L"White %.0f K  \u00B7  Duv %+.3f  \u00B7  xy %.4f  %.4f", (double)cct, (double)duv, (double)c->white[0], (double)c->white[1]);
+    else swprintf(t, 160, L"White xy %.4f  %.4f", (double)c->white[0], (double)c->white[1]);
+    flush_text(s, (RECT){ px + 12, y + 36, px + pw - 14, y + 54 }, t, th->text_soft, f_sm, f);
+    return y + 62;
 }
 
 static int vectorscope_render(RataSurface* s, const RataTheme* th, HFONT f_sm, const RataNode* nd,
@@ -1020,13 +1914,24 @@ static int vectorscope_render(RataSurface* s, const RataTheme* th, HFONT f_sm, c
     static uint32_t c_frame;
     static int c_side;
     static float c_zoom;
-    float zoom = kZoom[(int)clampf(v[RATA_VVS_ZOOM], 0.0f, 2.0f)];
+    float zoom = kZoom[(int)clampf(v[RATA_VVS_ZOOM], 0.0f, 2.0f)] * clampf(v[RATA_VVS_FINE], 1.0f, 2.0f);
+    static ColorStats cs;
+    static uint32_t cs_frame;
+    if (cs_frame != g_frame_id) { color_stats(img, iw, ih, &cs); cs_frame = g_frame_id; }
     int side = pw - 40;
     if (side > 240) side = 240;
     if (side > SQ_MAX) side = SQ_MAX;
     if (side < 60) return y;
     RECT pr = { px + (pw - side) / 2, y, px + (pw - side) / 2 + side, y + side };
     frame_box(s, th, pr);
+    int view = (int)clampf(v[RATA_VVS_VIEW], 0.0f, 2.0f);
+    if (view != RATA_VVS_CBCR) {
+        cie_draw(s, th, f_sm, pr, side, img, iw * ih, view == RATA_VVS_UV, zoom, 0.3f + 6.0f * v[RATA_VVS_INTENSITY] * 0.01f, v[RATA_VVS_GAMUTS] >= 0.5f, &cs);
+        wchar_t ct[128];
+        swprintf(ct, 128, L"%ls  \u00B7  %.3gx  \u00B7  %u\u00D7%u%ls", view == RATA_VVS_UV ? L"CIE 1976 u'v'" : L"CIE 1931 xy", (double)zoom, iw, ih, full ? L"" : L" preview");
+        flush_text(s, (RECT){ px + 12, pr.bottom + 4, px + pw - 14, pr.bottom + 22 }, ct, th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        return color_lines(s, th, f_sm, &cs, px, pw, pr.bottom + 22);
+    }
     float cx = 0.5f * (float)side, cy = 0.5f * (float)side;
     float rad = 0.9f * (float)side * zoom;            /* chroma 0.5 reaches 0.45 side at 1x */
     static uint32_t n[SQ_MAX * SQ_MAX];
@@ -1090,7 +1995,8 @@ static int vectorscope_render(RataSurface* s, const RataTheme* th, HFONT f_sm, c
         static const wchar_t* kL[6] = { L"R", L"Yl", L"G", L"Cy", L"B", L"Mg" };
         for (int t = 0; t < 6; ++t) {
             float cb, cr;
-            ycc709(kT[t][0], kT[t][1], kT[t][2], &cb, &cr);
+            float tl = v[RATA_VVS_LEVEL] >= 0.5f ? 1.0f / 0.75f : 1.0f;
+            ycc709(kT[t][0] * tl, kT[t][1] * tl, kT[t][2] * tl, &cb, &cr);
             float tx = ccx + cb * rad, ty = ccy - cr * rad;
             if (tx < (float)pr.left + 6 || tx > (float)pr.right - 6 || ty < (float)pr.top + 6 || ty > (float)pr.bottom - 6) continue;
             RECT b = { (int)tx - 5, (int)ty - 5, (int)tx + 5, (int)ty + 5 };
@@ -1101,10 +2007,10 @@ static int vectorscope_render(RataSurface* s, const RataTheme* th, HFONT f_sm, c
         }
     }
     wchar_t t[128];
-    swprintf(t, 128, L"Cb / Cr (Rec. 709)  ·  %gx%ls  ·  %u×%u%ls", (double)zoom, v[RATA_VVS_TARGETS] >= 0.5f ? L"  ·  75 % targets" : L"",
-             iw, ih, full ? L"" : L" preview");
-    flush_text(s, (RECT){ px + 12, pr.bottom + 4, px + pw - 14, pr.bottom + 22 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-    return pr.bottom + 30;
+    swprintf(t, 128, L"Cb / Cr (Rec. 709)  \u00B7  %.3gx%ls  \u00B7  %u\u00D7%u%ls", (double)zoom,
+             v[RATA_VVS_TARGETS] < 0.5f ? L"" : v[RATA_VVS_LEVEL] >= 0.5f ? L"  \u00B7  100 % targets" : L"  \u00B7  75 % targets", iw, ih, full ? L"" : L" preview");
+    flush_text(s, (RECT){ px + 12, pr.bottom + 4, px + pw - 14, pr.bottom + 22 }, t, th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    return color_lines(s, th, f_sm, &cs, px, pw, pr.bottom + 22);
 }
 
 /* ---- palette ---------------------------------------------------------------------------------
@@ -1553,6 +2459,7 @@ typedef struct AtState {
     float    fx[12], fy[12];
     int      nf;
     float    focus, thirds;
+    float    mx, my, left, top;        /* center of visual weight (0..1) and the share left of / above the middle */
 } AtState;
 static AtState g_at = { .frame = 0xFFFFFFFFu };
 
@@ -1658,6 +2565,20 @@ static void at_analyze(const uint32_t* img, uint32_t iw, uint32_t ih, int fix_n,
     memcpy(m3, E, sizeof(float) * (size_t)n);
     box_blur(m3, w, h, 2, tt);
     sal_norm(m3, n);
+    /* visual weight: what draws the eye, before the center bias */
+    double mw = 0.0, mwx = 0.0, mwy = 0.0, ml = 0.0, mt = 0.0;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            double q = (double)m1[y * w + x] + m2[y * w + x] + m3[y * w + x];
+            mw += q; mwx += q * (x + 0.5); mwy += q * (y + 0.5);
+            ml += 2 * x + 1 < w ? q : 2 * x + 1 == w ? 0.5 * q : 0.0;
+            mt += 2 * y + 1 < h ? q : 2 * y + 1 == h ? 0.5 * q : 0.0;
+        }
+    bool any = mw > 1e-9;
+    A->mx = any ? (float)(mwx / mw / w) : 0.5f;
+    A->my = any ? (float)(mwy / mw / h) : 0.5f;
+    A->left = any ? (float)(ml / mw) : 0.5f;
+    A->top = any ? (float)(mt / mw) : 0.5f;
     const float sig = 0.3f;
     float mx = 1e-9f;
     for (int y = 0; y < h; ++y)
@@ -1728,6 +2649,78 @@ static COLORREF heat_col(float v) {
     return RGB((int)(k[i][0] + (k[i + 1][0] - k[i][0]) * f), (int)(k[i][1] + (k[i + 1][1] - k[i][1]) * f), (int)(k[i][2] + (k[i + 1][2] - k[i][2]) * f));
 }
 
+/* How far the picture leans, from its near-horizontal edges: the vertical gradient is summed along
+   lines of every slope within 15 degrees; the slope where the sums pile up into a few strong lines
+   is that of the horizon. Degrees, + when the right side is lower. at: where the strongest line
+   crosses the middle (0..1 from the top). False when no slope stands out. */
+#define HZ_W 320
+#define HZ_H 320
+
+static float hz_score(const float* g, int w, int h, float deg, int* line) {
+    float sum[HZ_H * 2], t = tanf(deg * (float)AN_PI / 180.0f);
+    int cnt[HZ_H * 2];
+    int off = HZ_H / 2, n = h + HZ_H;
+    memset(sum, 0, sizeof(sum));
+    memset(cnt, 0, sizeof(cnt));
+    for (int x = 0; x < w; ++x) {
+        int sh = off - (int)lroundf(((float)x + 0.5f - 0.5f * (float)w) * t);
+        for (int y = 0; y < h; ++y) { sum[sh + y] += g[y * w + x]; cnt[sh + y]++; }
+    }
+    float s = 0.0f, best = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        if (cnt[i] < w / 3) continue;
+        float q = sum[i] * sum[i] / (float)cnt[i];
+        s += q;
+        if (q > best) { best = q; if (line) *line = i - off; }
+    }
+    return s;
+}
+
+static bool horizon_find(const uint32_t* img, uint32_t iw, uint32_t ih, float* deg, float* at) {
+    static float L[HZ_W * HZ_H], g[HZ_W * HZ_H];
+    uint32_t big = iw > ih ? iw : ih, k = (big + HZ_W - 1) / HZ_W;
+    if (k < 1) k = 1;
+    int w = (int)(iw / k), h = (int)(ih / k);
+    if (w < 32 || h < 32) return false;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint32_t s = 0;
+            for (uint32_t yy = 0; yy < k; ++yy) {
+                const uint32_t* row = img + (size_t)((uint32_t)y * k + yy) * iw + (uint32_t)x * k;
+                for (uint32_t xx = 0; xx < k; ++xx) { uint32_t p = row[xx]; s += 54u * ((p >> 16) & 255u) + 183u * ((p >> 8) & 255u) + 19u * (p & 255u); }
+            }
+            L[y * w + x] = (float)s / (256.0f * 255.0f * (float)(k * k));
+        }
+    double e = 0.0;
+    memset(g, 0, sizeof(g));
+    for (int y = 1; y < h - 1; ++y)
+        for (int x = 0; x < w; ++x) {
+            float d = L[(y + 1) * w + x] - L[(y - 1) * w + x];
+            g[y * w + x] = d;
+            e += (double)d * d;
+        }
+    if (e < 1e-5 * (double)(w * h)) return false;
+    float best = 0.0f, ba = 0.0f, mean = 0.0f;
+    for (int i = -15; i <= 15; ++i) {
+        float q = hz_score(g, w, h, (float)i, NULL);
+        mean += q / 31.0f;
+        if (q > best) { best = q; ba = (float)i; }
+    }
+    /* finer around the best: half, quarter, eighth of a degree, then a parabola through three */
+    for (float st = 0.5f; st > 0.1f; st *= 0.5f) {
+        float q0 = hz_score(g, w, h, ba - st, NULL), q1 = hz_score(g, w, h, ba + st, NULL);
+        if (q0 > best && q0 >= q1) { best = q0; ba -= st; }
+        else if (q1 > best) { best = q1; ba += st; }
+    }
+    float q0 = hz_score(g, w, h, ba - 0.25f, NULL), q1 = hz_score(g, w, h, ba + 0.25f, NULL), dn = q0 - 2.0f * best + q1;
+    if (dn < -1e-9f) ba += clampf(0.5f * (q0 - q1) / dn, -0.5f, 0.5f) * 0.25f;
+    int line = h / 2;
+    float q = hz_score(g, w, h, ba, &line);
+    *deg = ba;
+    *at = clampf(((float)line + 0.5f) / (float)h, 0.0f, 1.0f);
+    return (q > best ? q : best) > 2.0f * mean && fabsf(ba) < 14.9f;
+}
+
 static int attention_render(RataSurface* s, const RataTheme* th, HFONT f_sm, const RataNode* nd,
                             const uint32_t* img, uint32_t iw, uint32_t ih, bool full, int px, int pw, int y) {
     const float* v = nd->fx.val;
@@ -1789,6 +2782,34 @@ static int attention_render(RataSurface* s, const RataTheme* th, HFONT f_sm, con
     }
     int yt = pr.bottom + 6;
     wchar_t t[128];
+    if (v[RATA_VAT_BALANCE] >= 0.5f) {
+        float bx = (float)pr.left + A->mx * (float)bw, by = (float)pr.top + A->my * (float)bh;
+        vline(s, (pr.left + pr.right) / 2, pr.top + 1, pr.bottom - 1, RGB(255, 255, 255), 0.25f);
+        hline(s, pr.left + 1, pr.right - 1, (pr.top + pr.bottom) / 2, RGB(255, 255, 255), 0.25f);
+        circle_outline(s, bx, by, 7.0f, RGB(0, 0, 0), 0.7f);
+        circle_outline(s, bx, by, 6.0f, th->accent_hi, 1.0f);
+        rata_draw_circle_aa(s, bx, by, 2.0f, th->accent_hi, 1.0f);
+        float off = fmaxf(fabsf(A->left - 0.5f), fabsf(A->top - 0.5f));
+        swprintf(t, 128, L"Weight  left %.0f / right %.0f  \u00B7  top %.0f / bottom %.0f %%  \u00B7  %ls", (double)(A->left * 100.0f), (double)(100.0f - A->left * 100.0f),
+                 (double)(A->top * 100.0f), (double)(100.0f - A->top * 100.0f), off < 0.08f ? L"balanced" : off < 0.2f ? L"leaning" : L"one-sided");
+        flush_text(s, (RECT){ px + 12, yt, px + pw - 14, yt + 18 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        yt += 18;
+    }
+    if (v[RATA_VAT_LEVEL] >= 0.5f) {
+        static uint32_t hz_frame;
+        static bool hz_ok;
+        static float hz_deg, hz_at;
+        if (hz_frame != g_frame_id) { hz_ok = horizon_find(img, iw, ih, &hz_deg, &hz_at); hz_frame = g_frame_id; }
+        if (hz_ok) {
+            float dy = 0.5f * (float)bw * tanf(hz_deg * (float)AN_PI / 180.0f), yc = (float)pr.top + hz_at * (float)bh;
+            bool lev = fabsf(hz_deg) < 0.3f;
+            clip_line(s, pr, (float)pr.left, yc - dy, (float)pr.right, yc + dy, 1.4f, lev ? kColOk : th->accent_hi, 0.95f);
+            if (lev) wcscpy(t, L"Horizon level");
+            else swprintf(t, 128, L"Horizon %.1f\u00B0, %ls side lower", (double)fabsf(hz_deg), hz_deg > 0.0f ? L"right" : L"left");
+        } else wcscpy(t, L"Horizon: no clear line");
+        flush_text(s, (RECT){ px + 12, yt, px + pw - 14, yt + 18 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        yt += 18;
+    }
     const wchar_t* fw = A->focus >= 0.45f ? L"one clear subject" : A->focus >= 0.3f ? L"a few focal points" : L"spread out, busy";
     swprintf(t, 128, L"Focus %.0f %%  ·  %ls", (double)(A->focus * 100.0f), fw);
     flush_text(s, (RECT){ px + 12, yt, px + pw - 14, yt + 18 }, t, A->focus >= 0.3f ? th->text : th->accent_hi, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
@@ -1980,7 +3001,7 @@ int rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT 
     if (!s || !th || !nd || !rata_node_is_analyzer(nd)) return y;
     if (nd->kind == RATA_NODE_AUDIO_PROC) {
         if (nd->proc_type == RATA_APROC_TUNER || !audio) return y;
-        if (nd->proc_type != RATA_APROC_LOUDNESS) {   /* Loudness reads its own meter */
+        if (nd->proc_type != RATA_APROC_LOUDNESS && !(nd->bypass && rata_node_can_bypass(nd))) {   /* Loudness reads its own meter; one that rests does not listen */
             rata_audio_tap_set(audio, node_idx);
             g_tap_used = true;
         }
@@ -1992,6 +3013,8 @@ int rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT 
         case RATA_APROC_STEREO:   return stereo_render(s, th, f_sm, audio, nd, px, pw, y);
         case RATA_APROC_LOUDNESS: return loudness_render(s, th, f_sm, f_big, audio, nd, node_idx, px, pw, y, mpt);
         case RATA_APROC_TONALITY: return tonality_render(s, th, f_sm, f_big, audio, nd, px, pw, y);
+        case RATA_APROC_DIAGNOSIS: g_diag_drawn = true; return rata_diagnosis_render(s, th, f_sm, f_big, audio, nd, node_idx, px, pw, y, mpt);
+        case RATA_APROC_MATCH: g_match_drawn = true; return rata_match_view_render(s, th, f_sm, f_big, audio, nd, node_idx, px, pw, y, mpt);
         default: return y;
         }
     }
@@ -2017,16 +3040,19 @@ int rata_analyzer_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT 
     }
     bool ok = img != NULL;
     switch (nd->proc_type) {
-    case RATA_VPROC_HISTOGRAM:   return ok ? histogram_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 150);
-    case RATA_VPROC_WAVEFORM:    return ok ? vwaveform_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 170);
+    case RATA_VPROC_HISTOGRAM:   return ok ? histogram_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y, mpt) : no_picture(s, th, f_sm, px, pw, y, 150);
+    case RATA_VPROC_WAVEFORM:    return ok ? vwaveform_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y, mpt) : no_picture(s, th, f_sm, px, pw, y, 170);
     case RATA_VPROC_VECTORSCOPE: return ok ? vectorscope_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 200);
     case RATA_VPROC_PALETTE:     return ok ? palette_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 200);
     case RATA_VPROC_ATTENTION:   return ok ? attention_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y) : no_picture(s, th, f_sm, px, pw, y, 200);
+    case RATA_VPROC_ASSIST:      return ok ? monitor_render(s, th, f_sm, nd, img, iw, ih, full, px, pw, y, mpt) : no_picture(s, th, f_sm, px, pw, y, 200);
     default: return y;
     }
 }
 
 bool rata_analyzer_click(POINT pt) {
+    if (g_an.node >= 0 && g_an.kind == RATA_NODE_AUDIO_PROC && g_an.type == RATA_APROC_DIAGNOSIS) return rata_diagnosis_click(pt);
+    if (g_an.node >= 0 && g_an.kind == RATA_NODE_AUDIO_PROC && g_an.type == RATA_APROC_MATCH) return rata_match_view_click(pt);
     if (g_an.node >= 0 && g_an.ld_audio && g_an.type == RATA_APROC_LOUDNESS && g_an.kind == RATA_NODE_AUDIO_PROC && PtInRect(&g_an.ld_reset, pt)) {
         rata_audio_loudness_reset(g_an.ld_audio, g_an.ld_node);
         return true;
@@ -2039,6 +3065,9 @@ void rata_analyzer_frame_end(struct RataAudioEngine* audio) {
     if (!g_audio_drawn && g_an.kind == RATA_NODE_AUDIO_PROC) g_an.node = -1;
     /* No video analyzer on screen: give back the output-resolution analysis frame (~8 MB) */
     if (!g_video_drawn && g_full) { free(g_full); g_full = NULL; g_full_seq = 0xFFFFFFFFu; }
+    if (!g_diag_drawn) rata_diagnosis_close();
+    if (!g_match_drawn) rata_match_view_close();
+    g_diag_drawn = g_match_drawn = false;
     g_tap_used = false;
     g_audio_drawn = false;
     g_video_drawn = false;

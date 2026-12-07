@@ -30,16 +30,21 @@ if errorlevel 1 (
 )
 
 echo [RATA] Building bin\rata.exe...
-"%GCC%" -std=c99 -O2 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src ^
+"%GCC%" -std=c99 -O3 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src ^
     src\app\rata_main.c ^
     src\common\rata_config.c ^
     src\common\rata_graph.c ^
     src\common\rata_variant.c ^
+    src\common\rata_arrange.c ^
     src\common\rata_asio_reg.c ^
     src\audio\rata_devices.c ^
     src\audio\rata_pitch.c ^
+    src\audio\rata_pitchx.c ^
     src\audio\rata_autotune.c ^
     src\audio\rata_tonality.c ^
+    src\audio\rata_saturation.c ^
+    src\audio\rata_repair.c ^
+    src\audio\rata_match.c ^
     src\audio\rata_midi.c ^
     src\audio\processors\rata_proc.c ^
     src\audio\processors\rata_proc_tuner.c ^
@@ -47,7 +52,10 @@ echo [RATA] Building bin\rata.exe...
     src\audio\processors\rata_proc_autotune.c ^
     src\audio\processors\rata_proc_vibrato.c ^
     src\audio\processors\rata_proc_pitch.c ^
+    src\audio\processors\rata_proc_pitchx.c ^
     src\audio\processors\rata_proc_eq.c ^
+    src\audio\processors\rata_proc_equalizer.c ^
+    src\audio\processors\rata_proc_denoise.c ^
     src\audio\processors\rata_proc_compressor.c ^
     src\audio\processors\rata_proc_limiter.c ^
     src\audio\processors\rata_proc_normalize.c ^
@@ -64,22 +72,28 @@ echo [RATA] Building bin\rata.exe...
     src\audio\processors\rata_proc_modulation.c ^
     src\audio\processors\rata_proc_filter.c ^
     src\audio\processors\rata_proc_fx.c ^
+    src\audio\rata_resample.c ^
+    src\audio\rata_wasapi.c ^
     src\audio\rata_audio.c ^
     src\video\rata_screen.c ^
     src\video\rata_gpu.c ^
+    src\video\rata_wgc.c ^
     src\video\rata_vfx.c ^
     src\media\rata_mfile.c ^
     src\media\rata_wav.c ^
     src\media\rata_flac.c ^
     src\media\rata_jpeg.c ^
     src\media\rata_avi.c ^
+    src\media\rata_mp4.c ^
     src\video\rata_export.c ^
     src\video\rata_stream.c ^
     src\stream\rata_net.c ^
     src\stream\rata_rtmp.c ^
     src\stream\rata_avenc.c ^
+    src\stream\rata_videnc.c ^
     src\vcam\rata_vcam.c ^
     src\ui\rata_draw.c ^
+    src\ui\rata_uigpu.c ^
     src\ui\rata_svg_icons.c ^
     src\ui\rata_canvas.c ^
     src\ui\rata_menu.c ^
@@ -87,6 +101,9 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_hotkeys.c ^
     src\ui\rata_varpanel.c ^
     src\ui\rata_analyzer.c ^
+    src\ui\rata_diagnosis.c ^
+    src\ui\rata_match_view.c ^
+    src\ui\rata_underlay.c ^
     src\ui\rata_catalog.c ^
     src\ui\rata_library.c ^
     src\ui\rata_textedit.c ^
@@ -117,6 +134,7 @@ if errorlevel 1 (
 echo [RATA] Building bin\RataAsio64.dll...
 "%GCC%" -std=c99 -O2 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src -shared -static-libgcc ^
     src\asio\rata_asio_dll.c ^
+    src\audio\rata_resample.c ^
     src\common\rata_asio_reg.c ^
     src\asio\rata_asio64.def ^
     -o bin\RataAsio64.dll ^
@@ -129,6 +147,7 @@ if errorlevel 1 (
 echo [RATA] Building bin\RataAsio32.dll...
 "%GCC32%" -std=c99 -O2 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src -shared -static-libgcc -Wl,--kill-at ^
     src\asio\rata_asio_dll.c ^
+    src\audio\rata_resample.c ^
     src\common\rata_asio_reg.c ^
     src\asio\rata_asio32.def ^
     -o bin\RataAsio32.dll ^

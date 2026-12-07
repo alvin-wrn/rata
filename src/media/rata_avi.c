@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define SEG_LIMIT   0x3F000000ull   /* bytes per RIFF segment (keeps every offset well inside 32 bits) */
-#define SUPER_SLOTS 512             /* super index entries per stream: 512 segments, about 500 GB */
+#define SUPER_SLOTS 4096            /* super index entries per stream: 4096 segments, about 4 TB */
 
 typedef struct IxEntry { uint32_t off, size; } IxEntry;            /* size bit 31 = not a key frame */
 typedef struct Idx1Entry { char id[4]; uint32_t flags, off, size; } Idx1Entry;
@@ -24,13 +24,14 @@ typedef struct Stream {
 struct RataAviWriter {
     RataMFile     f;
     RataAviConfig c;
-    Stream        s[2];      /* 0 video, 1 audio */
+    Stream        s[1 + RATA_AVI_MAX_AUDIO];      /* video, then the audio */
     int           ns;
-    int           vi, ai;    /* stream numbers or -1 */
+    int           vi, ai;    /* stream numbers (the first audio) or -1 */
     int           seg;
     uint64_t      riff_at;   /* current RIFF header */
     uint64_t      movi_at;   /* current movi LIST header */
     uint64_t      avih_at, dmlh_at;
+    uint64_t      end_at;    /* end of the last chunk of the open segment */
     uint64_t      first_frames;   /* video frames in the first segment (avih) */
     Idx1Entry*    idx1;
     size_t        nidx1, capidx1;
@@ -111,6 +112,16 @@ static void write_strl(RataAviWriter* w, int k) {
         put_chunk_hdr(f, "strf", (uint32_t)n);
         rata_mf_write(f, wf, n);
     }
+    const char* nm = vid ? NULL : w->c.audio_names[k - w->ai];
+    if (nm && nm[0]) {                                           /* name of the track, in the system's code page */
+        wchar_t wn[64] = L"";
+        char    an[128] = "";
+        MultiByteToWideChar(CP_UTF8, 0, nm, -1, wn, 63);
+        WideCharToMultiByte(CP_ACP, 0, wn, -1, an, 127, NULL, NULL);
+        uint32_t n = (uint32_t)strlen(an) + 1u;
+        put_chunk_hdr(f, "strn", n);
+        rata_mf_write(f, an, n + (n & 1u));
+    }
     /* super index with room for SUPER_SLOTS segments, filled in as segments close */
     uint32_t isz = 24 + 16 * SUPER_SLOTS;
     s->super_at = rata_mf_tell(f);
@@ -132,12 +143,24 @@ static void begin_segment(RataAviWriter* w) {
     RataMFile* f = &w->f;
     if (w->seg > 0) w->riff_at = open_list(f, "RIFF", "AVIX");
     w->movi_at = open_list(f, "LIST", "movi");
+    w->end_at  = rata_mf_tell(f);
     for (int k = 0; k < w->ns; ++k) { w->s[k].nix = 0; w->s[k].seg_dur = 0; }
 }
 
-/* writes the segment's ix## chunks, closes movi (plus idx1 in the first one) and RIFF */
-static void end_segment(RataAviWriter* w) {
+/* bytes the indexes of the open segment take, with room for `more` chunks per stream */
+static uint64_t index_bytes(const RataAviWriter* w, size_t more) {
+    uint64_t n = 0;
+    for (int i = 0; i < w->ns; ++i) n += 32 + 8 * (w->s[i].nix + more);
+    if (w->seg == 0) n += 16 * (w->nidx1 + more) + 8;
+    return n;
+}
+
+/* writes the segment's ix## chunks, closes movi (plus idx1 in the first one) and RIFF. The
+   super index names the segment only once all of it is in the file; after a failure nothing
+   has changed and the segment can be closed again in less room. */
+static bool end_segment(RataAviWriter* w) {
     RataMFile* f = &w->f;
+    uint8_t  sup[1 + RATA_AVI_MAX_AUDIO][16];
     for (int k = 0; k < w->ns; ++k) {
         Stream* s = &w->s[k];
         if (!s->nix) continue;
@@ -155,17 +178,11 @@ static void end_segment(RataAviWriter* w) {
         rata_put_le64(h + 12, w->riff_at);                       /* base offset */
         rata_mf_write(f, h, 24);
         for (size_t i = 0; i < s->nix; ++i) { rata_mf_le32(f, s->ix[i].off); rata_mf_le32(f, s->ix[i].size); }
-        if (s->nsuper < SUPER_SLOTS) {
-            uint8_t e[16];
-            rata_put_le64(e, at);
-            rata_put_le32(e + 8, sz + 8);
-            rata_put_le32(e + 12, (uint32_t)s->seg_dur);
-            rata_mf_patch(f, s->super_at + 8 + 24 + 16u * (uint32_t)s->nsuper, e, 16);
-            ++s->nsuper;
-            rata_mf_patch32(f, s->super_at + 8 + 4, (uint32_t)s->nsuper);
-        }
+        rata_put_le64(sup[k], at);
+        rata_put_le32(sup[k] + 8, sz + 8);
+        rata_put_le32(sup[k] + 12, (uint32_t)s->seg_dur);
     }
-    close_list(f, w->movi_at);
+    uint64_t movi_end = rata_mf_tell(f);
     if (w->seg == 0) {
         put_chunk_hdr(f, "idx1", (uint32_t)(w->nidx1 * 16));
         for (size_t i = 0; i < w->nidx1; ++i) {
@@ -174,18 +191,59 @@ static void end_segment(RataAviWriter* w) {
             rata_mf_le32(f, w->idx1[i].off);
             rata_mf_le32(f, w->idx1[i].size);
         }
-        w->first_frames = w->vi >= 0 ? w->s[w->vi].length : 0;
     }
+    if (!rata_mf_flush(f)) return false;
+    rata_mf_patch32(f, w->movi_at + 4, (uint32_t)(movi_end - w->movi_at - 8));
     close_list(f, w->riff_at);
+    for (int k = 0; k < w->ns; ++k) {
+        Stream* s = &w->s[k];
+        if (!s->nix) continue;
+        rata_mf_patch(f, s->super_at + 8 + 24 + 16u * (uint32_t)s->nsuper, sup[k], 16);
+        ++s->nsuper;
+        rata_mf_patch32(f, s->super_at + 8 + 4, (uint32_t)s->nsuper);
+    }
+    if (w->seg == 0) w->first_frames = w->vi >= 0 ? w->s[w->vi].length : 0;
     ++w->seg;
+    return !f->failed;
+}
+
+/* Takes back the last chunk of the open segment; returns the end of what is left */
+static uint64_t drop_last(RataAviWriter* w) {
+    int k = -1;
+    for (int i = 0; i < w->ns; ++i) {
+        const Stream* s = &w->s[i];
+        if (s->nix && (k < 0 || s->ix[s->nix - 1].off > w->s[k].ix[w->s[k].nix - 1].off)) k = i;
+    }
+    if (k < 0) return w->movi_at + 12;
+    Stream* s = &w->s[k];
+    const IxEntry* e = &s->ix[--s->nix];
+    uint64_t ticks = k == w->vi ? 1u : (e->size & 0x7FFFFFFFu) / w->block_align;
+    s->seg_dur -= ticks;
+    s->length  -= ticks;
+    if (w->seg == 0 && w->nidx1) w->nidx1--;
+    return w->riff_at + e->off - 8u;
+}
+
+/* Disk full: as many whole chunks as leave room for their index */
+static void recover(RataAviWriter* w) {
+    RataMFile* f = &w->f;
+    uint64_t end = w->end_at;
+    size_t   left = 0;
+    for (int i = 0; i < w->ns; ++i) left += w->s[i].nix;
+    while (left && end + index_bytes(w, 0) > f->disk) { end = drop_last(w); --left; }
+    if (!left && w->seg > 0) {                       /* nothing of this segment: the file ends before it */
+        rata_mf_rewind(f, w->riff_at);
+        return;
+    }
+    if (rata_mf_rewind(f, end)) end_segment(w);
 }
 
 RataAviWriter* rata_avi_open(const wchar_t* path, const RataAviConfig* cfg) {
-    if (!cfg || (!cfg->has_video && !cfg->has_audio)) return NULL;
+    if (!cfg || cfg->audio_tracks < 0 || cfg->audio_tracks > RATA_AVI_MAX_AUDIO || (!cfg->has_video && !cfg->audio_tracks)) return NULL;
     if (cfg->has_video && (cfg->width < 1 || cfg->height < 1 || cfg->width > 32767 || cfg->height > 32767 ||
                            !cfg->fps_num || !cfg->fps_den || cfg->vcodec < 0 || cfg->vcodec >= RATA_AVI_VCODEC_COUNT))
         return NULL;
-    if (cfg->has_audio && (cfg->channels < 1 || cfg->channels > RATA_PCM_MAX_CH || cfg->rate < 1000 ||
+    if (cfg->audio_tracks && (cfg->channels < 1 || cfg->channels > RATA_PCM_MAX_CH || cfg->rate < 1000 ||
                            cfg->afmt < 0 || cfg->afmt >= RATA_PCM_COUNT))
         return NULL;
     RataAviWriter* w = (RataAviWriter*)calloc(1, sizeof(*w));
@@ -196,12 +254,15 @@ RataAviWriter* rata_avi_open(const wchar_t* path, const RataAviConfig* cfg) {
         w->vi = w->ns++;
         memcpy(w->s[w->vi].id, cfg->vcodec == RATA_AVI_MJPEG ? "00dc" : "00db", 4);
     }
-    if (cfg->has_audio) {
-        w->ai = w->ns++;
-        w->s[w->ai].id[0] = '0';
-        w->s[w->ai].id[1] = (char)('0' + w->ai);
-        memcpy(w->s[w->ai].id + 2, "wb", 2);
+    if (cfg->audio_tracks) {
+        w->ai = w->ns;
         w->block_align = (uint32_t)(cfg->channels * rata_pcm_bytes(cfg->afmt));
+    }
+    for (int a = 0; a < cfg->audio_tracks; ++a) {
+        int k = w->ns++;
+        w->s[k].id[0] = (char)('0' + k / 10);
+        w->s[k].id[1] = (char)('0' + k % 10);
+        memcpy(w->s[k].id + 2, "wb", 2);
     }
     if (!rata_mf_open(&w->f, path)) { free(w); return NULL; }
     RataMFile* f = &w->f;
@@ -236,22 +297,25 @@ static bool add_chunk(RataAviWriter* w, int k, const void* data, size_t size, bo
     RataMFile* f = &w->f;
     Stream* s = &w->s[k];
     uint64_t pos = rata_mf_tell(f);
-    uint64_t index_reserve = 0;
-    for (int i = 0; i < w->ns; ++i) index_reserve += 32 + 8 * (w->s[i].nix + 1);
-    if (w->seg == 0) index_reserve += 16 * (w->nidx1 + 1) + 8;
+    if (f->failed) { SetLastError(f->error); return false; }
+    uint64_t index_reserve = index_bytes(w, 1);
     size_t seg_chunks = 0;
     for (int i = 0; i < w->ns; ++i) seg_chunks += w->s[i].nix;
     if (pos + 8 + size + index_reserve - w->riff_at > SEG_LIMIT && seg_chunks > 0) {
-        end_segment(w);
+        if (w->seg + 1 >= SUPER_SLOTS) { SetLastError(ERROR_FILE_TOO_LARGE); return false; }
+        if (!end_segment(w)) { SetLastError(f->error); return false; }
         begin_segment(w);
         pos = rata_mf_tell(f);
     }
-    if (!grow((void**)&s->ix, &s->capix, s->nix + 1, sizeof(IxEntry))) return false;
+    if (!grow((void**)&s->ix, &s->capix, s->nix + 1, sizeof(IxEntry)) ||
+        (w->seg == 0 && !grow((void**)&w->idx1, &w->capidx1, w->nidx1 + 1, sizeof(Idx1Entry)))) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
     s->ix[s->nix].off = (uint32_t)(pos + 8 - w->riff_at);
     s->ix[s->nix].size = (uint32_t)size | (key ? 0u : 0x80000000u);
     ++s->nix;
     if (w->seg == 0) {
-        if (!grow((void**)&w->idx1, &w->capidx1, w->nidx1 + 1, sizeof(Idx1Entry))) return false;
         Idx1Entry* e = &w->idx1[w->nidx1++];
         memcpy(e->id, s->id, 4);
         e->flags = key ? 0x10u : 0u;                             /* AVIIF_KEYFRAME */
@@ -261,6 +325,7 @@ static bool add_chunk(RataAviWriter* w, int k, const void* data, size_t size, bo
     put_chunk_hdr(f, s->id, (uint32_t)size);
     if (size) rata_mf_write(f, data, size);
     if (size & 1u) rata_mf_u8(f, 0);
+    w->end_at = rata_mf_tell(f);
     s->seg_dur += ticks;
     s->length += ticks;
     if (size > s->max_chunk) s->max_chunk = (uint32_t)size;
@@ -271,16 +336,14 @@ bool rata_avi_video(RataAviWriter* w, const void* data, size_t size, bool key) {
     return w && add_chunk(w, w->vi, data, size, key, 1);
 }
 bool rata_avi_video_repeat(RataAviWriter* w) { return w && add_chunk(w, w->vi, NULL, 0, false, 1); }
-bool rata_avi_audio(RataAviWriter* w, const void* pcm, size_t bytes, uint32_t frames) {
-    return w && add_chunk(w, w->ai, pcm, bytes, true, frames);
+bool rata_avi_audio(RataAviWriter* w, int track, const void* pcm, size_t bytes, uint32_t frames) {
+    return w && track >= 0 && track < w->c.audio_tracks && add_chunk(w, w->ai + track, pcm, bytes, true, frames);
 }
 uint64_t rata_avi_video_frames(const RataAviWriter* w) { return (w && w->vi >= 0) ? w->s[w->vi].length : 0; }
 uint64_t rata_avi_size(const RataAviWriter* w) { return w ? rata_mf_tell(&w->f) : 0; }
 
-bool rata_avi_close(RataAviWriter* w) {
-    if (!w) return false;
+static void patch_lengths(RataAviWriter* w) {
     RataMFile* f = &w->f;
-    end_segment(w);
     uint32_t maxbuf = 0;
     for (int k = 0; k < w->ns; ++k) {
         Stream* s = &w->s[k];
@@ -295,7 +358,24 @@ bool rata_avi_close(RataAviWriter* w) {
         double secs = (double)w->s[w->vi].length * w->c.fps_den / w->c.fps_num;
         rata_mf_patch32(f, w->avih_at + 4, (uint32_t)((double)rata_mf_tell(f) / (secs > 0 ? secs : 1)));   /* max bytes/s (average) */
     }
-    bool ok = rata_mf_close(f);
+}
+
+bool rata_avi_refresh(RataAviWriter* w) {
+    if (!w || !rata_mf_flush(&w->f)) return false;
+    close_list(&w->f, w->movi_at);
+    close_list(&w->f, w->riff_at);
+    if (w->seg == 0 && w->vi >= 0) w->first_frames = w->s[w->vi].length;
+    patch_lengths(w);
+    return !w->f.failed;
+}
+
+bool rata_avi_close(RataAviWriter* w) {
+    if (!w) return false;
+    RataMFile* f = &w->f;
+    bool ok = !f->failed && end_segment(w);
+    if (!ok) recover(w);
+    patch_lengths(w);
+    ok = rata_mf_close(f) && ok;
     for (int k = 0; k < w->ns; ++k) free(w->s[k].ix);
     free(w->idx1);
     free(w);

@@ -72,4 +72,48 @@ void  rata_filter_update(void* p, const RataFxSettings* fx, uint32_t sr);
 void  rata_filter_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
 void  rata_filter_reset(void* p);
 
+/* Sidechain of the next process() call (interleaved stereo, NULL = the signal itself) */
+void  rata_comp_sidechain(void* p, const float* sc);
+void  rata_gate_sidechain(void* p, const float* sc);
+
+uint32_t rata_lim_latency(const RataFxSettings* fx, uint32_t sr);
+uint32_t rata_drive_latency(const void* p);
+uint32_t rata_mic_latency(const void* p);
+
+void* rata_equ_create(uint32_t sr);
+void  rata_equ_destroy(void* p);
+void  rata_equ_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_equ_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_equ_reset(void* p);
+/* Gain of every band now, dynamics included (dB) */
+void  rata_equ_band_gains(const void* p, float* db);
+/* Response of the bands (dB at each hz[k]); dyn_gain: gains now, or NULL for the settings */
+void  rata_equ_response(const RataFxSettings* fx, double sr, const float* dyn_gain, const float* hz, float* db, int n);
+
+void* rata_gain_create(uint32_t sr);
+void  rata_gain_destroy(void* p);
+void  rata_gain_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_gain_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_gain_reset(void* p);
+
+void* rata_norm_create(uint32_t sr);
+void  rata_norm_destroy(void* p);
+void  rata_norm_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_norm_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_norm_reset(void* p);
+void  rata_norm_meters(const void* p, float* in_db, float* gr_db);
+
+void* rata_ptx_create(uint32_t sr);
+void  rata_ptx_destroy(void* p);
+void  rata_ptx_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_ptx_reset(void* p);
+uint32_t rata_ptx_latency(const RataFxSettings* fx, uint32_t sr);
+
+void* rata_dns_create(uint32_t sr);
+void  rata_dns_destroy(void* p);
+void  rata_dns_update(void* p, const RataFxSettings* fx, uint32_t sr);
+void  rata_dns_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_dns_reset(void* p);
+void  rata_dns_meters(const void* p, float* in_db, float* gr_db);
+
 #endif

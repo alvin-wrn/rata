@@ -17,6 +17,7 @@
 
 #include "rata_fx_family.h"
 #include "rata_proc.h"
+#include "../rata_eq.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -44,8 +45,7 @@ typedef struct MicDesign {
 typedef struct Mic {
     float     sr;
     MicDesign ds;
-    RataEqBiquad eq[RATA_EQ_BANDS];
-    bool      eq_on;
+    RataEqBank eq;
     RataOs    os;
     float     ad_x1[2];
     double    ad_F1[2];
@@ -170,13 +170,13 @@ void rata_mic_response(const RataFxSettings* fx, double sr, const float* hz, flo
     if (!fx || !hz || !db || n <= 0) return;
     MicDesign m;
     mic_design(fx, sr, &m);
-    RataEqBiquad eq[RATA_EQ_BANDS];
-    bool eq_on = rata_eq_bank_design(eq, &fx->curve[RATA_MIC_C_RESP], (uint32_t)sr);
+    const RataEqCurve* ec = &fx->curve[RATA_MIC_C_RESP];
+    double lx = (ec->enabled && ec->num_pts >= 2 && ec->x_min > 0.0f && ec->x_max > ec->x_min) ? 1.0 / log((double)ec->x_max / (double)ec->x_min) : 0.0;
     double base = 20.0 * log10((double)m.gain * (double)m.pad_out + 1e-12);
     for (int k = 0; k < n; ++k) {
         double f = hz[k], s = base;
         for (int i = 0; i < m.nbq; ++i) s += rata_bq_mag_db(&m.bq[i], f, sr);
-        if (eq_on) s += rata_eq_bank_mag_db(eq, f, sr);
+        if (lx > 0.0) s += (double)rata_eq_eval(ec, (float)(log(f / (double)ec->x_min) * lx));   /* the bank follows the curve as drawn */
         db[k] = (float)s;
     }
 }
@@ -215,13 +215,15 @@ void rata_mic_destroy(void* p)
     free(m);
 }
 
+uint32_t rata_mic_latency(const void* p) { return p ? (uint32_t)((const Mic*)p)->os.latency : 0u; }
+
 void rata_mic_reset(void* p)
 {
     Mic* m = (Mic*)p;
     if (!m) return;
     rata_os_clear(&m->os);
     for (int i = 0; i < MIC_MAX_BQ; ++i) rata_bq_clear(&m->ds.bq[i]);
-    for (int b = 0; b < RATA_EQ_BANDS; ++b) m->eq[b].z1[0] = m->eq[b].z1[1] = m->eq[b].z2[0] = m->eq[b].z2[1] = 0.0f;
+    rata_eq_bank_clear(&m->eq);
     for (int c = 0; c < 2; ++c) { rata_dl_clear(&m->tof[c]); rata_dl_clear(&m->room[c]); }
     memset(m->ad_x1, 0, sizeof(m->ad_x1));
     memset(m->ad_F1, 0, sizeof(m->ad_F1));
@@ -243,7 +245,7 @@ void rata_mic_update(void* p, const RataFxSettings* fx, uint32_t sr)
         memcpy(nd.bq[i].s2, m->ds.bq[i].s2, sizeof(nd.bq[i].s2));
     }
     m->ds = nd;
-    m->eq_on = rata_eq_bank_design(m->eq, &fx->curve[RATA_MIC_C_RESP], sr);
+    rata_eq_bank_design(&m->eq, &fx->curve[RATA_MIC_C_RESP], sr);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -341,7 +343,7 @@ void rata_mic_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
     }
     rata_os_down(&m->os, u, lr, n);
 
-    if (m->eq_on) rata_eq_bank_process(m->eq, lr, n);
+    rata_eq_bank_process(&m->eq, lr, n);
 
     /* Self noise, levels, latency-aligned mix */
     const float nz = ds->noise;

@@ -1,5 +1,5 @@
 /* Dispatcher of the table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic,
-   Transient Shaper, Gate, Modulation, Filter). One heap instance per node, created outside the audio thread for the
+   Transient Shaper, dynamics, Modulation, Filter, EQ, Gain, Normalize, Noise Reduction). One heap instance per node, created outside the audio thread for the
    engine's sample rate; in the audio thread a change of the node's settings is detected with
    one memcmp per block and only then are coefficients recomputed. */
 
@@ -33,6 +33,9 @@ static void impl_update(RataFxDsp* f, const RataFxSettings* fx)
     case RATA_APROC_GATE:       rata_gate_update(f->impl, fx, f->sr);          break;
     case RATA_APROC_MODULATION: rata_mod_update(f->impl, fx, f->sr);           break;
     case RATA_APROC_FILTER:     rata_filter_update(f->impl, fx, f->sr);        break;
+    case RATA_APROC_EQ:         rata_equ_update(f->impl, fx, f->sr);           break;
+    case RATA_APROC_GAIN:       rata_gain_update(f->impl, fx, f->sr);          break;
+    case RATA_APROC_DENOISE:    rata_dns_update(f->impl, fx, f->sr);           break;
     default: break;
     }
 }
@@ -52,6 +55,11 @@ static void impl_reset(RataFxDsp* f)
     case RATA_APROC_GATE:       rata_gate_reset(f->impl);    break;
     case RATA_APROC_MODULATION: rata_mod_reset(f->impl);     break;
     case RATA_APROC_FILTER:     rata_filter_reset(f->impl);  break;
+    case RATA_APROC_EQ:         rata_equ_reset(f->impl);     break;
+    case RATA_APROC_GAIN:       rata_gain_reset(f->impl);    break;
+    case RATA_APROC_NORMALIZE:  rata_norm_reset(f->impl);    break;
+    case RATA_APROC_DENOISE:    rata_dns_reset(f->impl);     break;
+    case RATA_APROC_PITCHX:     rata_ptx_reset(f->impl);     break;
     default: break;
     }
 }
@@ -63,6 +71,8 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
     if (!f) return NULL;
     f->type = proc_type;
     f->sr   = sr;
+    const RataFxDef* fd = rata_fx_def(proc_type);
+    for (int c = 0; c < fd->n_curves; ++c) if (fd->curves[c].kind == RATA_FXC_EQ) { rata_eq_bank_prepare(sr); break; }
     switch (proc_type) {
     case RATA_APROC_OVERDRIVE:
     case RATA_APROC_DISTORTION:
@@ -76,6 +86,11 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
     case RATA_APROC_GATE:       f->impl = rata_gate_create(sr);            break;
     case RATA_APROC_MODULATION: f->impl = rata_mod_create(sr);             break;
     case RATA_APROC_FILTER:     f->impl = rata_filter_create(sr);          break;
+    case RATA_APROC_EQ:         f->impl = rata_equ_create(sr);             break;
+    case RATA_APROC_GAIN:       f->impl = rata_gain_create(sr);            break;
+    case RATA_APROC_NORMALIZE:  f->impl = rata_norm_create(sr);            break;
+    case RATA_APROC_DENOISE:    f->impl = rata_dns_create(sr);             break;
+    case RATA_APROC_PITCHX:     f->impl = rata_ptx_create(sr);             break;
     default: break;
     }
     if (!f->impl) { free(f); return NULL; }
@@ -108,6 +123,11 @@ void rata_fx_dsp_destroy(RataFxDsp* f)
     case RATA_APROC_GATE:       rata_gate_destroy(f->impl);    break;
     case RATA_APROC_MODULATION: rata_mod_destroy(f->impl);     break;
     case RATA_APROC_FILTER:     rata_filter_destroy(f->impl);  break;
+    case RATA_APROC_EQ:         rata_equ_destroy(f->impl);     break;
+    case RATA_APROC_GAIN:       rata_gain_destroy(f->impl);    break;
+    case RATA_APROC_NORMALIZE:  rata_norm_destroy(f->impl);    break;
+    case RATA_APROC_DENOISE:    rata_dns_destroy(f->impl);     break;
+    case RATA_APROC_PITCHX:     rata_ptx_destroy(f->impl);     break;
     default: break;
     }
     free(f);
@@ -116,7 +136,7 @@ void rata_fx_dsp_destroy(RataFxDsp* f)
 int      rata_fx_dsp_type(const RataFxDsp* f) { return f ? f->type : -1; }
 uint32_t rata_fx_dsp_sr(const RataFxDsp* f)   { return f ? f->sr : 0u; }
 
-void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step)
+void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step, const float* sidechain)
 {
     if (!f || !nd || !lr || step == 0u) return;
     const RataFxSettings* fx = &nd->fx;
@@ -133,11 +153,16 @@ void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t s
     case RATA_APROC_REVERB:    rata_reverb_process(f->impl, fx, lr, step);    break;
     case RATA_APROC_MIC:       rata_mic_process(f->impl, fx, lr, step);       break;
     case RATA_APROC_TRANSIENT: rata_transient_process(f->impl, fx, lr, step); break;
-    case RATA_APROC_COMPRESSOR: rata_comp_process(f->impl, fx, lr, step);    break;
+    case RATA_APROC_COMPRESSOR: rata_comp_sidechain(f->impl, sidechain); rata_comp_process(f->impl, fx, lr, step); break;
     case RATA_APROC_LIMITER:   rata_lim_process(f->impl, fx, lr, step);       break;
-    case RATA_APROC_GATE:       rata_gate_process(f->impl, fx, lr, step);     break;
+    case RATA_APROC_GATE:       rata_gate_sidechain(f->impl, sidechain); rata_gate_process(f->impl, fx, lr, step); break;
     case RATA_APROC_MODULATION: rata_mod_process(f->impl, fx, lr, step);      break;
     case RATA_APROC_FILTER:     rata_filter_process(f->impl, fx, lr, step);   break;
+    case RATA_APROC_EQ:         rata_equ_process(f->impl, fx, lr, step);      break;
+    case RATA_APROC_GAIN:       rata_gain_process(f->impl, fx, lr, step);     break;
+    case RATA_APROC_NORMALIZE:  rata_norm_process(f->impl, fx, lr, step);     break;
+    case RATA_APROC_DENOISE:    rata_dns_process(f->impl, fx, lr, step);      break;
+    case RATA_APROC_PITCHX:     rata_ptx_process(f->impl, fx, lr, step);      break;
     default: break;
     }
     f->cleared = false;
@@ -149,7 +174,36 @@ bool rata_fx_dsp_meters(const RataFxDsp* f, float* in_db, float* gr_db)
     if (f->type == RATA_APROC_COMPRESSOR) { rata_comp_meters(f->impl, in_db, gr_db); return true; }
     if (f->type == RATA_APROC_LIMITER)    { rata_lim_meters(f->impl, in_db, gr_db);  return true; }
     if (f->type == RATA_APROC_GATE)       { rata_gate_meters(f->impl, in_db, gr_db); return true; }
+    if (f->type == RATA_APROC_NORMALIZE)  { rata_norm_meters(f->impl, in_db, gr_db); return true; }
+    if (f->type == RATA_APROC_DENOISE)    { rata_dns_meters(f->impl, in_db, gr_db);  return true; }
     return false;
+}
+
+uint32_t rata_fx_dsp_latency(const RataFxDsp* f, const RataFxSettings* fx, uint32_t sr)
+{
+    if (!f || !fx) return 0u;
+    float ms = 0.0f;
+    switch (f->type) {
+    case RATA_APROC_COMPRESSOR: ms = fx->val[RATA_CMP_LOOKAHEAD]; break;
+    case RATA_APROC_LIMITER:    return rata_lim_latency(fx, sr);
+    case RATA_APROC_GATE:       ms = fx->val[RATA_GTE_LOOKAHEAD]; break;
+    case RATA_APROC_TRANSIENT:  ms = fx->val[RATA_TRS_LOOKAHEAD]; break;
+    case RATA_APROC_DENOISE:    ms = fx->val[RATA_DNS_LOOKAHEAD]; break;
+    case RATA_APROC_PITCHX:     return rata_ptx_latency(fx, sr);
+    case RATA_APROC_OVERDRIVE:
+    case RATA_APROC_DISTORTION:
+    case RATA_APROC_FUZZ:       return rata_drive_latency(f->impl);
+    case RATA_APROC_MIC:        return rata_mic_latency(f->impl);
+    default:                    return 0u;
+    }
+    return ms > 0.0f ? (uint32_t)(ms * 0.001f * (float)sr + 0.5f) : 0u;
+}
+
+bool rata_fx_dsp_eq_gains(const RataFxDsp* f, float* db)
+{
+    if (!f || f->type != RATA_APROC_EQ) return false;
+    rata_equ_band_gains(f->impl, db);
+    return true;
 }
 
 void rata_fx_dsp_bypass(RataFxDsp* f)
@@ -179,6 +233,10 @@ bool rata_fx_filter_response(const RataFxSettings* fx, int proc_type, int curve,
     RataBq q[8];
     int nq = 0;
     switch (proc_type) {
+    case RATA_APROC_EQ:
+        if (curve != RATA_EQ_C_DRAWN) return false;
+        rata_equ_response(fx, sr, NULL, hz, db, n);
+        return true;
     case RATA_APROC_OVERDRIVE:
     case RATA_APROC_DISTORTION:
     case RATA_APROC_FUZZ:

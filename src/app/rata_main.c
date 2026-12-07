@@ -74,17 +74,39 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     int cli = handle_cli_args();
     if (cli >= 0) return cli;
 
+    /* One RATA per user: two would write the same settings file and fight for the devices. A
+       second start brings the first window up. */
+    HANDLE one = CreateMutexW(NULL, FALSE, L"Local\\RataSingleInstance");
+    DWORD got = one ? WaitForSingleObject(one, 0) : WAIT_OBJECT_0;
+    for (int t = 0; t < 600 && got == WAIT_TIMEOUT; ++t) {
+        HWND w = FindWindowW(L"RataMainWndClass", NULL);
+        if (w && IsWindowVisible(w)) {
+            if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+            SetForegroundWindow(w);
+            CloseHandle(one);
+            return 0;
+        }
+        got = WaitForSingleObject(one, 100);   /* no window: it is starting, or finishing its files before it goes */
+    }
+
     enable_dpi_awareness();
     OleInitialize(NULL);
 
-    RataAppState app;
-    memset(&app, 0, sizeof(app));
-    rata_config_load(&app);
-    rata_asio_sync_registry(&app);
-    rata_stream_sync_cameras(&app);
+    /* Several hundred KB: not on the stack */
+    RataAppState* app = (RataAppState*)calloc(1, sizeof(RataAppState));
+    if (!app) return 1;
+    rata_config_load(app);
+    rata_asio_sync_registry(app);
+    rata_stream_sync_cameras(app);
 
-    int rc = rata_run_app(&app, hInstance, nCmdShow);
-    rata_config_save(&app);
+    int rc = rata_run_app(app, hInstance, nCmdShow);
+    rata_config_save(app);
+    rata_config_flush(app, true);
     OleUninitialize();
+    free(app);
+    if (one) {
+        if (got != WAIT_TIMEOUT) ReleaseMutex(one);
+        CloseHandle(one);
+    }
     return rc;
 }

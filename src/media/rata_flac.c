@@ -1,6 +1,7 @@
 #include "media/rata_flac.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -149,6 +150,11 @@ typedef struct Sub {
     int32_t* res;           /* residual, indexes order..n-1 */
 } Sub;
 
+#define SEEK_MAX  1024             /* room in the seek table: when full, every other point goes */
+#define SEEK_SECS 5u               /* first spacing of the points; doubles each time it is full */
+
+typedef struct SeekPoint { uint64_t sample, off; uint16_t n; } SeekPoint;
+
 struct RataFlacWriter {
     RataMFile      f;
     RataPcmConv    conv;
@@ -166,6 +172,12 @@ struct RataFlacWriter {
     uint32_t       min_fs, max_fs;
     Md5            md5;
     BW             bw;
+    uint64_t       seek_at, audio_at;   /* seek points in the header, first frame */
+    SeekPoint      seek[SEEK_MAX];
+    int            nseek;
+    uint64_t       seek_gap;            /* samples between points */
+    uint64_t       done;                /* samples in finished frames */
+    uint64_t       ck_at, ck_done;      /* last refresh: everything up to here is in the file */
 };
 
 static void tukey(double* w, int n) {
@@ -523,23 +535,56 @@ static bool encode_frame(RataFlacWriter* w, int n) {
     if (!w->min_fs || fs < w->min_fs) w->min_fs = fs;
     if (fs > w->max_fs) w->max_fs = fs;
     ++w->frame_no;
+    if (!w->nseek || w->done >= w->seek[w->nseek - 1].sample + w->seek_gap) {
+        if (w->nseek == SEEK_MAX) {
+            for (int i = 0; i < SEEK_MAX / 2; ++i) w->seek[i] = w->seek[2 * i];
+            w->nseek = SEEK_MAX / 2;
+            w->seek_gap *= 2;
+        }
+        if (!w->nseek || w->done >= w->seek[w->nseek - 1].sample + w->seek_gap) {
+            SeekPoint* sp = &w->seek[w->nseek++];
+            sp->sample = w->done;
+            sp->off    = rata_mf_tell(&w->f) - w->audio_at;
+            sp->n      = (uint16_t)n;
+        }
+    }
+    w->done += (uint64_t)n;
     return rata_mf_write(&w->f, bw->buf, bw->len);
 }
 
-static void streaminfo(const RataFlacWriter* w, uint8_t* o, const uint8_t md5[16]) {
+static void put_be64(uint8_t* o, uint64_t v) { for (int i = 0; i < 8; ++i) o[i] = (uint8_t)(v >> (56 - 8 * i)); }
+
+static bool write_seektable(RataFlacWriter* w) {
+    static const size_t len = 18u * SEEK_MAX;
+    uint8_t* b = (uint8_t*)malloc(len);
+    if (!b) return false;
+    for (int i = 0; i < SEEK_MAX; ++i) {
+        uint8_t* o = b + 18 * i;
+        bool on = i < w->nseek;
+        put_be64(o, on ? w->seek[i].sample : UINT64_MAX);      /* all ones: unused point */
+        put_be64(o + 8, on ? w->seek[i].off : 0u);
+        o[16] = on ? (uint8_t)(w->seek[i].n >> 8) : 0;
+        o[17] = on ? (uint8_t)w->seek[i].n : 0;
+    }
+    bool ok = rata_mf_patch(&w->f, w->seek_at, b, len);
+    free(b);
+    return ok;
+}
+
+static void streaminfo(const RataFlacWriter* w, uint8_t* o, const uint8_t md5[16], uint64_t samples) {
     int bs = w->p.block_size;
     o[0] = (uint8_t)(bs >> 8); o[1] = (uint8_t)bs;
     o[2] = (uint8_t)(bs >> 8); o[3] = (uint8_t)bs;
     o[4] = (uint8_t)(w->min_fs >> 16); o[5] = (uint8_t)(w->min_fs >> 8); o[6] = (uint8_t)w->min_fs;
     o[7] = (uint8_t)(w->max_fs >> 16); o[8] = (uint8_t)(w->max_fs >> 8); o[9] = (uint8_t)w->max_fs;
     uint64_t v = ((uint64_t)w->rate << 44) | ((uint64_t)(w->ch - 1) << 41) | ((uint64_t)(w->bps - 1) << 36) |
-                 (w->frames & 0xFFFFFFFFFull);
-    for (int i = 0; i < 8; ++i) o[10 + i] = (uint8_t)(v >> (56 - 8 * i));
+                 (samples > 0xFFFFFFFFFull ? 0u : samples);   /* 0 = unknown */
+    put_be64(o + 10, v);
     memcpy(o + 18, md5, 16);
 }
 
 RataFlacWriter* rata_flac_open(const wchar_t* path, uint32_t rate, int channels, int bits, const RataFlacParams* p,
-                               RataDither dither) {
+                               RataDither dither, const RataMediaInfo* info) {
     if (channels < 1 || channels > RATA_PCM_MAX_CH || rate < 1 || rate > 655350 || !ss_code(bits)) return NULL;
     RataFlacWriter* w = (RataFlacWriter*)calloc(1, sizeof(*w));
     if (!w) return NULL;
@@ -574,21 +619,37 @@ RataFlacWriter* rata_flac_open(const wchar_t* path, uint32_t rate, int channels,
     rata_mf_write(&w->f, "fLaC", 4);
     uint8_t si[38] = { 0x00, 0, 0, 34 };
     rata_mf_write(&w->f, si, 38);                             /* STREAMINFO, patched at close */
+    uint32_t sl = 18u * SEEK_MAX;
+    uint8_t sh[4] = { 0x03, (uint8_t)(sl >> 16), (uint8_t)(sl >> 8), (uint8_t)sl };
+    rata_mf_write(&w->f, sh, 4);
+    w->seek_at  = rata_mf_tell(&w->f);
+    w->seek_gap = (uint64_t)rate * SEEK_SECS;
+    uint8_t none[18];
+    memset(none, 0xFF, 8);
+    memset(none + 8, 0, 10);
+    for (int i = 0; i < SEEK_MAX; ++i) rata_mf_write(&w->f, none, 18);
     static const char vendor[] = "RATA";
+    char     tag[2][600];
+    int      nt = 0;
+    if (info && info->title && info->title[0]) snprintf(tag[nt++], sizeof(tag[0]), "TITLE=%.500s", info->title);
+    if (info) snprintf(tag[nt++], sizeof(tag[0]), "DATE=%04u-%02u-%02u", (unsigned)info->start.wYear, (unsigned)info->start.wMonth, (unsigned)info->start.wDay);
     uint32_t vl = (uint32_t)(sizeof(vendor) - 1), cl = 4 + vl + 4;
+    for (int i = 0; i < nt; ++i) cl += 4 + (uint32_t)strlen(tag[i]);
     uint8_t vc[4] = { 0x04, (uint8_t)(cl >> 16), (uint8_t)(cl >> 8), (uint8_t)cl };
     rata_mf_write(&w->f, vc, 4);
-    uint8_t le[4];
-    rata_put_le32(le, vl);
-    rata_mf_write(&w->f, le, 4);
+    rata_mf_le32(&w->f, vl);
     rata_mf_write(&w->f, vendor, vl);
-    rata_put_le32(le, 0);
-    rata_mf_write(&w->f, le, 4);
+    rata_mf_le32(&w->f, (uint32_t)nt);
+    for (int i = 0; i < nt; ++i) {
+        rata_mf_le32(&w->f, (uint32_t)strlen(tag[i]));
+        rata_mf_write(&w->f, tag[i], strlen(tag[i]));
+    }
     uint32_t pad = 8192;                                      /* room for tags added later */
     uint8_t ph[4] = { 0x81, (uint8_t)(pad >> 16), (uint8_t)(pad >> 8), (uint8_t)pad };
     rata_mf_write(&w->f, ph, 4);
     uint8_t zero[1024] = { 0 };
     for (uint32_t i = 0; i < pad; i += 1024) rata_mf_write(&w->f, zero, 1024);
+    w->audio_at = w->ck_at = rata_mf_tell(&w->f);
     return w;
 }
 
@@ -628,14 +689,34 @@ bool rata_flac_write(RataFlacWriter* w, const float* in, size_t frames) {
 }
 
 uint64_t rata_flac_frames(const RataFlacWriter* w) { return w ? w->frames : 0; }
+uint64_t rata_flac_size(const RataFlacWriter* w) { return w ? rata_mf_tell(&w->f) : 0; }
+
+bool rata_flac_refresh(RataFlacWriter* w) {
+    if (!w || !rata_mf_flush(&w->f)) return false;
+    static const uint8_t unknown[16] = { 0 };
+    uint8_t si[34];
+    w->ck_at   = rata_mf_tell(&w->f);
+    w->ck_done = w->done;
+    streaminfo(w, si, unknown, w->done);
+    return rata_mf_patch(&w->f, 8, si, 34) && write_seektable(w);
+}
 
 bool rata_flac_close(RataFlacWriter* w) {
     if (!w) return false;
     bool ok = flush_block(w);
+    ok = rata_mf_flush(&w->f) && ok;
     uint8_t md5[16], si[34];
     md5_final(&w->md5, md5);
-    streaminfo(w, si, md5);
+    if (w->f.failed) {
+        /* Disk full: back to the last refresh, where the file ends with a whole frame */
+        rata_mf_rewind(&w->f, w->ck_at);
+        w->frames = w->done = w->ck_done;
+        while (w->nseek && w->seek[w->nseek - 1].sample >= w->done) w->nseek--;
+        memset(md5, 0, sizeof(md5));
+    }
+    streaminfo(w, si, md5, w->frames);
     rata_mf_patch(&w->f, 8, si, 34);
+    write_seektable(w);
     ok = rata_mf_close(&w->f) && ok;
     for (int c = 0; c < w->ch + 2; ++c) free(w->blk[c]);
     for (int k = 0; k < 8; ++k) free(w->res[k]);

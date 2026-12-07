@@ -27,9 +27,13 @@ typedef struct RataFlacWriter RataFlacWriter;
 
 /* bits: 8, 12, 16, 20 or 24 */
 RataFlacWriter* rata_flac_open(const wchar_t* path, uint32_t rate, int channels, int bits, const RataFlacParams* p,
-                               RataDither dither);
+                               RataDither dither, const RataMediaInfo* info);   /* info may be NULL */
 bool            rata_flac_write(RataFlacWriter* w, const float* interleaved, size_t frames);
 uint64_t        rata_flac_frames(const RataFlacWriter* w);
+uint64_t        rata_flac_size(const RataFlacWriter* w);
+/* Puts the length so far and the seek points in the header and flushes (the MD5 stays unknown
+   until close), so a crash leaves a file that plays and seeks */
+bool            rata_flac_refresh(RataFlacWriter* w);
 bool            rata_flac_close(RataFlacWriter* w);
 
 #endif

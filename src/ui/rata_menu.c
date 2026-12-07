@@ -7,6 +7,7 @@
 #include "common/rata_graph.h"
 #include "common/rata_preset.h"
 #include "ui/rata_notes.h"
+#include "stream/rata_videnc.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -38,6 +39,21 @@ static void utf8_to_wide(const char* src, wchar_t* dst, int cap) {
     dst[0] = L'\0';
     if (!src || !src[0]) return;
     MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, cap);
+}
+
+const wchar_t* rata_scaler_label(int f) {
+    static const wchar_t* const n[RATA_SCALER_COUNT] = { L"Auto", L"Nearest (Pixels)", L"Bilinear", L"Bicubic", L"Lanczos", L"Area (Average)" };
+    return n[(f >= 0 && f < RATA_SCALER_COUNT) ? f : 0];
+}
+
+const wchar_t* rata_blend_label(int m) {
+    static const wchar_t* const n[RATA_BLEND_COUNT] = { L"Normal", L"Add", L"Screen", L"Multiply", L"Overlay", L"Soft Light", L"Lighten", L"Darken", L"Difference" };
+    return n[(m >= 0 && m < RATA_BLEND_COUNT) ? m : 0];
+}
+
+const wchar_t* rata_trans_label(int t) {
+    static const wchar_t* const n[RATA_TRANS_COUNT] = { L"Crossfade", L"Through Black", L"Wipe Right", L"Wipe Down" };
+    return n[(t >= 0 && t < RATA_TRANS_COUNT) ? t : 0];
 }
 
 static void add_item(MenuItem* arr, int* cnt, const wchar_t* lbl, RataIconId ic, bool has_ic,
@@ -125,6 +141,13 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Add",          RATA_ICON_PLUS,   true, RATA_GRP_ADD,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Organization", RATA_ICON_LAYERS, true, RATA_GRP_ORG,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Customize",    RATA_ICON_EDIT,   true, RATA_GRP_CUSTOMIZE, RATA_ACT_NONE, 0);
+            if (m && m->can_paste) {
+                add_sep(out, out_cnt);
+                add_item(out, out_cnt, L"Paste", RATA_ICON_LAYERS, true, -1, RATA_ACT_PASTE, 0);
+            }
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Open Project...", RATA_ICON_PRESET, true, -1, RATA_ACT_PROJECT_OPEN, 0);
+            add_item(out, out_cnt, L"Save Project...", RATA_ICON_EXPORT, true, -1, RATA_ACT_PROJECT_SAVE, 0);
             break;
 
         case RATA_GRP_ADD:
@@ -227,6 +250,25 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         /* Same categories, order and names as the left panel's Audio / Video tabs. */
         case RATA_GRP_ADD_AUDIO:
             *out_w = 160;
+            if (m && m->wire_from == 1) {          /* what a signal can go on to */
+                add_item(out, out_cnt, L"Processor", RATA_ICON_SLIDERS, true, RATA_GRP_ADD_AUDIO_PROC, RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Analyzer",  RATA_ICON_AN_SPECTRUM, true, RATA_GRP_ADD_AUDIO_ANA, RATA_ACT_NONE, 0);
+                if (in_variant) break;
+                add_sep(out, out_cnt);
+                add_item(out, out_cnt, L"Outputs",   RATA_ICON_SPEAKER, true, RATA_GRP_ADD_OUTPUT, RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Buses",     RATA_ICON_BUS,     true, RATA_GRP_ADD_BUSES,  RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Encoder",   RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_AUDIO_ENC, 0);
+                break;
+            }
+            if (m && m->wire_from == 2) {          /* where one can come from */
+                add_item(out, out_cnt, L"Processor", RATA_ICON_SLIDERS,  true, RATA_GRP_ADD_AUDIO_PROC, RATA_ACT_NONE, 0);
+                add_sep(out, out_cnt);
+                add_item(out, out_cnt, L"Inputs",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Apps",      RATA_ICON_WINDOW,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Loopbacks", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
+                if (!in_variant) add_item(out, out_cnt, L"Buses", RATA_ICON_BUS, true, RATA_GRP_ADD_BUSES, RATA_ACT_NONE, 0);
+                break;
+            }
             add_item(out, out_cnt, L"Inputs",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Apps",      RATA_ICON_WINDOW,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Loopbacks", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
@@ -243,11 +285,25 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_ADD_VIDEO:
             *out_w = 168;
+            if (m && m->wire_from == 1) {
+                add_item(out, out_cnt, L"Processor", RATA_ICON_SLIDERS,  true, RATA_GRP_ADD_VIDEO_PROC, RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Analyzer",  RATA_ICON_AN_SCOPE, true, RATA_GRP_ADD_VIDEO_ANA, RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Layouts",   RATA_ICON_LAYOUT,   true, RATA_GRP_ADD_LAYOUTS,  RATA_ACT_NONE, 0);
+                if (!in_variant) add_item(out, out_cnt, L"Encoder", RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
+                break;
+            }
             add_item(out, out_cnt, L"Monitors",    RATA_ICON_SCREEN, true, RATA_GRP_ADD_MONITORS, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Cameras",     RATA_ICON_CAMERA, true, RATA_GRP_ADD_CAMERAS,  RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"App windows", RATA_ICON_WINDOW, true, RATA_GRP_ADD_WINDOWS,  RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Image...",    RATA_ICON_LAYERS, true, -1, RATA_ACT_ADD_DRAWN, 0);
+            add_item(out, out_cnt, L"Color",       RATA_ICON_AN_PALETTE, true, -1, RATA_ACT_ADD_DRAWN, 1);
+            add_item(out, out_cnt, L"Text",        RATA_ICON_EDIT,   true, -1, RATA_ACT_ADD_DRAWN, 2);
             add_item(out, out_cnt, L"Layouts",     RATA_ICON_LAYOUT, true, RATA_GRP_ADD_LAYOUTS,  RATA_ACT_NONE, 0);
             add_sep(out, out_cnt);
+            if (m && m->wire_from == 2) {
+                add_item(out, out_cnt, L"Processor", RATA_ICON_SLIDERS, true, RATA_GRP_ADD_VIDEO_PROC, RATA_ACT_NONE, 0);
+                break;
+            }
             add_item(out, out_cnt, L"Processor",   RATA_ICON_SLIDERS, true, RATA_GRP_ADD_VIDEO_PROC, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Analyzer",    RATA_ICON_AN_SCOPE, true, RATA_GRP_ADD_VIDEO_ANA, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Encoder",     RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
@@ -380,7 +436,9 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         }
 
         case RATA_GRP_ORG:
-            *out_w = 158;
+            *out_w = 232;
+            add_item(out, out_cnt, L"Arrange All (Ctrl+Shift+L)", RATA_ICON_LAYOUT, true, -1, RATA_ACT_ARRANGE_ALL, 0);
+            add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Scale",  RATA_ICON_ZOOM,   true, RATA_GRP_ZOOM,   RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Locate", RATA_ICON_LOCATE, true, RATA_GRP_LOCATE, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"View",   RATA_ICON_DOTS,   true, RATA_GRP_VIEW,   RATA_ACT_NONE, 0);
@@ -402,6 +460,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_LOCATE:
             *out_w = 136;
+            add_item(out, out_cnt, L"Fit All (Home)", 0, false, -1, RATA_ACT_LOCATE_FIT, 0);
+            add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Center", 0, false, -1, RATA_ACT_LOCATE_CENTER, 0);
             add_item(out, out_cnt, L"Left",   0, false, -1, RATA_ACT_LOCATE_LEFT,   0);
             add_item(out, out_cnt, L"Right",  0, false, -1, RATA_ACT_LOCATE_RIGHT,  0);
@@ -488,6 +548,10 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_item(out, out_cnt, L"Swap", RATA_ICON_SWAP, true, -1, RATA_ACT_SEL_SWAP, 0);
             }
             if (*out_cnt > 0) add_sep(out, out_cnt);
+            if (has_nodes || (m && m->sel_note_cnt > 0)) {
+                add_item(out, out_cnt, L"Edit", RATA_ICON_EDIT, true, RATA_GRP_SEL_EDIT, RATA_ACT_NONE, 0);
+                if (m && m->sel_fixed_only) out[*out_cnt - 1].disabled = true;
+            }
             add_item(out, out_cnt, L"Organize", RATA_ICON_LAYERS, true, RATA_GRP_SEL_ORG, RATA_ACT_NONE, 0);
             if (!has_nodes) out[*out_cnt - 1].disabled = true;
             if (has_nodes || (m && m->sel_note_cnt > 0)) {
@@ -508,6 +572,22 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (m && m->sel_fixed_only) out[*out_cnt - 1].disabled = true;   /* they come and go with the variant */
             break;
         }
+
+        case RATA_GRP_SEL_EDIT:
+            *out_w = 220;
+            add_item(out, out_cnt, L"Copy (Ctrl+C)",      0, false, -1, RATA_ACT_SEL_COPY, 0);
+            add_item(out, out_cnt, L"Cut (Ctrl+X)",       0, false, -1, RATA_ACT_SEL_CUT, 0);
+            add_item(out, out_cnt, L"Duplicate (Ctrl+D)", 0, false, -1, RATA_ACT_SEL_DUPLICATE, 0);
+            add_item(out, out_cnt, L"Rename... (F2)",     0, false, -1, RATA_ACT_SEL_RENAME, 0);
+            if (!m || m->sel_node_cnt != 1) out[*out_cnt - 1].disabled = true;
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Copy Settings (Ctrl+Shift+C)",  0, false, -1, RATA_ACT_SEL_COPY_SET, 0);
+            if (!m || !m->can_copy_set) out[*out_cnt - 1].disabled = true;
+            add_item(out, out_cnt, L"Paste Settings (Ctrl+Shift+V)", 0, false, -1, RATA_ACT_SEL_PASTE_SET, 0);
+            if (!m || !m->can_paste_set) out[*out_cnt - 1].disabled = true;
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Show (Shift+Home)",  0, false, -1, RATA_ACT_LOCATE_FIT_SEL, 0);
+            break;
 
         case RATA_GRP_SEL_ADD:
             *out_w = 136;
@@ -577,7 +657,9 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         }
 
         case RATA_GRP_SEL_ORG:
-            *out_w = 136;
+            *out_w = 176;
+            add_item(out, out_cnt, L"Arrange (Ctrl+L)", RATA_ICON_LAYOUT, true, -1, RATA_ACT_SEL_ARRANGE, 0);
+            if (!m || m->sel_node_cnt < 2) out[*out_cnt - 1].disabled = true;
             add_item(out, out_cnt, L"Move",   RATA_ICON_LOCATE, true, RATA_GRP_SEL_MOVE,  RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Align",  RATA_ICON_GRID,   true, RATA_GRP_SEL_ALIGN, RATA_ACT_NONE, 0);
             if (!m || m->sel_node_cnt < 2) out[*out_cnt - 1].disabled = true;
@@ -606,6 +688,9 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_item(out, out_cnt, L"Monitors",    RATA_ICON_SCREEN, true, RATA_GRP_ADD_MONITORS, RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Cameras",     RATA_ICON_CAMERA, true, RATA_GRP_ADD_CAMERAS,  RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"App windows", RATA_ICON_WINDOW, true, RATA_GRP_ADD_WINDOWS,  RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Image...",    RATA_ICON_LAYERS, true, -1, RATA_ACT_ADD_DRAWN, 0);
+                add_item(out, out_cnt, L"Color",       RATA_ICON_AN_PALETTE, true, -1, RATA_ACT_ADD_DRAWN, 1);
+                add_item(out, out_cnt, L"Text",        RATA_ICON_EDIT,   true, -1, RATA_ACT_ADD_DRAWN, 2);
             } else {
                 add_item(out, out_cnt, L"Inputs",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Apps",      RATA_ICON_WINDOW,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
@@ -642,6 +727,17 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             }
             break;
         }
+
+        case RATA_GRP_AT_MIDI_CH:
+            *out_w = 130;
+            add_item(out, out_cnt, L"All channels", 0, false, -1, RATA_ACT_AT_MIDI_CH, 0);
+            add_sep(out, out_cnt);
+            for (int i = 1; i <= 16; ++i) {
+                wchar_t wlbl[24];
+                swprintf(wlbl, 24, L"Channel %d", i);
+                add_item(out, out_cnt, wlbl, 0, false, -1, RATA_ACT_AT_MIDI_CH, i);
+            }
+            break;
 
         case RATA_GRP_AT_KEY:
             *out_w = 96;
@@ -760,12 +856,32 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
         }
 
+        case RATA_GRP_SCR_FILTER:
+        case RATA_GRP_LAYER_FILTER:
+            *out_w = 148;
+            for (int i = 0; i < RATA_SCALER_COUNT; ++i) {
+                add_item(out, out_cnt, rata_scaler_label(i), 0, false, -1, grp == RATA_GRP_SCR_FILTER ? RATA_ACT_SCR_FILTER : RATA_ACT_LAYER_FILTER, i);
+            }
+            break;
+
+        case RATA_GRP_LAYER_BLEND:
+            *out_w = 134;
+            for (int i = 0; i < RATA_BLEND_COUNT; ++i) add_item(out, out_cnt, rata_blend_label(i), 0, false, -1, RATA_ACT_LAYER_BLEND, i);
+            break;
+
+        case RATA_GRP_LAY_TRANS:
+            *out_w = 148;
+            for (int i = 0; i < RATA_TRANS_COUNT; ++i) add_item(out, out_cnt, rata_trans_label(i), 0, false, -1, RATA_ACT_LAY_TRANS, i);
+            break;
+
         case RATA_GRP_SCR_FPS: {
             *out_w = 134;
-            static const int kFps[6] = { 15, 24, 30, 48, 60, 120 };
-            for (int i = 0; i < 6; ++i) {
+            /* from 1000 on: thousandths of the whole rate, over 1001 (59.94) */
+            static const int kFps[11] = { 15, 24000, 24, 25, 30000, 30, 48, 50, 60000, 60, 120 };
+            for (int i = 0; i < 11; ++i) {
                 wchar_t lbl[24];
-                swprintf(lbl, 24, L"%d fps", kFps[i]);
+                if (kFps[i] >= 1000) swprintf(lbl, 24, kFps[i] == 24000 ? L"%.3f fps" : L"%.2f fps", kFps[i] / 1001.0);
+                else                 swprintf(lbl, 24, L"%d fps", kFps[i]);
                 add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_SCR_FPS, kFps[i]);
             }
             add_sep(out, out_cnt);
@@ -859,6 +975,44 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"4:2:0 (smallest)",           0, false, -1, RATA_ACT_VENC_JPEG_SUB, 0);
             add_item(out, out_cnt, L"4:2:2 (broadcast, editing)", 0, false, -1, RATA_ACT_VENC_JPEG_SUB, 1);
             add_item(out, out_cnt, L"4:4:4 (full color)",         0, false, -1, RATA_ACT_VENC_JPEG_SUB, 2);
+            break;
+
+        case RATA_GRP_VENC_PROFILE:
+            *out_w = 220;
+            add_item(out, out_cnt, L"High (best picture)",          0, false, -1, RATA_ACT_VENC_PROFILE, 0);
+            add_item(out, out_cnt, L"Main (older players)",         0, false, -1, RATA_ACT_VENC_PROFILE, 1);
+            add_item(out, out_cnt, L"Baseline (very old devices)",  0, false, -1, RATA_ACT_VENC_PROFILE, 2);
+            break;
+
+        case RATA_GRP_VENC_BFRAMES:
+            *out_w = 200;
+            for (int i = 0; i <= 3; ++i) {
+                wchar_t lbl[32];
+                swprintf(lbl, 32, i == 0 ? L"None (least delay)" : L"%d", i);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_VENC_BFRAMES, i);
+            }
+            break;
+
+        case RATA_GRP_VENC_ENGINE: {
+            *out_w = 290;
+            bool hevc = st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES && st->nodes[m->target_idx].venc_codec == RATA_VCODEC_HEVC;
+            char names[8][RATA_VIDEO_ENGINE_NAME];
+            int n = rata_video_engine_list(hevc, 0, names, 8);
+            add_item(out, out_cnt, L"Auto (hardware when there is one)", 0, false, -1, RATA_ACT_VENC_ENGINE, -1);
+            for (int i = 0; i < n; ++i) {
+                wchar_t lbl[64];
+                utf8_to_wide(names[i], lbl, 64);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_VENC_ENGINE, i);
+            }
+            add_item(out, out_cnt, L"Software (processor)", 0, false, -1, RATA_ACT_VENC_ENGINE, -2);
+            break;
+        }
+
+        case RATA_GRP_EXP_TRACKS:
+            *out_w = 270;
+            add_item(out, out_cnt, L"Mixed (one track)",                     0, false, -1, RATA_ACT_EXP_TRACKS, RATA_TRACKS_MIXED);
+            add_item(out, out_cnt, L"Separate (one per encoder)",            0, false, -1, RATA_ACT_EXP_TRACKS, RATA_TRACKS_SEPARATE);
+            add_item(out, out_cnt, L"The mix first, then one per encoder",   0, false, -1, RATA_ACT_EXP_TRACKS, RATA_TRACKS_BOTH);
             break;
 
         case RATA_GRP_AENC_CODEC:
@@ -1261,10 +1415,13 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
     if (it->routing_val >= 0 && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_BUSES && st->buses[m->target_idx].used) {
         return ((int)st->buses[m->target_idx].routing == it->routing_val);
     }
-    if ((it->action == RATA_ACT_LAYER_ASPECT || it->action == RATA_ACT_LAYER_FIT) &&
+    if ((it->action == RATA_ACT_LAYER_ASPECT || it->action == RATA_ACT_LAYER_FIT ||
+         it->action == RATA_ACT_LAYER_FILTER || it->action == RATA_ACT_LAYER_BLEND) &&
         m && m->target_idx >= 0 && m->target_idx < RATA_MAX_WIRES && st->wires[m->target_idx].used) {
         const RataWire* wr = &st->wires[m->target_idx];
         if (it->action == RATA_ACT_LAYER_ASPECT) return (int)wr->vid_aspect == it->param;
+        if (it->action == RATA_ACT_LAYER_FILTER) return (int)wr->vid_filter == it->param;
+        if (it->action == RATA_ACT_LAYER_BLEND)  return (int)wr->vid_blend == it->param;
         return (int)wr->vid_fit == it->param;
     }
     if (m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES && st->nodes[m->target_idx].used) {
@@ -1280,6 +1437,7 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
             WideCharToMultiByte(CP_UTF8, 0, it->label, -1, u8, sizeof(u8), NULL, NULL);
             return (_stricmp(nd->at_midi_in_name, u8) == 0);
         }
+        if (it->action == RATA_ACT_AT_MIDI_CH)        return nd->at_midi_ch == it->param;
         if (it->action == RATA_ACT_AT_KEY)            return nd->at_key == it->param;
         if (it->action == RATA_ACT_AT_SCALE)          return (int)nd->at_scale == it->param;
         if (it->action == RATA_ACT_NODE_MODE_SHARED)    return nd->audio_mode == RATA_MODE_SHARED;
@@ -1292,7 +1450,18 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
         if (it->action == RATA_ACT_SCR_ASPECT)      return (int)nd->scr_aspect == it->param;
         if (it->action == RATA_ACT_SCR_CROP_ASPECT) return (int)nd->scr_crop_aspect == it->param;
         if (it->action == RATA_ACT_SCR_FIT)         return (int)nd->scr_fit == it->param;
-        if (it->action == RATA_ACT_SCR_FPS)     return (it->param > 0 && (int)nd->scr_fps == it->param);
+        if (it->action == RATA_ACT_SCR_FILTER)      return (int)nd->scr_filter == it->param;
+        if (it->action == RATA_ACT_LAY_TRANS)       return (int)nd->lay_trans == it->param;
+        if (it->action == RATA_ACT_SCR_FPS)     return (it->param > 0 && (int)nd->scr_fps * (nd->scr_fps_den == 1001 ? 1000 : 1) == it->param);
+        if (it->action == RATA_ACT_VENC_PROFILE) return (int)nd->venc_profile == it->param;
+        if (it->action == RATA_ACT_VENC_BFRAMES) return (int)nd->venc_bframes == it->param;
+        if (it->action == RATA_ACT_EXP_TRACKS)   return (int)nd->exp_tracks == it->param;
+        if (it->action == RATA_ACT_VENC_ENGINE) {
+            if (it->param == -1) return nd->venc_engine[0] == '\0';
+            if (it->param == -2) return strcmp(nd->venc_engine, "software") == 0;
+            char names[8][RATA_VIDEO_ENGINE_NAME];
+            return it->param < rata_video_engine_list(nd->venc_codec == RATA_VCODEC_HEVC, 0, names, 8) && strcmp(names[it->param], nd->venc_engine) == 0;
+        }
         if (it->action == RATA_ACT_SCR_BITRATE) return (it->param >= 0 && (int)nd->scr_bitrate_kbps == it->param);
     }
     return false;

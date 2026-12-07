@@ -10,8 +10,13 @@ void rata_asio_format_clsid(uint32_t bus_id, wchar_t* out, size_t cap) {
 }
 
 static void get_dll_paths(wchar_t* out64, wchar_t* out32, size_t cap) {
+    /* The folder of the module this code is in: rata.exe, or the driver itself under regsvr32 */
+    static const int anchor = 0;
+    HMODULE self = NULL;
     wchar_t exe[MAX_PATH] = L"";
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)(const void*)&anchor, &self);
+    GetModuleFileNameW(self, exe, MAX_PATH);
     wchar_t* slash = wcsrchr(exe, L'\\');
     if (slash) *slash = L'\0';
     swprintf(out64, cap, L"%ls\\RataAsio64.dll", exe);
@@ -23,6 +28,36 @@ static void utf8_to_wide(const char* u8, wchar_t* out, int cap) {
     out[0] = L'\0';
     if (!u8 || !u8[0]) return;
     MultiByteToWideChar(CP_UTF8, 0, u8, -1, out, cap);
+}
+
+/* Whose is SOFTWARE\ASIO\<name>: 0 nobody's, 1 this bus's, 2 another driver's */
+static int name_owner(const wchar_t* clsid, const wchar_t* bus_name, REGSAM wow_flag) {
+    wchar_t key[160], cur[64] = L"";
+    swprintf(key, 160, L"SOFTWARE\\ASIO\\%ls", bus_name);
+    HKEY hk = NULL;
+    LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_READ | wow_flag, &hk);
+    if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) return 0;
+    if (st != ERROR_SUCCESS) return 2;
+    DWORD sz = sizeof(cur) - sizeof(wchar_t), tp = 0;
+    st = RegQueryValueExW(hk, L"CLSID", NULL, &tp, (BYTE*)cur, &sz);
+    RegCloseKey(hk);
+    return (st == ERROR_SUCCESS && tp == REG_SZ && _wcsicmp(cur, clsid) == 0) ? 1 : 2;
+}
+
+static bool name_chars_ok(const char* name) {
+    if (!name || !name[0]) return false;
+    for (const char* p = name; *p; ++p) {
+        if (*p == '\\' || *p == '"' || (unsigned char)*p < 0x20u) return false;
+    }
+    return true;
+}
+
+bool rata_asio_name_ok(uint32_t bus_id, const char* name) {
+    if (!name_chars_ok(name)) return false;
+    wchar_t clsid[64], wname[96];
+    rata_asio_format_clsid(bus_id, clsid, 64);
+    utf8_to_wide(name, wname, 96);
+    return wname[0] && name_owner(clsid, wname, KEY_WOW64_64KEY) != 2 && name_owner(clsid, wname, KEY_WOW64_32KEY) != 2;
 }
 
 static bool reg_one_arch(const wchar_t* clsid, const wchar_t* bus_name, const wchar_t* dll_path, REGSAM wow_flag) {
@@ -60,14 +95,15 @@ static bool unreg_one_arch(const wchar_t* clsid, const wchar_t* bus_name, REGSAM
     swprintf(key_inproc, 192, L"SOFTWARE\\Classes\\CLSID\\%ls\\InprocServer32", clsid);
     swprintf(key_asio,   160, L"SOFTWARE\\ASIO\\%ls", bus_name);
 
-    LSTATUS s1 = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key_asio,   wow_flag, 0);
+    /* Only the entry that points to this bus: another driver may have the same name */
+    LSTATUS s1 = name_owner(clsid, bus_name, wow_flag) == 1 ? RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key_asio, wow_flag, 0) : ERROR_SUCCESS;
     LSTATUS s2 = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key_inproc, wow_flag, 0);
     LSTATUS s3 = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key_clsid,  wow_flag, 0);
     return (s1 != ERROR_ACCESS_DENIED && s2 != ERROR_ACCESS_DENIED && s3 != ERROR_ACCESS_DENIED);
 }
 
 bool rata_asio_reg_direct(uint32_t bus_id, const char* bus_name) {
-    if (!bus_name || !bus_name[0]) return false;
+    if (!rata_asio_name_ok(bus_id, bus_name)) return false;
     wchar_t clsid[64], wname[96], d64[MAX_PATH], d32[MAX_PATH];
     rata_asio_format_clsid(bus_id, clsid, 64);
     utf8_to_wide(bus_name, wname, 96);
@@ -204,7 +240,7 @@ bool rata_run_elevated_self(HWND parent_hwnd, const wchar_t* params) {
 }
 
 bool rata_asio_register_bus(HWND parent_hwnd, const RataBus* bus) {
-    if (!bus || !bus->used) return false;
+    if (!bus || !bus->used || !rata_asio_name_ok(bus->id, bus->name)) return false;
     if (rata_asio_reg_direct(bus->id, bus->name)) return true;
 
     wchar_t wname[96], params[256];
@@ -226,7 +262,7 @@ bool rata_asio_unregister_bus(HWND parent_hwnd, const RataBus* bus) {
 }
 
 bool rata_asio_rename_bus(HWND parent_hwnd, uint32_t bus_id, const char* old_name, const char* new_name) {
-    if (!old_name || !new_name || !new_name[0]) return false;
+    if (!old_name || !rata_asio_name_ok(bus_id, new_name)) return false;   /* before the old entry goes */
     RataBus probe;
     memset(&probe, 0, sizeof(probe));
     probe.used = true;
