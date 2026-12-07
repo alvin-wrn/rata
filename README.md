@@ -1,5 +1,22 @@
 # Random Audiovisual Tools & Analyzers (RATA) 🐀
 
+> [!WARNING]
+> **Windows Defender may flag RATA as a virus. It's a false positive.**
+>
+> The detection (`Trojan:Win32/Phonzy.A!ml` or similar) comes from a machine learning model guessing what the file looks like. RATA is unsigned, changes constantly, captures screen and audio, and can stream over the network, so I sort of get the confusion. The source code is all here if you'd rather read it or build it yourself.
+>
+> **RATA is not going to be signed.** Signing means paperwork, I get overwhelmed by paperwork very quickly, and I'm not charging for this software anyway.
+>
+> **The plan is an installer.** Once development settles down and things stop changing so fast, it will let you choose the installation folder and add RATA's executable to Defender's exclusions for you. It will need administrator permissions.
+>
+> **Until then, if you trust RATA, you can exclude it yourself:**
+>
+> 1. Create a folder for RATA.
+> 2. Open **Windows Security → Virus & threat protection → Manage settings → Add or remove exclusions** and add that folder.
+> 3. Download the ZIP into that folder and extract it there.
+>
+> Defender won't scan anything inside an excluded folder, so keep only RATA in it.
+
 ![Status](https://img.shields.io/badge/Status-Perpetually%20Experimental-EAB308?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows-555555?style=flat-square)
 ![Language](https://img.shields.io/badge/Language-C99-00599C?style=flat-square)
