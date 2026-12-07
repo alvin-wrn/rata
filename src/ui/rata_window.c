@@ -38,6 +38,7 @@
 #include "ui/rata_undo.h"
 #include "ui/rata_diagnosis.h"
 #include "ui/rata_match_view.h"
+#include "ui/rata_shot.h"
 #include "common/rata_preset.h"
 
 #include <windowsx.h>
@@ -61,6 +62,7 @@
 #define RATA_TIMER_DEV_REFRESH  2
 #define RATA_MSG_DEV_CHANGE     (WM_APP + 10)
 #define RATA_MSG_DEV_READY      (WM_APP + 11)
+#define RATA_MSG_SHOT_DONE      (WM_APP + 12)
 
 typedef enum RataModalMode {
     MODAL_NONE = 0,
@@ -515,6 +517,8 @@ typedef struct RataWinState {
     bool               paint_anim;
     bool               paint_from_timer; /* this repaint was triggered by the animation timer */
     DWORD              last_anim_paint;
+    RataShot*          shot;             /* a screenshot being written */
+    wchar_t            shot_msg[96];     /* what to say when it is */
     bool               insp_bg_valid;    /* the surface keeps the canvas behind the inspector panel */
     bool               lib_cache_valid;  /* ...and the library panel; reused on timer-driven repaints */
     RataInspHits       ih;
@@ -2767,6 +2771,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
 /* ---- Library, presets and notes ------------------------------------------------------------ */
 
 static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, int target_idx);
+static void take_screenshot(HWND hwnd, RataWinState* ws, bool app, RataShotFormat fmt);
 static void variant_resync(HWND hwnd, RataWinState* ws, const RataNode* before);
 static void variant_panel_open(HWND hwnd, RataWinState* ws, int v);
 static void variant_panel_layout(RataWinState* ws);
@@ -4167,9 +4172,9 @@ static void node_rename_open(HWND hwnd, RataWinState* ws) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-/* Everything on the map in view (or the selection) in the part the side panels leave free */
-static void map_fit(HWND hwnd, RataWinState* ws, bool sel) {
-    RataAppState* st = ws->app;
+/* What the nodes and notes of the map in view (or the selected ones) take up; false: nothing there */
+static bool map_bounds(const RataWinState* ws, bool sel, float* bx0, float* by0, float* bx1, float* by1) {
+    const RataAppState* st = ws->app;
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         const RataNode* nd = &st->nodes[i];
@@ -4181,7 +4186,15 @@ static void map_fit(HWND hwnd, RataWinState* ws, bool sel) {
         if (!nt->used || nt->kind != RATA_NOTE_MAP || nt->variant != rata_canvas_scope() || (sel && !ws->sel_notes[n])) continue;
         x0 = fminf(x0, nt->x); y0 = fminf(y0, nt->y); x1 = fmaxf(x1, nt->x + nt->w); y1 = fmaxf(y1, nt->y + nt->h);
     }
-    if (x1 < x0) return;
+    *bx0 = x0; *by0 = y0; *bx1 = x1; *by1 = y1;
+    return x1 >= x0;
+}
+
+/* Everything on the map in view (or the selection) in the part the side panels leave free */
+static void map_fit(HWND hwnd, RataWinState* ws, bool sel) {
+    RataAppState* st = ws->app;
+    float x0, y0, x1, y1;
+    if (!map_bounds(ws, sel, &x0, &y0, &x1, &y1)) return;
     RECT vp = get_canvas_vp(ws);
     int cx, cy, half;
     visible_map_center(ws, &cx, &cy);
@@ -4653,6 +4666,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             rata_config_save(st);
             break;
         case RATA_ACT_ARRANGE_ALL: map_arrange(hwnd, ws, false); break;
+        case RATA_ACT_SCREENSHOT:  take_screenshot(hwnd, ws, res.param >= RATA_SHOT_FORMATS, (RataShotFormat)(res.param % RATA_SHOT_FORMATS)); break;
         case RATA_ACT_SEL_ARRANGE: map_arrange(hwnd, ws, true);  break;
         case RATA_ACT_INSERT_AUDIO_PROC:
         case RATA_ACT_INSERT_VIDEO_PROC: {
@@ -5501,6 +5515,18 @@ static void handle_stream_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
 
 static void draw_tb_logo(RataSurface* s, int dx, int dy) {
     if (!s || !s->px) return;
+    if (s->scale > 1) {              /* finer than the screen: from the larger sizes of the icon */
+        int   n  = RATA_TB_LOGO_SIZE * s->scale;
+        HICON ic = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(101), IMAGE_ICON, n, n, 0);
+        if (ic) {
+            int save = SaveDC(s->hdc);
+            SetMapMode(s->hdc, MM_TEXT);
+            DrawIconEx(s->hdc, dx * s->scale, dy * s->scale, ic, n, n, 0, NULL, DI_NORMAL);
+            RestoreDC(s->hdc, save);
+            DestroyIcon(ic);
+            return;
+        }
+    }
     for (int sy = 0; sy < RATA_TB_LOGO_SIZE; ++sy) {
         int py = dy + sy;
         if (py < 0 || py >= s->h) continue;
@@ -8117,15 +8143,18 @@ static int render_fx_wheels(RataWinState* ws, const RataTheme* th, const RataFxS
         RECT wr = { (int)(cx - R - 2.0f), (int)(cy - R - 2.0f), (int)(cx + R + 3.0f), (int)(cy + R + 3.0f) };
         ws->ih.fx_slider[i + 1] = wr;
         /* disk: hue by direction, saturation by distance */
-        for (int py = wr.top; py < wr.bottom; ++py) {
-            for (int pxx = wr.left; pxx < wr.right; ++pxx) {
-                float ddx = (float)pxx + 0.5f - cx, ddy = cy - ((float)py + 0.5f);
+        RataSurface fine;
+        int k = rata_surface_fine(s, &fine);
+        for (int py = wr.top * k; py < wr.bottom * k; ++py) {
+            for (int pxx = wr.left * k; pxx < wr.right * k; ++pxx) {
+                float ddx = ((float)pxx + 0.5f) / (float)k - cx, ddy = cy - ((float)py + 0.5f) / (float)k;
                 float dist = sqrtf(ddx * ddx + ddy * ddy);
-                if (dist > R + 0.5f) continue;
-                float cov = (dist > R - 0.5f) ? (R + 0.5f - dist) : 1.0f;
+                float cov = (R - dist) * (float)k + 0.5f;
+                if (cov < 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
                 float hue = (atan2f(ddy, ddx) - 1.5707963f) * 180.0f / 3.14159265f;
                 float sat = dist / R;
-                rata_blend_px(s, pxx, py, fx_hue_col(hue, 0.7f * sat, 0.30f + 0.25f * sat), cov);
+                rata_blend_px(&fine, pxx, py, fx_hue_col(hue, 0.7f * sat, 0.30f + 0.25f * sat), cov);
             }
         }
         rata_draw_line_aa(s, cx - R + 4.0f, cy, cx + R - 4.0f, cy, 1.0f, th->border_strong, 0.5f);
@@ -8538,15 +8567,17 @@ static void rvb_quad(RataSurface* s, const float* qx, const float* qy, COLORREF 
     float area = 0.0f;
     for (int i = 0; i < 4; ++i) { int j = (i + 1) & 3; area += qx[i] * qy[j] - qx[j] * qy[i]; }
     float sg = area >= 0.0f ? 1.0f : -1.0f;
-    for (int yy = (int)y0; yy <= (int)y1; ++yy)
-        for (int xx = (int)x0; xx <= (int)x1; ++xx) {
-            float cx = (float)xx + 0.5f, cy = (float)yy + 0.5f;
+    RataSurface fine;
+    int k = rata_surface_fine(s, &fine);
+    for (int yy = (int)y0 * k; yy < ((int)y1 + 1) * k; ++yy)
+        for (int xx = (int)x0 * k; xx < ((int)x1 + 1) * k; ++xx) {
+            float cx = ((float)xx + 0.5f) / (float)k, cy = ((float)yy + 0.5f) / (float)k;
             bool in = true;
             for (int i = 0; i < 4 && in; ++i) {
                 int j = (i + 1) & 3;
                 in = sg * ((qx[j] - qx[i]) * (cy - qy[i]) - (qy[j] - qy[i]) * (cx - qx[i])) >= 0.0f;
             }
-            if (in) rata_blend_px(s, xx, yy, col, alpha);
+            if (in) rata_blend_px(&fine, xx, yy, col, alpha);
         }
 }
 
@@ -10725,32 +10756,11 @@ static void repaint_insp(HWND hwnd, RataWinState* ws) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-static void paint_window(HWND hwnd, RataWinState* ws) {
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(hwnd, &ps);
-    bool insp_only = ws->paint_anim;   /* for this paint alone: the next one is full unless asked again */
-    ws->paint_anim = false;
-    RECT cr;
-    GetClientRect(hwnd, &cr);
-    ws->w = cr.right - cr.left;
-    ws->h = cr.bottom - cr.top;
-    if (ws->w <= 0 || ws->h <= 0) { EndPaint(hwnd, &ps); return; }
-
-    rata_surface_resize(&ws->surf, hdc, ws->w, ws->h);
-    if (!ws->surf.px) { EndPaint(hwnd, &ps); return; }
-    bool holds = rata_surface_begin(&ws->surf, hwnd);   /* the last frame is still there */
-    if (!holds) { ws->insp_bg_valid = false; ws->lib_cache_valid = false; }
-    bool from_timer = ws->paint_from_timer; ws->paint_from_timer = false;
-
+/* The whole window on ws->surf, or only the inspector (insp_only, when nothing else can have changed:
+   then it returns true). from_timer: the library may be taken from its copy. */
+static bool draw_frame(HWND hwnd, RataWinState* ws, bool insp_only, bool from_timer) {
     RataTheme th = rata_get_theme(ws->app->cfg.theme);
     RataAppState* st = ws->app;
-    if (holds && ps.rcPaint.top >= ws->h - RATA_SB_H && ws->modal_mode == MODAL_NONE && !ws->menu.open) {
-        /* The mouse moved over the plain map: only its coordinates changed */
-        render_statusbar(ws, &th);
-        rata_surface_show(&ws->surf, hwnd, hdc, (RECT){ 0, ws->h - RATA_SB_H, ws->w, ws->h });
-        EndPaint(hwnd, &ps);
-        return;
-    }
     variant_panel_layout(ws);
     RECT base = get_base_vp(ws);
     RECT vp = get_canvas_vp(ws);
@@ -10787,7 +10797,8 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
         ov_main.sel_pwires = NULL;
     if (ws->bg_src_px) {
         int vw = base.right - base.left, vh = base.bottom - base.top;
-        ensure_bg_cover_cache(ws, vw, vh);
+        int k = ws->surf.scale > 1 ? ws->surf.scale : 1;
+        ensure_bg_cover_cache(ws, vw * k, vh * k);
         ov.bg_px = ws->bg_scaled_px ? ws->bg_scaled_px : ws->bg_src_px;
         ov.bg_w  = ws->bg_scaled_px ? ws->bg_scaled_w  : ws->bg_src_w;
         ov.bg_h  = ws->bg_scaled_px ? ws->bg_scaled_h  : ws->bg_src_h;
@@ -10876,9 +10887,36 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
         rata_menu_render(&ws->menu, &ws->surf, ws->app, &th, ws->f_reg);
         render_modal(ws, &th);
     }
+    if (anim && ws->modal_mode == MODAL_DSP_VAL) render_modal(ws, &th);   /* the number being typed in it */
+    return anim;
+}
 
-    if (anim) {
-        if (ws->modal_mode == MODAL_DSP_VAL) render_modal(ws, &th);   /* the number being typed in it */
+static void paint_window(HWND hwnd, RataWinState* ws) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    bool insp_only = ws->paint_anim;   /* for this paint alone: the next one is full unless asked again */
+    ws->paint_anim = false;
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    ws->w = cr.right - cr.left;
+    ws->h = cr.bottom - cr.top;
+    if (ws->w <= 0 || ws->h <= 0) { EndPaint(hwnd, &ps); return; }
+
+    rata_surface_resize(&ws->surf, hdc, ws->w, ws->h);
+    if (!ws->surf.px) { EndPaint(hwnd, &ps); return; }
+    bool holds = rata_surface_begin(&ws->surf, hwnd);   /* the last frame is still there */
+    if (!holds) { ws->insp_bg_valid = false; ws->lib_cache_valid = false; }
+    bool from_timer = ws->paint_from_timer; ws->paint_from_timer = false;
+
+    RataTheme th = rata_get_theme(ws->app->cfg.theme);
+    if (holds && ps.rcPaint.top >= ws->h - RATA_SB_H && ws->modal_mode == MODAL_NONE && !ws->menu.open) {
+        /* The mouse moved over the plain map: only its coordinates changed */
+        render_statusbar(ws, &th);
+        rata_surface_show(&ws->surf, hwnd, hdc, (RECT){ 0, ws->h - RATA_SB_H, ws->w, ws->h });
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    if (draw_frame(hwnd, ws, insp_only, from_timer)) {
         /* Only the inspector changed: copy just its column to the window. */
         int bx = ws->w - insp_width(ws), bw = insp_width(ws), by = RATA_TB_H, bh = ws->h - RATA_SB_H - by;
         if (bx < 0) { bx = 0; bw = ws->w; }
@@ -10887,6 +10925,120 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
         rata_surface_show(&ws->surf, hwnd, hdc, (RECT){ 0, 0, ws->w, ws->h });
     }
     EndPaint(hwnd, &ps);
+}
+
+/* ---- Screenshots ----
+   Drawn again for the picture, with up to 4 x 4 pixels for each one of the screen, not copied from it. */
+#define SHOT_SCALE   4
+#define SHOT_PIXELS  76e6       /* 300 MB, as much again to write it as WebP */
+#define SHOT_SIDE    16384.0
+#define SHOT_MARGIN  64.0f
+
+static bool shot_open(RataSurface* s, int w, int h) {
+    for (int k = SHOT_SCALE; k > 0; --k) {
+        double pw = (double)w * k, ph = (double)h * k;
+        if (k > 1 && (pw * ph > SHOT_PIXELS || pw > SHOT_SIDE || ph > SHOT_SIDE)) continue;
+        if (rata_surface_open_fine(s, w, h, k)) return true;
+    }
+    return false;
+}
+
+/* The map in view from end to end at 100%, whatever part of it is on the screen; nothing selected */
+static bool shot_map(RataWinState* ws, RataSurface* s) {
+    RataAppState*  st   = ws->app;
+    RataViewConfig view = st->cfg;
+    RECT  vp = get_canvas_vp(ws);
+    int   w = vp.right - vp.left, h = vp.bottom - vp.top;
+    float x0, y0, x1, y1;
+    if (map_bounds(ws, false, &x0, &y0, &x1, &y1)) {
+        double mw = (double)(x1 - x0) + 2.0 * SHOT_MARGIN, mh = (double)(y1 - y0) + 2.0 * SHOT_MARGIN;
+        double z  = fmin(1.0, fmin(fmin(SHOT_SIDE / mw, SHOT_SIDE / mh), sqrt(SHOT_PIXELS / (mw * mh))));
+        w = (int)ceil(mw * z);
+        h = (int)ceil(mh * z);
+        st->cfg.zoom  = (float)z;
+        st->cfg.pan_x = 0.5f * (x0 + x1);
+        st->cfg.pan_y = 0.5f * (y0 + y1);
+    }
+    bool ok = shot_open(s, w, h);
+    if (ok) {
+        static const bool none[RATA_MAX_NOTES];
+        RataTheme         th = rata_get_theme(st->cfg.theme);
+        RataNotesUi*      nu = &ws->notes_ui;
+        RataCanvasOverlay ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hov_wire = ov.hov_pin_node = ov.hov_pwire = ov.hov_tab_node = -1;
+        ov.mouse_x  = ov.mouse_y = -10000;
+        ov.notes    = nu;
+        if (ws->bg_src_px) {
+            ensure_bg_cover_cache(ws, w * s->scale, h * s->scale);
+            ov.bg_px  = ws->bg_scaled_px ? ws->bg_scaled_px : ws->bg_src_px;
+            ov.bg_w   = ws->bg_scaled_px ? ws->bg_scaled_w  : ws->bg_src_w;
+            ov.bg_h   = ws->bg_scaled_px ? ws->bg_scaled_h  : ws->bg_src_h;
+            ov.bg_ver = ws->bg_ver;
+        }
+        int open_node = nu->open_node;
+        rata_notes_begin_frame(nu);
+        nu->mouse     = (POINT){ -10000, -10000 };
+        nu->sel_notes = none;
+        nu->open_node = -1;
+        rata_canvas_render(s, (RECT){ 0, 0, w, h }, st, &th, &ov, ws->f_bold, ws->f_sm);
+        nu->open_node = open_node;
+        nu->sel_notes = ws->sel_notes;
+    }
+    st->cfg = view;
+    return ok;
+}
+
+/* The window as it is, without the menu this was asked from */
+static bool shot_app(HWND hwnd, RataWinState* ws, RataSurface* s) {
+    if (!shot_open(s, ws->w, ws->h)) return false;
+    RataSurface live = ws->surf;
+    bool menu = ws->menu.open;
+    int  mx = ws->mouse_x, my = ws->mouse_y;
+    ws->surf      = *s;
+    ws->menu.open = false;
+    ws->mouse_x   = ws->ctx_menu_x;      /* over the map, not over a button the menu was covering */
+    ws->mouse_y   = ws->ctx_menu_y;
+    draw_frame(hwnd, ws, false, false);
+    *s = ws->surf;
+    ws->surf      = live;
+    ws->menu.open = menu;
+    ws->mouse_x   = mx;
+    ws->mouse_y   = my;
+    ws->insp_bg_valid = ws->lib_cache_valid = false;
+    return true;
+}
+
+static void take_screenshot(HWND hwnd, RataWinState* ws, bool app, RataShotFormat fmt) {
+    static const wchar_t* const kExt[RATA_SHOT_FORMATS] = { L"png", L"jpg", L"webp" };
+    InvalidateRect(hwnd, NULL, FALSE);
+    if (ws->shot) { set_toast(ws, L"The last screenshot is still being saved", 1800); return; }
+    wchar_t dir[MAX_PATH], path[MAX_PATH + 64];
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_MYPICTURES | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, dir)) || wcslen(dir) > MAX_PATH - 64) {
+        set_toast(ws, L"There is no Pictures folder to save the screenshot in", 2600);
+        return;
+    }
+    wcscat(dir, L"\\RATA");
+    CreateDirectoryW(dir, NULL);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    for (int i = 1; i < 100; ++i) {
+        wchar_t more[8] = L"";
+        if (i > 1) swprintf(more, 8, L" (%d)", i);
+        swprintf(path, MAX_PATH + 64, L"%ls\\RATA %ls %04d-%02d-%02d %02d.%02d.%02d%ls.%ls", dir, app ? L"App" : L"Map",
+                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, more, kExt[fmt]);
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) break;
+    }
+    HCURSOR     cur = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+    RataSurface s;
+    bool        ok = app ? shot_app(hwnd, ws, &s) : shot_map(ws, &s);
+    if (ok) {
+        swprintf(ws->shot_msg, 96, L"Screenshot saved in Pictures\\RATA \u00B7 %d \u00D7 %d", s.w * s.scale, s.h * s.scale);
+        ws->shot = rata_shot_save(&s, fmt, path, hwnd, RATA_MSG_SHOT_DONE);
+    }
+    SetCursor(cur);
+    if (ws->shot) set_toast(ws, L"Saving the screenshot\u2026", 20000);
+    else          set_toast(ws, ok ? L"The screenshot could not be saved" : L"Not enough memory for the screenshot", 2600);
 }
 
 /* ---- Undo / redo ----
@@ -11849,6 +12001,14 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return TRUE;
         }
+        case RATA_MSG_SHOT_DONE:
+            if (ws && ws->shot) {
+                bool ok = rata_shot_finish(ws->shot);
+                ws->shot = NULL;
+                set_toast(ws, ok ? ws->shot_msg : L"The screenshot could not be saved", 4500);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
         case RATA_MSG_DEV_READY: {
             RataDeviceList* dl = (RataDeviceList*)lp;
             if (ws) {
@@ -15093,6 +15253,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (ws->watcher) { rata_devices_watch_stop(ws->watcher); ws->watcher = NULL; }
                 rata_config_save(ws->app);
                 free_bg_images(ws);
+                if (ws->shot) { rata_shot_finish(ws->shot); ws->shot = NULL; }
                 rata_surface_free(&ws->surf);
                 rata_canvas_free_fonts();
                 if (ws->f_title) DeleteObject(ws->f_title);

@@ -81,6 +81,7 @@ echo [RATA] Building bin\rata.exe...
     src\media\rata_wav.c ^
     src\media\rata_flac.c ^
     src\media\rata_jpeg.c ^
+    src\media\rata_webp.c ^
     src\media\rata_avi.c ^
     src\media\rata_mp4.c ^
     src\video\rata_export.c ^
@@ -101,6 +102,7 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_analyzer.c ^
     src\ui\rata_diagnosis.c ^
     src\ui\rata_match_view.c ^
+    src\ui\rata_shot.c ^
     src\ui\rata_underlay.c ^
     src\ui\rata_catalog.c ^
     src\ui\rata_library.c ^

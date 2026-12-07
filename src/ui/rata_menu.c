@@ -7,6 +7,7 @@
 #include "common/rata_graph.h"
 #include "common/rata_preset.h"
 #include "ui/rata_notes.h"
+#include "ui/rata_shot.h"
 #include "stream/rata_videnc.h"
 
 #include <math.h>
@@ -141,6 +142,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Add",          RATA_ICON_PLUS,   true, RATA_GRP_ADD,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Organization", RATA_ICON_LAYERS, true, RATA_GRP_ORG,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Customize",    RATA_ICON_EDIT,   true, RATA_GRP_CUSTOMIZE, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Screenshot",   RATA_ICON_SCREEN, true, RATA_GRP_SCREENSHOT, RATA_ACT_NONE, 0);
             if (m && m->can_paste) {
                 add_sep(out, out_cnt);
                 add_item(out, out_cnt, L"Paste", RATA_ICON_LAYERS, true, -1, RATA_ACT_PASTE, 0);
@@ -432,6 +434,22 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (!is_custom) out[*out_cnt - 1].disabled = true;
             add_item(out, out_cnt, L"Delete",    RATA_ICON_TRASH, true, -1, RATA_ACT_LAYOUT_DELETE, 0);
             if (!is_custom) out[*out_cnt - 1].disabled = true;
+            break;
+        }
+
+        case RATA_GRP_SCREENSHOT:
+            *out_w = 140;
+            add_item(out, out_cnt, L"Map Only", RATA_ICON_MIX,    true, RATA_GRP_SHOT_MAP, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Full App", RATA_ICON_WINDOW, true, RATA_GRP_SHOT_APP, RATA_ACT_NONE, 0);
+            break;
+
+        case RATA_GRP_SHOT_MAP:
+        case RATA_GRP_SHOT_APP: {
+            int app = grp == RATA_GRP_SHOT_APP ? RATA_SHOT_FORMATS : 0;
+            *out_w = 168;
+            add_item(out, out_cnt, L"PNG \u00B7 Lossless",      0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_SHOT_PNG);
+            add_item(out, out_cnt, L"JPEG \u00B7 Best Quality", 0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_SHOT_JPEG);
+            add_item(out, out_cnt, L"WebP \u00B7 Lossless",     0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_SHOT_WEBP);
             break;
         }
 

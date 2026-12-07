@@ -432,6 +432,12 @@ void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, 
     float scale = size_px / 24.0f;
     float stroke_px = kIcons[id].stroke_w * scale;
     if (stroke_px < 1.15f) stroke_px = 1.15f;
+    RataSurface f;
+    int k = rata_surface_fine(s, &f);
+    if (k > 1) {
+        s = &f;
+        ox *= (float)k; oy *= (float)k; scale *= (float)k; size_px *= (float)k; stroke_px *= (float)k;
+    }
 
     RECT bounds = {
         (int)floorf(ox - stroke_px - 2.0f),
@@ -441,7 +447,7 @@ void rata_draw_svg_icon(RataSurface* s, RataIconId id, RECT dst, float size_px, 
     };
 
     /* Each icon is measured once for its size and its place within the pixel, then only blended */
-    uint64_t key = ((uint64_t)(id + 1) << 48) | ((uint64_t)(size_px * 4096.0f + 0.5f) << 24) |
+    uint64_t key = ((uint64_t)(k - 1) << 60) | ((uint64_t)(id + 1) << 48) | ((uint64_t)(size_px * 4096.0f + 0.5f) << 24) |
                    ((uint64_t)((ox - floorf(ox)) * 4095.0f + 0.5f) << 12) | (uint64_t)((oy - floorf(oy)) * 4095.0f + 0.5f);
     if (rata_draw_kept_mask(s, key, bounds.left, bounds.top, col, alpha)) return;
     int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;

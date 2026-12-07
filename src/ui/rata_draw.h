@@ -15,6 +15,7 @@ typedef struct RataSurface {
     bool      has_clip;
     RECT      clip;
     int       gdi_clip_save;
+    int       scale;             /* > 1: every unit of the drawing is that many pixels of px (w, h and clip are in units) */
     struct RataUiGpu* gpu;       /* set while a frame is being drawn by the GPU: px is not used then */
     struct RataUiGpu* gpu_dev;
     bool      gpu_tried;
@@ -34,6 +35,11 @@ static inline uint32_t rata_col_to_bgra(COLORREF c) {
 
 void rata_surface_resize(RataSurface* s, HDC ref_dc, int w, int h);
 void rata_surface_free(RataSurface* s);
+/* A surface of w x h units with scale x scale pixels each, to draw a picture finer than the screen: the
+   same calls, by the CPU, with grey text edges. One at a time; false: not enough memory. */
+bool rata_surface_open_fine(RataSurface* s, int w, int h, int scale);
+/* For code that works pixel by pixel: *f is s in pixels (its own clip, w, h). Returns the pixels per unit. */
+int  rata_surface_fine(const RataSurface* s, RataSurface* f);
 void rata_surface_set_clip(RataSurface* s, RECT r);
 void rata_surface_clear_clip(RataSurface* s);
 

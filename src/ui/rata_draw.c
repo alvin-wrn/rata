@@ -7,6 +7,67 @@
 
 static RataSurface* g_rec;      /* the surface whose frame the GPU draws: texts come with its hdc only */
 
+static HDC          g_fine;     /* the hdc of the fine surface, while there is one */
+
+/* Coverage of a stroke being drawn (rata_draw_polyline): kept between calls, always left at zero */
+static float* g_cov;
+static int*   g_span;           /* first and past-last touched pixel of each row */
+static int    g_cov_cap, g_span_cap;
+
+/* The fonts of the screen without ClearType: its colours are for one screen only, and large
+   letters come out smoother */
+static struct { HFONT of, grey; int k; } g_grey[96];
+static int g_grey_n;
+
+/* k: times the size */
+static HFONT grey_font(HFONT font, int k) {
+    for (int i = 0; i < g_grey_n; ++i) if (g_grey[i].of == font && g_grey[i].k == k) return g_grey[i].grey;
+    LOGFONTW lf;
+    if (g_grey_n == 96 || !GetObjectW(font, sizeof(lf), &lf)) return font;
+    lf.lfQuality = ANTIALIASED_QUALITY;
+    if (lf.lfWeight == FW_SEMIBOLD) lf.lfWeight = FW_BOLD;    /* Windows makes it from the normal one, a pixel wider: nothing at this size */
+    lf.lfHeight *= k;
+    lf.lfWidth  *= k;
+    HFONT g = CreateFontIndirectW(&lf);
+    if (!g) return font;
+    g_grey[g_grey_n].of = font;
+    g_grey[g_grey_n].k  = k;
+    g_grey[g_grey_n++].grey = g;
+    return g;
+}
+
+static HFONT text_font(HDC hdc, HFONT font) { return g_fine && hdc == g_fine ? grey_font(font, 1) : font; }
+
+/* On the fine surface each letter goes to its own pixel, not to the nearest one of the screen. The text
+   is cut or broken where the screen does it: false when it needs more room than there. */
+static bool text_fine(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT font, UINT fmt) {
+    SIZE e;
+    if (!g_fine || hdc != g_fine || GetMapMode(hdc) != MM_ANISOTROPIC || GetGraphicsMode(hdc) == GM_ADVANCED || !GetViewportExtEx(hdc, &e)) return false;
+    const int k = e.cx;
+    RECT      unit = r, fine = { r.left * k, r.top * k, r.right * k, r.bottom * k }, need = fine;
+    bool      wrap = (fmt & DT_WORDBREAK) != 0, ok;
+    HFONT     big  = grey_font(font, k);
+    if (big == font) return false;
+    UINT      ask  = (fmt & ~(UINT)(DT_END_ELLIPSIS | DT_VCENTER | DT_BOTTOM | DT_CENTER | DT_RIGHT)) | DT_CALCRECT;
+    HGDIOBJ   of   = SelectObject(hdc, font);
+    DrawTextW(hdc, txt, -1, &unit, ask);
+    SelectObject(hdc, big);
+    SetMapMode(hdc, MM_TEXT);
+    DrawTextW(hdc, txt, -1, &need, ask);
+    if (wrap) ok = need.bottom - need.top <= (unit.bottom - unit.top) * k + k;
+    else      ok = unit.right - unit.left > r.right - r.left || need.right - need.left <= fine.right - fine.left;
+    if (ok) {
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, col);
+        DrawTextW(hdc, txt, -1, &fine, fmt);
+    }
+    SetMapMode(hdc, MM_ANISOTROPIC);
+    SetWindowExtEx(hdc, 1, 1, NULL);
+    SetViewportExtEx(hdc, k, k, NULL);
+    SelectObject(hdc, of);
+    return ok;
+}
+
 static void surface_drop(RataSurface* s);
 
 void rata_surface_resize(RataSurface* s, HDC ref_dc, int w, int h) {
@@ -57,11 +118,47 @@ void rata_surface_free(RataSurface* s) {
     memset(s, 0, sizeof(*s));
 }
 
+bool rata_surface_open_fine(RataSurface* s, int w, int h, int scale) {
+    memset(s, 0, sizeof(*s));
+    if (w <= 0 || h <= 0 || scale < 1) return false;
+    rata_surface_resize(s, NULL, w * scale, h * scale);
+    if (!s->px) return false;
+    s->w = w;
+    s->h = h;
+    s->scale = scale;
+    SetMapMode(s->hdc, MM_ANISOTROPIC);          /* what is written with hdc, in units too */
+    SetWindowExtEx(s->hdc, 1, 1, NULL);
+    SetViewportExtEx(s->hdc, scale, scale, NULL);
+    g_fine = s->hdc;
+    return true;
+}
+
+int rata_surface_fine(const RataSurface* s, RataSurface* f) {
+    *f = *s;
+    if (s->scale <= 1) return 1;
+    int k = s->scale;
+    GdiFlush();
+    f->scale = 0;
+    f->w *= k;
+    f->h *= k;
+    f->clip = (RECT){ s->clip.left * k, s->clip.top * k, s->clip.right * k, s->clip.bottom * k };
+    return k;
+}
+
+static inline RECT rect_mul(RECT r, int k) { return (RECT){ r.left * k, r.top * k, r.right * k, r.bottom * k }; }
+
 /* The bitmap alone; the device goes on */
 static void surface_drop(RataSurface* s) {
     if (g_rec == s) g_rec = NULL;
     s->gpu = NULL;
     rata_surface_clear_clip(s);
+    if (s->hdc && s->hdc == g_fine) {
+        g_fine = NULL;
+        while (g_grey_n > 0) DeleteObject(g_grey[--g_grey_n].grey);
+        free(g_cov);                             /* far larger than the screen needs */
+        g_cov = NULL;
+        g_cov_cap = 0;
+    }
     if (s->hdc) {
         if (s->old_bmp) SelectObject(s->hdc, s->old_bmp);
         if (s->bmp) DeleteObject(s->bmp);
@@ -107,6 +204,7 @@ void rata_surface_show(RataSurface* s, HWND hwnd, HDC hdc, RECT r) {
 bool rata_surface_keep(RataSurface* s, int slot, RECT r) {
     if (s->gpu) return s->keep[slot].valid = rata_uigpu_keep(s->gpu, slot, r);
     s->keep[slot].valid = false;
+    if (s->scale > 1) return false;
     if (r.left < 0) r.left = 0;
     if (r.top < 0) r.top = 0;
     if (r.right > s->w) r.right = s->w;
@@ -205,6 +303,7 @@ void rata_blend_px(RataSurface* s, int x, int y, COLORREF col, float alpha) {
     if (alpha > 1.0f) alpha = 1.0f;
     int a = (int)(alpha * 255.0f + 0.5f);
     if (s->gpu) { rata_uigpu_px(s->gpu, clip_rect(s), x, y, col, a); return; }
+    if (s->scale > 1) { rata_fill_rect(s, (RECT){ x, y, x + 1, y + 1 }, col, alpha); return; }
     s->px[y * s->w + x] = blend_rgb(s->px[y * s->w + x], rata_col_to_bgra(col), a);
 }
 
@@ -218,6 +317,12 @@ void rata_fill_rect(RataSurface* s, RECT r, COLORREF col, float alpha) {
     int y1 = (r.bottom > cy1) ? cy1 : r.bottom;
     if (x0 >= x1 || y0 >= y1) return;
     if (s->gpu) { rata_uigpu_fill(s->gpu, clip_rect(s), r, col, alpha); return; }
+    RataSurface f;
+    if (s->scale > 1) {
+        int k = rata_surface_fine(s, &f);
+        s = &f;
+        x0 *= k; y0 *= k; x1 *= k; y1 *= k;
+    }
 
     uint32_t rgb = rata_col_to_bgra(col);
     if (alpha >= 0.999f) {
@@ -254,6 +359,16 @@ void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, C
     if (radius > max_r) radius = max_r;
     if (radius < 0.0f)  radius = 0.0f;
     if (s->gpu) { rata_uigpu_round_rect(s->gpu, clip_rect(s), r, radius, fill, border, border_alpha); return; }
+    float line = 1.0f;           /* the border */
+    RataSurface f;
+    if (s->scale > 1) {
+        int k = rata_surface_fine(s, &f);
+        s = &f;
+        r = rect_mul(r, k);
+        w *= k; h *= k;
+        radius *= (float)k;
+        line = (float)k;
+    }
 
     float cx = 0.5f * (float)(r.left + r.right);
     float cy = 0.5f * (float)(r.top  + r.bottom);
@@ -275,10 +390,11 @@ void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, C
     for (int y = y0; y < y1; ++y) {
         uint32_t* row = &s->px[y * s->w];
         float dy = fabsf(((float)y + 0.5f) - cy) - hy;
-        /* More than 1.5 px inside the edge only the fill counts: written without measuring */
+        /* Further inside the edge than the border only the fill counts: written without measuring */
         int m0 = x1, m1 = x1;
-        if (dy <= radius - 1.6f) {
-            float half = (dy <= 0.0f && radius > 1.6f) ? hx + radius - 1.6f : (dy > 0.0f ? hx : hx + radius - 1.6f);
+        float in = line + 0.6f;
+        if (dy <= radius - in) {
+            float half = (dy > 0.0f) ? hx : hx + radius - in;
             if (half > 1.0f) inner_span(cx, half, x0, x1, &m0, &m1);
         }
         for (int x = x0; x < x1; ++x) {
@@ -299,8 +415,8 @@ void rata_fill_round_rect(RataSurface* s, RECT r, float radius, COLORREF fill, C
 
             uint32_t px_col = blend_rgb(row[x], fill_rgb, (int)(fill_cov * 255.0f + 0.5f));
             if (has_border) {
-                /* Crisp 1px inner border band: sd in [-1.25, +0.25] */
-                float b_cov = (1.0f - fabsf(sd + 0.5f)) * fill_cov * border_alpha;
+                /* Crisp inner border band: sd in [-line, 0], softened by half a pixel */
+                float b_cov = fminf(0.5f + 0.5f * line - fabsf(sd + 0.5f * line), 1.0f) * fill_cov * border_alpha;
                 if (b_cov > 0.0f) {
                     if (b_cov > 1.0f) b_cov = 1.0f;
                     px_col = blend_rgb(px_col, border_rgb, (int)(b_cov * 255.0f + 0.5f));
@@ -321,6 +437,12 @@ void rata_draw_soft_shadow(RataSurface* s, RECT r, float radius, float spread, f
     if (radius > max_r) radius = max_r;
     if (radius < 0.0f)  radius = 0.0f;
     if (s->gpu) { rata_uigpu_shadow(s->gpu, clip_rect(s), r, radius, spread, offset_y, max_alpha); return; }
+    if (s->scale > 1) {
+        RataSurface f;
+        float k = (float)rata_surface_fine(s, &f);
+        rata_draw_soft_shadow(&f, rect_mul(r, s->scale), radius * k, spread * k, offset_y * k, max_alpha);
+        return;
+    }
 
     float cx = 0.5f * (float)(r.left + r.right);
     float cy = 0.5f * (float)(r.top  + r.bottom) + offset_y;
@@ -380,6 +502,12 @@ void rata_draw_soft_shadow(RataSurface* s, RECT r, float radius, float spread, f
 void rata_draw_circle_aa(RataSurface* s, float cx, float cy, float radius, COLORREF col, float alpha) {
     if (!s || !s->px || radius <= 0.0f || alpha <= 0.0f) return;
     if (s->gpu) { rata_uigpu_circle(s->gpu, clip_rect(s), cx, cy, radius, col, alpha); return; }
+    if (s->scale > 1) {
+        RataSurface f;
+        float k = (float)rata_surface_fine(s, &f);
+        rata_draw_circle_aa(&f, cx * k, cy * k, radius * k, col, alpha);
+        return;
+    }
     int cx0, cy0, cx1, cy1;
     get_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
     int x0 = (int)floorf(cx - radius - 1.5f);
@@ -412,6 +540,12 @@ void rata_draw_line_aa(RataSurface* s, float x0, float y0, float x1, float y1, f
     if (s->gpu) {
         float xy[4] = { x0, y0, x1, y1 };
         rata_uigpu_stroke(s->gpu, clip_rect(s), xy, 2, thickness, col, alpha);
+        return;
+    }
+    if (s->scale > 1) {
+        RataSurface f;
+        float k = (float)rata_surface_fine(s, &f);
+        rata_draw_line_aa(&f, x0 * k, y0 * k, x1 * k, y1 * k, thickness * k, col, alpha);
         return;
     }
     int cx0, cy0, cx1, cy1;
@@ -473,17 +607,32 @@ void rata_draw_polyline(RataSurface* s, const float* xy, int n, float thickness,
     if (!s || !s->px || !xy || n < 1 || alpha <= 0.0f || thickness <= 0.0f) return;
     if (alpha > 1.0f) alpha = 1.0f;
     if (s->gpu) { rata_uigpu_stroke(s->gpu, clip_rect(s), xy, n, thickness, col, alpha); return; }
+    if (s->scale > 1) {
+        RataSurface f;
+        float  k = (float)rata_surface_fine(s, &f);
+        float* p = (float*)malloc((size_t)n * 2u * sizeof(float));
+        if (!p) return;
+        for (int i = 0; i < 2 * n; ++i) p[i] = xy[i] * k;
+        rata_draw_polyline(&f, p, n, thickness * k, col, alpha);
+        free(p);
+        return;
+    }
     RECT  c  = clip_rect(s);
     float hw = 0.5f * thickness, reach = hw + 0.5f;
+    /* Only the part of the surface the stroke can touch */
+    float lx = xy[0], ly = xy[1], ux = lx, uy = ly;
+    for (int i = 1; i < n; ++i) { lx = fminf(lx, xy[2 * i]); ux = fmaxf(ux, xy[2 * i]); ly = fminf(ly, xy[2 * i + 1]); uy = fmaxf(uy, xy[2 * i + 1]); }
+    if (lx - reach > (float)c.left)         c.left   = (lx - reach < (float)c.right)  ? (LONG)(lx - reach) : c.right;
+    if (ly - reach > (float)c.top)          c.top    = (ly - reach < (float)c.bottom) ? (LONG)(ly - reach) : c.bottom;
+    if (ux + reach + 1.0f < (float)c.right)  c.right  = (ux + reach > (float)c.left) ? (LONG)(ux + reach) + 1 : c.left;
+    if (uy + reach + 1.0f < (float)c.bottom) c.bottom = (uy + reach > (float)c.top)  ? (LONG)(uy + reach) + 1 : c.top;
     int   cw = c.right - c.left, ch = c.bottom - c.top;
     if (cw <= 0 || ch <= 0) return;
-    /* Kept between calls, always left at zero */
-    static float* cov;
-    static int*   span;       /* first and past-last touched pixel of each row */
-    static int    cap_px, cap_row;
-    if (cw * ch > cap_px)  { free(cov);  cov  = (float*)calloc((size_t)cw * (size_t)ch, sizeof(float)); cap_px = cov ? cw * ch : 0; }
-    if (ch > cap_row)      { free(span); span = (int*)malloc((size_t)ch * 2u * sizeof(int)); cap_row = span ? ch : 0; }
-    if (!cov || !span) return;
+    if (cw * ch > g_cov_cap) { free(g_cov);  g_cov  = (float*)calloc((size_t)cw * (size_t)ch, sizeof(float)); g_cov_cap = g_cov ? cw * ch : 0; }
+    if (ch > g_span_cap)     { free(g_span); g_span = (int*)malloc((size_t)ch * 2u * sizeof(int)); g_span_cap = g_span ? ch : 0; }
+    if (!g_cov || !g_span) return;
+    float* cov  = g_cov;
+    int*   span = g_span;
     int top = ch, bot = 0;
     for (int k = 0; k == 0 || k + 1 < n; ++k) {
         float x0 = xy[2 * k] - (float)c.left, y0 = xy[2 * k + 1] - (float)c.top;
@@ -577,6 +726,31 @@ void rata_surface_pixels_draw(RataSurface* s, RECT r) {
     RECT c = clip_rect(s), d;
     if (s->gpu) { rata_uigpu_pixels_draw(s->gpu, c, r); return; }
     if (!g_block || !IntersectRect(&d, &c, &r)) return;
+    if (s->scale > 1) {                          /* a picture made for the screen: smoothly enlarged */
+        RataSurface f;
+        int k = rata_surface_fine(s, &f), w = r.right - r.left, h = r.bottom - r.top;
+        d = rect_mul(d, k);
+        for (int y = d.top; y < d.bottom; ++y) {
+            int fy = (2 * (y - r.top * k) + 1) * 128 / k - 128;
+            fy = fy < 0 ? 0 : fy;
+            int y0 = fy >> 8, y1 = y0 + 1 < h ? y0 + 1 : y0, ty = fy & 255;
+            const uint32_t *a = g_block + (size_t)y0 * (size_t)w, *b = g_block + (size_t)y1 * (size_t)w;
+            uint32_t* row = f.px + (size_t)y * (size_t)f.w;
+            for (int x = d.left; x < d.right; ++x) {
+                int fx = (2 * (x - r.left * k) + 1) * 128 / k - 128;
+                fx = fx < 0 ? 0 : fx;
+                int x0 = fx >> 8, x1 = x0 + 1 < w ? x0 + 1 : x0, tx = fx & 255;
+                uint32_t v = 0;
+                for (int sh = 0; sh < 24; sh += 8) {
+                    int t = (int)((a[x0] >> sh) & 255u) * (256 - tx) + (int)((a[x1] >> sh) & 255u) * tx;
+                    int u = (int)((b[x0] >> sh) & 255u) * (256 - tx) + (int)((b[x1] >> sh) & 255u) * tx;
+                    v |= (uint32_t)((t * (256 - ty) + u * ty + 32768) >> 16) << sh;
+                }
+                row[x] = v;
+            }
+        }
+        return;
+    }
     for (int y = d.top; y < d.bottom; ++y)
         memcpy(s->px + (size_t)y * (size_t)s->w + d.left, g_block + (size_t)(y - r.top) * (size_t)(r.right - r.left) + (d.left - r.left), (size_t)(d.right - d.left) * 4u);
 }
@@ -631,6 +805,12 @@ void rata_draw_picture(RataSurface* s, RECT vp, const uint32_t* px, int w, int h
     RECT c = clip_rect(s), d;
     if (!IntersectRect(&d, &c, &vp)) return;
     if (s->gpu) { rata_uigpu_picture(s->gpu, c, vp, px, w, h, version, ox, oy, step, (int)op); return; }
+    if (s->scale > 1) {
+        RataSurface f;
+        int k = rata_surface_fine(s, &f);
+        rata_draw_picture(&f, rect_mul(vp, k), px, w, h, version, ox, oy, step / (float)k, opacity);
+        return;
+    }
     bool same = (step == 1.0f && ox == 0.0f && oy == 0.0f && w >= vp.right - vp.left && h >= vp.bottom - vp.top);
     for (int y = d.top; y < d.bottom; ++y) {
         int sy = (int)(oy + (float)(y - vp.top) * step);
@@ -651,7 +831,13 @@ void rata_draw_picture(RataSurface* s, RECT vp, const uint32_t* px, int w, int h
 
 void rata_text_out(HDC hdc, int x, int y, const RECT* clip, const wchar_t* txt, int n) {
     if (!hdc || !txt || n <= 0) return;
-    if (!g_rec || g_rec->hdc != hdc) { ExtTextOutW(hdc, x, y, clip ? ETO_CLIPPED : 0u, clip, txt, (UINT)n, NULL); return; }
+    if (!g_rec || g_rec->hdc != hdc) {
+        HFONT   cur = (HFONT)GetCurrentObject(hdc, OBJ_FONT);
+        HGDIOBJ of  = SelectObject(hdc, text_font(hdc, cur));
+        ExtTextOutW(hdc, x, y, clip ? ETO_CLIPPED : 0u, clip, txt, (UINT)n, NULL);
+        SelectObject(hdc, of);
+        return;
+    }
     RECT c = clip_rect(g_rec);
     HFONT font = (HFONT)GetCurrentObject(hdc, OBJ_FONT);
     if (GetGraphicsMode(hdc) == GM_ADVANCED) {
@@ -671,7 +857,8 @@ void rata_draw_text(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFONT fon
         rata_uigpu_text(g_rec->gpu, clip_rect(g_rec), r, txt, col, font, fmt | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         return;
     }
-    HGDIOBJ of = SelectObject(hdc, font);
+    if (text_fine(hdc, r, txt, col, font, fmt | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)) return;
+    HGDIOBJ of = SelectObject(hdc, text_font(hdc, font));
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, col);
     DrawTextW(hdc, txt, -1, &r, fmt | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -692,7 +879,8 @@ void rata_draw_text_wrap(HDC hdc, RECT r, const wchar_t* txt, COLORREF col, HFON
         rata_uigpu_text(g_rec->gpu, clip_rect(g_rec), r, txt, col, font, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
         return;
     }
-    HGDIOBJ of = SelectObject(hdc, font);
+    if (text_fine(hdc, r, txt, col, font, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX)) return;
+    HGDIOBJ of = SelectObject(hdc, text_font(hdc, font));
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, col);
     DrawTextW(hdc, txt, -1, &r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);

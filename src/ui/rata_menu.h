@@ -168,7 +168,8 @@ typedef enum RataMenuAction {
     RATA_ACT_LAY_TRANS,         /* param: RataTransition */
     RATA_ACT_ARRANGE_ALL,       /* the whole map laid out by its wiring (rata_arrange) */
     RATA_ACT_SEL_ARRANGE,       /* only the selected nodes */
-    RATA_ACT_ADD_DRAWN          /* param: 0 image file, 1 color, 2 text */
+    RATA_ACT_ADD_DRAWN,         /* param: 0 image file, 1 color, 2 text */
+    RATA_ACT_SCREENSHOT         /* param: RataShotFormat, + RATA_SHOT_FORMATS for the whole window */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -182,6 +183,9 @@ typedef enum RataMenuGroup {
     RATA_GRP_ADD_LAYOUTS,
     RATA_GRP_LAYOUT_CTX,
     RATA_GRP_ORG,
+    RATA_GRP_SCREENSHOT,
+    RATA_GRP_SHOT_MAP,
+    RATA_GRP_SHOT_APP,
     RATA_GRP_ZOOM,
     RATA_GRP_LOCATE,
     RATA_GRP_VIEW,

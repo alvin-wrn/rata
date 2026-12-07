@@ -347,8 +347,11 @@ static void draw_paper(RataSurface* s, float cx, float cy, float hw, float hh, f
     float soff   = 2.5f * z + 1.0f;
     float sh_a   = dark ? 0.46f : 0.22f;
     float r_ext  = sqrtf(hw * hw + hh * hh) + spread + soff + 6.0f;
-    int x0 = (int)floorf(cx - r_ext), x1 = (int)ceilf(cx + r_ext);
-    int y0 = (int)floorf(cy - r_ext), y1 = (int)ceilf(cy + r_ext);
+    RataSurface fine;
+    const float k = (float)rata_surface_fine(s, &fine), ik = 1.0f / k;   /* pixels per unit */
+    s = &fine;
+    int x0 = (int)floorf((cx - r_ext) * k), x1 = (int)ceilf((cx + r_ext) * k);
+    int y0 = (int)floorf((cy - r_ext) * k), y1 = (int)ceilf((cy + r_ext) * k);
     int cx0 = s->has_clip ? s->clip.left : 0, cy0 = s->has_clip ? s->clip.top : 0;
     int cx1 = s->has_clip ? s->clip.right : s->w, cy1 = s->has_clip ? s->clip.bottom : s->h;
     if (x0 < cx0) x0 = cx0;
@@ -361,13 +364,13 @@ static void draw_paper(RataSurface* s, float cx, float cy, float hw, float hh, f
     float su = soff * sa, sv = soff * ca;      /* the shadow falls straight down on screen */
     for (int y = y0; y < y1; ++y) {
         for (int x = x0; x < x1; ++x) {
-            float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy;
+            float dx = ((float)x + 0.5f) * ik - cx, dy = ((float)y + 0.5f) * ik - cy;
             float u =  dx * ca + dy * sa;
             float v = -dx * sa + dy * ca;
             float dc = (u + v - (hw + hh - cut)) * k2;   /* > 0: past the fold */
             float db = sd_box(u, v, hw, hh);
             float dp = db > dc ? db : dc;                  /* paper */
-            float cov = clampf(0.5f - dp, 0.0f, 1.0f);
+            float cov = clampf(0.5f - dp * k, 0.0f, 1.0f);
             /* Shadow (only where the paper does not fully cover) */
             if (cov < 1.0f) {
                 float ds = sd_box(u - su, v - sv, hw - 1.0f, hh - 1.0f);
@@ -391,10 +394,10 @@ static void draw_paper(RataSurface* s, float cx, float cy, float hw, float hh, f
                 /* Back of the folded corner: darker at the fold, lit at the tip */
                 float ft = clampf(-dc / (cut * k2), 0.0f, 1.0f);
                 COLORREF fc = mix(shade(paper, 0.80f), shade(paper, 1.05f), ft);
-                col = mix(col, fc, clampf(0.5f - dfl, 0.0f, 1.0f));
+                col = mix(col, fc, clampf(0.5f - dfl * k, 0.0f, 1.0f));
             } else if (dfl < 4.0f * z + 1.0f) {
-                float k = 1.0f - dfl / (4.0f * z + 1.0f);
-                col = shade(col, 1.0f - 0.16f * k * k);
+                float q = 1.0f - dfl / (4.0f * z + 1.0f);
+                col = shade(col, 1.0f - 0.16f * q * q);
             } else {
                 /* The paper bends up towards that corner */
                 float dist = -dc;
@@ -413,7 +416,7 @@ static void draw_paper(RataSurface* s, float cx, float cy, float hw, float hh, f
         /* Selection ring just outside the paper */
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
-                float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy;
+                float dx = ((float)x + 0.5f) * ik - cx, dy = ((float)y + 0.5f) * ik - cy;
                 float u =  dx * ca + dy * sa;
                 float v = -dx * sa + dy * ca;
                 float dc = (u + v - (hw + hh - cut)) * k2;
