@@ -76,9 +76,7 @@ typedef struct RataProcState {
     bool          inited;
 
     /* Compressor / Limiter (gain reduction is read by the UI) */
-    float         comp_env;
     float         comp_gr_db;
-    float         lim_gain;
     float         lim_gr_db;
     float         dyn_in_db;     /* Compressor / Limiter detector level of the last block */
 
@@ -190,11 +188,5 @@ void       rata_mic_response(const RataFxSettings* fx, double sr, const float* h
    processor (Drive pre / post, Delay feedback, Reverb wet); false when that curve has none */
 bool       rata_fx_filter_response(const RataFxSettings* fx, int proc_type, int curve, double sr,
                                     const float* hz, float* db, int n);
-
-void  rata_proc_compressor_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
-void  rata_proc_compressor_bypass(RataProcState* d);
-
-void  rata_proc_limiter_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
-void  rata_proc_limiter_bypass(RataProcState* d);
 
 #endif

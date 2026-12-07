@@ -56,8 +56,6 @@ echo [RATA] Building bin\rata.exe...
     src\audio\processors\rata_proc_eq.c ^
     src\audio\processors\rata_proc_equalizer.c ^
     src\audio\processors\rata_proc_denoise.c ^
-    src\audio\processors\rata_proc_compressor.c ^
-    src\audio\processors\rata_proc_limiter.c ^
     src\audio\processors\rata_proc_normalize.c ^
     src\audio\processors\rata_proc_gain.c ^
     src\common\rata_fx.c ^

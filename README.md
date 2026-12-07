@@ -1,4 +1,4 @@
-# Random Audio Tools & ASIO (RATA) 🐀
+# Random Audiovisual Tools & Analyzers (RATA) 🐀
 
 ![Status](https://img.shields.io/badge/Status-Perpetually%20Experimental-EAB308?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows-555555?style=flat-square)
@@ -10,11 +10,11 @@
 
 ## What is RATA?
 
-RATA is my personal playground for audio, video, digital signal processing, and whatever else I feel like experimenting with.
+RATA is my personal playground for audio, video, digital signal processing, audiovisual analysis, and whatever else I feel like experimenting with.
 
-Originally born from ideas explored in [Light Audio Driver (LAD)](https://github.com/alvin-wrn/lad), RATA has gradually evolved into a modular audiovisual environment where sources, processors, compositions, encoders, and destinations coexist within a single visual workspace.
+Originally born from ideas explored in [Light Audio Driver (LAD)](https://github.com/alvin-wrn/lad), RATA has evolved into a modular audiovisual environment where sources, processors, analyzers, compositions, encoders, and destinations coexist within a single visual workspace.
 
-It's both a functional tool and a place for me to explore ideas without worrying too much about what a conventional audio or video application is supposed to be.
+It's both a functional production tool and a place for me to explore ideas without worrying too much about what a conventional audio or video application is supposed to be.
 
 There is no fixed destination for this project.
 
@@ -40,19 +40,19 @@ There is even a light theme, for those brave enough to use one.
 
 Rather than organizing functionality around predefined workflows, RATA treats audio and video as signals flowing through a graph.
 
-Sources generate signals.
-Processors transform them.
-Layouts compose them.
-Encoders prepare them.
-Destinations receive them.
+- Sources generate signals.
+- Processors transform them.
+- Analyzers examine them.
+- Layouts compose them.
+- Variants encapsulate alternative configurations.
+- Encoders prepare them.
+- Destinations receive them.
 
 The user decides how everything is connected.
 
-Audio devices, applications, ASIO buses, screens, cameras, effects, and recording tools can coexist within the same workspace.
-
 A simple setup might consist of nothing more than an audio input connected to a pair of headphones.
 
-A more elaborate setup might involve multiple audio sources, independent processing chains, video composition, monitoring, and simultaneous exports.
+A more elaborate setup might involve multiple audio sources, parallel processing chains, camera capture, video composition, analytical instruments, independent monitoring, simultaneous recording, and live streaming.
 
 Both belong on the same canvas.
 
@@ -65,22 +65,45 @@ The audio side of the project currently explores:
 - Native ASIO and WASAPI integration.
 - Flexible audio routing, mixing, and distribution.
 - Physical devices, application audio, and system loopbacks.
-- Custom audio buses.
-- Independent audio processing nodes.
+- Custom ASIO buses.
+- Independent channel routing and connection muting.
 - Real-time polyphonic pitch shifting.
-- A second, experimental pitch shifter with voice (formant) preservation.
 - Automatic pitch correction.
 - MIDI-driven pitch transformations.
-- Musical control through MIDI devices and computer keyboards.
-- Modulation, spectral, and dynamic processing.
+- Musical control through MIDI devices, MIDI files, and computer keyboards.
+- Modulation, equalization, and dynamics processing.
+- Instrument processing and sound design.
 - Parallel processing and independent Dry/Wet controls.
-- Sidechain inputs, so one signal can control another, and automatic delay compensation between paths.
-- A diagnosis that listens, says what is wrong with a sound, and proposes a chain that repairs it.
-- A sound matcher that compares two signals and looks for the processors that bring one closer to the other.
 
 Rather than imposing a predefined effects chain, RATA allows audio processors to be connected according to the user's needs.
 
-The same source can be sent to multiple processing paths, monitored independently, mixed with other signals, or prepared for recording.
+The same source can be sent to multiple processing paths, monitored independently, analyzed, mixed with other signals, or prepared for recording.
+
+## Master FX and sound design
+
+Rather than focusing exclusively on recreating specific commercial equipment, I enjoy exploring the underlying principles that give effects and audio processors their character.
+
+The idea behind RATA's more advanced processors is to expose the parameters that would otherwise remain hidden behind a particular model or preset.
+
+This includes experiments with:
+
+- Overdrive, distortion, and fuzz.
+- Configurable nonlinear transfer curves.
+- Clipping, asymmetry, harmonics, and saturation.
+- Oversampling and antialiasing techniques.
+- Frequency-dependent processing.
+- Dynamics, modulation, and transient shaping.
+- Delay and reverberation.
+- Virtual microphone characteristics and placement.
+- Acoustic and electronic response shaping.
+
+Instead of providing a collection of fixed devices, RATA attempts to provide flexible tools with which different behaviors can be constructed.
+
+Presets can serve as starting points rather than restrictions.
+
+Sometimes the goal is to reproduce a familiar sound.
+
+Sometimes the goal is to create something that probably shouldn't exist.
 
 ## Video
 
@@ -96,51 +119,116 @@ RATA now explores:
 
 - Desktop and window capture.
 - Camera capture.
-- Images, colors, and text as sources.
 - Independent video processing nodes.
 - Multi-source visual composition.
 - Custom layouts and aspect ratios.
 - Layer positioning, scaling, and cropping.
-- Color and luminosity adjustments.
+- Color, saturation, and luminosity adjustments.
 - Real-time composition previews.
 - GPU-assisted video processing.
 - Audio and video encoding.
 - Integrated audiovisual recording and export.
+- Live streaming through RTMP and RTMPS.
+- Virtual camera integration.
 
 Video follows the same general philosophy as audio: sources and processors can be connected visually instead of being restricted to a predefined workflow.
 
-## Recording and export
+## Audio and video analyzers
 
-Recording is treated as another destination within the graph rather than an isolated feature.
+Being able to transform a signal is useful.
 
-Audio and video can be captured, processed, monitored, composed, and prepared for export through independent nodes.
+Being able to understand what you're transforming is even better.
 
-RATA explores different recording workflows, including:
+RATA includes dedicated analytical instruments that can be connected to different points in the graph without intentionally altering the signal being examined.
+
+### Audio analysis
+
+| Analyzer | Purpose |
+|---|---|
+| Tuner | Pitch estimation and tuning. |
+| Waveform | Time-domain signal visualization. |
+| Spectrum | Frequency distribution and spectral analysis. |
+| Stereo | Stereo imaging, phase correlation, and balance. |
+| Loudness | LUFS, peak levels, True Peak, LRA, and PLR measurements. |
+| Tonality | Musical note, scale, and tonal structure estimation, including experimental microtonal analysis. |
+
+### Video analysis
+
+| Analyzer | Purpose |
+|---|---|
+| Histogram | Tonal distribution, channel levels, and clipping indicators. |
+| Waveform | Spatial luminance and RGB level analysis. |
+| Vectorscope | Chromatic distribution, saturation, and color reference guides. |
+| Palette | Dominant colors, color harmony, colorfulness, and chromatic relationships. |
+| Attention | Computational visual saliency, estimated focal points, and composition analysis. |
+
+These tools can be used to examine individual sources, evaluate processing results, compare configurations, or inspect an entire audiovisual composition.
+
+Some analyzers focus on measurable physical properties.
+
+Others explore more interpretive concepts such as musical tonality, color harmony, and visual attention.
+
+The latter are intended to complement human judgment rather than replace it. Their results are estimates based on computational models, not universal assessments of artistic quality or human perception.
+
+## Variants
+
+Complex configurations don't necessarily need to occupy a complex workspace.
+
+Variants allow groups of connected nodes to be encapsulated within a single node, with multiple interchangeable positions containing their own internal configurations.
+
+This makes it possible to prepare different processing structures without constantly rebuilding the surrounding graph.
+
+A Variant might represent:
+
+- Different guitar tones.
+- Alternative voice processing chains.
+- Different audiovisual scenes.
+- Color grading alternatives.
+- Independent effects configurations.
+- Experimental processing variations.
+
+Positions can be selected directly or assigned keyboard shortcuts.
+
+The surrounding graph remains connected while its internal configuration changes.
+
+## Presets, notes, and workspace editing
+
+RATA provides several tools to make larger configurations easier to manage:
+
+- Reusable presets containing groups of nodes and their connections.
+- Undo and Redo.
+- Node insertion and replacement.
+- Node alignment tools.
+- Searchable node library.
+- Map annotations.
+- Node-specific annotations.
+- Parameter-specific annotations.
+- Customizable workspace appearance.
+
+The idea is to make experimentation reversible, configurations reusable, and complex workspaces easier to understand.
+
+A shared preset can contain not only a processing chain, but also explanations of why it was built that way.
+
+## Recording, export, and streaming
+
+Recording and streaming are treated as destinations within the graph rather than isolated features.
+
+Audio and video can be captured, processed, analyzed, monitored, composed, and prepared through independent nodes.
+
+RATA explores different production workflows, including:
 
 - Combined audiovisual recording.
 - Independent audio and video exports.
 - Multiple recording sources.
 - Simultaneous combined and separate exports.
+- Live audiovisual streaming.
+- Independent local monitoring.
 
-For example, a musical performance could be recorded together with its processed audio, while independent audio signals are preserved for further production.
+For example, a musical performance could be recorded together with its processed audio, while independent signals are preserved for further production.
 
-The idea is to make recording a natural extension of the existing workspace rather than requiring an entirely separate audio configuration.
+The same workspace could also be used to prepare a live stream or provide a virtual camera feed.
 
-## The DSP side of things
-
-I particularly enjoy experimenting with alternative approaches to signal processing problems, especially when there is an opportunity to improve responsiveness, efficiency, or the natural character of the resulting audio.
-
-RATA provides a space to explore pitch and frequency estimation, musical transformations, modulation, equalization, dynamics processing, signal analysis, and other techniques.
-
-Some of these experiments are intended to solve actual production problems.
-
-Others exist because I wanted to find out what would happen.
-
-Sometimes that means developing a low-latency pitch-shifting algorithm.
-
-Sometimes it means making someone on YouTube sing a MIDI file in real time.
-
-Both are equally valid reasons to experiment.
+The idea is to make distribution a natural extension of the existing workspace rather than requiring an entirely separate audiovisual configuration.
 
 ## Native by design
 
@@ -150,11 +238,17 @@ RATA follows the same general development philosophy as LAD:
 - Native Windows APIs.
 - Direct control over audio and video processing.
 - ASIO and WASAPI for audio integration.
-- Direct3D and Media Foundation for multimedia processing.
-- Minimal reliance on external frameworks.
+- Direct3D 11 and Media Foundation for multimedia processing.
+- No third-party application frameworks or runtime dependencies.
+- Custom DSP and analytical algorithms.
 - Performance-conscious implementation.
+- Resource usage that scales with the work being performed.
 
 I enjoy understanding what happens underneath the abstractions and building things from the ground up whenever it makes sense.
+
+I also like the idea that an application can offer a considerable amount of functionality without requiring a considerable amount of storage or memory.
+
+A feature that isn't being used shouldn't necessarily occupy resources, and complexity that isn't needed shouldn't necessarily be visible.
 
 Sometimes that means finding a simpler solution.
 
@@ -169,13 +263,20 @@ Whatever the available nodes allow you to build.
 Some possible use cases include:
 
 - Instrument processing and monitoring.
+- Guitar sound design.
 - Custom system-wide audio configurations.
 - Audio routing between applications.
 - Musical and DSP experimentation.
 - Real-time voice transformations.
+- Pitch, tonal, and spectral analysis.
+- Loudness and stereo monitoring.
 - Recording musical performances.
+- Podcast production.
 - Screen and camera recording.
+- Live streaming.
 - Audiovisual composition.
+- Color correction and analysis.
+- Visual composition studies.
 - Independent audio and video capture.
 - Preparing media for further production.
 - Making perfectly normal songs sound completely ridiculous.
@@ -192,7 +293,7 @@ You can also download the entire repository:
 
 [Download RATA as ZIP](https://github.com/alvin-wrn/rata/archive/refs/heads/main.zip)
 
-Keep the distributed files together, as the application may require its accompanying ASIO driver binaries and takes its starting presets from the `Presets` folder.
+Keep the distributed files together, as some functionality requires the accompanying ASIO driver and virtual camera binaries.
 
 ## Building from source
 
@@ -210,19 +311,6 @@ Run the included Windows build script:
 Refer to the build script for the current compiler requirements, paths, and generated binaries.
 
 As RATA is an experimental project, its build process and internal architecture may evolve over time.
-
-## What comes next?
-
-Whatever happens to catch my attention.
-
-RATA doesn't have a fixed roadmap, a permanent feature list, or a particular destination it needs to reach.
-
-Some experiments may become permanent additions.
-Others might be rewritten, removed, or eventually become independent projects.
-
-Not every idea needs to become a product, and not every experiment needs to have a practical purpose.
-
-That's what RATA is for.
 
 ## Related projects
 
@@ -244,9 +332,11 @@ RATA is an actively evolving experimental project.
 
 Some features may be incomplete, unstable, or subject to significant changes.
 
+Analytical instruments and computational models should not be assumed to be certified measurement tools.
+
 Things may work beautifully, behave unexpectedly, or break in spectacularly creative ways.
 
-If you're using RATA for an important recording session or a production environment, I recommend testing your configuration beforehand.
+If you're using RATA for an important recording session, live stream, or production environment, I recommend testing your configuration beforehand.
 
 Feedback, bug reports, suggestions, and weird ideas are always welcome.
 
@@ -262,6 +352,8 @@ Feel free to explore, modify, and experiment with the source code.
 
 Like my other projects, RATA is completely free.
 
+There are no paid editions, subscriptions, premium processors, or features hidden behind a paywall.
+
 I'm building it because I enjoy experimenting with programming, music, audiovisual production, and technology.
 
 Since I'm already doing it for myself, I might as well share it with others.
@@ -271,6 +363,26 @@ If you find something useful here and would like to support my work, you can fin
 Your support is always appreciated, never expected. ♡
 
 [![Support me on Patreon](https://img.shields.io/badge/Support%20me%20on-Patreon-EAB308?style=for-the-badge&logo=patreon&logoColor=black)](https://www.patreon.com/c/alvin_wrn)
+
+## What comes next?
+
+Whatever happens to catch my attention.
+
+RATA was originally named Random Audio Tools & ASIO. Over time, audio routing turned into signal processing, signal processing led to audiovisual production, and audiovisual production eventually led to analytical instruments exploring everything from frequency spectra to musical scales, color harmony, and visual attention.
+
+The name changed to Random Audiovisual Tools & Analyzers.
+
+The philosophy didn't.
+
+RATA doesn't have a fixed roadmap, a permanent feature list, or a particular destination it needs to reach.
+
+Some experiments may become permanent additions.
+
+Others might be rewritten, removed, or eventually become independent projects.
+
+Not every idea needs to become a product, and not every experiment needs to have a practical purpose.
+
+That's what RATA is for.
 
 ---
 

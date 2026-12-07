@@ -7,7 +7,6 @@
 /* Scalar state only: instance pointers handed over by the engine are kept */
 static void init_scalars(RataProcState* d)
 {
-    d->lim_gain       = 1.0f;
     d->last_midi      = -1;
     d->tuner_midi     = -1;
     d->at_status_midi = -1;
@@ -17,7 +16,6 @@ static void init_scalars(RataProcState* d)
 void rata_proc_state_reset(RataProcState* d)
 {
     memset(d, 0, sizeof(*d));
-    d->lim_gain       = 1.0f;
     d->last_midi      = -1;
     d->tuner_midi     = -1;
     d->at_status_midi = -1;
