@@ -378,6 +378,22 @@ typedef struct RataExportFile {
     uint32_t name;          /* rata_text: file name without extension, UTF-8 */
 } RataExportFile;
 
+/* What is pressed to do something: a key, a button, a pedal, a pad (common/rata_trigger.h) */
+typedef enum RataTriggerKind { RATA_TRIG_NONE = 0, RATA_TRIG_KEY, RATA_TRIG_MOUSE, RATA_TRIG_BUTTON, RATA_TRIG_AXIS, RATA_TRIG_MIDI, RATA_TRIG_COUNT } RataTriggerKind;
+typedef struct RataTrigger {
+    uint8_t  kind;              /* RataTriggerKind */
+    uint8_t  mods;              /* key and mouse: MOD_*; button and axis: HID usage page */
+    uint16_t code;              /* key and mouse: virtual key; button: usage; axis: usage, where it rests << 8, which way << 10; MIDI: status, then note or control << 8 */
+    uint32_t dev;               /* button and axis: vendor << 16 | product; MIDI: rata_trigger_midi_id */
+} RataTrigger;
+
+/* What a file that is a source is doing now: not a step that can be undone */
+typedef struct RataMedLive {
+    uint32_t stop;              /* 1: paused */
+    uint32_t seek_n;            /* one more each time it is moved, to seek */
+    float    seek;              /* seconds */
+} RataMedLive;
+
 typedef struct RataNode {
     bool         used;
     RataNodeKind kind;
@@ -557,6 +573,15 @@ typedef struct RataNode {
     uint8_t             at_midi_ch;
     /* Voice: not shown on the map of its owner */
     bool                hidden;
+    /* Input and Screen: a file that plays (dev_id "MED:path"). Nodes of the same file have the same here */
+    bool                med_once;         /* it stops at its end instead of starting again */
+    float               med_in, med_out;  /* the part played, in seconds; out 0 = to its end */
+    RataMedLive         med;
+    /* Sources: what flips their mute, on which computer, and whether only while it is down */
+    RataTrigger         mute_by;
+    RataOwner           mute_own;
+    uint32_t            mute_while;
+    uint32_t            mute_held;        /* muted is flipped now, until it is let go. Not saved */
     /* Nodes that stand for something of a computer (rata_node_owned) */
     RataOwner           owner;
 } RataNode;

@@ -490,7 +490,17 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "at_midi_wait") == 0)   nd->at_midi_wait_s = parse_clamped(v, 0.05f, 5.0f, 1.0f);
     else if (strcmp(k, "at_midi_in") == 0)     snprintf(nd->at_midi_in_name, sizeof(nd->at_midi_in_name), "%s", v);
     else if (strcmp(k, "enh_off") == 0)     nd->enh_off = atoi(v) != 0;
+    else if (strcmp(k, "med_once") == 0)    nd->med_once = atoi(v) != 0;
+    else if (strcmp(k, "med_stop") == 0)    nd->med.stop = atoi(v) != 0;
+    else if (strcmp(k, "med_in") == 0)      nd->med_in = (float)atof(v);
+    else if (strcmp(k, "med_out") == 0)     nd->med_out = (float)atof(v);
     else if (strcmp(k, "hidden") == 0)      nd->hidden = atoi(v) != 0;
+    else if (strcmp(k, "mute_by") == 0) {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (sscanf(v, "%u,%u,%u,%u", &a, &b, &c, &d) == 4 && a < RATA_TRIG_COUNT && b < 256u && c < 65536u) nd->mute_by = (RataTrigger){ (uint8_t)a, (uint8_t)b, (uint16_t)c, d };
+    }
+    else if (strcmp(k, "mute_while") == 0)  nd->mute_while = atoi(v) != 0;
+    else if (strcmp(k, "mute_own") == 0)    nd->mute_own = parse_owner(v);
     else if (strcmp(k, "owner") == 0)       nd->owner = parse_owner(v);
     else if (strcmp(k, "ch_pair") == 0)     { int cp = atoi(v); nd->ch_pair = (uint8_t)(cp >= 0 && cp <= 64 ? cp : 0); }
     else if (strcmp(k, "at_midi_ch") == 0)  { int mc = atoi(v); nd->at_midi_ch = (uint8_t)(mc >= 0 && mc <= 16 ? mc : 0); }
@@ -899,6 +909,13 @@ void rata_config_clean_node(RataNode* nd) {
     nd->exp_tracks  = (uint8_t)in_range(nd->exp_tracks, RATA_TRACKS_COUNT);
     nd->str_service = (RataStreamService)in_range((int)nd->str_service, RATA_STREAM_SERVICE_COUNT);
     nd->ch_pair     = (uint8_t)in_range(nd->ch_pair, 65);
+    nd->med.stop    = nd->med.stop != 0u;
+    if (nd->mute_by.kind >= RATA_TRIG_COUNT) memset(&nd->mute_by, 0, sizeof(nd->mute_by));
+    nd->mute_while  = nd->mute_while != 0u;
+    nd->mute_held   = nd->mute_held != 0u;
+    if (!(nd->med_in >= 0.0f && nd->med_in < 1e7f))     nd->med_in = 0.0f;
+    if (!(nd->med_out >= 0.0f && nd->med_out < 1e7f))   nd->med_out = 0.0f;
+    if (!(nd->med.seek >= 0.0f && nd->med.seek < 1e7f)) nd->med.seek = 0.0f;
     for (int i = 0; i < RATA_EXPORT_MAX_FILES; ++i) if (nd->exp_files[i].enc_node < -1 || nd->exp_files[i].enc_node >= RATA_MAX_NODES) nd->exp_files[i].enc_node = -1;
     const RataFxDef* def = rata_node_fx_def(nd);
     for (int i = 0; def && i < def->n_params; ++i) {
@@ -1223,13 +1240,18 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
     fprintf(f, "[node %d]\nkind=%d\nproc_type=%d\n", i, (int)nd->kind, (int)nd->proc_type);
     wide_to_utf8(nd->dev_id, u8, sizeof(u8));
     fprintf(f, "name=%s\ndev_id=%s\nbus_id=%u\nlayout_id=%u\nmuted=%d\nx=%.1f\ny=%.1f\nw=%.1f\nh=%.1f\n",
-            nd->name, u8, (unsigned)nd->bus_id, (unsigned)nd->layout_id, nd->muted ? 1 : 0, nd->x - ox, nd->y - oy, nd->w, nd->h);
+            nd->name, u8, (unsigned)nd->bus_id, (unsigned)nd->layout_id, nd->muted != (nd->mute_held != 0u) ? 1 : 0, nd->x - ox, nd->y - oy, nd->w, nd->h);
     if (nd->bypass && rata_node_can_bypass(nd)) fprintf(f, "bypass=1\n");
     if (nd->advised) fprintf(f, "advised=1\n");
     if (nd->variant) fprintf(f, "variant=%u\nvpos=%u\nparked=%d\n", (unsigned)nd->variant, (unsigned)nd->vpos, nd->parked ? 1 : 0);
     if (nd->var_ref) fprintf(f, "var_ref=%u\n", (unsigned)nd->var_ref);
     if (nd->owner.ip) fprintf(f, "owner=%u,%u\n", (unsigned)nd->owner.ip, (unsigned)nd->owner.no);
     if (nd->hidden)   fprintf(f, "hidden=1\n");
+    if (nd->mute_by.kind && !cx) {
+        fprintf(f, "mute_by=%u,%u,%u,%u\nmute_own=%u,%u\n", (unsigned)nd->mute_by.kind, (unsigned)nd->mute_by.mods, (unsigned)nd->mute_by.code, (unsigned)nd->mute_by.dev, (unsigned)nd->mute_own.ip, (unsigned)nd->mute_own.no);
+    }
+    if (nd->mute_while) fprintf(f, "mute_while=1\n");
+    if (rata_node_is_media(nd)) fprintf(f, "med_once=%d\nmed_stop=%u\nmed_in=%.3f\nmed_out=%.3f\n", nd->med_once ? 1 : 0, (unsigned)nd->med.stop, nd->med_in, nd->med_out);
     if (cx) {
         if (nd->kind == RATA_NODE_BUS) {
             for (int b = 0; b < rata_top.buses; ++b) {

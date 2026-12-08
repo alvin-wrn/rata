@@ -803,7 +803,7 @@ bool rata_canvas_node_missing(const RataAppState* st, int idx) {
     bool audio_known = (d->num_inputs + d->num_outputs) > 0;
     switch (nd->kind) {
     case RATA_NODE_INPUT:
-        if (!audio_known || !nd->dev_id[0]) return false;
+        if (!audio_known || !nd->dev_id[0] || rata_node_is_media(nd)) return false;
         for (uint32_t i = 0; i < d->num_inputs; ++i) if (wcscmp(d->inputs[i].id, nd->dev_id) == 0) return false;
         return true;
     case RATA_NODE_OUTPUT:
@@ -990,7 +990,10 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         const char* kind_lbl = "INPUT";
         char        bus_lbl[40];
 
-        if (nd->kind == RATA_NODE_LOOPBACK) {
+        if (nd->kind == RATA_NODE_INPUT && rata_node_is_media(nd)) {
+            ic = RATA_ICON_AN_WAVE;
+            kind_lbl = nd->med.stop ? "AUDIO FILE \xC2\xB7 PAUSED" : "AUDIO FILE";
+        } else if (nd->kind == RATA_NODE_LOOPBACK) {
             ic = RATA_ICON_LOOPBACK;
             kind_col = is_dark ? RGB(56, 189, 248) : RGB(2, 132, 199);
             kind_lbl = "LOOPBACK";
@@ -1019,6 +1022,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             kind_col = is_dark ? RGB(244, 63, 94) : RGB(225, 29, 72);
             if (wcsncmp(nd->dev_id, L"WIN:", 4) == 0)      kind_lbl = "SCREEN \xC2\xB7 APP";
             else if (wcsncmp(nd->dev_id, L"CAM:", 4) == 0) { kind_lbl = "CAMERA"; ic = RATA_ICON_CAMERA; }
+            else if (rata_node_is_media(nd))               kind_lbl = nd->med.stop ? "VIDEO FILE \xC2\xB7 PAUSED" : "VIDEO FILE";
             else if (wcsncmp(nd->dev_id, L"IMG:", 4) == 0) { kind_lbl = "IMAGE"; ic = RATA_ICON_LAYERS; }
             else if (wcsncmp(nd->dev_id, L"COL:", 4) == 0) { kind_lbl = "COLOR"; ic = RATA_ICON_AN_PALETTE; }
             else if (wcsncmp(nd->dev_id, L"TXT:", 4) == 0) { kind_lbl = "TEXT"; ic = RATA_ICON_EDIT; }

@@ -28,7 +28,7 @@ static const int kGroupSection[G_PRESET_CAT] = {
 };
 
 static const wchar_t* const kGroupTitle[G_PRESET_CAT] = {
-    L"Audio inputs", L"Apps", L"Loopbacks", L"Monitors", L"Cameras", L"App windows", L"Image, color, text",
+    L"Audio inputs", L"Apps", L"Loopbacks", L"Monitors", L"Cameras", L"App windows", L"Files, color, text",
     L"Audio processors", L"Audio analyzers", L"Video processors", L"Video analyzers",
     L"App buses", L"Layouts",
     L"Encoders", L"Exports", L"Speakers & outputs",
@@ -166,15 +166,19 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
         else wcscpy(it->meta, g == G_MONITORS ? L"Display" : g == G_CAMERAS ? L"Camera" : L"Window");
         it->on_map = count_nodes(st, RATA_NODE_SCREEN, sc->id, true, -1, 0);
     }
-    static const struct { const char* name; const wchar_t *meta, *id; RataIconId ic; } kDrawn[3] = {
-        { "Image\xE2\x80\xA6", L"File", L"IMG:", RATA_ICON_LAYERS }, { "Color", L"Fill", L"COL:", RATA_ICON_AN_PALETTE }, { "Text", L"Title", L"TXT:", RATA_ICON_EDIT }
+    static const struct { const char* name; const wchar_t *meta, *id; RataIconId ic; } kDrawn[5] = {
+        { "Image\xE2\x80\xA6", L"File", L"IMG:", RATA_ICON_LAYERS }, { "Color", L"Fill", L"COL:", RATA_ICON_AN_PALETTE }, { "Text", L"Title", L"TXT:", RATA_ICON_EDIT },
+        { "Audio file\xE2\x80\xA6", L"File", L"MED:", RATA_ICON_AN_WAVE }, { "Video file\xE2\x80\xA6", L"File", L"MED:", RATA_ICON_SCREEN }
     };
-    for (int i = 0; i < 3; ++i) {
-        it = new_item(lib, G_DRAWN, RATA_ACT_ADD_DRAWN, i, RATA_NODE_SCREEN, kDrawn[i].ic, kind_col(RATA_NODE_SCREEN, dark, th), kDrawn[i].name);
+    static const int kOrder[5] = { 3, 4, 0, 1, 2 };
+    for (int o = 0; o < 5; ++o) {
+        const int i = kOrder[o];
+        const RataNodeKind k = i == 3 ? RATA_NODE_INPUT : RATA_NODE_SCREEN;
+        it = new_item(lib, G_DRAWN, RATA_ACT_ADD_DRAWN, i, k, kDrawn[i].ic, kind_col(k, dark, th), kDrawn[i].name);
         if (!it) break;
         wcscpy(it->meta, kDrawn[i].meta);
         for (int n = 0; n < rata_top.nodes; ++n)
-            it->on_map += st->nodes[n].used && st->nodes[n].kind == RATA_NODE_SCREEN && wcsncmp(st->nodes[n].dev_id, kDrawn[i].id, 4) == 0;
+            it->on_map += st->nodes[n].used && st->nodes[n].kind == k && wcsncmp(st->nodes[n].dev_id, kDrawn[i].id, 4) == 0;
     }
     /* Processors change the signal; analyzers only look at it (it passes unchanged) */
     for (int m = 0; m < 2; ++m) {

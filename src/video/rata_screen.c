@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include "video/rata_screen.h"
+#include "video/rata_media.h"
 #include "video/rata_gpu.h"
 #include "net/rata_remote.h"
 #include "net/rata_share.h"
@@ -772,6 +773,11 @@ static void get_source_native_size(const RataNode* nd, uint32_t* out_w, uint32_t
         return;
     }
     if (wcsncmp(dev_id, L"NET:", 4) == 0) cam_cache_get_dims(dev_id, &sw, &sh);
+    if (rata_is_media(dev_id)) {
+        RataMediaInfo mi;
+        if (rata_media_peek(dev_id + 4, &mi) && mi.video) { sw = mi.w; sh = mi.h; }
+        cam_cache_get_dims(dev_id, &sw, &sh);
+    }
     if (dev_id && wcsncmp(dev_id, L"CAM:", 4) == 0) {
         sw = 1280u; sh = 720u;
         cam_cache_get_dims(dev_id, &sw, &sh);
@@ -1255,12 +1261,13 @@ static void stop_win_async(RataScreenCap* c) {
  * A camera opens once, whoever shows it: the preview, several views, several encoders. When the
  * last one leaves it stays open a little longer, so switching views does not reopen it. */
 #define CAM_LINGER_MS 2500u
-#define CAM_HUB       16
+#define CAM_HUB       64
 
 static struct { AsyncSrc* a; HANDLE th; } g_hub[CAM_HUB];   /* under cam_use_lock */
 
 static DWORD WINAPI cam_worker_proc(LPVOID param);
 static DWORD WINAPI net_worker_proc(LPVOID param);
+static DWORD WINAPI med_worker_proc(LPVOID param);
 
 static AsyncSrc* cam_attach(const wchar_t* dev_id, bool* fresh) {
     AsyncSrc* a = NULL;
@@ -1294,7 +1301,7 @@ static AsyncSrc* cam_attach(const wchar_t* dev_id, bool* fresh) {
         wcsncpy(a->dev_id, dev_id, 255);
         a->users = 1;
         a->prev  = prev;
-        HANDLE th = async_src_spawn(a, wcsncmp(dev_id, L"NET:", 4) == 0 ? net_worker_proc : cam_worker_proc);
+        HANDLE th = async_src_spawn(a, wcsncmp(dev_id, L"NET:", 4) == 0 ? net_worker_proc : rata_is_media(dev_id) ? med_worker_proc : cam_worker_proc);
         if (th) {
             InterlockedIncrement(&a->refs);          /* the list holds one, the caller the other */
             g_hub[slot].a  = a;
@@ -2507,6 +2514,69 @@ static DWORD WINAPI net_worker_proc(LPVOID param) {
     dib_free(&np.local);
     if (SUCCEEDED(mf)) MFShutdown();
     if (SUCCEEDED(co)) CoUninitialize();
+    InterlockedExchange(&a->stop, 1);
+    async_src_release(a);
+    return 0;
+}
+
+/* ---- A video file: its pictures, each at its time ---- */
+static void med_p010(const RataMediaPic* p, uint8_t* y8, int stride) {       /* to 8 bits, rounded */
+    for (int part = 0; part < 2; part++) {
+        const uint8_t* s = part ? p->uv : p->y;
+        uint8_t*       d = y8 + (part ? (size_t)stride * (size_t)p->h : 0u);
+        const int rows = part ? (p->h + 1) / 2 : p->h, n = part ? (p->w + 1) / 2 * 2 : p->w;
+        for (int y = 0; y < rows; y++) {
+            const uint16_t* a = (const uint16_t*)(const void*)(s + (size_t)y * (size_t)p->stride);
+            uint8_t*        b = d + (size_t)y * (size_t)stride;
+            for (int x = 0; x < n; x++) { int v = (a[x] + 128) >> 8; b[x] = (uint8_t)(v > 255 ? 255 : v); }
+        }
+    }
+}
+
+static DWORD WINAPI med_worker_proc(LPVOID param) {
+    AsyncSrc* a = (AsyncSrc*)param;
+    if (a->prev) {
+        WaitForSingleObject(a->prev, 4000);
+        CloseHandle(a->prev);
+        a->prev = NULL;
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    RataMediaVid* v = NULL;
+    DibSurf  local = {0};
+    uint8_t* y8 = NULL;
+    size_t   y8_cap = 0u;
+    while (!cam_over(a)) {
+        if (!v) v = rata_media_vid_open(a->dev_id + 4);
+        if (!v) { Sleep(100); continue; }
+        RataMediaPic p;
+        if (!rata_media_vid_next(v, &p, 100)) continue;
+        if (!dib_ensure(&local, p.w, p.h)) continue;
+        const YuvK k = cam_yuv_k((UINT32)p.h, p.matrix, p.range);
+        const uint8_t *y = p.y, *uv = p.uv;
+        int stride = p.stride;
+        if (p.bits > 8u) {
+            const size_t need = (size_t)(p.w + 1) * (size_t)(p.h + (p.h + 1) / 2);
+            if (y8_cap < need) { free(y8); y8 = (uint8_t*)malloc(need); y8_cap = y8 ? need : 0u; }
+            if (!y8) continue;
+            stride = p.w + (p.w & 1);
+            med_p010(&p, y8, stride);
+            y = y8; uv = y8 + (size_t)stride * (size_t)p.h;
+        }
+        cam_nv12_planes(&k, y, uv, stride, local.px, p.w, p.h);
+        cam_cache_set_dims(a->dev_id, (uint32_t)p.w, (uint32_t)p.h);
+        EnterCriticalSection(&a->lock);
+        DibSurf t = a->ready;
+        a->ready       = local;
+        local          = t;
+        a->ready_valid = true;
+        LeaveCriticalSection(&a->lock);
+        async_note_frame(a, (p.t / 10000000) * f.QuadPart + (p.t % 10000000) * f.QuadPart / 10000000);
+    }
+    rata_media_vid_close(v);
+    dib_free(&local);
+    free(y8);
     InterlockedExchange(&a->stop, 1);
     async_src_release(a);
     return 0;
@@ -4623,7 +4693,7 @@ static DWORD WINAPI venc_thread(LPVOID param) {
                         LONG64 q = cap_last_frame_qpc(&caps[k]);
                         if (q > newest_qpc) newest_qpc = q;
                     }
-                    if (job->layers[k].cursor && wcsncmp(job->layers[k].dev_id, L"CAM:", 4) != 0 && !rata_screen_is_drawn(job->layers[k].dev_id)) want_cur = true;
+                    if (job->layers[k].cursor && !comes_in(job->layers[k].dev_id) && !rata_screen_is_drawn(job->layers[k].dev_id)) want_cur = true;
                 }
                 caps[k].seen_async = snap_async[k];
             }
@@ -4649,7 +4719,10 @@ static DWORD WINAPI venc_thread(LPVOID param) {
 
         if (!started) {
             started = true;
-            for (int k = 0; k < n_layers && now_hns < 6000000LL; k++) if (caps[k].wgc[0] && caps[k].wgc_seq == 0) started = false;
+            for (int k = 0; k < n_layers && now_hns < 20000000LL; k++) {
+                if (now_hns < 6000000LL && caps[k].wgc[0] && caps[k].wgc_seq == 0) started = false;
+                if (caps[k].cam && !InterlockedCompareExchange(&caps[k].cam->frames, 0, 0)) started = false;      /* a camera or a file takes longer */
+            }
             if (!started) emit = false;
         }
         if (emit && SUCCEEDED(hr_mf)) {
@@ -5466,15 +5539,15 @@ void rata_screen_shutdown_all(void) {
         CloseHandle(g_pv.thread);
         g_pv.thread = NULL;
     }
+    ana_shutdown();
+    cam_shutdown_all();
     /* A preview thread that did not exit in time may still touch these: leave them
-     * allocated (the process is shutting down) rather than free memory in use. */
+     * allocated (the process is shutting down) rather than free memory in use. The lock
+     * stays: a camera or a file that is slow to stop may still tell its size under it. */
     if (pv_done) {
         if (g_pv.wake_ev)     { CloseHandle(g_pv.wake_ev); g_pv.wake_ev = NULL; }
         if (g_pv.px)          { free(g_pv.px); g_pv.px = NULL; }
-        DeleteCriticalSection(&g_pv.lock);
     }
-    ana_shutdown();
-    cam_shutdown_all();
 
     g_scr_inited = false;
 }

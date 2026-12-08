@@ -156,7 +156,7 @@ typedef enum RataMenuAction {
     RATA_ACT_LAY_TRANS,         /* param: RataTransition */
     RATA_ACT_ARRANGE_ALL,       /* the whole map laid out by its wiring (rata_arrange) */
     RATA_ACT_SEL_ARRANGE,       /* only the selected nodes */
-    RATA_ACT_ADD_DRAWN,         /* param: 0 image file, 1 color, 2 text */
+    RATA_ACT_ADD_DRAWN,         /* param: 0 image file, 1 color, 2 text, 3 audio file, 4 video file */
     RATA_ACT_PERF_LEVEL,        /* param: RataPerf bits of the level */
     RATA_ACT_PERF_BIT,          /* param: one RataPerf bit; the menu stays open */
     RATA_ACT_PERF_CORES,        /* param: 0 auto, else the most for the sound */

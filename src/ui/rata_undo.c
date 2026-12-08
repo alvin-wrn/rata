@@ -28,7 +28,7 @@ struct RataUndoSnap {
 };
 
 /* Live-only fields are not part of what the user made: zero in the items (how an inside was last
-   looked at, what is registered with Windows, a layout's solo view) */
+   looked at, what is registered with Windows, a layout's solo view, whether a file plays) */
 #define F(type, field) { (uint32_t)offsetof(type, field), (uint32_t)sizeof(((type*)0)->field) }
 typedef struct Kind {
     uint32_t size;
@@ -36,7 +36,7 @@ typedef struct Kind {
     struct { uint32_t at, len; } live[3];            /* in the order of the struct: kinds_ready */
 } Kind;
 static Kind kKinds[RATA_T_COUNT] = {
-    { (uint32_t)sizeof(RataNode),     2, { F(RataNode, str_cam_reg), F(RataNode, lay_solo_wire) } },
+    { (uint32_t)sizeof(RataNode),     3, { F(RataNode, str_cam_reg), F(RataNode, lay_solo_wire), F(RataNode, med) } },
     { (uint32_t)sizeof(RataWire),     0, { { 0, 0 } } },
     { (uint32_t)sizeof(RataNote),     0, { { 0, 0 } } },
     { (uint32_t)sizeof(RataPortWire), 0, { { 0, 0 } } },
@@ -183,8 +183,9 @@ static void table_put(const Table* tb, RataAppState* st, int t) {
             const RataNodeKind kind = nd->kind;
             const uint8_t      reg  = nd->str_cam_reg;
             const int32_t      solo = nd->lay_solo_wire;
+            const RataMedLive  med  = nd->med;
             memcpy(nd, it->data, k->size);
-            if (was && kind == nd->kind) { nd->str_cam_reg = reg; nd->lay_solo_wire = solo; }
+            if (was && kind == nd->kind) { nd->str_cam_reg = reg; nd->lay_solo_wire = solo; nd->med = med; }
         } else if (t == RATA_T_VARIANTS) {
             RataVariant* va = (RataVariant*)live;
             const bool     was = va->used;

@@ -31,6 +31,7 @@
 #include "ui/rata_logo_data.h"
 #include "ui/rata_canvas.h"
 #include "ui/rata_hotkeys.h"
+#include "common/rata_trigger.h"
 #include "ui/rata_varpanel.h"
 #include "ui/rata_analyzer.h"
 #include "ui/rata_underlay.h"
@@ -45,6 +46,7 @@
 #include "net/rata_remote.h"
 #include "net/rata_files.h"
 #include "video/rata_netvid.h"
+#include "video/rata_media.h"
 #include "ui/rata_team.h"
 #include "common/rata_tables.h"
 #include "common/rata_preset.h"
@@ -75,6 +77,7 @@
 #define RATA_MSG_SHARE          (WM_APP + 13)
 #define RATA_MSG_SPACES         (WM_APP + 14)
 #define RATA_MSG_REMOTE         (WM_APP + 15)
+#define RATA_MSG_TRIGGER        (WM_APP + 16)
 
 typedef enum RataModalMode {
     MODAL_NONE = 0,
@@ -227,6 +230,9 @@ typedef struct RataInspHits {
     RECT               r_insp_lay_trans_var;
     RECT               r_insp_scr_filter;       /* Video Encoder */
     RECT               r_insp_src;              /* Screen: image file or text */
+    RECT               r_insp_mk, r_insp_mk_while, r_insp_mk_off;            /* what flips the mute of a source */
+    RECT               r_insp_med_file, r_insp_med_bar, r_insp_med[6];       /* a file that plays: which, its time, its buttons */
+    double             med_dur;
     RECT               r_insp_src_font;         /* text source: font */
     RECT               r_insp_vc_lut;           /* Color: .cube file */
     RECT               r_insp_vc_lut_clr;
@@ -554,6 +560,9 @@ typedef struct RataWinState {
     RataVarPanel       vpanel;             /* the open variant's panel (app->map_scope != 0) */
     RataVarPanelHit    vp_hov;
     uint32_t           var_sig;            /* rata_variant_signature at the last rebuild */
+    int                mk_cap;             /* source whose mute key is being pressed, -1 none */
+    uint32_t           mk_sig;             /* of what rata_trigger was asked for */
+    WPARAM             mk_eat;             /* the key that was it: not for the window, until it is let go */
     int                vhk_cap;            /* position whose key is being typed: var * RATA_VARIANT_MAX_POS + pos, -1 none */
     uint32_t           vhk_sig;
     bool               vhk_reg[RATA_MAX_VARIANTS * RATA_VARIANT_MAX_POS];
@@ -2555,6 +2564,172 @@ static bool src_image_pick(HWND hwnd, RataWinState* ws, wchar_t id[256]) {
     if (!rata_screen_drawn_size(&t, &w, &h)) { set_toast(ws, L"Windows cannot read that image", 2200); return false; }
     wcscpy(id, t.dev_id);
     return true;
+}
+
+/* ---- sound and video files as sources ---- */
+
+/* Nodes of the same file do the same */
+static void media_changed(RataWinState* ws, int ni) {
+    const RataNode* a = &ws->app->nodes[ni];
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        RataNode* b = &ws->app->nodes[i];
+        if (i == ni || !(b->used || b->parked) || !rata_node_is_media(b) || !rata_owner_same(a->owner, b->owner) || _wcsicmp(a->dev_id, b->dev_id) != 0) continue;
+        b->med_once = a->med_once; b->med_in = a->med_in; b->med_out = a->med_out; b->med = a->med;
+    }
+    rata_media_sync(ws->app);
+}
+
+static void media_name(const wchar_t* path, char out[44]) {
+    const wchar_t* bn = wcsrchr(path, L'\\');
+    char u8[780];
+    if (WideCharToMultiByte(CP_UTF8, 0, bn ? bn + 1 : path, -1, u8, sizeof(u8), NULL, NULL) <= 0) strcpy(u8, "File");
+    copy_trunc(out, 44, u8);
+}
+
+/* What is in the file, when it can be played; says it when not */
+static bool media_look(RataWinState* ws, const wchar_t* path, bool video, RataMediaInfo* in) {
+    if (wcslen(path) > 250u) { set_toast(ws, L"The path of that file is too long", 2200); return false; }
+    HCURSOR c = SetCursor(LoadCursor(NULL, IDC_WAIT));
+    const bool ok = rata_media_info(path, in);
+    SetCursor(c);
+    if (!ok) { set_toast(ws, L"Windows has no decoder for that file", 2600); return false; }
+    if (video && !in->video)  { set_toast(ws, L"There is no video in that file", 2400); return false; }
+    if (!video && !in->audio) { set_toast(ws, L"There is no sound in that file", 2400); return false; }
+    return true;
+}
+
+/* path: the one it has now, in; the chosen one, out */
+static bool media_pick(HWND hwnd, RataWinState* ws, bool video, wchar_t path[260], RataMediaInfo* in) {
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = hwnd;
+    ofn.lpstrFilter = video ? L"Video\0*.mp4;*.mov;*.m4v;*.mkv;*.webm;*.avi;*.wmv;*.asf;*.mpg;*.mpeg;*.ts;*.mts;*.m2ts;*.3gp;*.3g2\0All Files (*.*)\0*.*\0"
+                            : L"Audio\0*.wav;*.mp3;*.flac;*.m4a;*.aac;*.aif;*.aiff;*.aifc;*.ogg;*.opus;*.wma;*.bwf;*.rf64;*.w64;*.ac3;*.amr;*.mp2;*.mka\0Video (its sound)\0*.mp4;*.mov;*.m4v;*.mkv;*.webm;*.avi;*.wmv\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile   = path;
+    ofn.nMaxFile    = 260;
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&ofn) && media_look(ws, path, video, in);
+}
+
+static int media_add(RataWinState* ws, const wchar_t* path, const RataMediaInfo* in, bool video, int sx, int sy) {
+    wchar_t id[256];
+    char base[44], nm[64];
+    swprintf(id, 256, L"MED:%.250ls", path);
+    media_name(path, base);
+    unique_node_name(ws->app, base, nm, 48);
+    const int ni = add_node_at_screen_ex(ws, video ? RATA_NODE_SCREEN : RATA_NODE_INPUT, 0, nm, id, 0, sx, sy);
+    if (ni < 0) return ni;
+    RataNode* nd = &ws->app->nodes[ni];
+    if (video && in->turn) nd->scr_rotate = in->turn > 180 ? (float)(in->turn - 360) : (float)in->turn;
+    for (int i = 0; i < rata_top.nodes; ++i) {                 /* it may be there already: both do the same */
+        const RataNode* b = &ws->app->nodes[i];
+        if (i == ni || !b->used || !rata_node_is_media(b) || !rata_owner_same(nd->owner, b->owner) || _wcsicmp(nd->dev_id, b->dev_id) != 0) continue;
+        nd->med_once = b->med_once; nd->med_in = b->med_in; nd->med_out = b->med_out; nd->med = b->med;
+        break;
+    }
+    rata_media_sync(ws->app);
+    return ni;
+}
+
+/* The picture and, when it has any, the sound next to it */
+static void media_add_both(RataWinState* ws, const wchar_t* path, const RataMediaInfo* in, int sx, int sy) {
+    const bool alone = ws->replace_node >= 0 || ws->loose;
+    const int  v = media_add(ws, path, in, true, sx, sy);
+    if (v < 0 || alone || !in->audio) return;
+    const int a = media_add(ws, path, in, false, sx + (int)(190.0f * ws->app->cfg.zoom), sy);
+    if (a >= 0) ws->sel_nodes[v] = true;
+}
+
+/* What the file of a node is and does; of another computer, as it told */
+typedef struct MediaFar { RataMediaInfo info; RataMediaNow now; DWORD at; bool known; } MediaFar;
+static MediaFar* s_med_far;                  /* one per node, when first needed */
+
+static bool media_state(const RataNode* nd, RataMediaInfo* in, RataMediaNow* now) {
+    if (rata_share_mine(nd->owner)) return rata_media_peek(nd->dev_id + 4, in) && rata_media_now(nd->dev_id + 4, now);
+    const int i = rata_share_node_at(rata_share_now(), nd);
+    if (!s_med_far || i < 0 || !s_med_far[i].known) return false;
+    *in  = s_med_far[i].info;
+    *now = s_med_far[i].now;
+    now->pos = rata_media_later(now, (double)(GetTickCount() - s_med_far[i].at) * 0.001);
+    return true;
+}
+
+static void media_time(double s, wchar_t out[24]) {
+    const int t = (int)s, d = (int)((s - (double)t) * 10.0);
+    if (t >= 3600) swprintf(out, 24, L"%d:%02d:%02d.%d", t / 3600, t / 60 % 60, t % 60, d);
+    else           swprintf(out, 24, L"%d:%02d.%d", t / 60, t % 60, d);
+}
+
+/* insp_drag_slider 35 moves it, 36 and 37 where it starts and ends */
+static void media_drag(RataWinState* ws, int ni, int x, bool done) {
+    RataNode* nd = &ws->app->nodes[ni];
+    const RECT b = ws->ih.r_insp_med_bar;
+    const double dur = ws->ih.med_dur;
+    if (dur <= 0.0 || b.right <= b.left) return;
+    double t = (double)(x - b.left) / (double)(b.right - b.left) * dur;
+    t = t < 0.0 ? 0.0 : t > dur ? dur : t;
+    const double out = nd->med_out > 0.0f ? nd->med_out : dur;
+    if (ws->insp_drag_slider == 36)      nd->med_in  = (float)(t < out - 0.05 ? t : out > 0.05 ? out - 0.05 : 0.0);
+    else if (ws->insp_drag_slider == 37) nd->med_out = t > dur - 0.01 ? 0.0f : (float)(t > (double)nd->med_in + 0.05 ? t : (double)nd->med_in + 0.05);
+    else {
+        if (!done && fabs((double)nd->med.seek - t) < 1e-3) return;
+        nd->med.seek = (float)t;
+        nd->med.seek_n++;
+    }
+    media_changed(ws, ni);
+}
+
+/* A click in the inspector of a file */
+static bool media_click(HWND hwnd, RataWinState* ws, int ni, POINT pt) {
+    RataNode* nd = &ws->app->nodes[ni];
+    if (!rata_node_is_media(nd)) return false;
+    if (PtInRect(&ws->ih.r_insp_med_file, pt)) {
+        wchar_t path[260];
+        RataMediaInfo in;
+        wcscpy(path, nd->dev_id + 4);
+        if (!rata_share_mine(nd->owner)) { set_toast(ws, L"It is on another computer: only there another file can be chosen", 2600); return true; }
+        if (media_pick(hwnd, ws, nd->kind == RATA_NODE_SCREEN, path, &in)) {
+            swprintf(nd->dev_id, 256, L"MED:%.250ls", path);
+            nd->med_in = nd->med_out = 0.0f;
+            nd->med.seek = 0.0f;
+            nd->med.seek_n++;
+            if (nd->kind == RATA_NODE_SCREEN) { nd->scr_rotate = in.turn > 180 ? (float)(in.turn - 360) : (float)in.turn; sync_screen_node_preview_and_layouts(ws->app, ni); }
+            else rata_audio_sync(ws->audio);
+            rata_media_sync(ws->app);
+            rata_config_save(ws->app);
+        }
+        return true;
+    }
+    if (PtInRect(&(RECT){ ws->ih.r_insp_med_bar.left - 5, ws->ih.r_insp_med_bar.top, ws->ih.r_insp_med_bar.right + 5, ws->ih.r_insp_med_bar.bottom }, pt)) {
+        const RECT   b = ws->ih.r_insp_med_bar;
+        const double k = (double)(b.right - b.left) / (ws->ih.med_dur > 0.0 ? ws->ih.med_dur : 1.0);
+        const int    xi = b.left + (int)(nd->med_in * k), xo = nd->med_out > 0.0f ? b.left + (int)(nd->med_out * k) : b.right;
+        const bool   low = pt.y > b.bottom - 12;               /* the marks are below, the time above */
+        ws->insp_drag_slider = low && abs(pt.x - xi) <= 7 && abs(pt.x - xi) <= abs(pt.x - xo) ? 36 : low && abs(pt.x - xo) <= 7 ? 37 : 35;
+        SetCapture(hwnd);
+        media_drag(ws, ni, pt.x, true);
+        return true;
+    }
+    for (int k = 0; k < 6; ++k) {
+        if (!PtInRect(&ws->ih.r_insp_med[k], pt)) continue;
+        RataMediaInfo in;
+        RataMediaNow  now;
+        const bool ok = media_state(nd, &in, &now);
+        if (k == 0) { nd->med.seek = nd->med_in; nd->med.seek_n++; }
+        if (k == 1) {
+            if (ok && now.ended && !nd->med.stop) { nd->med.seek = nd->med_in; nd->med.seek_n++; }     /* it came to its end: again */
+            else nd->med.stop = !nd->med.stop;
+        }
+        if (k == 2) nd->med_once = !nd->med_once;
+        if (k == 3 && ok) nd->med_in  = (float)(now.pos < now.to - 0.05 ? now.pos : now.from);
+        if (k == 4 && ok && now.pos > (double)nd->med_in + 0.05) nd->med_out = now.pos > in.dur - 0.01 ? 0.0f : (float)now.pos;
+        if (k == 5) nd->med_in = nd->med_out = 0.0f;
+        media_changed(ws, ni);
+        rata_config_save(ws->app);
+        return true;
+    }
+    return false;
 }
 
 /* Unit of the number being typed ("" none) */
@@ -4994,6 +5169,14 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             static const wchar_t* const kId[3] = { L"", L"COL:", L"TXT:Segoe UI|Text" };
             wchar_t id[256];
             char base[64], nm[64];
+            if (res.param == 3 || res.param == 4) {
+                wchar_t path[260] = L"";
+                RataMediaInfo in;
+                if (!media_pick(hwnd, ws, res.param == 4, path, &in)) { ws->replace_node = -1; break; }
+                if (res.param == 4) media_add_both(ws, path, &in, ws->ctx_menu_x, ws->ctx_menu_y);
+                else                media_add(ws, path, &in, false, ws->ctx_menu_x, ws->ctx_menu_y);
+                break;
+            }
             int  k = (res.param == 1 || res.param == 2) ? (int)res.param : 0;
             wcscpy(id, kId[k]);
             snprintf(base, sizeof(base), "%s", k == 1 ? "Color" : "Text");
@@ -5876,7 +6059,7 @@ static void open_folder_in_shell(HWND hwnd, const wchar_t* dir) {
 
 /* ---- Recording and going live, here or on the computer of the node ----
    What is wanted is said, not "the other way round": two people pressing Record at once start it once */
-enum { SHARE_M_PORT = 64, SHARE_M_DO, SHARE_M_SAID, SHARE_M_REC, SHARE_M_LIVE, SHARE_M_KEY_ASK, SHARE_M_KEY };
+enum { SHARE_M_PORT = 64, SHARE_M_DO, SHARE_M_SAID, SHARE_M_REC, SHARE_M_LIVE, SHARE_M_KEY_ASK, SHARE_M_KEY, SHARE_M_MEDIA };
 enum { DO_REC, DO_PAUSE, DO_LIVE };
 typedef struct ShareDo { uint16_t node; uint8_t what, on; } ShareDo;
 
@@ -6532,6 +6715,73 @@ static int  render_fx_inspector(RataWinState* ws, const RataTheme* th, const Rat
 static void insp_hint(RataWinState* ws, const RataTheme* th, int px, int pw, int y, const wchar_t* txt, COLORREF col);
 static void draw_insp_box(RataWinState* ws, const RataTheme* th, RECT r, const wchar_t* lbl, bool on, POINT mpt);
 
+static int insp_media(RataWinState* ws, const RataTheme* th, const RataNode* nd, int px, int pw, int y, POINT mpt) {
+    RataSurface*  s = &ws->surf;
+    RataMediaInfo in;
+    RataMediaNow  now;
+    wchar_t t[200], a[24], b[24];
+    const bool ok = media_state(nd, &in, &now);
+    const wchar_t* bn = wcsrchr(nd->dev_id, L'\\');
+    swprintf(t, 200, L"%.190ls", bn ? bn + 1 : nd->dev_id + 4);
+    ws->ih.r_insp_med_file = (RECT){ px + 12, y, px + pw - 14, y + 24 };
+    draw_insp_box(ws, th, ws->ih.r_insp_med_file, t, false, mpt);
+    y += 30;
+    if (!ok) {
+        insp_hint(ws, th, px, pw, y, L"The file cannot be read now", th->danger);
+        return y + 24;
+    }
+    if (nd->kind == RATA_NODE_SCREEN)
+        swprintf(t, 200, L"%hs \u00B7 %u \u00D7 %u \u00B7 %.2f fps \u00B7 %u-bit%ls", in.vcodec, in.w, in.h, in.fps_den ? (double)in.fps_num / (double)in.fps_den : 0.0, (unsigned)in.vbits,
+                 in.trans == 1u ? L" \u00B7 HDR (PQ)" : in.trans == 2u ? L" \u00B7 HDR (HLG)" : L"");
+    else if (in.bits) swprintf(t, 200, L"%hs \u00B7 %.1f kHz \u00B7 %u-bit%ls \u00B7 %u channel%ls", in.acodec, (double)in.sr * 0.001, in.bits, in.is_float ? L" float" : L"", in.ch, in.ch == 1u ? L"" : L"s");
+    else              swprintf(t, 200, L"%hs \u00B7 %.1f kHz \u00B7 %u channel%ls", in.acodec, (double)in.sr * 0.001, in.ch, in.ch == 1u ? L"" : L"s");
+    insp_hint(ws, th, px, pw, y, t, th->text_muted);
+    y += 24;
+
+    /* Its time: the part that is played, where it is, and the two marks below */
+    const RECT r = { px + 18, y, px + pw - 20, y + 34 };
+    const double k = (double)(r.right - r.left) / (in.dur > 0.0 ? in.dur : 1.0);
+    const int x0 = r.left + (int)(nd->med_in * k), x1 = nd->med_out > 0.0f ? r.left + (int)(nd->med_out * k) : r.right;
+    const double pos = ws->insp_drag_slider == 35 ? (double)nd->med.seek : now.pos;
+    const int xp = r.left + (int)(pos * k);
+    ws->ih.r_insp_med_bar = r;
+    ws->ih.med_dur = in.dur;
+    rata_fill_round_rect(s, (RECT){ r.left, y, r.right, y + 22 }, 3.0f, th->bg_chrome, th->border, 0.7f);
+    rata_fill_rect(s, (RECT){ x0, y + 1, x1, y + 21 }, th->accent_soft, 1.0f);
+    if (xp > x0) rata_fill_rect(s, (RECT){ x0, y + 1, xp < x1 ? xp : x1, y + 21 }, th->accent, 0.45f);
+    rata_fill_rect(s, (RECT){ xp - 1, y - 2, xp + 1, y + 24 }, th->text, 1.0f);
+    for (int m = 0; m < 2; ++m) {
+        const int  x = m ? x1 : x0;
+        const bool hot = ws->insp_drag_slider == 36 + m || (ws->insp_drag_slider == 0 && abs(mpt.x - x) <= 7 && mpt.y > y + 22 && mpt.y < r.bottom);
+        const RECT h = { m ? x - 2 : x - 5, y + 23, m ? x + 6 : x + 3, y + 34 };
+        rata_fill_round_rect(s, h, 2.0f, hot ? th->accent_hi : th->accent, th->accent, 0.0f);
+    }
+    GdiFlush();
+    if (PtInRect(&(RECT){ r.left, y, r.right, y + 22 }, mpt) && ws->insp_drag_slider == 0) {
+        media_time((double)(mpt.x - r.left) / k, a);
+        rata_draw_text(s->hdc, (RECT){ r.left + 6, y, r.right - 6, y + 22 }, a, th->text_soft, ws->f_sm, (mpt.x - r.left) * 2 < r.right - r.left ? DT_RIGHT | DT_VCENTER : DT_LEFT | DT_VCENTER);
+    }
+    y += 38;
+    media_time(pos, a);
+    media_time(in.dur, b);
+    swprintf(t, 200, L"%ls / %ls", a, b);
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 18 }, t, th->text, ws->f_bold, DT_LEFT | DT_VCENTER);
+    if (nd->med_in > 0.0f || nd->med_out > 0.0f) {
+        media_time(now.from, a);
+        media_time(now.to, b);
+        swprintf(t, 200, L"From %ls to %ls", a, b);
+        rata_draw_text(s->hdc, (RECT){ px + 130, y, px + pw - 14, y + 18 }, t, th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    }
+    y += 24;
+    const wchar_t* const kB[6] = { L"To start", now.playing ? L"Pause" : L"Play", L"Loop", L"Start here", L"End here", L"Whole file" };
+    for (int i = 0; i < 6; ++i) {
+        const int w = pw - 26 + 4, c = i % 3, yy = y + i / 3 * 26;
+        ws->ih.r_insp_med[i] = (RECT){ px + 12 + w * c / 3, yy, px + 12 + w * (c + 1) / 3 - 4, yy + 22 };
+        draw_insp_box(ws, th, ws->ih.r_insp_med[i], kB[i], i == 1 ? now.playing : i == 2 ? !nd->med_once : false, mpt);
+    }
+    return y + 60;
+}
+
 static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                         int px, int pw, int y, POINT mpt) {
     RataSurface* s = &ws->surf;
@@ -6571,6 +6821,8 @@ static int render_screen_only_inspector(RataWinState* ws, const RataTheme* th, c
         else    swprintf(t, 300, L"The file cannot be read");
         insp_hint(ws, th, px, pw, y, t, ok ? th->text_muted : th->danger);
         y -= 4;
+    } else if (rata_node_is_media(nd)) {
+        y = insp_media(ws, th, nd, px, pw, y, mpt) - 28;
     } else if (!is_cam) {
         ws->ih.r_insp_scr_cursor = (RECT){ px + 12, y, px + 122, y + 22 };
         rata_fill_round_rect(s, ws->ih.r_insp_scr_cursor, 4.0f,
@@ -11061,8 +11313,10 @@ static int insp_stream(RataWinState* ws, const RataTheme* th, int idx, const Rat
     int who = -1;
     rata_audio_node_stream(ws->audio, idx, &in);
     if (rata_canvas_node_elsewhere(ws->app, nd, &who)) return insp_net(ws, th, nd, who, &in, px, pw, y);
+    const bool file = rata_node_is_media(nd);
     if (in.state != RATA_STREAM_RUNNING) {
-        if (in.state > 0 && in.state < 7) insp_hint(ws, th, px, pw, y, kState[in.state], in.state == RATA_STREAM_OPENING ? th->text_muted : amber);
+        if (file && in.state == RATA_STREAM_NO_DEVICE) insp_hint(ws, th, px, pw, y, L"Its sound cannot be read \u00B7 trying again", amber);
+        else if (in.state > 0 && in.state < 7) insp_hint(ws, th, px, pw, y, kState[in.state], in.state == RATA_STREAM_OPENING ? th->text_muted : amber);
         return in.state == RATA_STREAM_NONE ? y : y + 20;
     }
 
@@ -11082,6 +11336,12 @@ static int insp_stream(RataWinState* ws, const RataTheme* th, int idx, const Rat
     }
 
     wchar_t l[128], ch[48] = L"";
+    if (file) {
+        if (in.downmix) swprintf(l, 128, L"%u channels to stereo", in.channels);
+        else if (in.channels > 2) swprintf(l, 128, L"Channels %u\u2013%u of %u", in.ch_left, in.ch_right, in.channels);
+        if (in.channels > 2) { insp_hint(ws, th, px, pw, y, l, th->text_muted); y += 18; }
+        return y + 4;
+    }
     if (in.downmix)           swprintf(ch, 48, L" \u00B7 %u channels to stereo", in.channels);
     else if (in.channels > 2) swprintf(ch, 48, L" \u00B7 channels %u\u2013%u of %u", in.ch_left, in.ch_right, in.channels);
     swprintf(l, 128, L"%ls \u00B7 %.1f kHz \u00B7 %u-bit%ls%ls", in.exclusive ? L"Exclusive" : L"Shared", (double)in.sample_rate * 0.001,
@@ -11237,6 +11497,37 @@ static int insp_bus(RataWinState* ws, const RataTheme* th, int idx, const RataNo
     return y + 22;
 }
 
+/* Sources: the key, button, pedal or pad that flips their mute */
+static int insp_mute_key(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd, int px, int pw, int y, POINT mpt) {
+    wchar_t t[160], n[120];
+    const bool cap = ws->mk_cap == idx, has = nd->mute_by.kind != RATA_TRIG_NONE;
+    const int  who = has && !rata_share_mine(nd->mute_own) ? rata_share_owner(rata_share_now(), nd->mute_own) : 0;
+    const RataPerson* p = who > 0 || (has && !rata_share_mine(nd->mute_own)) ? rata_share_person(rata_share_now(), who) : NULL;
+    if (has) rata_trigger_name(&nd->mute_by, n, 120);
+    if (cap)                                          swprintf(t, 160, L"Press a key, button, pedal or pad\u2026");
+    else if (!has)                                    swprintf(t, 160, L"Mute key: none");
+    else if (rata_share_mine(nd->mute_own))           swprintf(t, 160, L"Mute key: %ls", n);
+    else if (p)                                       swprintf(t, 160, L"Mute key: %ls's %ls", wtxt(p->name), nd->mute_by.kind == RATA_TRIG_KEY || nd->mute_by.kind == RATA_TRIG_MOUSE ? n : L"device");
+    else                                              swprintf(t, 160, L"Mute key: of a computer that is not here");
+    const int r = px + pw - 14, w2 = has ? 88 + 4 + 22 : 0;
+    ws->ih.r_insp_mk = (RECT){ px + 12, y, r - w2 - (has ? 4 : 0), y + 22 };
+    draw_insp_box(ws, th, ws->ih.r_insp_mk, t, cap, mpt);
+    if (has) {
+        ws->ih.r_insp_mk_while = (RECT){ r - w2, y, r - 26, y + 22 };
+        ws->ih.r_insp_mk_off   = (RECT){ r - 22, y, r, y + 22 };
+        draw_insp_box(ws, th, ws->ih.r_insp_mk_while, L"While held", nd->mute_while != 0u, mpt);
+        draw_insp_box(ws, th, ws->ih.r_insp_mk_off, L"\u00D7", false, mpt);
+    }
+    y += 26;
+    if (cap) { insp_hint(ws, th, px, pw, y, L"Esc: leave it as it was \u00B7 Backspace: none", th->text_muted); y += 20; }
+    else if (has) {
+        insp_hint(ws, th, px, pw, y, !nd->mute_while ? L"Each press mutes or unmutes it, also from other programs"
+                                   : nd->muted != (nd->mute_held != 0u) ? L"Muted, and on only while it is held down" : L"On, and muted only while it is held down", th->text_muted);
+        y += 20;
+    }
+    return y + 4;
+}
+
 static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     int idx = get_active_insp_node(ws);
     if (idx < 0 || ws->w < 500) {
@@ -11263,8 +11554,8 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     /* Sticky Header */
     int hy = py + 8;
     ws->r_insp_close = (RECT){ px + pw - 30, hy, px + pw - 8, hy + 22 };
-    /* Mute exists on nodes that carry audio */
-    bool has_mute = rata_node_is_wasapi(nd->kind) || nd->kind == RATA_NODE_BUS ||
+    /* Mute exists on nodes that carry audio, and on every source */
+    bool has_mute = rata_node_is_wasapi(nd->kind) || rata_node_is_source(nd->kind) ||
                     nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_AUDIO_ENC || nd->kind == RATA_NODE_VOICE;
     if (has_mute) ws->r_insp_mute = (RECT){ px + pw - 88, hy, px + pw - 34, hy + 22 };
     else          SetRectEmpty(&ws->r_insp_mute);
@@ -11278,7 +11569,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
                              nd->muted ? th->danger : th->border, nd->muted ? 0.0f : 0.7f);
     }
 
-    const wchar_t* klbl = L"INPUT";
+    const wchar_t* klbl = rata_node_is_media(nd) ? L"AUDIO FILE" : L"INPUT";
     if (nd->kind == RATA_NODE_VOICE) klbl = L"GROUP VOICE";
     else if (nd->kind == RATA_NODE_LOOPBACK) klbl = L"LOOPBACK";
     else if (nd->kind == RATA_NODE_APP) klbl = L"APP";
@@ -11287,6 +11578,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     else if (nd->kind == RATA_NODE_SCREEN) {
         if (wcsncmp(nd->dev_id, L"WIN:", 4) == 0)      klbl = L"SCREEN \u00B7 APP";
         else if (wcsncmp(nd->dev_id, L"CAM:", 4) == 0) klbl = L"CAMERA";
+        else if (rata_node_is_media(nd))               klbl = L"VIDEO FILE";
         else if (wcsncmp(nd->dev_id, L"IMG:", 4) == 0) klbl = L"IMAGE";
         else if (wcsncmp(nd->dev_id, L"COL:", 4) == 0) klbl = L"COLOR";
         else if (wcsncmp(nd->dev_id, L"TXT:", 4) == 0) klbl = L"TEXT";
@@ -11326,6 +11618,8 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
         y += 22;
     }
 
+    if (rata_node_is_source(nd->kind)) y = insp_mute_key(ws, th, idx, nd, px, pw, y, mpt);
+
     int far_who;
     if ((nd->kind == RATA_NODE_SCREEN || nd->kind == RATA_NODE_EXPORT || nd->kind == RATA_NODE_STREAM) && rata_canvas_node_elsewhere(ws->app, nd, &far_who)) y = insp_net(ws, th, nd, far_who, NULL, px, pw, y);
 
@@ -11358,6 +11652,14 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     }
     default: {
         /* Input / Loopback / App / Output: WASAPI stream settings only */
+        if (rata_node_is_media(nd)) {
+            y = insp_media(ws, th, nd, px, pw, y, mpt);
+            y = insp_level(ws, th, idx, false, L"Level", px, pw, y);
+            y = insp_stream(ws, th, idx, nd, px, pw, y + 2, mpt);
+            insp_hint(ws, th, px, pw, y, L"Effects: add Audio Processor nodes after this one", th->text_muted);
+            y += 26;
+            break;
+        }
         wchar_t nm_lbl[32], nb_lbl[32], sr_lbl[32];
         swprintf(nm_lbl, 32, L"Mode: %ls \u25BE", (nd->audio_mode == RATA_MODE_EXCLUSIVE) ? L"Excl" : L"Shared");
         swprintf(nb_lbl, 32, L"Buf: %u \u25BE", (unsigned)(nd->buf_samples ? nd->buf_samples : 64u));
@@ -12016,7 +12318,7 @@ static const RataNode* nodes_before(const RataAppState* st) {
    registered ASIO bus or camera) or touch a running recording is put back as it was. */
 static bool undo_busy(HWND hwnd, const RataWinState* ws) {
     return GetCapture() == hwnd || (GetKeyState(VK_LBUTTON) & 0x8000) ||
-           ws->modal_mode != MODAL_NONE || ws->hk_cap_wire >= 0 || ws->vhk_cap >= 0;
+           ws->modal_mode != MODAL_NONE || ws->hk_cap_wire >= 0 || ws->vhk_cap >= 0 || ws->mk_cap >= 0;
 }
 
 /* open: the map of an opened project takes the place of this one, as a step that can be undone */
@@ -12234,7 +12536,7 @@ static bool wire_is_layout_view(const RataAppState* st, int w) {
 /* Registers the hotkeys of every Layout view when they changed (none while one is being typed,
    so the keys reach the window) */
 static void hotkeys_sync(HWND hwnd, RataWinState* ws) {
-    bool capturing = ws->hk_cap_wire >= 0;
+    bool capturing = ws->hk_cap_wire >= 0 || ws->mk_cap >= 0;
     uint32_t sig = 2166136261u;
     for (int w = 0; w < rata_top.wires && !capturing; ++w) {
         if (!ws->app->wires[w].vid_hotkey || !wire_is_layout_view(ws->app, w)) continue;
@@ -12378,6 +12680,143 @@ static void variant_panel_layout(RataWinState* ws) {
     rata_varpanel_layout(&ws->vpanel, room, &st->variants[st->map_scope - 1], ws->surf.hdc, ws->f_bold, ws->f_reg);
 }
 
+/* ---- What flips the mute of a source --------------------------------------------------------
+   A key, button, pedal or pad (rata_trigger), each press or while it is down. It is something that
+   happens, not a step: Ctrl+Z does not open a microphone. */
+static void mute_changed(HWND hwnd, RataWinState* ws, int ni) {
+    if (ws->app->nodes[ni].kind == RATA_NODE_SCREEN) sync_screen_node_preview_and_layouts(ws->app, ni);
+    else rata_audio_sync(ws->audio);
+    rata_config_save(ws->app);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void mute_set(HWND hwnd, RataWinState* ws, int ni, bool muted, bool held) {
+    static RataNode was;
+    RataNode* nd = &ws->app->nodes[ni];
+    if (nd->muted == muted && (nd->mute_held != 0u) == held) return;
+    was = *nd;
+    nd->muted     = muted;
+    nd->mute_held = held ? 1u : 0u;
+    rata_undo_merge(&ws->undo, RATA_T_NODES, ni, &was, nd);
+    mute_changed(hwnd, ws, ni);
+}
+
+/* As it is without what is held down */
+static void mute_let_go(HWND hwnd, RataWinState* ws, int ni) {
+    const RataNode* nd = &ws->app->nodes[ni];
+    if (nd->mute_held) mute_set(hwnd, ws, ni, !nd->muted, false);
+}
+
+static void mute_keys_sync(HWND hwnd, RataWinState* ws) {
+    static RataTrigger want[256];
+    const RataAppState* st = ws->app;
+    int      n = 0;
+    if (ws->mk_cap >= 0 && (!st->nodes[ws->mk_cap].used || ws->mk_cap != get_active_insp_node(ws))) ws->mk_cap = -1;
+    uint32_t sig = ws->mk_cap >= 0 ? 1u : 2166136261u;
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (nd->mute_held && (nd->used || nd->parked) && (!ws->share || rata_share_is_host(ws->share)) && rata_share_owner(ws->share, nd->mute_own) < 0) mute_let_go(hwnd, ws, i);      /* who held it left */
+        if (!nd->used || !nd->mute_by.kind || !rata_node_is_source(nd->kind) || !rata_share_mine(nd->mute_own) || n >= 256) continue;
+        int k = 0;
+        while (k < n && !rata_trigger_same(&want[k], &nd->mute_by)) k++;
+        if (k < n) continue;
+        want[n++] = nd->mute_by;
+        sig = (sig ^ nd->mute_by.dev) * 16777619u;
+        sig = (sig ^ ((uint32_t)nd->mute_by.code << 16 | (uint32_t)nd->mute_by.mods << 8 | nd->mute_by.kind)) * 16777619u;
+    }
+    if (sig == ws->mk_sig) return;
+    ws->mk_sig = sig;
+    rata_trigger_want(want, n, ws->mk_cap >= 0);
+}
+
+static bool typing_here(const RataWinState* ws) {
+    return ws->modal_mode != MODAL_NONE || (ws->lib.search_focus && ws->left_open) || ws->team.focus;
+}
+
+/* What was pressed while the key of a source is being set */
+static void mute_key_learn(HWND hwnd, RataWinState* ws, const RataTrigger* t) {
+    RataNode* nd = &ws->app->nodes[ws->mk_cap];
+    const bool key = t->kind == RATA_TRIG_KEY;
+    ws->mk_eat = key ? t->code : 0;
+    if (key && t->code == VK_ESCAPE && !t->mods) {
+        set_toast(ws, L"Key not changed", 1200);
+    } else if (key && (t->code == VK_BACK || t->code == VK_DELETE) && !t->mods) {
+        mute_let_go(hwnd, ws, ws->mk_cap);
+        memset(&nd->mute_by, 0, sizeof(nd->mute_by));
+        set_toast(ws, L"Key cleared", 1200);
+    } else {
+        wchar_t name[120], msg[300], wo[160];
+        char    owner[160];
+        RataHotkeyOwner self = { RATA_HKO_MUTE, ws->mk_cap, 0 };
+        rata_trigger_name(t, name, 120);
+        if (key && rata_hotkey_owner(ws->app, (uint16_t)(t->code | t->mods << 8), &self, NULL, owner, (int)sizeof(owner))) {
+            MultiByteToWideChar(CP_UTF8, 0, owner, -1, wo, 160);
+            swprintf(msg, 300, L"%ls is already used by %ls: press another one", name, wo);
+            set_toast(ws, msg, 3200);
+            ws->mk_sig = 0u;                                   /* still waiting: ask again */
+            InvalidateRect(hwnd, NULL, FALSE);
+            return;
+        }
+        static const RataOwner kHere = { 1u, 0u };             /* the host, whoever looks at it */
+        mute_let_go(hwnd, ws, ws->mk_cap);
+        nd->mute_by  = *t;
+        nd->mute_own = ws->share && !rata_share_is_host(ws->share) ? rata_share_my_owner() : kHere;
+        const bool types = key && !rata_hotkey_global_ok((uint16_t)(t->code | t->mods << 8)) && !(t->code >= VK_LSHIFT && t->code <= VK_RMENU);
+        swprintf(msg, 300, types ? L"%ls mutes or unmutes %ls. It does so too when you type it in another program" : L"%ls mutes or unmutes %ls, also from other programs", name, wtxt(nd->name));
+        set_toast(ws, msg, types ? 5000 : 2800);
+    }
+    ws->mk_cap = -1;
+    rata_config_save(ws->app);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void mute_keys_pump(HWND hwnd, RataWinState* ws) {
+    RataTriggerEvent e;
+    while (rata_trigger_next(&e)) {
+        if (ws->mk_cap >= 0) { if (e.down) mute_key_learn(hwnd, ws, &e.what); continue; }
+        const bool types = e.what.kind == RATA_TRIG_KEY && !(e.what.mods & (MOD_CONTROL | MOD_ALT)) && GetForegroundWindow() == hwnd && typing_here(ws);
+        for (int i = 0; i < rata_top.nodes; ++i) {
+            const RataNode* nd = &ws->app->nodes[i];
+            if ((!nd->used && !nd->parked) || !rata_node_is_source(nd->kind) || !rata_trigger_same(&nd->mute_by, &e.what) || !rata_share_mine(nd->mute_own)) continue;
+            if (!e.down)                             mute_let_go(hwnd, ws, i);
+            else if (!nd->used || types)             continue;
+            else if (!nd->mute_while)                mute_set(hwnd, ws, i, !nd->muted, false);
+            else if (!nd->mute_held)                 mute_set(hwnd, ws, i, !nd->muted, true);
+        }
+    }
+    mute_keys_sync(hwnd, ws);
+}
+
+/* A key typed in RATA that flips a mute does nothing else here */
+static bool mute_key_takes(RataWinState* ws, WPARAM vk) {
+    if (typing_here(ws)) return false;
+    const unsigned mods = (key_down(VK_CONTROL) ? (unsigned)MOD_CONTROL : 0u) | (key_down(VK_MENU) ? (unsigned)MOD_ALT : 0u) | (key_down(VK_SHIFT) ? (unsigned)MOD_SHIFT : 0u);
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        const RataNode* nd = &ws->app->nodes[i];
+        if (nd->used && nd->mute_by.kind == RATA_TRIG_KEY && nd->mute_by.code == vk && nd->mute_by.mods == mods && rata_node_is_source(nd->kind) && rata_share_mine(nd->mute_own)) return true;
+    }
+    return false;
+}
+
+static bool mute_key_click(HWND hwnd, RataWinState* ws, int ni, POINT pt, int was_cap) {
+    RataNode* nd = &ws->app->nodes[ni];
+    if (!rata_node_is_source(nd->kind)) return false;
+    if (PtInRect(&ws->ih.r_insp_mk, pt)) {
+        if (was_cap != ni) ws->mk_cap = ni;
+        mute_keys_sync(hwnd, ws);
+    } else if (PtInRect(&ws->ih.r_insp_mk_while, pt)) {
+        mute_let_go(hwnd, ws, ni);
+        nd->mute_while = !nd->mute_while;
+        rata_config_save(ws->app);
+    } else if (PtInRect(&ws->ih.r_insp_mk_off, pt)) {
+        mute_let_go(hwnd, ws, ni);
+        memset(&nd->mute_by, 0, sizeof(nd->mute_by));
+        rata_config_save(ws->app);
+    } else return false;
+    InvalidateRect(hwnd, NULL, FALSE);
+    return true;
+}
+
 /* Mute / Unmute the selected nodes, wires and port wires: all muted when any was not */
 static void mute_selection(HWND hwnd, RataWinState* ws) {
     RataAppState* st = ws->app;
@@ -12398,7 +12837,7 @@ static void mute_selection(HWND hwnd, RataWinState* ws) {
         if (!st->pwires[i].props.muted) any_unmuted = true;
     }
     if (!any) return;
-    for (int i = 0; i < rata_top.nodes; ++i)       if (st->nodes[i].used && ws->sel_nodes[i]) st->nodes[i].muted = any_unmuted;
+    for (int i = 0; i < rata_top.nodes; ++i)       if (st->nodes[i].used && ws->sel_nodes[i]) { st->nodes[i].muted = any_unmuted; st->nodes[i].mute_held = 0u; }
     for (int w = 0; w < rata_top.wires; ++w)       if (st->wires[w].used && ws->sel_wires[w]) st->wires[w].muted = any_unmuted;
     for (int i = 0; i < rata_top.pwires; ++i)  if (st->pwires[i].used && ws->sel_pwires[i]) st->pwires[i].props.muted = any_unmuted;
     /* Port wires and Variant nodes mute through the wires derived from them */
@@ -12648,7 +13087,7 @@ static void variant_create_ui(HWND hwnd, RataWinState* ws) {
 #define RATA_VHOTKEY_BASE (RATA_HOTKEY_BASE + RATA_MAX_WIRES)   /* right after the Layout views' */
 
 static void vhotkeys_sync(HWND hwnd, RataWinState* ws) {
-    bool capturing = ws->vhk_cap >= 0 || ws->hk_cap_wire >= 0;
+    bool capturing = ws->vhk_cap >= 0 || ws->hk_cap_wire >= 0 || ws->mk_cap >= 0;
     uint32_t sig = 2166136261u;
     for (int v = 0; v < rata_top.variants && !capturing; ++v) {
         const RataVariant* va = &ws->app->variants[v];
@@ -13038,7 +13477,7 @@ static void share_other_map(HWND hwnd, RataWinState* ws, const RataNode* before)
     ws->drag0_node = -1;
     ws->replace_node = -1;
     ws->note_edit = ws->note_drag = -1;
-    ws->hk_cap_wire = ws->vhk_cap = -1;
+    ws->hk_cap_wire = ws->vhk_cap = ws->mk_cap = -1;
     memset(ws->cv_sel, 0, sizeof(ws->cv_sel));
     rata_analyzer_freeze(false);
     rata_screen_preview_sync(-1, NULL);
@@ -13064,6 +13503,8 @@ static void share_leave(HWND hwnd, RataWinState* ws) {
     }
     rata_netvid_sync(NULL);
     rata_files_end();
+    free(s_med_far);
+    s_med_far = NULL;
     rata_export_far(-1, NULL);
     rata_stream_far(-1, NULL);
     memset(ws->share_sum, 0, sizeof(ws->share_sum));
@@ -13097,6 +13538,8 @@ static void share_leave(HWND hwnd, RataWinState* ws) {
 }
 
 /* What records or is live here, told to everyone: they see it as if it were theirs. And what others said goes when they do */
+typedef struct MediaSaid { uint32_t node, pad; RataMediaInfo info; RataMediaNow now; } MediaSaid;
+
 static void share_states(RataWinState* ws, bool again) {
     const RataAppState* st = ws->app;
     if (again) memset(ws->share_sum, 0, sizeof(ws->share_sum));
@@ -13104,6 +13547,22 @@ static void share_states(RataWinState* ws, bool again) {
         const RataNode* nd = &st->nodes[i];
         const bool ex = nd->kind == RATA_NODE_EXPORT;
         int who;
+        if (nd->used && rata_node_is_media(nd)) {
+            if (rata_canvas_node_elsewhere(st, nd, &who)) { if (who < 0 && s_med_far) s_med_far[i].known = false; continue; }
+            MediaSaid m;
+            memset(&m, 0, sizeof(m));
+            m.node = (uint32_t)i;
+            if (!rata_media_peek(nd->dev_id + 4, &m.info) || !rata_media_now(nd->dev_id + 4, &m.now)) continue;
+            const double pos = m.now.pos;
+            m.now.pos = 0.0;
+            uint32_t h = 2166136261u ^ nd->med.seek_n;
+            for (uint32_t k = 0u; k < sizeof(m); ++k) h = (h ^ ((const uint8_t*)&m)[k]) * 16777619u;
+            if (h == ws->share_sum[i]) continue;
+            ws->share_sum[i] = h;
+            m.now.pos = pos;
+            rata_share_send(ws->share, -1, SHARE_M_MEDIA, &m, sizeof(m), false);
+            continue;
+        }
         if (!nd->used || (!ex && nd->kind != RATA_NODE_STREAM)) { if (ws->share_sum[i]) { ws->share_sum[i] = 0u; } rata_export_far(i, NULL); rata_stream_far(i, NULL); continue; }
         if (rata_canvas_node_elsewhere(st, nd, &who)) { if (who < 0) { rata_export_far(i, NULL); rata_stream_far(i, NULL); } continue; }
         struct { uint32_t node, pad; union { RataExportStatus e; RataStreamStatus s; } u; } m;
@@ -13149,10 +13608,18 @@ static void share_other(void* ctx, int from, uint8_t type, const uint8_t* data, 
     }
     uint32_t node = 0u;
     if (len < 4u) return;
-    memcpy(&node, data, type == SHARE_M_REC || type == SHARE_M_LIVE ? 4u : 2u);
+    memcpy(&node, data, type == SHARE_M_REC || type == SHARE_M_LIVE || type == SHARE_M_MEDIA ? 4u : 2u);
     if (node >= RATA_MAX_NODES || !st->nodes[node].used) return;
     const bool mine = rata_share_mine(st->nodes[node].owner);
-    if ((type == SHARE_M_REC || type == SHARE_M_LIVE) && !mine && rata_share_owner(ws->share, st->nodes[node].owner) == from) {
+    if (type == SHARE_M_MEDIA && len == sizeof(MediaSaid) && !mine && rata_share_owner(ws->share, st->nodes[node].owner) == from) {
+        MediaSaid m;
+        memcpy(&m, data, sizeof(m));
+        m.info.acodec[sizeof(m.info.acodec) - 1] = m.info.vcodec[sizeof(m.info.vcodec) - 1] = '\0';
+        const bool sane = m.info.dur >= 0.0 && m.info.dur < 1e7 && m.now.pos >= 0.0 && m.now.pos < 1e7 && m.now.from >= 0.0 && m.now.from <= m.now.to && m.now.to < 1e7;
+        if (!s_med_far) s_med_far = (MediaFar*)calloc(RATA_MAX_NODES, sizeof(MediaFar));
+        if (s_med_far && sane) s_med_far[node] = (MediaFar){ m.info, m.now, GetTickCount(), true };
+        ws->share_drawn = true;
+    } else if ((type == SHARE_M_REC || type == SHARE_M_LIVE) && !mine && rata_share_owner(ws->share, st->nodes[node].owner) == from) {
         if (type == SHARE_M_REC && len == 8u + sizeof(RataExportStatus) && st->nodes[node].kind == RATA_NODE_EXPORT) {
             RataExportStatus e;
             memcpy(&e, data + 8, sizeof(e));
@@ -13436,7 +13903,7 @@ static bool share_takes(HWND hwnd, RataWinState* ws, UINT msg, WPARAM wp, LPARAM
         SetCursor(LoadCursor(NULL, PtInRect(&t->r_input, pt) ? IDC_IBEAM : t->hov_who >= 0 ? IDC_HAND : IDC_ARROW));
         return true;
     case WM_KEYDOWN:
-        if (!free_ui || ws->hk_cap_wire >= 0 || ws->vhk_cap >= 0) return false;
+        if (!free_ui || ws->hk_cap_wire >= 0 || ws->vhk_cap >= 0 || ws->mk_cap >= 0) return false;
         if (!t->focus) {
             if (wp != VK_RETURN || ws->lib.search_focus || GetCapture() == hwnd) return false;
             t->focus = true;
@@ -13638,6 +14105,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ws->hov_tab_node       = -1;
             ws->hov_tab            = -1;
             ws->vhk_cap            = -1;
+            ws->mk_cap             = -1;
+            rata_trigger_start(hwnd, RATA_MSG_TRIGGER);
             ws->lay_op_wire        = -1;
             ws->scr_crop_drag_mode = -1;
             ws->f_title = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -13668,6 +14137,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             default: break;
             }
             SetTimer(hwnd, RATA_TIMER_ANIM, 16, NULL);
+            DragAcceptFiles(hwnd, TRUE);
             return 0;
         }
         case WM_NCCALCSIZE: {
@@ -13693,6 +14163,45 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetTimer(hwnd, RATA_TIMER_DEV_REFRESH, 250, NULL);
             }
             return TRUE;
+        }
+        case WM_DROPFILES: {                  /* files dropped on the map: each one a source */
+            HDROP  d = (HDROP)wp;
+            POINT  at;
+            const UINT n = ws ? DragQueryFileW(d, 0xFFFFFFFFu, NULL, 0) : 0u;
+            RECT   vp;
+            DragQueryPoint(d, &at);
+            if (n) vp = get_canvas_vp(ws);
+            if (n && PtInRect(&vp, at) && ws->modal_mode == MODAL_NONE) {
+                const int step = (int)(84.0f * ws->app->cfg.zoom);
+                int got = 0;
+                ws->replace_node = -1;
+                for (UINT i = 0; i < n && i < 32u; ++i) {
+                    wchar_t path[260];
+                    RataMediaInfo in;
+                    if (!DragQueryFileW(d, i, path, 260) || wcslen(path) > 250u) continue;
+                    const int y = at.y + got * step;
+                    RataNode t;
+                    uint32_t w = 0u, h = 0u;
+                    memset(&t, 0, sizeof(t));
+                    t.kind = RATA_NODE_SCREEN;
+                    swprintf(t.dev_id, 256, L"IMG:%.250ls", path);
+                    if (rata_screen_drawn_size(&t, &w, &h)) {
+                        char base[44], nm[64];
+                        media_name(path, base);
+                        unique_node_name(ws->app, base, nm, 48);
+                        got += add_node_at_screen_ex(ws, RATA_NODE_SCREEN, 0, nm, t.dev_id, 0, at.x, y) >= 0;
+                    } else if (rata_media_info(path, &in)) {
+                        if (in.video) media_add_both(ws, path, &in, at.x, y);
+                        else          media_add(ws, path, &in, false, at.x, y);
+                        got++;
+                    }
+                }
+                if (!got) set_toast(ws, L"Windows cannot read that as an image, a sound or a video", 2800);
+                SetForegroundWindow(hwnd);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            DragFinish(d);
+            return 0;
         }
         case RATA_MSG_SHOT_DONE:
             if (ws && ws->shot) {
@@ -13810,8 +14319,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (ws && wp == RATA_TIMER_ANIM) {
                 if (ws->simplify) simplify_poll(hwnd, ws);
                 if (!undo_busy(hwnd, ws)) variant_poll(hwnd, ws);   /* before the undo poll: one step */
+                rata_media_sync(ws->app);
                 hotkeys_sync(hwnd, ws);
                 vhotkeys_sync(hwnd, ws);
+                mute_keys_sync(hwnd, ws);
                 bool redraw = rata_canvas_tick_anim(&ws->app->cfg, &ws->anim);
                 if (!undo_busy(hwnd, ws) && rata_make_room(ws->app)) {   /* an analyzer was added or shows more: part of that step */
                     rata_config_save(ws->app);
@@ -13840,7 +14351,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     redraw = true;
                 }
                 int sni = get_active_insp_node(ws);
-                if (sni >= 0 && (ws->underlay ||
+                if (sni >= 0 && (ws->underlay || rata_node_is_media(&ws->app->nodes[sni]) ||
                                  rata_node_is_wasapi(ws->app->nodes[sni].kind) || ws->app->nodes[sni].kind == RATA_NODE_BUS || ws->app->nodes[sni].kind == RATA_NODE_VOICE ||
                                  (dyn_is_graph_node(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on) ||
                                  (rata_node_has_notes(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on))) {
@@ -13947,6 +14458,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 if (ws->insp_drag_slider == 34) {
                     if (sni >= 0) tuner_ref_drag(ws, &ws->app->nodes[sni]);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (sni >= 0 && ws->insp_drag_slider >= 35 && ws->insp_drag_slider <= 37) {
+                    media_drag(ws, sni, x, false);
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
@@ -14658,6 +15174,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ws->press_insp = false;
             if (!PtInRect(&ws->r_modal_input, pt)) modal_leave_inline(hwnd, ws);   /* and the click goes on */
             if (ws->vhk_cap >= 0) { ws->vhk_cap = -1; set_toast(ws, L"Key not changed", 1200); InvalidateRect(hwnd, NULL, FALSE); }
+            const int mk_was_cap = ws->mk_cap;
+            ws->mk_cap = -1;
             int hk_was_cap = ws->hk_cap_wire;
             if (hk_was_cap >= 0) { ws->hk_cap_wire = -1; InvalidateRect(hwnd, NULL, FALSE); }
             ws->drag0_node = get_active_insp_node(ws);
@@ -14747,15 +15265,16 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 if (PtInRect(&ws->r_insp_mute, pt)) {
-                    nd->muted = !nd->muted;
-                    rata_audio_sync(ws->audio);
-                    rata_config_save(ws->app);
-                    InvalidateRect(hwnd, NULL, FALSE);
+                    nd->muted     = !nd->muted;
+                    nd->mute_held = 0u;                        /* this is how it stays, whatever is held */
+                    mute_changed(hwnd, ws, sni);
                     return 0;
                 }
                 if (!PtInRect(&ws->r_insp_content, pt)) return 0;
                 ws->press_insp = true;
 
+                if (mute_key_click(hwnd, ws, sni, pt, mk_was_cap)) return 0;
+                if (media_click(hwnd, ws, sni, pt)) { InvalidateRect(hwnd, NULL, FALSE); return 0; }
                 if (nd->kind == RATA_NODE_SCREEN) {
                     if (PtInRect(&ws->ih.r_insp_src_font, pt)) {
                         src_font_pick(hwnd, ws, sni);
@@ -16546,12 +17065,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             break;
+        case RATA_MSG_TRIGGER:
+            if (ws) mute_keys_pump(hwnd, ws);
+            return 0;
         case WM_SYSKEYDOWN:
+            if (ws && (ws->mk_cap >= 0 || mute_key_takes(ws, wp))) return 0;
             if (ws && ws->hk_cap_wire >= 0) { hotkey_capture_key(hwnd, ws, wp); return 0; }
             if (ws && ws->vhk_cap >= 0)     { vhotkey_capture_key(hwnd, ws, wp); return 0; }
             break;
         case WM_KEYDOWN: {
             if (!ws) break;
+            if (ws->mk_cap >= 0 || (ws->mk_eat && ws->mk_eat == wp)) return 0;
             if (ws->hk_cap_wire >= 0) { hotkey_capture_key(hwnd, ws, wp); return 0; }
             if (ws->vhk_cap >= 0)     { vhotkey_capture_key(hwnd, ws, wp); return 0; }
             if (ws->modal_mode == MODAL_NOTE) {
@@ -16593,6 +17117,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             } else {
+                if (mute_key_takes(ws, wp)) return 0;
                 if (!(lp & (1 << 30))) rata_undo_poll(&ws->undo, ws->app, false, GetTickCount(), true);   /* not on auto-repeat */
                 if (GetKeyState(VK_CONTROL) & 0x8000) {
                     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -16706,6 +17231,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case WM_KEYUP: {
+            if (ws) ws->mk_eat = 0;
             if (ws) {   /* with a dialog open too: the key may have been held when it opened */
                 if (handle_kbd_midi_key(hwnd, ws, wp, lp, false)) {
                     return 0;
@@ -16774,6 +17300,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd, RATA_TIMER_DEV_REFRESH);
                 hotkeys_unregister_all(hwnd, ws);
                 vhotkeys_unregister_all(hwnd, ws);
+                rata_trigger_stop();
                 MSG dm;
                 while (PeekMessageW(&dm, hwnd, RATA_MSG_DEV_READY, RATA_MSG_DEV_READY, PM_REMOVE)) {
                     free((void*)dm.lParam);

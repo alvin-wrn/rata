@@ -1,6 +1,7 @@
 #include "ui/rata_hotkeys.h"
 #include "common/rata_node.h"
 #include "common/rata_variant.h"
+#include "net/rata_share.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -159,6 +160,14 @@ bool rata_hotkey_owner(const RataAppState* st, uint16_t hk, const RataHotkeyOwne
         int src = p->inner ? rata_variant_node(st, p->variant, RATA_NODE_VAR_IN) : rata_variant_node(st, p->variant, RATA_NODE_VARIANT);
         layout_desc(st, src, p->node, desc, cap);
         if (out) { out->kind = RATA_HKO_VIEW; out->a = i; out->b = 1; }
+        return true;
+    }
+    /* What flips the mute of a source */
+    for (int i = 0; i < rata_top.nodes && self->kind != RATA_HKO_MUTE; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if ((!nd->used && !nd->parked) || nd->mute_by.kind != RATA_TRIG_KEY || (nd->mute_by.code | nd->mute_by.mods << 8) != hk || !rata_node_is_source(nd->kind) || !rata_share_mine(nd->mute_own)) continue;
+        snprintf(desc, (size_t)cap, "the mute of %s", nd->name);
+        if (out) { out->kind = RATA_HKO_MUTE; out->a = i; out->b = -1; }
         return true;
     }
     /* The QWERTY piano of an Auto-Tune or Vocoder in Keyboard mode */

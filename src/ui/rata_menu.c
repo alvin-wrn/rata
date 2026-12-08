@@ -350,12 +350,14 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_item(out, out_cnt, L"Inputs",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Apps",      RATA_ICON_WINDOW,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Loopbacks", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Audio file...", RATA_ICON_AN_WAVE, true, -1, RATA_ACT_ADD_DRAWN, 3);
                 if (!in_variant) add_item(out, out_cnt, L"Buses", RATA_ICON_BUS, true, RATA_GRP_ADD_BUSES, RATA_ACT_NONE, 0);
                 break;
             }
             add_item(out, out_cnt, L"Inputs",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Apps",      RATA_ICON_WINDOW,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Loopbacks", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Audio file...", RATA_ICON_AN_WAVE, true, -1, RATA_ACT_ADD_DRAWN, 3);
             add_item(out, out_cnt, L"Buses",     RATA_ICON_BUS,      true, RATA_GRP_ADD_BUSES,    RATA_ACT_NONE, 0);
             if (in_variant) out[*out_cnt - 1].disabled = true;
             add_item(out, out_cnt, L"Outputs",   RATA_ICON_SPEAKER,  true, RATA_GRP_ADD_OUTPUT,   RATA_ACT_NONE, 0);
@@ -379,6 +381,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Monitors",    RATA_ICON_SCREEN, true, RATA_GRP_ADD_MONITORS, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Cameras",     RATA_ICON_CAMERA, true, RATA_GRP_ADD_CAMERAS,  RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"App windows", RATA_ICON_WINDOW, true, RATA_GRP_ADD_WINDOWS,  RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Video file...", RATA_ICON_SCREEN, true, -1, RATA_ACT_ADD_DRAWN, 4);
             add_item(out, out_cnt, L"Image...",    RATA_ICON_LAYERS, true, -1, RATA_ACT_ADD_DRAWN, 0);
             add_item(out, out_cnt, L"Color",       RATA_ICON_AN_PALETTE, true, -1, RATA_ACT_ADD_DRAWN, 1);
             add_item(out, out_cnt, L"Text",        RATA_ICON_EDIT,   true, -1, RATA_ACT_ADD_DRAWN, 2);
@@ -808,6 +811,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_item(out, out_cnt, L"Monitors",    RATA_ICON_SCREEN, true, RATA_GRP_ADD_MONITORS, RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Cameras",     RATA_ICON_CAMERA, true, RATA_GRP_ADD_CAMERAS,  RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"App windows", RATA_ICON_WINDOW, true, RATA_GRP_ADD_WINDOWS,  RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Video file...", RATA_ICON_SCREEN, true, -1, RATA_ACT_ADD_DRAWN, 4);
                 add_item(out, out_cnt, L"Image...",    RATA_ICON_LAYERS, true, -1, RATA_ACT_ADD_DRAWN, 0);
                 add_item(out, out_cnt, L"Color",       RATA_ICON_AN_PALETTE, true, -1, RATA_ACT_ADD_DRAWN, 1);
                 add_item(out, out_cnt, L"Text",        RATA_ICON_EDIT,   true, -1, RATA_ACT_ADD_DRAWN, 2);
@@ -815,6 +819,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_item(out, out_cnt, L"Inputs",    RATA_ICON_MIC,      true, RATA_GRP_ADD_INPUT,    RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Apps",      RATA_ICON_WINDOW,   true, RATA_GRP_ADD_APPS,     RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Loopbacks", RATA_ICON_LOOPBACK, true, RATA_GRP_ADD_LOOPBACK, RATA_ACT_NONE, 0);
+                add_item(out, out_cnt, L"Audio file...", RATA_ICON_AN_WAVE, true, -1, RATA_ACT_ADD_DRAWN, 3);
             }
             break;
         }

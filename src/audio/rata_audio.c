@@ -17,6 +17,7 @@
 #include "net/rata_files.h"
 #include "net/rata_remote.h"
 #include "common/rata_tables.h"
+#include "common/rata_trigger.h"
 #include "processors/rata_fx_family.h"
 #include "rata_audio.h"
 #include "rata_midi.h"
@@ -117,6 +118,7 @@ typedef struct MidiDev {
     volatile LONG   refs;
     HMIDIIN         h;
     char            name[64];
+    uint32_t        id;              /* of rata_trigger */
     bool            pedal[16];       /* callback thread */
     uint32_t        keys[16][4];
     volatile LONG   on[16][4];       /* sounding: pressed, or held by the pedal */
@@ -1731,7 +1733,7 @@ static Graph* graph_build(RataAudioEngine* eng, Snap* snap, uint32_t sr)
     for (int i = 0; i < n; ++i) {
         const RataNode* nd = &snap_nodes(snap)[snap_items(snap)[i].nd];
         g->idx[snap_items(snap)[i].slot] = i;
-        if (rata_node_is_wasapi(nd->kind) && nd->buf_samples >= 32u) {
+        if (rata_node_is_wasapi(nd->kind) && !rata_node_is_media(nd) && nd->buf_samples >= 32u) {
             uint32_t b = clamp_u32(nd->buf_samples, 32u, RATA_MAX_STEP);
             if (min_buf == 0u || b < min_buf) min_buf = b;
         }
@@ -1792,6 +1794,7 @@ static Graph* graph_build(RataAudioEngine* eng, Snap* snap, uint32_t sr)
             key.req_sr  = nd->sample_rate;
             key.eng_sr  = sr;
             key.ch_pair = nd->kind == RATA_NODE_APP ? 0u : nd->ch_pair;
+            if (rata_node_is_media(nd)) { key.mode = RATA_MODE_SHARED; key.buf = g->step; key.req_sr = 0u; }      /* a file has no settings of a device */
             wcsncpy(key.dev_id, nd->dev_id, 255);
         }
         const bool at   = rata_node_has_notes(nd);
@@ -2034,6 +2037,7 @@ static void CALLBACK midi_in_cb(HMIDIIN hmi, UINT msg, DWORD_PTR inst, DWORD_PTR
     (void)hmi; (void)p2;
     if (msg != MIM_DATA) return;
     MidiDev* m  = (MidiDev*)(void*)inst;
+    rata_trigger_midi(m->id, (uint32_t)p1);
     uint32_t st = (uint32_t)(p1 & 0xF0u), ch = (uint32_t)(p1 & 0x0Fu);
     uint32_t d1 = (uint32_t)(p1 >> 8) & 0x7Fu, d2 = (uint32_t)(p1 >> 16) & 0x7Fu;
     uint32_t w  = d1 >> 5, bit = 1u << (d1 & 31u);
@@ -2070,6 +2074,7 @@ static void close_pending(RataAudioEngine* eng)
     }
     while (m) {
         MidiDev* n = m->next;
+        rata_trigger_midi_gone(m->id);
         midiInStop(m->h);
         midiInReset(m->h);
         midiInClose(m->h);
@@ -2094,9 +2099,11 @@ static void sync_midi(RataAudioEngine* eng)
     }
     ReleaseSRWLockShared(&eng->io_lock);
     for (int k = 0; k < RATA_MAX_MIDI_IN; ++k) any = any || eng->midi[k];
+    any = any || rata_trigger_midi_wants(0u);
     if (!any) return;
 
     int n = rata_midi_enum_inputs(list, RATA_MAX_MIDI_IN);
+    for (int k = 0; k < n; ++k) needed[k] = rata_trigger_midi_wants(rata_trigger_midi_id(list[k].name));
     for (int i = 0; i < rata_top.nodes; ++i) {
         if (want[i] < 0) continue;
         want[i] = -1;
@@ -2122,6 +2129,7 @@ static void sync_midi(RataAudioEngine* eng)
         if (!m) continue;
         m->refs = 1;
         memcpy(m->name, list[k].name, sizeof(m->name));
+        m->id = rata_trigger_midi_id(m->name);
         if (midiInOpen(&m->h, (UINT)list[k].id, (DWORD_PTR)midi_in_cb, (DWORD_PTR)m, CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
             free(m);
             continue;
@@ -2238,6 +2246,7 @@ static DWORD WINAPI io_thread_proc(LPVOID param)
     HRESULT    hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     RataWaEnv* env    = rata_wa_env_create();
     DWORD      last   = GetTickCount() - 1000u;
+    LONG       trig   = 0;
     static uint32_t pids[RATA_MAX_NODES];
 
     while (!lget(&eng->stop_req)) {
@@ -2276,7 +2285,9 @@ static DWORD WINAPI io_thread_proc(LPVOID param)
             }
             if (stale) SetEvent(eng->ev_ctl);
         }
-        if (tick || poke) sync_midi(eng);
+        const LONG gen = rata_trigger_midi_gen();
+        if (tick || poke || gen != trig) sync_midi(eng);
+        trig = gen;
         WaitForSingleObject(eng->ev_io, 250);
     }
 

@@ -3,6 +3,7 @@
 
 /* Node defaults and per-kind helpers shared by the UI, the config loader and the engines. */
 
+#include <wchar.h>
 #include "rata_types.h"
 #include "../audio/rata_eq.h"
 #include "rata_fx.h"
@@ -19,9 +20,18 @@ static inline bool rata_node_is_encoder(RataNodeKind k) {
     return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC;
 }
 
+/* A sound or video file as a source (rata_media.h) */
+static inline bool rata_node_is_media(const RataNode* nd) {
+    return (nd->kind == RATA_NODE_INPUT || nd->kind == RATA_NODE_SCREEN) && wcsncmp(nd->dev_id, L"MED:", 4) == 0;
+}
+
 /* Nodes that stand for something of a computer: its devices, windows, programs, files. A Bus node takes it from its bus. */
 static inline bool rata_node_owned(RataNodeKind k) {
     return rata_node_is_wasapi(k) || k == RATA_NODE_SCREEN || k == RATA_NODE_EXPORT || k == RATA_NODE_STREAM || k == RATA_NODE_VOICE;
+}
+/* Where something comes into the map: a key can flip its mute */
+static inline bool rata_node_is_source(RataNodeKind k) {
+    return k == RATA_NODE_INPUT || k == RATA_NODE_LOOPBACK || k == RATA_NODE_APP || k == RATA_NODE_BUS || k == RATA_NODE_SCREEN;
 }
 static inline bool rata_owner_same(RataOwner a, RataOwner b) { return a.ip == b.ip && a.no == b.no; }
 

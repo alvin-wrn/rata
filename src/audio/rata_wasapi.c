@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "video/rata_media.h"
 #include "rata_wasapi.h"
 #include "rata_resample.h"
 #include "net/rata_remote.h"
@@ -235,6 +236,7 @@ struct RataWaStream {
     float*               tmp;               /* render: converted block */
     RataRemoteIn*        rin;               /* no device: from or to other computers */
     RataRemoteOut*       rout;
+    RataMediaIn*         med;               /* a file instead */
     double               happened;
     uint32_t             tmp_len;
 
@@ -319,7 +321,7 @@ static DWORD mask_of(const WAVEFORMATEXTENSIBLE* x)
 }
 
 /* Which device channels are the node's L and R. Pair 0 is Auto: the first two, except for a
-   loopback of a surround device, which folds every speaker into stereo (ITU-R BS.775). */
+   loopback of a surround device and a file, which fold every speaker into stereo (ITU-R BS.775). */
 static void set_channels(RataWaStream* s, DWORD mask)
 {
     uint32_t ch = s->ch, pair = s->key.ch_pair;
@@ -330,7 +332,7 @@ static void set_channels(RataWaStream* s, DWORD mask)
         s->cr = s->cl + 1u < ch ? s->cl + 1u : s->cl;
         return;
     }
-    if (s->key.kind != RATA_NODE_LOOPBACK || ch < 3u || ch > 8u) return;
+    if ((s->key.kind != RATA_NODE_LOOPBACK && !s->med) || ch < 3u || ch > 8u) return;
     s->downmix = true;
     static const struct { DWORD bit; float l, r; } k[] = {
         { 0x1,   1.0f, 0.0f },    { 0x2,   0.0f, 1.0f },        /* front left, right */
@@ -528,6 +530,7 @@ static void stream_free(RataWaStream* s)
     if (s->client) IAudioClient_Release(s->client);
     rata_remote_in_close(s->rin);
     rata_remote_out_close(s->rout);
+    rata_media_in_close(s->med);
     rata_rs_destroy(s->h.rs);
     rata_rs_destroy(s->deep.rs);
     free(s->ring);
@@ -688,12 +691,43 @@ static RataWaStream* open_remote(const RataWaKey* key, int* why)
     return s;
 }
 
+#define WA_MED_FRAMES 1024u
+
+static RataWaStream* open_media(const RataWaKey* key, int* why)
+{
+    RataWaStream* s = (RataWaStream*)calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->key     = *key;
+    s->capture = true;
+    s->loop    = true;                                   /* nothing to wait for: it comes at once */
+    s->med     = rata_media_in_open(key->dev_id + 4);
+    if (!s->med) { stream_free(s); return NULL; }
+    const RataMediaInfo* in = rata_media_in_info(s->med);
+    WAVEFORMATEXTENSIBLE wf;
+    memset(&wf, 0, sizeof(wf));
+    wf.Format.nChannels = (WORD)in->ch;
+    s->hw_sr      = in->sr;
+    s->ch         = in->ch;
+    s->bytes      = 4u;
+    s->fmt        = in->bits && !in->is_float ? WA_NONE : WA_F32;
+    s->valid_bits = in->bits ? in->bits : 32u;
+    s->fall       = 0.0005 * (double)s->hw_sr;
+    s->jit        = 0.0005;
+    set_channels(s, mask_of(&wf));
+    s->tmp = (float*)malloc((size_t)WA_MED_FRAMES * s->ch * sizeof(float));
+    if (!s->tmp || !capture_parts(s)) { stream_free(s); return NULL; }
+    capture_ready(s);
+    *why = RATA_STREAM_RUNNING;
+    return s;
+}
+
 void rata_wa_happened(RataWaStream* s, double age) { s->happened = age; }
 
 RataWaStream* rata_wa_open(RataWaEnv* env, const RataWaKey* key, uint32_t app_pid, int* why)
 {
     *why = RATA_STREAM_NO_DEVICE;
     if (wcsncmp(key->dev_id, L"NET", 3) == 0) return open_remote(key, why);
+    if (key->kind == RATA_NODE_INPUT && rata_is_media(key->dev_id)) return open_media(key, why);
     if (!env || !env->en) return NULL;
     bool is_app = key->kind == RATA_NODE_APP;
     bool is_sys = key->kind == RATA_NODE_LOOPBACK && (key->dev_id[0] == L'\0' || wcscmp(key->dev_id, L"SYSTEM_LOOPBACK") == 0);
@@ -811,7 +845,7 @@ bool rata_wa_check(RataWaEnv* env, const RataWaStream* s, uint32_t app_pid)
 {
     if (rata_wa_lost(s)) return false;
     if (s->rin) return !rata_remote_in_dead(s->rin);
-    if (s->rout) return true;
+    if (s->rout || s->med) return true;
     if (s->key.kind == RATA_NODE_APP) return app_pid != 0u && app_pid == s->app_pid;
     if (!s->ep_id[0] || !env->en) return true;            /* process loopback follows the default device by itself */
     wchar_t id[256];
@@ -958,6 +992,29 @@ static void drain_remote(RataWaStream* s, int64_t now)
     if (rata_remote_in_dead(s->rin)) InterlockedExchange(&s->lost, 1);
 }
 
+static void drain_media(RataWaStream* s, int64_t now)
+{
+    const uint32_t mask = s->ring_len - 1u, ch = s->ch;
+    uint32_t n;
+    int64_t  t;
+    while ((n = rata_media_in_take(s->med, now, s->tmp, WA_MED_FRAMES, &t)) > 0u) {
+        packet_time(s, n, (uint64_t)t, false, now);
+        if (s->clk_ok) { s->clk_idx = s->wp; s->clk_t = t; rata_drift_point(&s->h.drift, s->clk_idx, (double)t / WA_HNS); }
+        for (uint32_t i = 0; i < n; ++i) {
+            const float* d = s->tmp + (size_t)i * ch;
+            float*       o = s->ring + 2u * ((uint32_t)(s->wp + i) & mask);
+            float l = d[s->cl], r = d[s->cr];
+            if (s->downmix) {
+                l = r = 0.0f;
+                for (uint32_t c = 0; c < ch; ++c) { l += s->mix_l[c] * d[c]; r += s->mix_r[c] * d[c]; }
+            }
+            o[0] = isfinite(l) ? clampf(l, -64.0f, 64.0f) : 0.0f;
+            o[1] = isfinite(r) ? clampf(r, -64.0f, 64.0f) : 0.0f;
+        }
+        s->wp += n;
+    }
+}
+
 static void drain(RataWaStream* s, int64_t now)
 {
     UINT32 pkt = 0;
@@ -1101,7 +1158,7 @@ static void head_pull(RataWaStream* s, bool deep, float* out, uint32_t frames, b
 void rata_wa_pull(RataWaStream* s, float* live, float* deep, uint32_t frames, int64_t now)
 {
     bool lost = rata_wa_lost(s);
-    if (!lost) { if (s->rin) drain_remote(s, now); else drain(s, now); }
+    if (!lost) { if (s->rin) drain_remote(s, now); else if (s->med) drain_media(s, now); else drain(s, now); }
     if (live) head_pull(s, false, live, frames, lost, (double)now / WA_HNS);
     else      s->h.on = false;
     if (deep) head_pull(s, true, deep, frames, lost, (double)now / WA_HNS);
