@@ -72,6 +72,10 @@ bool rata_stream_split_url_key(char* url, char* key, size_t key_cap);
 bool rata_stream_start(int node, const RataAppState* st, char* msg, size_t msg_cap);
 void rata_stream_stop(int node);
 bool rata_stream_is_live(int node);
+/* Like rata_export_far */
+void rata_stream_far(int node, const RataStreamStatus* s);
+/* The key it starts with when the node only has RATA_SHARE_KEY_MASK (the host keeps them); NULL: none */
+void rata_stream_key(int node, const char* key);
 bool rata_stream_any_active(void);
 void rata_stream_get_status(int node, RataStreamStatus* out);
 /* Graph or settings changed while live: the running Video Encoder re-reads its views */

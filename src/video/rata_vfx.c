@@ -1,4 +1,5 @@
 #include "video/rata_vfx.h"
+#include "net/rata_files.h"
 #include "common/rata_fx.h"
 #include "common/rata_node.h"
 #include "audio/rata_eq.h"
@@ -380,7 +381,9 @@ uint32_t rata_lut_load(const wchar_t* path) {
     if (s) {
         wcsncpy(s->path, path, 259);
         s->failed = true;
-        FILE* f = _wfopen(path, L"rb");
+        wchar_t here[260];
+        const RataOwner any = { 0u, 0u };
+        FILE* f = _wfopen(rata_files_here(path, any, here), L"rb");
         if (f) {
             fseek(f, 0, SEEK_END);
             long n = ftell(f);

@@ -1,3 +1,4 @@
+#include "net/rata_share.h"
 #include "ui/rata_library.h"
 #include "common/rata_node.h"
 #include "common/rata_preset.h"
@@ -194,7 +195,7 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
     }
     for (int b = 0; b < rata_top.buses; ++b) {
         const RataBus* bs = &st->buses[b];
-        if (!bs->used) continue;
+        if (!bs->used || !rata_share_mine(bs->owner)) continue;
         it = new_item(lib, G_BUSES, RATA_ACT_ADD_BUS, b, RATA_NODE_BUS, RATA_ICON_BUS, kind_col(RATA_NODE_BUS, dark, th), bs->name);
         if (!it) break;
         wchar_t ch[24];

@@ -34,6 +34,8 @@ int       rata_take_note_slot(const RataAppState* st);
 int       rata_take_bus_slot(const RataAppState* st);
 int       rata_take_layout_slot(const RataAppState* st);
 int       rata_take_variant_slot(const RataAppState* st);
+/* In a shared workspace everyone has slots of their own, 0 .. 15, so what two people add at once does not meet. -1: alone */
+extern int rata_slot_lane;
 /* A slot the caller chose is about to be used */
 void      rata_top_raise(volatile int* top, int slot);
 RataMedia rata_variant_port_media(int pin);

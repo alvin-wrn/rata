@@ -1,4 +1,5 @@
 #include "ui/rata_undo.h"
+#include "common/rata_tables.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -21,11 +22,9 @@ typedef struct Table {
     Ent e[];
 } Table;
 
-enum { T_NODES, T_WIRES, T_NOTES, T_PWIRES, T_BUSES, T_LAYOUTS, T_VARIANTS, T_COUNT };
-
 struct RataUndoSnap {
     uint32_t next_bus_id, next_layout_id, next_cam_id, next_variant_id;
-    Table*   t[T_COUNT];
+    Table*   t[RATA_T_COUNT];
 };
 
 /* Live-only fields are not part of what the user made: zero in the items (how an inside was last
@@ -36,7 +35,7 @@ typedef struct Kind {
     int      n_live;
     struct { uint32_t at, len; } live[3];            /* in the order of the struct: kinds_ready */
 } Kind;
-static Kind kKinds[T_COUNT] = {
+static Kind kKinds[RATA_T_COUNT] = {
     { (uint32_t)sizeof(RataNode),     2, { F(RataNode, str_cam_reg), F(RataNode, lay_solo_wire) } },
     { (uint32_t)sizeof(RataWire),     0, { { 0, 0 } } },
     { (uint32_t)sizeof(RataNote),     0, { { 0, 0 } } },
@@ -48,7 +47,7 @@ static Kind kKinds[T_COUNT] = {
 #undef F
 
 static void kinds_ready(void) {
-    for (int t = 0; t < T_COUNT; ++t) {
+    for (int t = 0; t < RATA_T_COUNT; ++t) {
         Kind* k = &kKinds[t];
         for (int a = 1; a < k->n_live; ++a)
             for (int b = a; b > 0 && k->live[b].at < k->live[b - 1].at; --b) {
@@ -56,43 +55,6 @@ static void kinds_ready(void) {
                 k->live[b] = k->live[b - 1];
                 k->live[b - 1].at = at; k->live[b - 1].len = len;
             }
-    }
-}
-
-static int table_top(int t) {
-    switch (t) {
-    case T_NODES:   return rata_top.nodes;
-    case T_WIRES:   return rata_top.wires;
-    case T_NOTES:   return rata_top.notes;
-    case T_PWIRES:  return rata_top.pwires;
-    case T_BUSES:   return rata_top.buses;
-    case T_LAYOUTS: return rata_top.layouts;
-    default:        return rata_top.variants;
-    }
-}
-
-static void* slot_at(const RataAppState* st, int t, int i) {
-    switch (t) {
-    case T_NODES:   return (void*)&st->nodes[i];
-    case T_WIRES:   return (void*)&st->wires[i];
-    case T_NOTES:   return (void*)&st->notes[i];
-    case T_PWIRES:  return (void*)&st->pwires[i];
-    case T_BUSES:   return (void*)&st->buses[i];
-    case T_LAYOUTS: return (void*)&st->layouts[i];
-    default:        return (void*)&st->variants[i];
-    }
-}
-
-/* Parked nodes and wires (variant positions not shown) are part of the map too */
-static bool slot_kept(const RataAppState* st, int t, int i) {
-    switch (t) {
-    case T_NODES:   return st->nodes[i].used || st->nodes[i].parked;
-    case T_WIRES:   return st->wires[i].used || st->wires[i].parked;
-    case T_NOTES:   return st->notes[i].used || st->notes[i].parked;
-    case T_PWIRES:  return st->pwires[i].used;
-    case T_BUSES:   return st->buses[i].used;
-    case T_LAYOUTS: return st->layouts[i].used;
-    default:        return st->variants[i].used;
     }
 }
 
@@ -113,7 +75,7 @@ static void table_drop(RataUndo* u, Table* t) {
 
 static void snap_drop(RataUndo* u, RataUndoSnap* s) {
     if (!s) return;
-    for (int t = 0; t < T_COUNT; ++t) table_drop(u, s->t[t]);
+    for (int t = 0; t < RATA_T_COUNT; ++t) table_drop(u, s->t[t]);
     free(s);
 }
 
@@ -125,7 +87,7 @@ static Item* item_new(RataUndo* u, int t, const void* live) {
     it->size = k->size;
     memcpy(it->data, live, k->size);
     for (int i = 0; i < k->n_live; ++i) memset((uint8_t*)it->data + k->live[i].at, 0, k->live[i].len);
-    if (t == T_NODES) ((RataNode*)(void*)it->data)->lay_solo_wire = -1;
+    if (t == RATA_T_NODES) ((RataNode*)(void*)it->data)->lay_solo_wire = -1;
     u->bytes += sizeof(Item) + it->size;
     return it;
 }
@@ -142,11 +104,11 @@ static bool item_same(int t, const Item* it, const void* live) {
 }
 
 static bool table_same(const Table* tb, const RataAppState* st, int t) {
-    const int top = table_top(t);
+    const int top = rata_table_top(t);
     int k = 0;
     for (int i = 0; i < top; ++i) {
-        if (!slot_kept(st, t, i)) continue;
-        if (k >= tb->n || tb->e[k].slot != i || !item_same(t, tb->e[k].it, slot_at(st, t, i))) return false;
+        if (!rata_table_kept(st, t, i)) continue;
+        if (k >= tb->n || tb->e[k].slot != i || !item_same(t, tb->e[k].it, rata_table_at(st, t, i))) return false;
         k++;
     }
     return k == tb->n;
@@ -155,22 +117,22 @@ static bool table_same(const Table* tb, const RataAppState* st, int t) {
 static bool snap_same(const RataUndoSnap* s, const RataAppState* st) {
     if (!s || s->next_bus_id != st->next_bus_id || s->next_layout_id != st->next_layout_id ||
         s->next_cam_id != st->next_cam_id || s->next_variant_id != st->next_variant_id) return false;
-    for (int t = 0; t < T_COUNT; ++t) if (!table_same(s->t[t], st, t)) return false;
+    for (int t = 0; t < RATA_T_COUNT; ++t) if (!table_same(s->t[t], st, t)) return false;
     return true;
 }
 
 static Table* table_make(RataUndo* u, const RataAppState* st, int t, const Table* base) {
-    const int top = table_top(t);
+    const int top = rata_table_top(t);
     int n = 0, b = 0;
-    for (int i = 0; i < top; ++i) if (slot_kept(st, t, i)) n++;
+    for (int i = 0; i < top; ++i) if (rata_table_kept(st, t, i)) n++;
     Table* tb = (Table*)malloc(sizeof(Table) + (size_t)n * sizeof(Ent));
     if (!tb) return NULL;
     tb->refs = 1;
     tb->n    = 0;
     u->bytes += sizeof(Table);
     for (int i = 0; i < top && tb->n < n; ++i) {
-        if (!slot_kept(st, t, i)) continue;
-        const void* live = slot_at(st, t, i);
+        if (!rata_table_kept(st, t, i)) continue;
+        const void* live = rata_table_at(st, t, i);
         Item* it;
         while (base && b < base->n && base->e[b].slot < i) b++;
         if (base && b < base->n && base->e[b].slot == i && item_same(t, base->e[b].it, live)) { it = base->e[b].it; it->refs++; }
@@ -192,7 +154,7 @@ static RataUndoSnap* snap_make(RataUndo* u, const RataAppState* st, const RataUn
     s->next_layout_id  = st->next_layout_id;
     s->next_cam_id     = st->next_cam_id;
     s->next_variant_id = st->next_variant_id;
-    for (int t = 0; t < T_COUNT; ++t) {
+    for (int t = 0; t < RATA_T_COUNT; ++t) {
         Table* tb = near_to ? near_to->t[t] : NULL;
         if (tb && table_same(tb, st, t)) { tb->refs++; s->t[t] = tb; continue; }
         s->t[t] = table_make(u, st, t, tb);
@@ -205,25 +167,17 @@ static RataUndoSnap* snap_make(RataUndo* u, const RataAppState* st, const RataUn
 
 static void table_put(const Table* tb, RataAppState* st, int t) {
     const Kind* k   = &kKinds[t];
-    const int   top = table_top(t);
+    const int   top = rata_table_top(t);
     int e = 0;
     for (int i = 0; i < top; ++i) {
-        void* live = slot_at(st, t, i);
+        void* live = rata_table_at(st, t, i);
         while (e < tb->n && tb->e[e].slot < i) e++;
         if (e >= tb->n || tb->e[e].slot != i) {
-            switch (t) {
-            case T_NODES:   st->nodes[i].used = false; st->nodes[i].parked = false; break;
-            case T_WIRES:   st->wires[i].used = false; st->wires[i].parked = false; st->wires[i].derived = false; break;
-            case T_NOTES:   st->notes[i].used = false; st->notes[i].parked = false; break;
-            case T_PWIRES:  st->pwires[i].used = false; break;
-            case T_BUSES:   st->buses[i].used = false; st->buses[i].registered = false; break;
-            case T_LAYOUTS: st->layouts[i].used = false; break;
-            default:        st->variants[i].used = false; break;
-            }
+            rata_table_clear(st, t, i);
             continue;
         }
         const Item* it = tb->e[e].it;
-        if (t == T_NODES) {
+        if (t == RATA_T_NODES) {
             RataNode* nd = (RataNode*)live;
             const bool         was  = nd->used;
             const RataNodeKind kind = nd->kind;
@@ -231,7 +185,7 @@ static void table_put(const Table* tb, RataAppState* st, int t) {
             const int32_t      solo = nd->lay_solo_wire;
             memcpy(nd, it->data, k->size);
             if (was && kind == nd->kind) { nd->str_cam_reg = reg; nd->lay_solo_wire = solo; }
-        } else if (t == T_VARIANTS) {
+        } else if (t == RATA_T_VARIANTS) {
             RataVariant* va = (RataVariant*)live;
             const bool     was = va->used;
             const uint32_t id  = va->id;
@@ -249,7 +203,7 @@ static void restore(const RataUndoSnap* s, RataAppState* st) {
     uint32_t reg[RATA_MAX_BUSES];
     int      nr = 0;
     for (int i = 0; i < rata_top.buses; ++i) if (st->buses[i].used && st->buses[i].registered) reg[nr++] = st->buses[i].id;
-    for (int t = 0; t < T_COUNT; ++t) table_put(s->t[t], st, t);
+    for (int t = 0; t < RATA_T_COUNT; ++t) table_put(s->t[t], st, t);
     for (int i = 0; i < rata_top.buses; ++i)
         for (int k = 0; k < nr; ++k) if (st->buses[i].used && st->buses[i].id == reg[k]) st->buses[i].registered = true;
     st->next_bus_id     = s->next_bus_id;
@@ -344,6 +298,109 @@ bool rata_undo_redo(RataUndo* u, RataAppState* st) {
     u->base = next;
     restore(next, st);
     return true;
+}
+
+/* ---- what others did ---- */
+
+static bool item_merge(int t, uint8_t* it, const uint8_t* was, const uint8_t* now, bool write) {
+    const uint32_t size = rata_table_size(t);
+    bool any = false;
+    for (uint32_t at = 0u; at < size; at += 4u) {
+        const uint32_t n = size - at < 4u ? size - at : 4u;
+        if (memcmp(was + at, now + at, n) == 0 || memcmp(it + at, was + at, n) != 0) continue;     /* the step has its own there */
+        any = true;
+        if (write) memcpy(it + at, now + at, n); else break;
+    }
+    return any;
+}
+
+typedef struct Pair { void *from, *to; } Pair;
+
+/* A copy of the table with that slot as it is now, or the same one when nothing changes in it */
+static Table* table_merge(RataUndo* u, Table* tb, int t, int slot, const void* was, const void* now, Pair* items, int* n_items) {
+    int k = 0;
+    while (k < tb->n && tb->e[k].slot < slot) k++;
+    const bool there = k < tb->n && tb->e[k].slot == slot;
+    Item* it = NULL;
+    if (was && now) {
+        if (!there) return tb;                                  /* not yet, or not any more, in that step */
+        Item* old = tb->e[k].it;
+        for (int i = 0; i < *n_items && !it; ++i) if (items[i].from == old) it = (Item*)items[i].to;
+        if (it) { if (it == old) return tb; it->refs++; }
+        else if (!item_merge(t, (uint8_t*)old->data, (const uint8_t*)was, (const uint8_t*)now, false)) {
+            items[*n_items].from = items[*n_items].to = old; (*n_items)++;
+            return tb;
+        } else {
+            it = item_new(u, t, old->data);
+            if (!it) return tb;
+            item_merge(t, (uint8_t*)it->data, (const uint8_t*)was, (const uint8_t*)now, true);
+            items[*n_items].from = old; items[*n_items].to = it; (*n_items)++;
+        }
+    } else if (now) {
+        if (there) return tb;
+        for (int i = 0; i < *n_items && !it; ++i) if (!items[i].from) it = (Item*)items[i].to;
+        if (it) it->refs++;
+        else {
+            it = item_new(u, t, now);
+            if (!it) return tb;
+            items[*n_items].from = NULL; items[*n_items].to = it; (*n_items)++;
+        }
+    } else if (!there) return tb;
+
+    const int n = tb->n + (now ? (there ? 0 : 1) : -1);
+    Table* o = (Table*)malloc(sizeof(Table) + (size_t)n * sizeof(Ent));
+    if (!o) { if (it) item_drop(u, it); return tb; }
+    o->refs = 1;
+    o->n    = n;
+    int w = 0;
+    for (int i = 0; i < tb->n; ++i) {
+        if (i == k && now) { o->e[w].slot = slot; o->e[w].it = it; w++; }
+        if (i == k && there) continue;
+        o->e[w] = tb->e[i];
+        o->e[w].it->refs++;
+        w++;
+    }
+    if (k == tb->n && now) { o->e[w].slot = slot; o->e[w].it = it; }
+    u->bytes += sizeof(Table) + (size_t)n * sizeof(Ent);
+    return o;
+}
+
+void rata_undo_merge(RataUndo* u, int t, int slot, const void* was, const void* now) {
+    if (!u->base || (!was && !now)) return;
+    const int n = u->n_undo + u->n_redo + 2;
+    Pair* m = (Pair*)malloc(((size_t)n * 2u + 2u) * sizeof(Pair));
+    if (!m) return;
+    Pair *tabs = m, *items = m + n;
+    int  n_tabs = 0, n_items = 0;
+    for (int i = 0; i < n; ++i) {
+        RataUndoSnap* s = i < u->n_undo ? u->undo[i] : i < u->n_undo + u->n_redo ? u->redo[i - u->n_undo] : i == n - 2 ? u->base : u->pending;
+        if (!s) continue;
+        Table *tb = s->t[t], *to = NULL;
+        for (int k = n_tabs - 1; k >= 0 && !to; --k) if (tabs[k].from == tb) to = (Table*)tabs[k].to;
+        if (!to) {
+            to = table_merge(u, tb, t, slot, was, now, items, &n_items);
+            tabs[n_tabs].from = tb; tabs[n_tabs].to = to; n_tabs++;
+            tb->refs++;                                         /* none may go while its address stands for it */
+            if (to != tb) to->refs--;                           /* each step that takes it adds its own */
+        }
+        if (to == tb) continue;
+        to->refs++;
+        s->t[t] = to;
+        tb->refs--;
+    }
+    for (int k = 0; k < n_tabs; ++k) table_drop(u, (Table*)tabs[k].from);
+    free(m);
+}
+
+void rata_undo_ids(RataUndo* u, const RataAppState* st) {
+    for (int i = 0; i < u->n_undo + u->n_redo + 2; ++i) {
+        RataUndoSnap* s = i < u->n_undo ? u->undo[i] : i < u->n_undo + u->n_redo ? u->redo[i - u->n_undo] : i == u->n_undo + u->n_redo ? u->base : u->pending;
+        if (!s) continue;
+        s->next_bus_id     = st->next_bus_id;
+        s->next_layout_id  = st->next_layout_id;
+        s->next_cam_id     = st->next_cam_id;
+        s->next_variant_id = st->next_variant_id;
+    }
 }
 
 bool rata_undo_load(RataUndo* u, RataAppState* st, const RataAppState* from) {

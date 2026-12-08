@@ -162,6 +162,16 @@ typedef enum RataMenuAction {
     RATA_ACT_PERF_CORES,        /* param: 0 auto, else the most for the sound */
     RATA_ACT_PERF_DETAIL,       /* param: RataMapDetail */
     RATA_ACT_PERF_FPS,          /* param: 0 auto, else pictures per second */
+    RATA_ACT_SEVERAL,           /* several RATAs open at once, or not */
+    RATA_ACT_SHARE_START,       /* this map for everyone in the network */
+    RATA_ACT_SHARE_JOIN,        /* param: low half of the id of the workspace */
+    RATA_ACT_SHARE_STOP,        /* the host stops sharing, a guest leaves */
+    RATA_ACT_SHARE_VOICE,       /* shows or hides the own Group Voice */
+    RATA_ACT_SHARE_GO,          /* target_idx: person: the map goes to their mouse */
+    RATA_ACT_SHARE_OUT,         /* target_idx: person */
+    RATA_ACT_SHARE_BAN,         /* target_idx: person */
+    RATA_ACT_SHARE_UNBAN,       /* param: which */
+    RATA_ACT_SHARE_PICS,        /* param: how good the pictures sent from here are, 0..3 */
     RATA_ACT_SEL_SIMPLIFY,      /* the selected chains of processors with as few as can be */
     RATA_ACT_SCREENSHOT         /* param: RataShotFormat, + RATA_SHOT_FORMATS for the whole window */
 } RataMenuAction;
@@ -268,6 +278,10 @@ typedef enum RataMenuGroup {
     RATA_GRP_LAYER_FILTER,
     RATA_GRP_LAYER_BLEND,
     RATA_GRP_LAY_TRANS,
+    RATA_GRP_SHARE,           /* the shared workspace: share this map, or the ones in the network */
+    RATA_GRP_SHARE_BANS,
+    RATA_GRP_SHARE_PICS,
+    RATA_GRP_PERSON,          /* someone in it: target_idx */
     RATA_GRP_PRESET_CAT,      /* + RataPresetCat: the presets of a category, to add */
     RATA_GRP_PRESET_CAT_UPD = RATA_GRP_PRESET_CAT + 16   /* + RataPresetCat: the same, to overwrite. Keep last. */
 } RataMenuGroup;

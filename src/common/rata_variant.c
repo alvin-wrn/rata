@@ -1,4 +1,5 @@
 #include "common/rata_variant.h"
+#include "common/rata_tables.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -48,40 +49,27 @@ void rata_top_raise(volatile int* top, int slot) {
     if (slot >= *top) *top = slot + 1;
 }
 
-int rata_take_node_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) if (rata_node_slot_free(st, i)) { rata_top_raise(&rata_top.nodes, i); return i; }
+int rata_slot_lane = -1;
+
+static bool slot_free(const RataAppState* st, int t, int i) { return !rata_table_kept(st, t, i); }
+
+static int free_slot(const RataAppState* st, int t) {
+    const int cap = rata_table_cap(t);
+    /* With others adding to the same map: first where only this one looks */
+    if (rata_slot_lane >= 0)
+        for (int i = rata_slot_lane * 8; i < cap; i = (i & 7) == 7 ? i + 121 : i + 1)
+            if (slot_free(st, t, i)) { rata_table_raise(t, i); return i; }
+    for (int i = 0; i < cap; ++i) if (slot_free(st, t, i)) { rata_table_raise(t, i); return i; }
     return -1;
 }
 
-int rata_take_wire_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_WIRES; ++i) if (rata_wire_slot_free(st, i)) { rata_top_raise(&rata_top.wires, i); return i; }
-    return -1;
-}
-
-int rata_take_pwire_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) if (!st->pwires[i].used) { rata_top_raise(&rata_top.pwires, i); return i; }
-    return -1;
-}
-
-int rata_take_note_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) if (rata_note_slot_free(st, i)) { rata_top_raise(&rata_top.notes, i); return i; }
-    return -1;
-}
-
-int rata_take_bus_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_BUSES; ++i) if (!st->buses[i].used) { rata_top_raise(&rata_top.buses, i); return i; }
-    return -1;
-}
-
-int rata_take_layout_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_LAYOUTS; ++i) if (!st->layouts[i].used) { rata_top_raise(&rata_top.layouts, i); return i; }
-    return -1;
-}
-
-int rata_take_variant_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_VARIANTS; ++i) if (!st->variants[i].used) { rata_top_raise(&rata_top.variants, i); return i; }
-    return -1;
-}
+int rata_take_node_slot(const RataAppState* st)    { return free_slot(st, RATA_T_NODES); }
+int rata_take_wire_slot(const RataAppState* st)    { return free_slot(st, RATA_T_WIRES); }
+int rata_take_pwire_slot(const RataAppState* st)   { return free_slot(st, RATA_T_PWIRES); }
+int rata_take_note_slot(const RataAppState* st)    { return free_slot(st, RATA_T_NOTES); }
+int rata_take_bus_slot(const RataAppState* st)     { return free_slot(st, RATA_T_BUSES); }
+int rata_take_layout_slot(const RataAppState* st)  { return free_slot(st, RATA_T_LAYOUTS); }
+int rata_take_variant_slot(const RataAppState* st) { return free_slot(st, RATA_T_VARIANTS); }
 
 static bool is_map_member(const RataNote* nt, int v) {
     return (nt->used || nt->parked) && nt->kind == RATA_NOTE_MAP && nt->variant == (uint8_t)(v + 1);

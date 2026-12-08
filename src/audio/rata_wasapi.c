@@ -14,6 +14,7 @@
 
 #include "rata_wasapi.h"
 #include "rata_resample.h"
+#include "net/rata_remote.h"
 
 #define WA_MAX_STEP   1024u
 #define WA_FADE       96u         /* frames a stream takes to come in or go out around a gap */
@@ -232,6 +233,9 @@ struct RataWaStream {
     uint32_t             pushed;            /* render: frames since it was opened, up to two seconds */
     uint32_t             err_run;
     float*               tmp;               /* render: converted block */
+    RataRemoteIn*        rin;               /* no device: from or to other computers */
+    RataRemoteOut*       rout;
+    double               happened;
     uint32_t             tmp_len;
 
     volatile LONG        lost;
@@ -522,6 +526,8 @@ static void stream_free(RataWaStream* s)
     if (s->cap)    IAudioCaptureClient_Release(s->cap);
     if (s->ren)    IAudioRenderClient_Release(s->ren);
     if (s->client) IAudioClient_Release(s->client);
+    rata_remote_in_close(s->rin);
+    rata_remote_out_close(s->rout);
     rata_rs_destroy(s->h.rs);
     rata_rs_destroy(s->deep.rs);
     free(s->ring);
@@ -625,9 +631,69 @@ static HRESULT open_endpoint(RataWaEnv* env, RataWaStream* s, DWORD flags, REFER
     return hr;
 }
 
+/* The ring and the converters of a capture whose rate is known */
+static bool capture_parts(RataWaStream* s)
+{
+    const double   f     = (double)s->hw_sr / (double)s->key.eng_sr;
+    const uint32_t block = (uint32_t)(1.02 * f * (double)WA_MAX_STEP) + 64u;   /* the largest engine block here */
+    s->ring_len = 16384u;
+    while (s->ring_len < s->hw_sr / 3u) s->ring_len *= 2u;
+    s->ring    = (float*)calloc((size_t)s->ring_len * 2u, sizeof(float));
+    s->h.rs    = rata_rs_create((double)s->hw_sr, (double)s->key.eng_sr, block);
+    s->deep.rs = rata_rs_create((double)s->hw_sr, (double)s->key.eng_sr, block);
+    s->base    = f;
+    return s->ring && s->h.rs && s->deep.rs;
+}
+
+static void capture_ready(RataWaStream* s)
+{
+    rata_drift_init(&s->h.drift, (double)s->hw_sr);
+    rata_drift_init(&s->deep.drift, (double)s->hw_sr);
+    if (!s->capture) return;
+    s->age_us[0] = (LONG)(1e6 * level_target(s, s->key.buf) / (double)s->hw_sr);
+    s->age_us[1] = (LONG)(1e6 * RATA_WA_DEEP_S);
+}
+
+/* Another computer instead of a device */
+static RataWaStream* open_remote(const RataWaKey* key, int* why)
+{
+    const bool to = wcsncmp(key->dev_id, RATA_WA_TO, 4) == 0;
+    unsigned   no = 0u, id = 0u;
+    if (to ? swscanf(key->dev_id + 4, L"%x", &id) != 1 : swscanf(key->dev_id + 4, L"%x:%x", &no, &id) != 2) { *why = RATA_STREAM_NONE; return NULL; }
+    RataWaStream* s = (RataWaStream*)calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->key     = *key;
+    s->capture = !to;
+    s->ch      = 2u;
+    s->cr      = 1u;
+    s->bytes   = 4u;
+    s->fmt     = WA_F32;
+    s->valid_bits = 32u;
+    s->hw_sr   = key->eng_sr;
+    if (to) {
+        s->rout = rata_remote_out_open(id, key->eng_sr);
+        if (!s->rout) { stream_free(s); return NULL; }
+        *why = RATA_STREAM_RUNNING;
+        return s;
+    }
+    s->rin = rata_remote_in_open((int)no, id);
+    if (s->rin) s->hw_sr = rata_remote_in_rate(s->rin, 400);
+    if (!s->rin || s->hw_sr < 8000u) { stream_free(s); return NULL; }
+    s->period = 80.0;
+    s->jit    = WA_JIT;
+    s->fall   = WA_LATE * (double)s->hw_sr;
+    if (!capture_parts(s)) { stream_free(s); return NULL; }
+    capture_ready(s);
+    *why = RATA_STREAM_RUNNING;
+    return s;
+}
+
+void rata_wa_happened(RataWaStream* s, double age) { s->happened = age; }
+
 RataWaStream* rata_wa_open(RataWaEnv* env, const RataWaKey* key, uint32_t app_pid, int* why)
 {
     *why = RATA_STREAM_NO_DEVICE;
+    if (wcsncmp(key->dev_id, L"NET", 3) == 0) return open_remote(key, why);
     if (!env || !env->en) return NULL;
     bool is_app = key->kind == RATA_NODE_APP;
     bool is_sys = key->kind == RATA_NODE_LOOPBACK && (key->dev_id[0] == L'\0' || wcscmp(key->dev_id, L"SYSTEM_LOOPBACK") == 0);
@@ -692,13 +758,7 @@ RataWaStream* rata_wa_open(RataWaEnv* env, const RataWaKey* key, uint32_t app_pi
     double   f  = (double)s->hw_sr / (double)key->eng_sr;
     uint32_t block = (uint32_t)(1.02 * f * (double)WA_MAX_STEP) + 64u;   /* the largest engine block here */
     if (ok && s->capture) {
-        s->ring_len = 16384u;
-        while (s->ring_len < s->hw_sr / 3u) s->ring_len *= 2u;
-        s->ring = (float*)calloc((size_t)s->ring_len * 2u, sizeof(float));
-        s->h.rs    = rata_rs_create((double)s->hw_sr, (double)key->eng_sr, block);
-        s->deep.rs = rata_rs_create((double)s->hw_sr, (double)key->eng_sr, block);
-        s->base = f;
-        ok = s->ring && s->h.rs && s->deep.rs &&
+        ok = capture_parts(s) &&
              SUCCEEDED(IAudioClient_GetService(s->client, &r_IID_IAudioCaptureClient, (void**)&s->cap)) && s->cap;
     } else if (ok) {
         UINT32 bf = 0;
@@ -719,12 +779,7 @@ RataWaStream* rata_wa_open(RataWaEnv* env, const RataWaKey* key, uint32_t app_pi
         }
     }
     if (ok) {
-        rata_drift_init(&s->h.drift, (double)s->hw_sr);
-        rata_drift_init(&s->deep.drift, (double)s->hw_sr);
-        if (s->capture) {
-            s->age_us[0] = (LONG)(1e6 * level_target(s, key->buf) / (double)s->hw_sr);
-            s->age_us[1] = (LONG)(1e6 * RATA_WA_DEEP_S);
-        }
+        capture_ready(s);
         hr = IAudioClient_Start(s->client);
         ok = SUCCEEDED(hr);
     }
@@ -740,6 +795,7 @@ RataWaStream* rata_wa_open(RataWaEnv* env, const RataWaKey* key, uint32_t app_pi
 void rata_wa_close(RataWaStream* s)
 {
     if (!s) return;
+    if (!s->client) { stream_free(s); return; }
     if (!s->capture && !rata_wa_lost(s)) {
         UINT32 pad = 0;
         if (SUCCEEDED(IAudioClient_GetCurrentPadding(s->client, &pad)) && pad > 0u) {
@@ -754,6 +810,8 @@ void rata_wa_close(RataWaStream* s)
 bool rata_wa_check(RataWaEnv* env, const RataWaStream* s, uint32_t app_pid)
 {
     if (rata_wa_lost(s)) return false;
+    if (s->rin) return !rata_remote_in_dead(s->rin);
+    if (s->rout) return true;
     if (s->key.kind == RATA_NODE_APP) return app_pid != 0u && app_pid == s->app_pid;
     if (!s->ep_id[0] || !env->en) return true;            /* process loopback follows the default device by itself */
     wchar_t id[256];
@@ -866,6 +924,40 @@ static void map_time(RataWaStream* s, uint32_t nf, uint64_t qpc, int64_t now)
     s->map_ok  = true;
 }
 
+/* Before the frames of a packet are stored: when they happened, and what was waited for */
+static void packet_time(RataWaStream* s, uint32_t nf, uint64_t qpc, bool bad, int64_t now)
+{
+    int64_t age = now - (int64_t)qpc;
+    s->got_first = true;
+    s->clk_ok = !bad && qpc != 0 && age > -2000000 && age < 5000000 && (int64_t)qpc > s->clk_t;
+    map_time(s, nf, qpc, now);
+    if (s->dry_t > 0.0) {                                /* an input: this one was waited for */
+        grow_margin(s, (double)now / WA_HNS - s->dry_t);
+        s->dry_t = 0.0;
+    }
+}
+
+static void drain_remote(RataWaStream* s, int64_t now)
+{
+    const uint32_t mask = s->ring_len - 1u;
+    const float*   d;
+    uint32_t n;
+    int64_t  t;
+    bool     lost;
+    while ((d = rata_remote_in_next(s->rin, &n, &t, &lost)) != NULL) {
+        if (lost) InterlockedIncrement(&s->over);
+        packet_time(s, n, (uint64_t)t, false, now);
+        if (s->clk_ok) { s->clk_idx = s->wp; s->clk_t = t; rata_drift_point(&s->h.drift, s->clk_idx, (double)t / WA_HNS); }
+        for (uint32_t i = 0; i < n; ++i) {
+            float* o = s->ring + 2u * ((uint32_t)(s->wp + i) & mask);
+            for (int c = 0; c < 2; ++c) { const float v = d[2u * i + (uint32_t)c]; o[c] = isfinite(v) ? clampf(v, -64.0f, 64.0f) : 0.0f; }
+        }
+        s->wp += n;
+        rata_remote_in_done(s->rin);
+    }
+    if (rata_remote_in_dead(s->rin)) InterlockedExchange(&s->lost, 1);
+}
+
 static void drain(RataWaStream* s, int64_t now)
 {
     UINT32 pkt = 0;
@@ -880,14 +972,7 @@ static void drain(RataWaStream* s, int64_t now)
         if (FAILED(hr) || nf == 0u) break;
         bool silent = (fl & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
         if ((fl & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && s->got_first && !s->loop) InterlockedIncrement(&s->over);
-        s->got_first = true;
-        int64_t age = now - (int64_t)qpc;
-        s->clk_ok = !(fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && qpc != 0 && age > -2000000 && age < 5000000 && (int64_t)qpc > s->clk_t;
-        map_time(s, nf, qpc, now);
-        if (s->dry_t > 0.0) {                            /* an input: this one was waited for */
-            grow_margin(s, (double)now / WA_HNS - s->dry_t);
-            s->dry_t = 0.0;
-        }
+        packet_time(s, nf, qpc, (fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0, now);
         if (s->loop_dry) {
             /* Goes on exactly where it stopped: the packet was late. Otherwise nothing was playing. */
             double gap = (double)((int64_t)qpc - s->clk_t) / WA_HNS - (double)(s->wp - s->clk_idx) / (double)s->hw_sr;
@@ -1016,7 +1101,7 @@ static void head_pull(RataWaStream* s, bool deep, float* out, uint32_t frames, b
 void rata_wa_pull(RataWaStream* s, float* live, float* deep, uint32_t frames, int64_t now)
 {
     bool lost = rata_wa_lost(s);
-    if (!lost) drain(s, now);
+    if (!lost) { if (s->rin) drain_remote(s, now); else drain(s, now); }
     if (live) head_pull(s, false, live, frames, lost, (double)now / WA_HNS);
     else      s->h.on = false;
     if (deep) head_pull(s, true, deep, frames, lost, (double)now / WA_HNS);
@@ -1040,6 +1125,7 @@ static void render_clock(RataWaStream* s, int64_t now)
 void rata_wa_push(RataWaStream* s, const float* in, uint32_t frames, int64_t now)
 {
     if (rata_wa_lost(s)) return;
+    if (s->rout) { rata_remote_out_push(s->rout, in, frames, now - (int64_t)(s->happened * WA_HNS)); return; }
     UINT32  pad = 0;
     HRESULT hr = IAudioClient_GetCurrentPadding(s->client, &pad);
     if (FAILED(hr)) { stream_error(s, hr); return; }

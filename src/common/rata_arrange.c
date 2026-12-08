@@ -3,6 +3,7 @@
 #include "common/rata_node.h"
 #include "common/rata_room.h"
 #include "common/rata_variant.h"
+#include "net/rata_share.h"
 
 #include <windows.h>
 #include <math.h>
@@ -118,6 +119,9 @@ typedef struct Net {
     double  x[MAX_N], y[MAX_N];      /* the result, per node */
 } Net;
 
+/* A Group Voice that is not on the map here */
+static bool unseen(const RataNode* nd) { return nd->kind == RATA_NODE_VOICE && (nd->hidden || !rata_share_now() || !rata_share_mine(nd->owner)); }
+
 static bool is_source(RataNodeKind k) {
     return rata_node_is_audio_source(k) || k == RATA_NODE_SCREEN || k == RATA_NODE_VAR_IN;
 }
@@ -223,7 +227,7 @@ static void build_graph(Graph* g) {
         for (int i = 0; i < rata_top.nodes; ++i) {
             if (!g->in[i] || seen[i]) continue;
             if (pass == 0 && ins[i] > 0) continue;
-            if (pass == 1 && st->nodes[i].kind != RATA_NODE_BUS) continue;
+            if (pass == 1 && st->nodes[i].kind != RATA_NODE_BUS && st->nodes[i].kind != RATA_NODE_VOICE) continue;
             mark_back(g, i, seen);
         }
     }
@@ -1517,6 +1521,7 @@ static int loose_group(const RataNode* nd) {
     case RATA_NODE_APP:        return 0;
     case RATA_NODE_AUDIO_PROC: return rata_node_is_analyzer(nd) ? 2 : 1;
     case RATA_NODE_BUS:
+    case RATA_NODE_VOICE:
     case RATA_NODE_OUTPUT:
     case RATA_NODE_AUDIO_ENC:  return 3;
     case RATA_NODE_SCREEN:     return 4;
@@ -1821,7 +1826,7 @@ static bool arrange(Graph* g, Graph* one, Plan* p, RataAppState* st, uint8_t sco
     g->st = st;
     for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
-        g->in[i] = nd->used && nd->variant == scope && (!sel_nodes || sel_nodes[i]);
+        g->in[i] = nd->used && nd->variant == scope && (!sel_nodes || sel_nodes[i]) && !unseen(nd);
         if (g->in[i]) count++;
     }
     if (count == 0) return false;
@@ -1916,7 +1921,7 @@ static bool arrange(Graph* g, Graph* one, Plan* p, RataAppState* st, uint8_t sco
     int no = 0;
     for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
-        if (!nd->used || nd->variant != scope || p->of[i] >= 0) continue;
+        if (!nd->used || nd->variant != scope || p->of[i] >= 0 || unseen(nd)) continue;
         ob[no++] = (Box){ nd->x - GAP_X, nd->y - GAP_Y, nd->x + nd->w + GAP_X, nd->y + nd->h + GAP_Y };
     }
     for (int k = 0; k < rata_top.notes; ++k) {

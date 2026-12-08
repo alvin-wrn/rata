@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "net/rata_share.h"
+#include "net/rata_files.h"
+#include "net/rata_remote.h"
+#include "common/rata_tables.h"
 #include "processors/rata_fx_family.h"
 #include "rata_audio.h"
 #include "rata_midi.h"
@@ -287,6 +291,9 @@ typedef struct Crew {
     uint16_t      first[ENG_SLOTS];
 } Crew;
 
+#define VIEW_SPARES 1024
+typedef struct ViewSpare { int slot, net, from; uint32_t id; } ViewSpare;     /* slot 0: free */
+
 struct RataAudioEngine {
     volatile LONG share;                     /* RATA_PERF_SHARE, for the device thread */
     uint32_t      graph_rev;                 /* control thread */
@@ -301,7 +308,11 @@ struct RataAudioEngine {
     Snap*         ui_last;
     uint32_t      ui_uid[RATA_MAX_NODES], ui_next_uid;
     uint8_t       ui_focus[RATA_MAX_NODES];
+    int           ui_open;                                            /* in the inspector, -1 */
+    int           view_top;                                           /* shared: the slots right below are for what is not of the map */
+    ViewSpare     view_spare[VIEW_SPARES];
     int           ui_kind[RATA_MAX_NODES], ui_type[RATA_MAX_NODES];   /* kind -1: slot empty */
+    bool          voice_off[RATA_MAX_NODES];                          /* Group Voice of others not wanted here */
     uint16_t      ui_wide[RATA_MAX_NODES];                            /* Bus with several pairs: which of the ENG_WIDE, from 1 */
     bool          ui_wide_used[ENG_WIDE];
     Snap* volatile pending;                                          /* -> control thread */
@@ -412,7 +423,7 @@ static uint32_t first_output_rate(const RataAppState* st)
 {
     for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
-        if (!nd->used || nd->kind != RATA_NODE_OUTPUT) continue;
+        if (!nd->used || nd->kind != RATA_NODE_OUTPUT || !rata_share_mine(nd->owner)) continue;
         if (nd->sample_rate) return nd->sample_rate;
         uint32_t def = 0u;
         for (uint32_t d = 0; d < st->devs.num_outputs && d < RATA_MAX_DEVICES; ++d) {
@@ -450,27 +461,168 @@ static int bus_pairs(RataAudioEngine* eng, int node)
     return *w ? pairs : 1;
 }
 
+/* Of another computer of a shared workspace */
+static bool elsewhere(const RataAppState* st, const RataNode* nd)
+{
+    const RataBus* b = nd->kind == RATA_NODE_BUS ? rata_graph_bus(st, nd->bus_id) : NULL;
+    return b ? !rata_share_mine(b->owner) : rata_node_owned(nd->kind) && !rata_share_mine(nd->owner);
+}
+
+/* ---- a shared workspace ----
+   Every computer runs the same map, but plays and records only with what is its own. What comes from another
+   one arrives over the network and what others need of this one goes to them, so here the map is a little
+   different: their sources are Inputs, what they ask for has an Output behind it, and what leads to nothing of
+   this computer is left out. The Voice node of this computer sends what is wired to it; behind it are the
+   others' ones. */
+enum { NET_NONE, NET_FROM, NET_TO, NET_OFF };
+
+typedef struct ViewWire { int src, dst, sp, dp; bool muted; } ViewWire;
+typedef struct View {
+    int       n_wires;
+    int8_t    kind[RATA_MAX_NODES];          /* -1: not here */
+    uint8_t   net[RATA_MAX_NODES], from[RATA_MAX_NODES];
+    uint32_t  id[RATA_MAX_NODES];
+    uint8_t   need[RATA_MAX_NODES];
+    ViewWire* wires;
+    int       cap;
+} View;
+
+static void view_wire(View* v, int src, int sp, int dst, int dp, bool muted)
+{
+    if (v->n_wires == v->cap) {
+        const int cap = v->cap ? v->cap * 2 : 1024;
+        ViewWire* w = (ViewWire*)realloc(v->wires, (size_t)cap * sizeof(*w));
+        if (!w) return;
+        v->wires = w;
+        v->cap   = cap;
+    }
+    v->wires[v->n_wires++] = (ViewWire){ src, dst, sp, dp, muted };
+}
+
+/* A slot the map does not use, the same one every time for the same thing: what plays goes on */
+static int view_slot(RataAudioEngine* eng, View* v, RataNodeKind kind, int net, int from, uint32_t id)
+{
+    const RataAppState* st = eng->st;
+    ViewSpare *a = NULL, *e = eng->view_spare + VIEW_SPARES;
+    for (ViewSpare* s = eng->view_spare; s < e; ++s) if (s->slot && s->net == net && s->from == from && s->id == id) a = s;
+    if (a && (st->nodes[a->slot].used || v->kind[a->slot] >= 0)) a->slot = 0;
+    for (ViewSpare* s = eng->view_spare; s < e && !a; ++s) if (!s->slot) a = s;
+    for (ViewSpare* s = eng->view_spare; s < e && !a; ++s) if (v->kind[s->slot] < 0) { a = s; s->slot = 0; }       /* not used lately */
+    for (int i = eng->view_top - 1; a && i > 0 && !a->slot; --i) {
+        bool taken = st->nodes[i].used || v->kind[i] >= 0;
+        for (ViewSpare* s = eng->view_spare; s < e && !taken; ++s) taken = s->slot == i;
+        if (!taken) a->slot = i;
+    }
+    if (!a || !a->slot) return -1;
+    a->net = net; a->from = from; a->id = id;
+    rata_table_raise(RATA_T_NODES, a->slot);
+    v->kind[a->slot] = (int8_t)kind; v->net[a->slot] = (uint8_t)net; v->from[a->slot] = (uint8_t)from; v->id[a->slot] = id;
+    return a->slot;
+}
+
+static const View* view_take(RataAudioEngine* eng)
+{
+    static View v;
+    static int  pair_at[RATA_MAX_NODES];                     /* a Bus of others: the slots of its other pairs */
+    const RataAppState* st = eng->st;
+    const RataShare*    sh = rata_share_now();
+    if (!sh) return NULL;
+    const int top0 = rata_top.nodes < RATA_MAX_NODES - 1024 ? rata_top.nodes + 1024 : RATA_MAX_NODES;
+    if (!eng->view_top) eng->view_top = top0;
+    v.n_wires = 0;
+    memset(v.kind, -1, sizeof(v.kind));
+    memset(v.net, 0, sizeof(v.net));
+    memset(v.need, 0, sizeof(v.need));
+    int voice = -1;
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        pair_at[i] = -1;
+        if (!nd->used || (!node_carries_audio(nd->kind) && nd->kind != RATA_NODE_VOICE)) continue;
+        const RataBus* b   = nd->kind == RATA_NODE_BUS ? rata_graph_bus(st, nd->bus_id) : NULL;
+        const bool     off = elsewhere(st, nd);
+        v.kind[i] = (int8_t)nd->kind;
+        v.id[i]   = RATA_REMOTE_ID(i, 0, false);
+        if (nd->kind == RATA_NODE_VOICE && !off) { voice = i; v.kind[i] = RATA_NODE_OUTPUT; v.net[i] = NET_TO; continue; }
+        if (!off) continue;
+        if (nd->kind == RATA_NODE_OUTPUT) { v.net[i] = NET_OFF; if (eng->ui_open != i) v.kind[i] = -1; continue; }
+        const int who = rata_share_owner(sh, b ? b->owner : nd->owner);
+        v.kind[i] = who < 0 ? -1 : RATA_NODE_INPUT;
+        v.net[i]  = NET_FROM;
+        v.from[i] = (uint8_t)(who < 0 ? 0 : who);
+    }
+    /* Wires. Into a source of others there is nothing to bring: that is for its own computer */
+    for (int w = 0; w < rata_top.wires; ++w) {
+        const RataWire* wr = &st->wires[w];
+        if (!wr->used || wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES || wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) continue;
+        const int s = wr->src_node, d = wr->dst_node;
+        const RataNodeKind dk = st->nodes[d].kind;
+        if (st->nodes[s].kind == RATA_NODE_AUDIO_ENC && (dk == RATA_NODE_EXPORT || dk == RATA_NODE_STREAM) && rata_share_mine(st->nodes[d].owner)) v.need[s] = 1u;
+        if (v.kind[d] < 0 || v.net[d] == NET_FROM) continue;
+        if (s == voice) {
+            for (int i = 0; i < rata_top.nodes; ++i) if (i != voice && st->nodes[i].used && st->nodes[i].kind == RATA_NODE_VOICE && v.kind[i] >= 0) view_wire(&v, i, wr->src_pin, d, wr->dst_pin, wr->muted || eng->voice_off[i]);
+            continue;
+        }
+        if (v.kind[s] < 0) continue;
+        int src = s, sp = wr->src_pin;
+        if (v.net[s] == NET_FROM && sp > 1) {                /* other channels of a Bus of others: an Input each pair */
+            int q = pair_at[s];
+            while (q >= 0 && RATA_REMOTE_PAIR(v.id[q]) != sp / 2) q = pair_at[q];
+            if (q < 0) {
+                q = view_slot(eng, &v, RATA_NODE_INPUT, NET_FROM, v.from[s], RATA_REMOTE_ID(s, sp / 2, false));
+                if (q < 0) continue;
+                pair_at[q] = pair_at[s];
+                pair_at[s] = q;
+            }
+            src = q;
+            sp &= 1;
+        }
+        view_wire(&v, src, sp, d, wr->dst_pin, wr->muted);
+    }
+    /* What others ask for */
+    static uint32_t ids[1024];
+    const int n = rata_remote_asked(ids, 1024);
+    for (int k = 0; k < n; ++k) {
+        const int i = RATA_REMOTE_NODE(ids[k]), q = RATA_REMOTE_PAIR(ids[k]);
+        if (RATA_REMOTE_VIDEO(ids[k]) || i >= rata_top.nodes || i == voice || v.kind[i] < 0 || v.net[i]) continue;
+        if (!rata_node_is_audio_source(st->nodes[i].kind) && st->nodes[i].kind != RATA_NODE_BUS) continue;
+        const int o = view_slot(eng, &v, RATA_NODE_OUTPUT, NET_TO, 0, ids[k]);
+        if (o < 0) break;
+        for (int c = 0; c < 2; ++c) view_wire(&v, i, 2 * q + c, o, c, false);
+    }
+    /* Only what leads to something of this computer, or is being looked at */
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        if (v.kind[i] < 0) continue;
+        if (v.kind[i] == RATA_NODE_OUTPUT || v.kind[i] == RATA_NODE_BUS || i == eng->ui_open || eng->ui_focus[i] || eng->tap[i] || (!v.net[i] && rata_node_is_audio_source((RataNodeKind)v.kind[i]))) v.need[i] = 1u;
+    }
+    for (bool more = true; more; ) {
+        more = false;
+        for (int w = v.n_wires - 1; w >= 0; --w) if (v.need[v.wires[w].dst] && !v.need[v.wires[w].src]) { v.need[v.wires[w].src] = 1u; more = true; }
+    }
+    for (int i = 0; i < rata_top.nodes; ++i) if (!v.need[i]) v.kind[i] = -1;
+    return &v;
+}
+
 static Snap* snap_take(RataAudioEngine* eng)
 {
     const RataAppState* st = eng->st;
     static int map[RATA_MAX_NODES];
     static uint8_t pairs[RATA_MAX_NODES];
     int nn = 0, nw = 0, ns = 0;
+    const View* v = view_take(eng);
     for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
-        bool on   = nd->used && node_carries_audio(nd->kind);
-        int  kind = on ? (int)nd->kind : -1;
-        int  type = (on && nd->kind == RATA_NODE_AUDIO_PROC) ? nd->proc_type : 0;
+        bool on   = v ? v->kind[i] >= 0 : nd->used && node_carries_audio(nd->kind) && !elsewhere(st, nd);
+        int  kind = !on ? -1 : v ? v->kind[i] : (int)nd->kind;
+        int  type = (on && kind == RATA_NODE_AUDIO_PROC) ? nd->proc_type : 0;
         if (on && (kind != eng->ui_kind[i] || type != eng->ui_type[i])) eng->ui_uid[i] = ++eng->ui_next_uid;
         eng->ui_kind[i] = kind;
         eng->ui_type[i] = type;
         map[i]   = on ? nn : -1;
-        pairs[i] = (uint8_t)bus_pairs(eng, i);
+        pairs[i] = (uint8_t)(!v || kind == RATA_NODE_BUS ? bus_pairs(eng, i) : 1);
         if (on) { nn += pairs[i]; ns++; }
     }
-    for (int w = 0; w < rata_top.wires; ++w) {
-        if (st->wires[w].used) nw++;
-    }
+    if (v) nw = v->n_wires;
+    else for (int w = 0; w < rata_top.wires; ++w) if (st->wires[w].used) nw++;
     size_t bytes = SNAP_HEAD + (size_t)ns * sizeof(RataNode) + (size_t)nn * sizeof(SnapItem) + (size_t)nw * sizeof(SnapWire);
     Snap* s = (Snap*)calloc(1, bytes);
     if (!s) return NULL;
@@ -483,6 +635,7 @@ static Snap* snap_take(RataAudioEngine* eng)
     s->n_nodes = nn;
     s->n_set   = ns;
     memcpy(s->buses, st->buses, sizeof(s->buses));
+    for (int b = 0; b < rata_top.buses; ++b) if (s->buses[b].used && !rata_share_mine(s->buses[b].owner)) memset(&s->buses[b], 0, sizeof(s->buses[b]));
     for (int k = 0; k < ENG_WIDE; ++k) if (eng->ui_wide_used[k]) s->n_wide = k + 1;
     ns = 0;
     for (int i = 0; i < rata_top.nodes; ++i) {
@@ -490,6 +643,15 @@ static Snap* snap_take(RataAudioEngine* eng)
         if (k < 0) continue;
         for (int q = 0; q < pairs[i]; ++q) snap_items(s)[k + q] = (SnapItem){ pair_slot(eng, i, q), eng->ui_uid[i], ns, q };
         RataNode* nd = &snap_nodes(s)[ns++];
+        if (v && v->net[i]) {                                   /* not a device of this computer */
+            nd->used  = true;
+            nd->kind  = (RataNodeKind)v->kind[i];
+            nd->muted = st->nodes[i].used && st->nodes[i].muted;
+            if (v->net[i] == NET_FROM)    swprintf(nd->dev_id, 32, RATA_WA_FROM L"%x:%x", (unsigned)v->from[i], (unsigned)v->id[i]);
+            else if (v->net[i] == NET_TO) swprintf(nd->dev_id, 32, RATA_WA_TO L"%x", (unsigned)v->id[i]);
+            else                          wcscpy(nd->dev_id, L"NET");
+            continue;
+        }
         /* Only what is heard: moving or renaming a node is not a change, and processors can be compared */
         const size_t a = offsetof(RataNode, scr_res), b = offsetof(RataNode, var_ref);
         memcpy(nd, &st->nodes[i], a);
@@ -499,7 +661,16 @@ static Snap* snap_take(RataAudioEngine* eng)
         nd->advised = false;
     }
     SnapWire* out = snap_wires(s);
-    for (int w = 0; w < rata_top.wires; ++w) {
+    for (int w = 0; v && w < v->n_wires; ++w) {
+        const ViewWire* wr = &v->wires[w];
+        const int sq = pairs[wr->src] > 1 ? wr->sp / 2 : 0, dq = pairs[wr->dst] > 1 ? wr->dp / 2 : 0, dp = wr->dp - 2 * dq;
+        if (map[wr->src] < 0 || map[wr->dst] < 0) continue;
+        if (v->kind[wr->src] == RATA_NODE_AUDIO_ENC) s->focus[wr->src] = 1u;
+        if (sq >= pairs[wr->src] || dq >= pairs[wr->dst] || (dp > 1 && (v->net[wr->dst] || !rata_node_has_sidechain(&st->nodes[wr->dst])))) continue;
+        out[s->n_wires++] = (SnapWire){ map[wr->src] + sq, map[wr->dst] + dq, wr->sp - 2 * sq == 1 ? 1u : 0u, dp > 1 ? WIRE_SC_BOTH : dp == 1 ? WIRE_R : WIRE_L, wr->muted ? 1u : 0u, 0u };
+    }
+    for (int i = 0; v && i < rata_top.nodes; ++i) if (v->kind[i] == RATA_NODE_AUDIO_ENC) s->focus[i] = 1u;       /* only the ones that lead somewhere are here */
+    for (int w = 0; !v && w < rata_top.wires; ++w) {
         const RataWire* wr = &st->wires[w];
         if (!wr->used || wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES || wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) continue;
         if (st->nodes[wr->src_node].kind == RATA_NODE_AUDIO_ENC) s->focus[wr->src_node] = 1u;
@@ -1636,13 +1807,15 @@ static Graph* graph_build(RataAudioEngine* eng, Snap* snap, uint32_t sr)
             }
         }
         if (at && nd->at_midi_path[0]) {
-            if (pn && pn->seq && wcscmp(pn->seq->path, nd->at_midi_path) == 0) {
+            if (pn && pn->seq && pn->seq->seq && wcscmp(pn->seq->path, nd->at_midi_path) == 0) {
                 gn->seq = pn->seq;
                 gn->seq->refs++;
             } else if (nd->at_mode == RATA_AT_MIDI_FILE && (gn->seq = (SeqObj*)calloc(1, sizeof(SeqObj))) != NULL) {
                 gn->seq->refs = 1;
                 wcsncpy(gn->seq->path, nd->at_midi_path, 259);
-                gn->seq->seq = rata_midi_load_file(nd->at_midi_path);
+                wchar_t here[260];
+                const RataOwner any = { 0u, 0u };
+                gn->seq->seq = rata_midi_load_file(rata_files_here(nd->at_midi_path, any, here));
             }
         }
     }
@@ -2471,6 +2644,7 @@ static void capture_read(const RataAudioEngine* eng, const GNode* n, float* live
 static void output_write(const RataAudioEngine* eng, const GNode* n, const float* lr, bool zero, uint32_t step, int64_t now)
 {
     StreamObj* o = n->so;
+    rata_wa_happened(o->s, (double)n->age / (double)lget(&eng->cur_sr));
     if (n->so_n < 2) { rata_wa_push(o->s, lr, step, now); return; }
     so_lock(o);
     if (o->block != eng->block_no) {
@@ -3200,6 +3374,7 @@ RataAudioEngine* rata_audio_start(RataAppState* st)
     InitializeSRWLock(&eng->io_lock);
     InitializeSRWLock(&eng->bus_lock);
     eng->st        = st;
+    eng->ui_open   = -1;
     eng->refs      = 1;
     eng->cur_sr    = (LONG)(st->cfg.sample_rate ? clamp_valid_sr(st->cfg.sample_rate) : RATA_DEFAULT_SR);
     eng->cur_step  = (LONG)clamp_u32(st->cfg.buffer_samples, 32u, RATA_MAX_STEP);
@@ -3268,6 +3443,7 @@ void rata_audio_focus(RataAudioEngine* eng, const bool* sel, int open_node)
         uint8_t f = (sel[i] || i == open_node) && eng->st->nodes[i].used && eng->st->nodes[i].kind == RATA_NODE_AUDIO_PROC;
         if (f != eng->ui_focus[i]) { eng->ui_focus[i] = f; change = true; }
     }
+    if (eng->ui_open != open_node) { eng->ui_open = open_node; change = change || rata_share_now(); }
     if (change) snap_send(eng);
 }
 
@@ -3302,6 +3478,15 @@ void rata_audio_bus_levels(RataAudioEngine* eng, int node_idx, bool to_app, floa
         out_peak[c] = has ? bitsf(lget(&eng->lv_peak[pair_slot(eng, node_idx, c / 2)][to_app ? 1 : 0][c & 1])) : 0.0f;
     }
 }
+
+void rata_audio_voice_off(RataAudioEngine* eng, int node, bool off)
+{
+    if (!slot_ok(eng, node) || eng->voice_off[node] == off) return;
+    eng->voice_off[node] = off;
+    snap_send(eng);
+}
+
+bool rata_audio_voice_is_off(RataAudioEngine* eng, int node) { return slot_ok(eng, node) && eng->voice_off[node]; }
 
 void rata_audio_node_stream(RataAudioEngine* eng, int node_idx, RataAudioStreamInfo* out)
 {
@@ -3370,6 +3555,8 @@ bool rata_audio_tap_ask(RataAudioEngine* eng, int node_idx, bool ref)
         if (!t) return false;
         if (ref) t->ref = t->ring + ring;
         InterlockedExchangePointer((PVOID volatile*)&eng->tap[node_idx], t);
+        t->asked_ms = GetTickCount();
+        if (rata_share_now()) snap_send(eng);                /* it may be one that was not needed here */
     }
     t->asked_ms = GetTickCount();
     return true;

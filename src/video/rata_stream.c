@@ -1,4 +1,5 @@
 #define COBJMACROS
+#include "net/rata_share.h"
 #include "video/rata_stream.h"
 #include "video/rata_screen.h"
 #include "vcam/rata_vcam.h"
@@ -13,6 +14,7 @@
 #include <mfapi.h>
 #include <mfobjects.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Server sending: the Video Encoder's thread puts its frames in a small queue; the RTMP
@@ -121,7 +123,7 @@ void rata_stream_sync_cameras(RataAppState* st) {
     if (!st) return;
     for (int i = 0; i < rata_top.nodes; ++i) {
         RataNode* nd = &st->nodes[i];
-        if (nd->used && nd->kind == RATA_NODE_STREAM) nd->str_cam_reg = (uint8_t)rata_vcam_reg_state(nd->str_cam_id);
+        if (nd->used && nd->kind == RATA_NODE_STREAM && rata_share_mine(nd->owner)) nd->str_cam_reg = (uint8_t)rata_vcam_reg_state(nd->str_cam_id);
     }
 }
 
@@ -619,11 +621,29 @@ static void slot_close(StreamSlot* s) {
     if (!s->closer) slot_close_thread(s);
 }
 
+static RataStreamStatus* g_far[RATA_MAX_NODES];      /* only the thread of the window, like the key */
+static struct { int node; char key[256]; } g_key = { -1, "" };
+
+void rata_stream_far(int node, const RataStreamStatus* s) {
+    if (node < 0) { for (int i = 0; i < RATA_MAX_NODES; ++i) rata_stream_far(i, NULL); return; }
+    if (node >= RATA_MAX_NODES) return;
+    if (!s) { free(g_far[node]); g_far[node] = NULL; return; }
+    if (!g_far[node]) g_far[node] = (RataStreamStatus*)malloc(sizeof(RataStreamStatus));
+    if (g_far[node]) *g_far[node] = *s;
+}
+
+void rata_stream_key(int node, const char* key) {
+    SecureZeroMemory(g_key.key, sizeof(g_key.key));
+    g_key.node = key ? node : -1;
+    if (key) snprintf(g_key.key, sizeof(g_key.key), "%s", key);
+}
+
 static bool rtmp_prepare(StreamSlot* s, const RataAppState* st, const RataNode* nd, const RataNode* en,
                          const int* aenc, int na, int64_t t0, char* msg, size_t msg_cap) {
     RtmpSide* r = &s->rt;
     const char* url = (nd->str_service == RATA_STREAM_CUSTOM) ? nd->str_server : rata_stream_service_url(nd->str_service);
-    if (!rata_rtmp_parse_url(url, nd->str_key, &r->url, msg, msg_cap)) return false;
+    const bool masked = strcmp(nd->str_key, RATA_SHARE_KEY_MASK) == 0 && g_key.node == (int)(nd - st->nodes);
+    if (!rata_rtmp_parse_url(url, masked ? g_key.key : nd->str_key, &r->url, msg, msg_cap)) return false;
     uint32_t key_ms = en->venc_keyint_ds ? (uint32_t)en->venc_keyint_ds * 100u : 2000u;
     if (key_ms < 500u)  key_ms = 500u;
     if (key_ms > 8000u) key_ms = 8000u;         /* viewers and services wait for one */
@@ -736,6 +756,7 @@ void rata_stream_stop(int node) {
 
 bool rata_stream_is_live(int node) {
     if (node < 0 || node >= RATA_MAX_NODES) return false;
+    if (g_far[node]) return g_far[node]->live;
     return InterlockedCompareExchange(&g_slots[node].live, 0, 0) != 0;
 }
 
@@ -748,6 +769,7 @@ void rata_stream_get_status(int node, RataStreamStatus* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (node < 0 || node >= RATA_MAX_NODES) return;
+    if (g_far[node]) { *out = *g_far[node]; return; }
     lock_init();
     StreamSlot* s = &g_slots[node];
     if (!rata_stream_is_live(node)) { slot_reap(s, 0); out->closing = s->closer != NULL; return; }
@@ -778,7 +800,7 @@ void rata_stream_update_live(const RataAppState* st) {
     if (!st) return;
     for (int i = 0; i < rata_top.nodes; ++i) {
         StreamSlot* s = &g_slots[i];
-        if (!rata_stream_is_live(i) || !s->venc) continue;
+        if (g_far[i] || !rata_stream_is_live(i) || !s->venc) continue;
         const RataNode* en = &st->nodes[s->venc_node];
         if (en->used && en->kind == RATA_NODE_VIDEO_ENC) rata_venc_update_live(s->venc, st);
     }

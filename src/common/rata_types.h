@@ -91,7 +91,8 @@ typedef enum RataNodeKind {
     RATA_NODE_VARIANT     = 13, /* A variant on the map (var_ref): video + audio L/R in and out */
     RATA_NODE_VAR_IN      = 14, /* Inside a variant: what reaches the variant's inputs (3 out) */
     RATA_NODE_VAR_OUT     = 15, /* Inside a variant: what leaves by the variant's outputs (3 in) */
-    RATA_NODE_KIND_COUNT  = 16
+    RATA_NODE_VOICE       = 16, /* Shared workspace: what its owner says to the others (2 in) and hears from them (2 out) */
+    RATA_NODE_KIND_COUNT  = 17
 } RataNodeKind;
 
 typedef enum RataAudioProcType {
@@ -300,6 +301,13 @@ typedef struct RataDeviceList {
     uint32_t         num_screens;
 } RataDeviceList;
 
+/* The computer of a shared workspace whose devices, files and programs a node stands for, by its address
+   in the network. All 0: the one the map belongs to. */
+typedef struct RataOwner {
+    uint32_t ip;
+    uint32_t no;                /* which RATA of that computer: rata_config_instance */
+} RataOwner;
+
 typedef struct RataBus {
     bool           used;
     uint32_t       id;          /* >= 1, in creation order (0 = the old "RATA Default" of older configs) */
@@ -312,6 +320,8 @@ typedef struct RataBus {
     bool           rate_lock;   /* only RATA's sample rate, nothing is converted */
     bool           names;       /* the program sees what is wired to each channel */
     bool           registered;  /* Live Windows ASIO registry state */
+    RataOwner      owner;
+    uint32_t       win_id;      /* Its id on the owner's computer, 0 = id */
 } RataBus;
 
 #define RATA_BUS_CH 128
@@ -545,6 +555,10 @@ typedef struct RataNode {
     bool                enh_off;
     /* Auto-Tune and Vocoder, MIDI file and MIDI input: channel listened to, 0 = all (a file's drums left out) */
     uint8_t             at_midi_ch;
+    /* Voice: not shown on the map of its owner */
+    bool                hidden;
+    /* Nodes that stand for something of a computer (rata_node_owned) */
+    RataOwner           owner;
 } RataNode;
 
 typedef struct RataWire {

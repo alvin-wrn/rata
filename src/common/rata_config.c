@@ -13,6 +13,8 @@
 #include <string.h>
 #include <math.h>
 
+static int g_instance = 1;
+
 /* To read a text file; some editors put three bytes (the UTF-8 mark) before its first line */
 static FILE* open_text(const wchar_t* path) {
     FILE* f = _wfopen(path, L"rb");
@@ -95,10 +97,38 @@ void rata_state_init_defaults(RataAppState* st) {
     rata_config_init_defaults(&st->cfg);
     /* No ASIO bus by default: RATA is not only audio, so buses are created when needed.
        Ids start at 1 (0 was the old "RATA Default", still loaded from older configs). */
-    st->next_bus_id         = 1u;
+    st->next_bus_id         = 1u + 1000u * (uint32_t)(g_instance - 1);      /* Windows knows buses and cameras by their id */
     st->next_layout_id      = 1u;
-    st->next_cam_id         = 1u;
+    st->next_cam_id         = 1u + 1000u * (uint32_t)(g_instance - 1);
     st->seq                 = 1u;
+}
+
+void rata_config_set_instance(int n) { g_instance = n < 1 ? 1 : n; }
+int  rata_config_instance(void)      { return g_instance; }
+
+static bool several_path(wchar_t* out, size_t cap) {
+    wchar_t appdata[MAX_PATH] = L"";
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 32) return false;
+    swprintf(out, cap, L"%ls\\RATA", appdata);
+    CreateDirectoryW(out, NULL);
+    swprintf(out, cap, L"%ls\\RATA\\several.on", appdata);
+    return true;
+}
+
+bool rata_config_several(void) {
+    wchar_t p[MAX_PATH];
+    return several_path(p, MAX_PATH) && GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool rata_config_set_several(bool on) {
+    wchar_t p[MAX_PATH];
+    if (!several_path(p, MAX_PATH)) return false;
+    if (!on) return DeleteFileW(p) || GetLastError() == ERROR_FILE_NOT_FOUND;
+    HANDLE h = CreateFileW(p, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
 }
 
 static void rata_get_ini_path(wchar_t* out, size_t cap) {
@@ -107,7 +137,8 @@ static void rata_get_ini_path(wchar_t* out, size_t cap) {
     if (n > 0 && n < MAX_PATH - 32) {
         swprintf(out, cap, L"%ls\\RATA", appdata);
         CreateDirectoryW(out, NULL);
-        swprintf(out, cap, L"%ls\\RATA\\rata.ini", appdata);
+        if (g_instance > 1) swprintf(out, cap, L"%ls\\RATA\\rata-%d.ini", appdata, g_instance);
+        else                swprintf(out, cap, L"%ls\\RATA\\rata.ini", appdata);
     } else {
         swprintf(out, cap, L"rata.ini");
     }
@@ -378,6 +409,14 @@ static bool load_old_autotune_key(RataNode* nd, const char* k, const char* v) {
 
 static void load_node_key_inner(RataNode* nd, const char* k, const char* v);
 
+static RataOwner parse_owner(const char* v) {
+    char* e = NULL;
+    RataOwner o;
+    o.ip = (uint32_t)strtoul(v, &e, 10);
+    o.no = e && *e == ',' ? (uint32_t)strtoul(e + 1, NULL, 10) : 0u;
+    return o;
+}
+
 /* A bus, with its name and id apart. In a preset the nodes of the bus carry it. */
 static void save_bus_keys(FILE* f, const RataBus* b, const char* pre) {
     fprintf(f, "%sch_to=%u\n%sch_from=%u\n", pre, (unsigned)b->ch_to, pre, (unsigned)b->ch_from);
@@ -386,6 +425,8 @@ static void save_bus_keys(FILE* f, const RataBus* b, const char* pre) {
     if (b->buffer)    fprintf(f, "%sbuffer=%u\n", pre, (unsigned)b->buffer);
     if (b->rate_lock) fprintf(f, "%srate_lock=1\n", pre);
     if (b->names)     fprintf(f, "%snames=1\n", pre);
+    if (b->owner.ip)  fprintf(f, "%sowner=%u,%u\n", pre, (unsigned)b->owner.ip, (unsigned)b->owner.no);
+    if (b->win_id)    fprintf(f, "%swin_id=%u\n", pre, (unsigned)b->win_id);
 }
 
 static void load_bus_key(RataBus* b, const char* k, const char* v) {
@@ -398,6 +439,8 @@ static void load_bus_key(RataBus* b, const char* k, const char* v) {
     else if (strcmp(k, "buffer") == 0)    b->buffer = (uint16_t)(n >= 32 && n <= 2048 ? n & ~31 : 0);
     else if (strcmp(k, "rate_lock") == 0) b->rate_lock = n != 0;
     else if (strcmp(k, "names") == 0)     b->names = n != 0;
+    else if (strcmp(k, "owner") == 0)     b->owner = parse_owner(v);
+    else if (strcmp(k, "win_id") == 0)    b->win_id = (uint32_t)strtoul(v, NULL, 10);
 }
 
 static void load_node_key(RataNode* nd, const char* k, const char* v) {
@@ -447,6 +490,8 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "at_midi_wait") == 0)   nd->at_midi_wait_s = parse_clamped(v, 0.05f, 5.0f, 1.0f);
     else if (strcmp(k, "at_midi_in") == 0)     snprintf(nd->at_midi_in_name, sizeof(nd->at_midi_in_name), "%s", v);
     else if (strcmp(k, "enh_off") == 0)     nd->enh_off = atoi(v) != 0;
+    else if (strcmp(k, "hidden") == 0)      nd->hidden = atoi(v) != 0;
+    else if (strcmp(k, "owner") == 0)       nd->owner = parse_owner(v);
     else if (strcmp(k, "ch_pair") == 0)     { int cp = atoi(v); nd->ch_pair = (uint8_t)(cp >= 0 && cp <= 64 ? cp : 0); }
     else if (strcmp(k, "at_midi_ch") == 0)  { int mc = atoi(v); nd->at_midi_ch = (uint8_t)(mc >= 0 && mc <= 16 ? mc : 0); }
     else if (strcmp(k, "at_kbd_oct") == 0)     { int oc = atoi(v); if (oc < -2) oc = -2; if (oc > 2) oc = 2; nd->at_kbd_oct = oc; }
@@ -795,6 +840,7 @@ static void assign_camera_ids(RataAppState* st) {
 
 /* A value the file never holds unless it was edited by hand or damaged: curves and positions
    go to the engines as they are, so they have to be in order and finite */
+static void clean_node(RataNode* nd);
 static void clean_curve(RataEqCurve* c) {
     if (c->num_pts < 2 || c->num_pts > RATA_EQ_MAX_PTS) return;   /* never set: the defaults apply */
     if (!isfinite(c->x_min) || !isfinite(c->x_max) || c->x_max <= c->x_min) { c->x_min = 20.0f; c->x_max = 20000.0f; }
@@ -809,6 +855,58 @@ static void clean_curve(RataEqCurve* c) {
         while (j >= 0 && c->pts[j].x_norm > p.x_norm) { c->pts[j + 1] = c->pts[j]; --j; }
         c->pts[j + 1] = p;
     }
+}
+
+static int in_range(int v, int n) { return v >= 0 && v < n ? v : 0; }
+#define END_TEXT(a) (a)[sizeof(a) / sizeof((a)[0]) - 1] = 0
+
+void rata_config_clean_node(RataNode* nd) {
+    nd->kind = (RataNodeKind)in_range((int)nd->kind, RATA_NODE_KIND_COUNT);
+    nd->proc_type = in_range(nd->proc_type, nd->kind == RATA_NODE_VIDEO_PROC ? RATA_VPROC_COUNT : RATA_APROC_COUNT);
+    END_TEXT(nd->name); END_TEXT(nd->dev_id); END_TEXT(nd->at_midi_path); END_TEXT(nd->at_midi_in_name); END_TEXT(nd->vc_lut_path);
+    END_TEXT(nd->venc_engine); END_TEXT(nd->exp_dir); END_TEXT(nd->exp_mix_name); END_TEXT(nd->str_server); END_TEXT(nd->str_key);
+    nd->audio_mode  = (RataAudioMode)in_range((int)nd->audio_mode, 2);
+    if (nd->buf_samples < 32u || nd->buf_samples > 2048u) nd->buf_samples = 64u;
+    if (nd->sample_rate > 768000u) nd->sample_rate = 0u;
+    nd->at_mode     = (RataAtMode)in_range((int)nd->at_mode, RATA_AT_MODE_COUNT);
+    nd->at_key      = in_range(nd->at_key, 12);
+    nd->at_scale    = (RataAtScale)in_range((int)nd->at_scale, RATA_SCALE_COUNT);
+    nd->at_kbd_oct  = nd->at_kbd_oct < -2 || nd->at_kbd_oct > 2 ? 0 : nd->at_kbd_oct;
+    nd->at_midi_ch  = (uint8_t)in_range(nd->at_midi_ch, 17);
+    nd->vib_rate_unit = (RataVibRateUnit)in_range((int)nd->vib_rate_unit, 2);
+    nd->scr_res     = (RataScreenResPreset)in_range((int)nd->scr_res, RATA_SCR_RES_COUNT);
+    if (nd->scr_w < 16u || nd->scr_w > 16384u) nd->scr_w = 1920u;
+    if (nd->scr_h < 16u || nd->scr_h > 16384u) nd->scr_h = 1080u;
+    nd->scr_aspect  = (RataScreenAspect)in_range((int)nd->scr_aspect, RATA_ASP_COUNT);
+    nd->scr_fit     = (RataScreenFit)in_range((int)nd->scr_fit, RATA_SCR_FIT_CNT);
+    nd->scr_crop_aspect = (RataScreenAspect)in_range((int)nd->scr_crop_aspect, RATA_ASP_COUNT);
+    nd->scr_filter  = (uint8_t)in_range(nd->scr_filter, RATA_SCALER_COUNT);
+    if (nd->lay_solo_wire < -1 || nd->lay_solo_wire >= RATA_MAX_WIRES) nd->lay_solo_wire = -1;
+    nd->lay_trans   = (uint8_t)in_range(nd->lay_trans, RATA_TRANS_COUNT);
+    nd->venc_codec  = (RataVideoCodec)in_range((int)nd->venc_codec, RATA_VCODEC_COUNT);
+    nd->venc_jpeg_sub   = (uint8_t)in_range(nd->venc_jpeg_sub, 3);
+    nd->venc_gif_dither = (uint8_t)in_range(nd->venc_gif_dither, 3);
+    if (nd->venc_gif_colors < 2u || nd->venc_gif_colors > 256u) nd->venc_gif_colors = 256u;
+    nd->venc_rc     = (uint8_t)in_range(nd->venc_rc, RATA_VENC_RC_COUNT);
+    nd->venc_bframes = (uint8_t)in_range(nd->venc_bframes, 4);
+    nd->venc_profile = (uint8_t)in_range(nd->venc_profile, 3);
+    nd->aenc_codec  = (RataAudioCodec)in_range((int)nd->aenc_codec, RATA_ACODEC_COUNT);
+    if (nd->aenc_sample_rate < 8000u || nd->aenc_sample_rate > 192000u) nd->aenc_sample_rate = 48000u;
+    nd->aenc_fmt    = (uint8_t)in_range(nd->aenc_fmt, 5);
+    nd->aenc_dither = (uint8_t)in_range(nd->aenc_dither, 3);
+    nd->aenc_flac_level = (uint8_t)in_range(nd->aenc_flac_level, 9);
+    nd->exp_mode    = (RataExportMode)in_range((int)nd->exp_mode, RATA_EXPORT_MODE_COUNT);
+    nd->exp_tracks  = (uint8_t)in_range(nd->exp_tracks, RATA_TRACKS_COUNT);
+    nd->str_service = (RataStreamService)in_range((int)nd->str_service, RATA_STREAM_SERVICE_COUNT);
+    nd->ch_pair     = (uint8_t)in_range(nd->ch_pair, 65);
+    for (int i = 0; i < RATA_EXPORT_MAX_FILES; ++i) if (nd->exp_files[i].enc_node < -1 || nd->exp_files[i].enc_node >= RATA_MAX_NODES) nd->exp_files[i].enc_node = -1;
+    const RataFxDef* def = rata_node_fx_def(nd);
+    for (int i = 0; def && i < def->n_params; ++i) {
+        const RataFxParamDesc* d = &def->params[i];
+        if (!isfinite(nd->fx.lo[i]) || !isfinite(nd->fx.hi[i])) { nd->fx.lo[i] = d->lo; nd->fx.hi[i] = d->hi; }
+        rata_fx_set_value(&nd->fx, def, i, isfinite(nd->fx.val[i]) ? nd->fx.val[i] : d->def);
+    }
+    clean_node(nd);
 }
 
 static void clean_node(RataNode* nd) {
@@ -1130,6 +1228,8 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
     if (nd->advised) fprintf(f, "advised=1\n");
     if (nd->variant) fprintf(f, "variant=%u\nvpos=%u\nparked=%d\n", (unsigned)nd->variant, (unsigned)nd->vpos, nd->parked ? 1 : 0);
     if (nd->var_ref) fprintf(f, "var_ref=%u\n", (unsigned)nd->var_ref);
+    if (nd->owner.ip) fprintf(f, "owner=%u,%u\n", (unsigned)nd->owner.ip, (unsigned)nd->owner.no);
+    if (nd->hidden)   fprintf(f, "hidden=1\n");
     if (cx) {
         if (nd->kind == RATA_NODE_BUS) {
             for (int b = 0; b < rata_top.buses; ++b) {
@@ -1353,6 +1453,8 @@ static bool write_config(const RataAppState* st, const wchar_t* path) {
 #define BACKUP_AGE_S    300u
 
 static bool          g_dirty = false;
+static bool          g_hold = false;
+static uint32_t      g_edits = 0;
 static DWORD         g_dirty_first = 0, g_dirty_last = 0;
 static volatile LONG g_commit_busy = 0;
 static volatile LONG g_commit_fail = 0;     /* the last swap failed */
@@ -1413,8 +1515,12 @@ static DWORD WINAPI commit_proc(LPVOID p) {
     return 0;
 }
 
+void     rata_config_hold(bool on) { g_hold = on; }
+uint32_t rata_config_edits(void)   { return g_edits; }
+
 void rata_config_save(const RataAppState* st) {
     if (!st) return;
+    g_edits++;
     DWORD now = GetTickCount();
     if (!g_dirty) g_dirty_first = now;
     g_dirty_last = now;
@@ -1423,6 +1529,7 @@ void rata_config_save(const RataAppState* st) {
 
 bool rata_config_flush(const RataAppState* st, bool at_once) {
     if (!st) return false;
+    if (g_hold) return true;
     if (at_once) {
         while (g_commit_busy) Sleep(1);
     } else if (g_commit_busy) {
@@ -1636,7 +1743,7 @@ int rata_preset_numbers(const RataAppState* st, const bool* sel_nodes, int* num,
         if (!nd->used && !nd->parked) continue;
         int v = (int)nd->variant - 1, r = (int)nd->var_ref - 1;
         bool whole = (v >= 0 && v < RATA_MAX_VARIANTS && var_in[v]) || (r >= 0 && r < RATA_MAX_VARIANTS && var_in[r]);
-        bool alone = !whole && nd->used && sel_nodes && sel_nodes[i] && !rata_variant_is_special(nd->kind);
+        bool alone = !whole && nd->used && sel_nodes && sel_nodes[i] && !rata_variant_is_special(nd->kind) && nd->kind != RATA_NODE_VOICE;
         if (whole || alone) num[i] = n++;
     }
     return n;

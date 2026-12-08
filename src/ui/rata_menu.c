@@ -4,10 +4,13 @@
 #include "audio/rata_notesrc.h"
 #include "audio/rata_midi.h"
 #include "common/rata_node.h"
+#include "common/rata_config.h"
 #include "common/rata_graph.h"
 #include "common/rata_preset.h"
 #include "ui/rata_notes.h"
 #include "ui/rata_shot.h"
+#include "ui/rata_team.h"
+#include "video/rata_netvid.h"
 #include "stream/rata_videnc.h"
 
 #include <math.h>
@@ -149,6 +152,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Organization", RATA_ICON_LAYERS, true, RATA_GRP_ORG,       RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Customize",    RATA_ICON_EDIT,   true, RATA_GRP_CUSTOMIZE, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Screenshot",   RATA_ICON_SCREEN, true, RATA_GRP_SCREENSHOT, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Shared Workspace", RATA_ICON_SOURCES, true, RATA_GRP_SHARE, RATA_ACT_NONE, 0);
             if (m && m->can_paste) {
                 add_sep(out, out_cnt);
                 add_item(out, out_cnt, L"Paste", RATA_ICON_LAYERS, true, -1, RATA_ACT_PASTE, 0);
@@ -157,6 +161,78 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Open Project...", RATA_ICON_PRESET, true, -1, RATA_ACT_PROJECT_OPEN, 0);
             add_item(out, out_cnt, L"Save Project...", RATA_ICON_EXPORT, true, -1, RATA_ACT_PROJECT_SAVE, 0);
             break;
+
+        case RATA_GRP_SHARE: {
+            const RataShare* sh = rata_share_now();
+            *out_w = 250;
+            if (sh) {
+                bool hidden = false, any = false;
+                for (int i = 0; i < rata_top.nodes; ++i)
+                    if (st->nodes[i].used && st->nodes[i].kind == RATA_NODE_VOICE && rata_share_mine(st->nodes[i].owner)) { any = true; hidden = st->nodes[i].hidden; }
+                add_item(out, out_cnt, hidden ? L"Show Group Voice" : L"Hide Group Voice", RATA_ICON_MIC, true, -1, RATA_ACT_SHARE_VOICE, 0);
+                if (!any) out[*out_cnt - 1].disabled = true;
+            } else {
+                add_item(out, out_cnt, L"Share This One...", RATA_ICON_STREAM, true, -1, RATA_ACT_SHARE_START, 0);
+            }
+            add_item(out, out_cnt, L"Pictures I Send", RATA_ICON_SCREEN, true, RATA_GRP_SHARE_PICS, RATA_ACT_NONE, 0);
+            if (rata_team_prefs()->n_ban && (!sh || rata_share_is_host(sh)))
+                add_item(out, out_cnt, L"Banned Computers", RATA_ICON_CLOSE, true, RATA_GRP_SHARE_BANS, RATA_ACT_NONE, 0);
+            add_sep(out, out_cnt);
+            if (sh) {
+                add_item(out, out_cnt, rata_share_is_host(sh) ? L"Stop Sharing" : L"Leave", RATA_ICON_CLOSE, true, -1, RATA_ACT_SHARE_STOP, 0);
+                break;
+            }
+            RataLanSpace sp[32];
+            const int n = rata_lan_spaces(sp, 32);
+            for (int i = 0; i < n; ++i) {
+                wchar_t nm[RATA_LAN_NAME], ho[RATA_LAN_NAME], lbl[128];
+                utf8_to_wide(sp[i].name, nm, RATA_LAN_NAME);
+                utf8_to_wide(sp[i].host, ho, RATA_LAN_NAME);
+                swprintf(lbl, 128, L"Join %ls \u00B7 %ls (%d)", nm, ho, sp[i].people);
+                add_item(out, out_cnt, lbl, RATA_ICON_SOURCES, true, -1, RATA_ACT_SHARE_JOIN, (int32_t)(uint32_t)sp[i].id);
+            }
+            if (!n) {
+                add_item(out, out_cnt, L"No one is sharing in this network yet", RATA_ICON_SEARCH, true, -1, RATA_ACT_NONE, 0);
+                out[*out_cnt - 1].disabled = true;
+                *out_w = 290;
+            }
+            break;
+        }
+
+        case RATA_GRP_SHARE_PICS: {
+            static const wchar_t* const k[RATA_NETVID_GRADES] = { L"Light \u00B7 4 Mbit/s", L"Normal \u00B7 9 Mbit/s", L"High \u00B7 19 Mbit/s", L"Best, by cable \u00B7 50 Mbit/s" };
+            *out_w = 220;
+            for (int i = 0; i < RATA_NETVID_GRADES; ++i) add_item(out, out_cnt, k[i], RATA_ICON_CHECK, rata_team_prefs()->pics == i, -1, RATA_ACT_SHARE_PICS, i);
+            break;
+        }
+
+        case RATA_GRP_SHARE_BANS: {
+            const RataTeamPrefs* p = rata_team_prefs();
+            *out_w = 270;
+            for (int i = 0; i < p->n_ban; ++i) {
+                const uint8_t* a = (const uint8_t*)&p->ban[i];
+                wchar_t nm[RATA_LAN_NAME], lbl[128];
+                utf8_to_wide(p->ban_name[i], nm, RATA_LAN_NAME);
+                swprintf(lbl, 128, L"Let In %ls \u00B7 %d.%d.%d.%d", nm, a[0], a[1], a[2], a[3]);
+                add_item(out, out_cnt, lbl, RATA_ICON_CHECK, true, -1, RATA_ACT_SHARE_UNBAN, i);
+            }
+            break;
+        }
+
+        case RATA_GRP_PERSON: {
+            const RataShare*  sh = rata_share_now();
+            const RataPerson* p  = m ? rata_share_person(sh, m->target_idx) : NULL;
+            const bool me = m && m->target_idx == rata_share_me(sh);
+            *out_w = 210;
+            add_item(out, out_cnt, L"Go to Their Mouse", RATA_ICON_LOCATE, true, -1, RATA_ACT_SHARE_GO, 0);
+            if (!p || me || !p->on_map) out[*out_cnt - 1].disabled = true;
+            if (rata_share_is_host(sh) && p && !me) {
+                add_sep(out, out_cnt);
+                add_item(out, out_cnt, L"Take Out", RATA_ICON_CLOSE, true, -1, RATA_ACT_SHARE_OUT, 0);
+                add_item(out, out_cnt, L"Ban This Computer", RATA_ICON_TRASH, true, -1, RATA_ACT_SHARE_BAN, 0);
+            }
+            break;
+        }
 
         case RATA_GRP_ADD:
             *out_w = 140;
@@ -367,7 +443,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             /* The buses that exist (none by default), in creation order, then New... */
             bool any = false;
             for (int i = 0; st && i < rata_top.buses && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
-                if (!st->buses[i].used) continue;
+                if (!st->buses[i].used || !rata_share_mine(st->buses[i].owner)) continue;
                 wchar_t wname[96];
                 utf8_to_wide(st->buses[i].name, wname, 96);
                 add_item(out, out_cnt, wname, RATA_ICON_BUS, true, -1, RATA_ACT_ADD_BUS, i);
@@ -788,9 +864,11 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
 
         case RATA_GRP_CUSTOMIZE:
-            *out_w = 156;
+            *out_w = 200;
             add_item(out, out_cnt, L"Background", RATA_ICON_LAYERS, true, RATA_GRP_BG, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Performance", RATA_ICON_SLIDERS, true, RATA_GRP_PERF, RATA_ACT_NONE, 0);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Allow Several RATA Open", RATA_ICON_CHECK, rata_config_several(), -1, RATA_ACT_SEVERAL, 0);
             break;
 
         case RATA_GRP_PERF:

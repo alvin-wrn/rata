@@ -19,6 +19,12 @@ static inline bool rata_node_is_encoder(RataNodeKind k) {
     return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC;
 }
 
+/* Nodes that stand for something of a computer: its devices, windows, programs, files. A Bus node takes it from its bus. */
+static inline bool rata_node_owned(RataNodeKind k) {
+    return rata_node_is_wasapi(k) || k == RATA_NODE_SCREEN || k == RATA_NODE_EXPORT || k == RATA_NODE_STREAM || k == RATA_NODE_VOICE;
+}
+static inline bool rata_owner_same(RataOwner a, RataOwner b) { return a.ip == b.ip && a.no == b.no; }
+
 /* Analyzers that propose a chain: once it is accepted it takes their place */
 static inline bool rata_aproc_is_adviser(int t) { return t == RATA_APROC_DIAGNOSIS || t == RATA_APROC_MATCH; }
 

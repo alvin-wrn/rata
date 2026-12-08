@@ -6,7 +6,8 @@
 
 void rata_asio_format_clsid(uint32_t bus_id, wchar_t* out, size_t cap);
 bool rata_asio_is_bus_registered(const RataBus* bus);
-void rata_asio_sync_registry(RataAppState* st);
+/* mine: is that bus of this computer (rata_share_mine) */
+void rata_asio_sync_registry(RataAppState* st, bool (*mine)(RataOwner));
 
 /* True when the bus can have that name in the list ASIO programs read: not empty, without \ " or
    control characters, and not the name of another driver (or of another bus). */

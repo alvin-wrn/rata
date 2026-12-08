@@ -36,6 +36,7 @@ echo [RATA] Building bin\rata.exe...
     src\common\rata_text.c ^
     src\common\rata_graph.c ^
     src\common\rata_variant.c ^
+    src\common\rata_tables.c ^
     src\common\rata_arrange.c ^
     src\common\rata_room.c ^
     src\common\rata_asio_reg.c ^
@@ -94,7 +95,12 @@ echo [RATA] Building bin\rata.exe...
     src\media\rata_mp4.c ^
     src\video\rata_export.c ^
     src\video\rata_stream.c ^
+    src\video\rata_netvid.c ^
     src\stream\rata_net.c ^
+    src\net\rata_lan.c ^
+    src\net\rata_share.c ^
+    src\net\rata_remote.c ^
+    src\net\rata_files.c ^
     src\stream\rata_rtmp.c ^
     src\stream\rata_avenc.c ^
     src\stream\rata_videnc.c ^
@@ -110,7 +116,7 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_analyzer.c ^
     src\ui\rata_diagnosis.c ^
     src\ui\rata_match_view.c ^
-    src\ui\rata_shot.c ^
+    src\ui\rata_team.c src\ui\rata_shot.c ^
     src\ui\rata_underlay.c ^
     src\ui\rata_catalog.c ^
     src\ui\rata_library.c ^

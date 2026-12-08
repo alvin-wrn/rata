@@ -53,6 +53,9 @@ void rata_export_stop(int export_node);
 /* While paused nothing is recorded; the files go on without a gap */
 void rata_export_pause(int export_node, bool pause);
 bool rata_export_is_recording(int export_node);
+/* A node whose files are recorded on another computer of a shared workspace: what that one says, instead of
+   anything here. NULL: no more; node -1: none of them */
+void rata_export_far(int export_node, const RataExportStatus* s);
 /* Any node recording or still finishing its files */
 bool rata_export_any_active(void);
 void rata_export_get_status(int export_node, RataExportStatus* out);

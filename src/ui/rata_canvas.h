@@ -53,6 +53,8 @@ typedef struct RataCanvasOverlay {
    belongs to the map shown when it is used and its variant is the scope. */
 void    rata_canvas_set_scope(uint8_t scope);
 uint8_t rata_canvas_scope(void);
+/* Of whom the node is, when it is not of this computer. who: the person, -1 not here now */
+bool rata_canvas_node_elsewhere(const RataAppState* st, const RataNode* nd, int* who);
 bool    rata_canvas_node_shown(const RataAppState* st, int node_idx);
 
 void rata_canvas_world_to_screen(const RataViewConfig* cfg, RECT vp, float wx, float wy, float* out_sx, float* out_sy);

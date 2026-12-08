@@ -76,7 +76,8 @@ void rata_graph_pin_counts(const RataAppState* st, int node, int* out_in, int* o
         case RATA_NODE_VIDEO_PROC:
         case RATA_NODE_VIDEO_ENC:  nin = nout = 1; break;
         case RATA_NODE_AUDIO_PROC: nin = rata_node_has_sidechain(&st->nodes[node]) ? 3 : 2; nout = 2; break;
-        case RATA_NODE_AUDIO_ENC:  nin = nout = 2; break;
+        case RATA_NODE_AUDIO_ENC:
+        case RATA_NODE_VOICE:      nin = nout = 2; break;
         case RATA_NODE_EXPORT:
         case RATA_NODE_STREAM:     nin = 3; break;
         case RATA_NODE_VARIANT:    nin = nout = RATA_VPORT_PINS; break;
@@ -201,7 +202,7 @@ static bool reaches(const RataAppState* st, EdgeSet* es, int from, int to) {
         if (n == to) return true;
         for (int i = es->out[n]; i >= 0; i = es->e[i].next_out) {
             int d = es->e[i].dn;
-            if (st->nodes[d].kind == RATA_NODE_BUS) continue; /* Bus breaks the step order */
+            if (st->nodes[d].kind == RATA_NODE_BUS || st->nodes[d].kind == RATA_NODE_VOICE) continue; /* what leaves them is not what enters */
             if (es->seen[d] != es->stamp) { es->seen[d] = es->stamp; es->stack[sp++] = d; }
         }
     }
@@ -233,7 +234,7 @@ static bool wire_fits(const RataAppState* st, EdgeSet* es, int sn, int sp, int d
         if (w->sn == sn && w->sp == sp && w->dp == dp) return false;
         if (dk == RATA_NODE_VIDEO_PROC || dk == RATA_NODE_VIDEO_ENC) return false;
     }
-    if (dk != RATA_NODE_BUS && reaches(st, es, dn, sn)) return false;
+    if (dk != RATA_NODE_BUS && dk != RATA_NODE_VOICE && reaches(st, es, dn, sn)) return false;
     if (rata_graph_pin_media(st, sn, false, sp) != RATA_MEDIA_VIDEO) return true;
     int root = edges_root(st, es, sn);
     return root < 0 || st->nodes[root].kind != RATA_NODE_LAYOUT || !ends_in_layout(st, es, dn);

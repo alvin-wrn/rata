@@ -5,7 +5,9 @@
 #define CINTERFACE
 #endif
 
+#include "net/rata_share.h"
 #include "audio/rata_enhance.h"
+#include "common/rata_config.h"
 #include "common/rata_node.h"
 
 #include <windows.h>
@@ -62,7 +64,8 @@ static bool memory_path(wchar_t* out, size_t cap)
     if (n == 0 || n >= MAX_PATH - 40) return false;
     swprintf(out, cap, L"%ls\\RATA", appdata);
     CreateDirectoryW(out, NULL);
-    swprintf(out, cap, L"%ls\\RATA\\enhancements.txt", appdata);
+    if (rata_config_instance() > 1) swprintf(out, cap, L"%ls\\RATA\\enhancements-%d.txt", appdata, rata_config_instance());
+    else                            swprintf(out, cap, L"%ls\\RATA\\enhancements.txt", appdata);
     return true;
 }
 
@@ -285,7 +288,7 @@ void rata_enhance_sync(const RataAppState* st)
     memset(w, 0, sizeof(w));
     for (int i = 0; i < rata_top.nodes && n < MAX_WANT; ++i) {
         const RataNode* nd = &st->nodes[i];
-        if (!nd->used || !nd->enh_off || !rata_node_is_wasapi(nd->kind)) continue;
+        if (!nd->used || !nd->enh_off || !rata_node_is_wasapi(nd->kind) || !rata_share_mine(nd->owner)) continue;
         w[n].kind = nd->kind;
         wcsncpy(w[n++].id, nd->dev_id, 255);
     }

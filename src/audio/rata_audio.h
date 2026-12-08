@@ -63,6 +63,9 @@ typedef struct RataAudioStreamInfo {
     uint32_t underruns;          /* Input / Output: gaps heard because a side was late */
     uint32_t overruns;           /* Input / Output: audio dropped */
 } RataAudioStreamInfo;
+/* Shared workspace: someone this computer does not want to hear. node: their Group Voice */
+void rata_audio_voice_off(RataAudioEngine* eng, int node, bool off);
+bool rata_audio_voice_is_off(RataAudioEngine* eng, int node);
 void rata_audio_node_stream(RataAudioEngine* eng, int node_idx, RataAudioStreamInfo* out);
 
 /* A program that runs the ASIO driver of a bus */

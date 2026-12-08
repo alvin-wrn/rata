@@ -87,6 +87,9 @@ void rata_screen_shutdown_all(void);
    (always even, at most 3840 on the long side). */
 void rata_screen_resolve_dims(const RataNode* nd, uint32_t* out_w, uint32_t* out_h);
 
+/* What a Screen node shows, without what its settings do to it; even, at most 3840 on the long side */
+void rata_screen_source_size(const RataNode* nd, uint32_t* out_w, uint32_t* out_h);
+
 /* %USERPROFILE%\Videos\RATA */
 void rata_screen_default_save_dir(wchar_t* out, size_t cap);
 
@@ -121,6 +124,9 @@ RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qp
 /* The same with a choice of pixels (rata_venc_start delivers NV12) */
 RataVencRun* rata_venc_start_ex(int enc_node, const RataAppState* st, int64_t t0_qpc, RataVencPix pix,
                                 RataVencFrameFn fn, void* user);
+/* A Screen node as its source gives it, w x h, NV12, a frame whenever there is a new one */
+RataVencRun* rata_venc_start_source(int node, const RataAppState* st, int64_t t0_qpc, uint32_t w, uint32_t h, uint32_t fps,
+                                    RataVencFrameFn fn, void* user);
 void rata_venc_stop(RataVencRun* run);
 void rata_venc_update_live(RataVencRun* run, const RataAppState* st);
 void rata_venc_get_info(RataVencRun* run, uint32_t* out_w, uint32_t* out_h, uint32_t* out_fps,

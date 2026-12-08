@@ -1,6 +1,7 @@
 #include "common/rata_types.h"
 #include "common/rata_config.h"
 #include "common/rata_asio_reg.h"
+#include "net/rata_share.h"
 #include "audio/rata_devices.h"
 #include "vcam/rata_vcam.h"
 #include "video/rata_stream.h"
@@ -74,10 +75,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     int cli = handle_cli_args();
     if (cli >= 0) return cli;
 
-    /* One RATA per user: two would write the same settings file and fight for the devices. A
-       second start brings the first window up. */
+    /* One RATA per user unless they want several, each with its settings file. Otherwise a second start
+       brings the first window up. */
     HANDLE one = CreateMutexW(NULL, FALSE, L"Local\\RataSingleInstance");
     DWORD got = one ? WaitForSingleObject(one, 0) : WAIT_OBJECT_0;
+    if (got == WAIT_TIMEOUT && rata_config_several()) {
+        for (int n = 2; n <= 16; ++n) {
+            wchar_t name[48];
+            swprintf(name, 48, L"Local\\RataInstance%d", n);
+            HANDLE h = CreateMutexW(NULL, FALSE, name);
+            DWORD  r = h ? WaitForSingleObject(h, 0) : WAIT_TIMEOUT;
+            if (r == WAIT_TIMEOUT) { if (h) CloseHandle(h); continue; }
+            CloseHandle(one);
+            one = h;
+            got = r;
+            rata_config_set_instance(n);
+            break;
+        }
+    }
     for (int t = 0; t < 600 && got == WAIT_TIMEOUT; ++t) {
         HWND w = FindWindowW(L"RataMainWndClass", NULL);
         if (w && IsWindowVisible(w)) {
@@ -96,7 +111,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     RataAppState* app = (RataAppState*)calloc(1, sizeof(RataAppState));
     if (!app) return 1;
     rata_config_load(app);
-    rata_asio_sync_registry(app);
+    rata_asio_sync_registry(app, rata_share_mine);
     rata_stream_sync_cameras(app);
 
     int rc = rata_run_app(app, hInstance, nCmdShow);

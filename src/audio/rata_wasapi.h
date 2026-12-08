@@ -43,6 +43,12 @@ void rata_wa_pull(RataWaStream* s, float* live_lr, float* deep_lr, uint32_t fram
 void rata_wa_push(RataWaStream* s, const float* in_lr, uint32_t frames, int64_t now);
 bool rata_wa_lost(const RataWaStream* s);       /* the device failed: no more audio from this stream */
 const RataWaKey* rata_wa_key(const RataWaStream* s);
+/* A device of another computer of a shared workspace (dev_id of an Input): its sound comes over the network.
+   And of an Output: what is played there goes to the others */
+#define RATA_WA_FROM L"NET<"               /* person:stream, both in hex */
+#define RATA_WA_TO   L"NET>"               /* stream */
+/* Seconds from when what is about to be pushed happened to now, for those who get it */
+void rata_wa_happened(RataWaStream* s, double age);
 /* Seconds from when the last frame of a block happened to the block coming out of pull (live:
    averaged, may be under 0) */
 double rata_wa_age(const RataWaStream* s, bool deep);

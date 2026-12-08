@@ -142,10 +142,10 @@ bool rata_asio_is_bus_registered(const RataBus* bus) {
     return (st == ERROR_SUCCESS && _wcsicmp(reg_clsid, clsid) == 0);
 }
 
-void rata_asio_sync_registry(RataAppState* st) {
+void rata_asio_sync_registry(RataAppState* st, bool (*mine)(RataOwner)) {
     if (!st) return;
     for (int i = 0; i < RATA_MAX_BUSES; ++i) {
-        if (!st->buses[i].used) continue;
+        if (!st->buses[i].used || !mine(st->buses[i].owner)) continue;
         st->buses[i].registered = rata_asio_is_bus_registered(&st->buses[i]);
     }
 }

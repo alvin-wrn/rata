@@ -42,6 +42,11 @@
 #include "ui/rata_diagnosis.h"
 #include "ui/rata_match_view.h"
 #include "ui/rata_shot.h"
+#include "net/rata_remote.h"
+#include "net/rata_files.h"
+#include "video/rata_netvid.h"
+#include "ui/rata_team.h"
+#include "common/rata_tables.h"
 #include "common/rata_preset.h"
 #include "common/rata_asio_ipc.h"
 
@@ -67,6 +72,9 @@
 #define RATA_MSG_DEV_CHANGE     (WM_APP + 10)
 #define RATA_MSG_DEV_READY      (WM_APP + 11)
 #define RATA_MSG_SHOT_DONE      (WM_APP + 12)
+#define RATA_MSG_SHARE          (WM_APP + 13)
+#define RATA_MSG_SPACES         (WM_APP + 14)
+#define RATA_MSG_REMOTE         (WM_APP + 15)
 
 typedef enum RataModalMode {
     MODAL_NONE = 0,
@@ -78,6 +86,7 @@ typedef enum RataModalMode {
     MODAL_DSP_VAL,
     MODAL_BG_OPACITY,
     MODAL_EXPORT_NAME,
+    MODAL_EXPORT_DIR,       /* the folder of another computer: it can only be written */
     MODAL_STREAM_SERVER,
     MODAL_STREAM_KEY,
     MODAL_PRESET_NAME,      /* new preset from the selection */
@@ -86,6 +95,8 @@ typedef enum RataModalMode {
     MODAL_RENAME_POSITION,  /* modal_bus_idx: variant slot * RATA_VARIANT_MAX_POS + position */
     MODAL_RENAME_NODE,      /* modal_bus_idx: node */
     MODAL_NOTE,             /* the note editor (its own drawing and keys) */
+    MODAL_SHARE_NAME,       /* how the workspace is called */
+    MODAL_SHARE_USER,       /* modal_bus_idx: 0 to share it, 1 to join ws->join */
     MODAL_CONFIRM_CLOSE,    /* closing while recording or live: a question, no field */
     MODAL_SRC_TEXT          /* modal_node_idx: text source */
 } RataModalMode;
@@ -589,6 +600,24 @@ typedef struct RataWinState {
     bool               close_ok;           /* closing was confirmed */
     int                awake;              /* 0 no, 1 system, 2 system and display kept on (recording, live) */
     bool               save_fail_told;
+
+    /* Shared workspace */
+    RataShare*         share;              /* NULL: the map is only of this RATA */
+    RataTeam           team;
+    RataLanSpace       join;               /* the one about to be joined */
+    RataAppState*      own;                /* guest: the own map and its steps, waiting */
+    RataUndo           own_undo;
+    const RataNode*    share_was;          /* the nodes before what others just did */
+    uint32_t           share_told;         /* rata_config_edits when the others were told */
+    DWORD              share_told_ms, share_moved, share_blink;
+    uint16_t           share_port[RATA_SHARE_PEOPLE];        /* where their sound and pictures go */
+    bool               share_port_told[RATA_SHARE_PEOPLE], share_people;
+    RataHold           hold0[4];           /* what is held here: the first ones and how many */
+    int                n_hold;
+    int                share_no;
+    uint32_t           share_sum[RATA_MAX_NODES];            /* what was last told about each recording and stream of here */
+    bool               share_looking;
+    bool               share_file, share_drawn;              /* a file came; something to draw */
 } RataWinState;
 
 #define FX_DRAG_VALUE 300   /* insp_drag_slider: the number of parameter n - 300 */
@@ -1052,8 +1081,24 @@ static bool selection_joins(const RataWinState* ws) {
 /* Deletes the selected nodes (join: their wires joined across, see bridge_node), the selected wires
    that touch none of them and the selected map notes. A selected Variant node dissolves its
    variant; Variant In / Out stay (they belong to the variant). */
+/* Out of what is about to be deleted: the own Group Voice, which is only hidden, and what someone else is holding */
+static void delete_spare(RataWinState* ws) {
+    for (int i = 0; ws->share && i < rata_top.nodes; ++i) {
+        if (!ws->sel_nodes[i] || !ws->app->nodes[i].used) continue;
+        const int who = rata_share_held(ws->share, i, 0u, true);
+        if (ws->app->nodes[i].kind == RATA_NODE_VOICE) {
+            ws->app->nodes[i].hidden = true;
+            set_toast(ws, L"Hidden. The map's menu, Shared Workspace, brings it back", 3000);
+        } else if (who >= 0) {
+            set_toast(ws, L"What someone else is changing stays", 2400);
+        } else continue;
+        ws->sel_nodes[i] = false;
+    }
+}
+
 static void delete_selection(RataWinState* ws, bool join) {
     RataAppState* st = ws->app;
+    delete_spare(ws);
     for (int i = 0; i < rata_top.pwires; ++i) {
         if (ws->sel_pwires[i] && st->pwires[i].used) st->pwires[i].used = false;
     }
@@ -1095,7 +1140,12 @@ static bool release_cameras(HWND hwnd, RataWinState* ws, int single) {
     for (int i = 0; i < rata_top.nodes && n < 64; ++i) {
         const RataNode* nd = &st->nodes[i];
         bool pick = (single >= 0) ? (i == single) : ws->sel_nodes[i];
-        if (pick && nd->used && nd->kind == RATA_NODE_STREAM && nd->str_cam_reg != RATA_VCAM_UNREGISTERED) nodes[n++] = i;
+        if (!pick || !nd->used || nd->kind != RATA_NODE_STREAM || nd->str_cam_reg == RATA_VCAM_UNREGISTERED) continue;
+        if (!rata_share_mine(nd->owner)) {
+            set_toast(ws, L"Its camera is registered on another computer: it has to be unregistered there first", 3200);
+            return false;
+        }
+        nodes[n++] = i;
     }
     if (n == 0) return true;
     for (int i = 0; i < n; ++i) rata_stream_stop(nodes[i]);   /* the camera leaves Windows first */
@@ -2316,7 +2366,7 @@ static void copy_bus_name(char* dst, size_t cap, const char* src) {
 }
 
 static bool modal_is_wide(const RataWinState* ws) {
-    return ws->modal_mode == MODAL_STREAM_SERVER || ws->modal_mode == MODAL_STREAM_KEY || ws->modal_mode == MODAL_SRC_TEXT;
+    return ws->modal_mode == MODAL_STREAM_SERVER || ws->modal_mode == MODAL_STREAM_KEY || ws->modal_mode == MODAL_SRC_TEXT || ws->modal_mode == MODAL_EXPORT_DIR;
 }
 
 static size_t modal_max_len(const RataWinState* ws) {
@@ -2324,6 +2374,7 @@ static size_t modal_max_len(const RataWinState* ws) {
     if (ws->modal_mode == MODAL_SRC_TEXT) return 215u;   /* with the font name it fills dev_id */
     if (modal_is_wide(ws)) return sizeof(ws->modal_buf) - 1u;
     if (ws->modal_mode == MODAL_PRESET_NAME || ws->modal_mode == MODAL_PRESET_RENAME) return 90u;   /* UTF-8 bytes */
+    if (ws->modal_mode == MODAL_SHARE_NAME || ws->modal_mode == MODAL_SHARE_USER) return RATA_LAN_NAME - 1u;
     if (ws->modal_mode == MODAL_RENAME_POSITION) return RATA_VARIANT_POS_NAME - 4u;   /* short: it is a tab */
     return 44u;
 }
@@ -2334,7 +2385,7 @@ static bool modal_char_allowed(const RataWinState* ws, wchar_t ch) {
         return ch >= 32 && !(ch >= 0xD800 && ch <= 0xDFFF) && wcschr(L"<>:\"/\\|?*", ch) == NULL;
     }
     if (ch < 32 || ch == 127 || (ch >= 0xD800 && ch <= 0xDFFF)) return false;
-    if (ws->modal_mode == MODAL_SRC_TEXT) return true;
+    if (ws->modal_mode == MODAL_SRC_TEXT || ws->modal_mode == MODAL_SHARE_NAME || ws->modal_mode == MODAL_SHARE_USER) return true;
     if (ch > 127) {
         /* Names in any language; a bus name is also its ASIO driver name, which hosts read as ASCII */
         switch (ws->modal_mode) {
@@ -2343,6 +2394,7 @@ static bool modal_char_allowed(const RataWinState* ws, wchar_t ch) {
         case MODAL_RENAME_VARIANT:
         case MODAL_RENAME_POSITION:
         case MODAL_RENAME_NODE:
+        case MODAL_EXPORT_DIR:
         case MODAL_EXPORT_NAME:   return true;
         default:                  return false;
         }
@@ -2351,6 +2403,7 @@ static bool modal_char_allowed(const RataWinState* ws, wchar_t ch) {
     case MODAL_ZOOM:
     case MODAL_BG_OPACITY:    return ch >= L'0' && ch <= L'9';
     case MODAL_DSP_VAL:       return iswalnum(ch) || wcschr(L"-+.,/:#% ", ch) != NULL;   /* 2.5k, -6 dB, 3/4, F#2 */
+    case MODAL_EXPORT_DIR:    return wcschr(L"<>\"/|?*", ch) == NULL;
     case MODAL_EXPORT_NAME:   return wcschr(L"<>:\"/\\|?*", ch) == NULL; /* characters Windows forbids in file names */
     case MODAL_STREAM_SERVER: return ch != L' ';
     case MODAL_STREAM_KEY:    return ch != L' ';
@@ -2577,8 +2630,11 @@ static void fx_commit_modal(RataWinState* ws) {
     rata_config_save(st);
 }
 
+static bool share_commit_modal(HWND hwnd, RataWinState* ws);
+
 static void commit_modal(HWND hwnd, RataWinState* ws) {
     if (ws->modal_mode == MODAL_NONE || ws->modal_mode == MODAL_NOTE) return;
+    if (ws->modal_mode == MODAL_SHARE_NAME || ws->modal_mode == MODAL_SHARE_USER) { share_commit_modal(hwnd, ws); return; }
     if (ws->modal_mode == MODAL_CONFIRM_CLOSE) {
         ws->modal_mode = MODAL_NONE;
         ws->close_ok   = true;
@@ -2694,7 +2750,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                             snprintf(st->nodes[n].name, sizeof(st->nodes[n].name), "%s", new_name);
                         }
                     }
-                    rata_asio_sync_registry(st);
+                    rata_asio_sync_registry(st, rata_share_mine);
                     rata_config_save(st);
                     set_toast(ws, L"Bus renamed", 1600);
                 } else {
@@ -3017,6 +3073,19 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
             sync_screen_node_preview_and_layouts(st, ni);
             rata_config_save(st);
         }
+    } else if (ws->modal_mode == MODAL_EXPORT_DIR) {
+        int ni = ws->modal_node_idx, sec = ws->modal_param_id;
+        wchar_t d[260];
+        wcsncpy(d, ws->modal_w, 259);
+        d[259] = L'\0';
+        for (size_t l = wcslen(d); l > 3 && (d[l - 1] == L' ' || d[l - 1] == L'\\'); ) d[--l] = L'\0';
+        if (d[0] && !(iswalpha(d[0]) && d[1] == L':' && d[2] == L'\\') && !(d[0] == L'\\' && d[1] == L'\\')) {
+            set_toast(ws, L"Write the whole path, like D:\\Recordings. Empty: its Videos folder", 3200);
+        } else if (ni >= 0 && ni < RATA_MAX_NODES && st->nodes[ni].used && st->nodes[ni].kind == RATA_NODE_EXPORT) {
+            if (sec < 0) wcscpy(st->nodes[ni].exp_dir, d);
+            else if (sec < RATA_EXPORT_MAX_FILES) st->nodes[ni].exp_files[sec].dir = rata_text_w(d);
+            rata_config_save(st);
+        }
     } else if (ws->modal_mode == MODAL_EXPORT_NAME) {
         int ni = ws->modal_node_idx;
         int sec = ws->modal_param_id;
@@ -3055,6 +3124,8 @@ static void variant_delete_pos_ui(HWND hwnd, RataWinState* ws, int v, int pos);
 static void variant_dissolve_ui(HWND hwnd, RataWinState* ws, int v);
 static void variant_create_ui(HWND hwnd, RataWinState* ws);
 static void toast_utf8(RataWinState* ws, const char* msg, DWORD ms);
+static void share_action(HWND hwnd, RataWinState* ws, RataMenuResult res, int who);
+static RECT team_area(const RataWinState* ws);
 
 /* Middle of the map area left visible by the side panels */
 static void visible_map_center(const RataWinState* ws, int* out_x, int* out_y) {
@@ -3148,6 +3219,7 @@ static const char* lib_kind_label(RataNodeKind k, int proc_type) {
     case RATA_NODE_VIDEO_ENC:  return "VIDEO ENCODER";
     case RATA_NODE_EXPORT:     return "FILE EXPORT";
     case RATA_NODE_STREAM:     return "STREAM EXPORT";
+    case RATA_NODE_VOICE:      return "GROUP VOICE";
     default:                   return "PRESET";
     }
 }
@@ -4209,7 +4281,7 @@ static bool preset_insert(HWND hwnd, RataWinState* ws, RataPreset* p, const wcha
         if (!ws->sel_nodes[i]) continue;
         if (st->nodes[i].kind == RATA_NODE_EXPORT) rata_export_sync_sections(st, i);
     }
-    rata_asio_sync_registry(st);
+    rata_asio_sync_registry(st, rata_share_mine);
     rata_audio_sync(ws->audio);
     rata_export_update_live(st);
     rata_config_save(st);
@@ -4827,6 +4899,23 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             cfg->show_grid = !cfg->show_grid;
             rata_config_save(st);
             break;
+        case RATA_ACT_SEVERAL: {
+            bool on = !rata_config_several();
+            if (!rata_config_set_several(on)) set_toast(ws, L"That setting can't be written", 2600);
+            else set_toast(ws, on ? L"Opening RATA again opens another one, with its own map" : L"Opening RATA again shows the one that is open", 3000);
+            break;
+        }
+        case RATA_ACT_SHARE_START:
+        case RATA_ACT_SHARE_JOIN:
+        case RATA_ACT_SHARE_STOP:
+        case RATA_ACT_SHARE_VOICE:
+        case RATA_ACT_SHARE_GO:
+        case RATA_ACT_SHARE_OUT:
+        case RATA_ACT_SHARE_BAN:
+        case RATA_ACT_SHARE_PICS:
+        case RATA_ACT_SHARE_UNBAN:
+            share_action(hwnd, ws, res, target_idx);
+            break;
         case RATA_ACT_PERF_LEVEL:
         case RATA_ACT_PERF_BIT:
         case RATA_ACT_PERF_CORES:
@@ -4966,7 +5055,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 } else {
                     set_toast(ws, L"Registration requires Administrator approval", 2400);
                 }
-                rata_asio_sync_registry(st);
+                rata_asio_sync_registry(st, rata_share_mine);
                 rata_config_save(st);
             }
             break;
@@ -4978,7 +5067,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 } else {
                     set_toast(ws, L"Could not unregister bus (permissions)", 2400);
                 }
-                rata_asio_sync_registry(st);
+                rata_asio_sync_registry(st, rata_share_mine);
                 rata_config_save(st);
             }
             break;
@@ -5157,12 +5246,12 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             bool all_reg = true, any_live = false;
             for (int i = 0; i < rata_top.nodes && n < 64; ++i) {
                 const RataNode* nd = &st->nodes[i];
-                if (!nd->used || !ws->sel_nodes[i] || nd->kind != RATA_NODE_STREAM) continue;
+                if (!nd->used || !ws->sel_nodes[i] || nd->kind != RATA_NODE_STREAM || !rata_share_mine(nd->owner)) continue;
                 nodes[n++] = i;
                 if (nd->str_cam_reg != RATA_VCAM_REGISTERED) all_reg = false;
                 if (rata_stream_is_live(i)) any_live = true;
             }
-            if (n == 0) break;
+            if (n == 0) { set_toast(ws, L"A camera is registered from its own computer", 2400); break; }
             if (all_reg && any_live) {
                 set_toast(ws, L"End the stream before unregistering its camera", 2000);
                 break;
@@ -5785,6 +5874,74 @@ static void open_folder_in_shell(HWND hwnd, const wchar_t* dir) {
     ShellExecuteW(hwnd, L"open", full, NULL, NULL, SW_SHOWNORMAL);
 }
 
+/* ---- Recording and going live, here or on the computer of the node ----
+   What is wanted is said, not "the other way round": two people pressing Record at once start it once */
+enum { SHARE_M_PORT = 64, SHARE_M_DO, SHARE_M_SAID, SHARE_M_REC, SHARE_M_LIVE, SHARE_M_KEY_ASK, SHARE_M_KEY };
+enum { DO_REC, DO_PAUSE, DO_LIVE };
+typedef struct ShareDo { uint16_t node; uint8_t what, on; } ShareDo;
+
+static void node_do_here(RataWinState* ws, ShareDo d, char* said, size_t cap) {
+    RataAppState* st = ws->app;
+    const int idx = d.node;
+    char msg[160] = "";
+    said[0] = '\0';
+    if (idx >= RATA_MAX_NODES || !st->nodes[idx].used || st->nodes[idx].kind != (d.what == DO_LIVE ? RATA_NODE_STREAM : RATA_NODE_EXPORT)) return;
+    if (d.what == DO_LIVE) {
+        if (rata_stream_is_live(idx) == (d.on != 0)) return;
+        if (!d.on) { rata_stream_stop(idx); snprintf(said, cap, "Stream ended"); return; }
+        const RataNode* nd = &st->nodes[idx];
+        if (ws->share && !rata_share_is_host(ws->share) && nd->str_rtmp && strcmp(nd->str_key, RATA_SHARE_KEY_MASK) == 0) {
+            rata_share_send(ws->share, 0, SHARE_M_KEY_ASK, &d, sizeof(d), false);       /* it goes on when it comes */
+            return;
+        }
+        if (rata_stream_start(idx, st, msg, sizeof(msg))) snprintf(said, cap, "Live");
+        else snprintf(said, cap, "%s", msg[0] ? msg : "Cannot go live");
+        return;
+    }
+    RataExportStatus es;
+    rata_export_get_status(idx, &es);
+    if (d.what == DO_PAUSE) {
+        if (!es.recording || es.paused == (d.on != 0)) return;
+        rata_export_pause(idx, d.on != 0);
+        snprintf(said, cap, d.on ? "Recording paused" : "Recording goes on");
+    } else if (es.finishing) {
+        snprintf(said, cap, "Still saving the previous files");
+    } else if (es.recording != (d.on != 0)) {
+        if (!d.on) { rata_export_stop(idx); snprintf(said, cap, "Stopped \xC2\xB7 finishing files"); return; }
+        rata_export_sync_sections(st, idx);
+        if (rata_export_start(idx, st, msg, sizeof(msg))) snprintf(said, cap, "Recording started");
+        else snprintf(said, cap, "%s", msg[0] ? msg : "Cannot start recording");
+    }
+}
+
+static void node_do(RataWinState* ws, int idx, int what, bool on) {
+    const ShareDo d = { (uint16_t)idx, (uint8_t)what, on };
+    char said[200];
+    int  who = -1;
+    if (!rata_canvas_node_elsewhere(ws->app, &ws->app->nodes[idx], &who)) {
+        node_do_here(ws, d, said, sizeof(said));
+        if (said[0]) toast_utf8(ws, said, strncmp(said, "Cannot", 6) == 0 ? 2600 : 1800);
+        return;
+    }
+    if (!ws->share || who < 0) { set_toast(ws, L"Its computer is not here now", 2400); return; }
+    rata_share_tell(ws->share);                    /* with the settings it has now */
+    rata_share_send(ws->share, who, SHARE_M_DO, &d, sizeof(d), false);
+}
+
+/* A folder for the files: one of here is chosen, one of another computer written */
+static bool export_dir_write(RataWinState* ws, int idx, int section, const wchar_t* now) {
+    int  who;
+    char u8[256];
+    if (!rata_canvas_node_elsewhere(ws->app, &ws->app->nodes[idx], &who)) return false;
+    if (WideCharToMultiByte(CP_UTF8, 0, now, -1, u8, (int)sizeof(u8), NULL, NULL) <= 0) u8[0] = '\0';
+    ws->modal_node_idx = idx;
+    ws->modal_param_id = section;
+    const RataPerson* p = rata_share_person(ws->share, who);
+    snprintf(ws->modal_title, sizeof(ws->modal_title), "Folder on %.32s's computer", p ? p->name : "its");
+    open_modal(ws, MODAL_EXPORT_DIR, -1, u8);
+    return true;
+}
+
 /* Export node inspector clicks: Record/Stop, mode, folders and file names */
 static void handle_export_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) {
     RataAppState* st = ws->app;
@@ -5793,28 +5950,12 @@ static void handle_export_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
     rata_export_get_status(idx, &es);
 
     if (PtInRect(&ws->ih.r_insp_exp_rec, pt)) {
-        if (es.finishing) {
-            set_toast(ws, L"Still saving the previous files", 1800);
-        } else if (es.recording) {
-            rata_export_stop(idx);
-            set_toast(ws, L"Stopped \u00B7 finishing files", 1800);
-        } else {
-            char msg[160] = "";
-            rata_export_sync_sections(st, idx);
-            if (rata_export_start(idx, st, msg, sizeof(msg))) {
-                set_toast(ws, L"Recording started", 1400);
-            } else {
-                wchar_t wm[128];
-                MultiByteToWideChar(CP_UTF8, 0, msg[0] ? msg : "Cannot start recording", -1, wm, 128);
-                set_toast(ws, wm, 2600);
-            }
-        }
+        node_do(ws, idx, DO_REC, !es.recording);
         InvalidateRect(hwnd, NULL, FALSE);
         return;
     }
     if (PtInRect(&ws->ih.r_insp_exp_pause, pt)) {
-        rata_export_pause(idx, !es.paused);
-        set_toast(ws, es.paused ? L"Recording goes on" : L"Recording paused", 1400);
+        node_do(ws, idx, DO_PAUSE, !es.paused);
         InvalidateRect(hwnd, NULL, FALSE);
         return;
     }
@@ -5850,7 +5991,7 @@ static void handle_export_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
     } else if (PtInRect(&ws->ih.r_insp_exp_dir, pt)) {
         wchar_t sel[260] = L"";
         if (nd->exp_dir[0]) wcsncpy(sel, nd->exp_dir, 259);
-        if (pick_folder_dialog(hwnd, sel, 260) && sel[0]) {
+        if (!export_dir_write(ws, idx, -1, nd->exp_dir) && pick_folder_dialog(hwnd, sel, 260) && sel[0]) {
             wcsncpy(nd->exp_dir, sel, 259);
             nd->exp_dir[259] = L'\0';
             rata_config_save(st);
@@ -5863,7 +6004,7 @@ static void handle_export_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
             if (PtInRect(&ws->ih.r_insp_exp_sec_dir[i], pt)) {
                 wchar_t sel[260] = L"";
                 wcsncpy(sel, rata_text_w_get(ef->dir), 259);
-                if (pick_folder_dialog(hwnd, sel, 260) && sel[0]) {
+                if (!export_dir_write(ws, idx, i, sel) && pick_folder_dialog(hwnd, sel, 260) && sel[0]) {
                     ef->dir = rata_text_w(sel);
                     rata_config_save(st);
                 }
@@ -5884,19 +6025,7 @@ static void handle_stream_click(HWND hwnd, RataWinState* ws, int idx, POINT pt) 
     bool live = rata_stream_is_live(idx);
 
     if (PtInRect(&ws->ih.r_insp_str_go, pt)) {
-        if (live) {
-            rata_stream_stop(idx);
-            set_toast(ws, L"Stream ended", 1400);
-        } else {
-            char msg[160] = "";
-            if (rata_stream_start(idx, st, msg, sizeof(msg))) {
-                set_toast(ws, L"Live", 1400);
-            } else {
-                wchar_t wm[160];
-                MultiByteToWideChar(CP_UTF8, 0, msg[0] ? msg : "Cannot go live", -1, wm, 160);
-                set_toast(ws, wm, 2600);
-            }
-        }
+        node_do(ws, idx, DO_LIVE, !live);
         InvalidateRect(hwnd, NULL, FALSE);
         return;
     }
@@ -7570,11 +7699,12 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
     wchar_t f_lbl[96];
     if (nd->exp_same_dir || nd->exp_mode != RATA_EXPORT_SPLIT) {
         /* exp_dir: the shared folder, or the single file's folder */
-        ws->ih.r_insp_exp_dir  = (RECT){ px + 12, y, px + pw - 74, y + 22 };
-        ws->ih.r_insp_exp_open = (RECT){ px + pw - 68, y, px + pw - 14, y + 22 };
+        const bool here = rata_share_mine(nd->owner);
+        ws->ih.r_insp_exp_dir  = (RECT){ px + 12, y, here ? px + pw - 74 : px + pw - 14, y + 22 };
+        if (here) ws->ih.r_insp_exp_open = (RECT){ px + pw - 68, y, px + pw - 14, y + 22 };
         folder_label(nd->exp_dir, f_lbl, 96);
         draw_insp_box(ws, th, ws->ih.r_insp_exp_dir, f_lbl, false, mpt);
-        draw_insp_box(ws, th, ws->ih.r_insp_exp_open, L"Open", false, mpt);
+        if (here) draw_insp_box(ws, th, ws->ih.r_insp_exp_open, L"Open", false, mpt);
         y += 28;
         if (!nd->exp_same_dir) {
             insp_hint(ws, th, px, pw, y, L"Folder of the single file", th->text_muted);
@@ -7738,7 +7868,10 @@ static int render_stream_inspector(RataWinState* ws, const RataTheme* th, int id
     {
         char why[96] = "";
         wchar_t hint[160];
-        if (!rata_stream_vcam_supported(why, sizeof(why))) {
+        if (!rata_share_mine(nd->owner)) {
+            insp_hint(ws, th, px, pw, y, nd->str_cam_reg == RATA_VCAM_REGISTERED ? L"For the programs of its computer" : L"Not registered: that is done from its computer", nd->str_cam_reg == RATA_VCAM_REGISTERED ? th->text_muted : RGB(251, 191, 36));
+            y += 22;
+        } else if (!rata_stream_vcam_supported(why, sizeof(why))) {
             MultiByteToWideChar(CP_UTF8, 0, why, -1, hint, 120);
             insp_hint(ws, th, px, pw, y, hint, RGB(251, 191, 36));
             y += 22;
@@ -10833,6 +10966,90 @@ static int insp_level(RataWinState* ws, const RataTheme* th, int idx, bool to_ap
     return y + 22;
 }
 
+/* A node of another computer of the shared workspace */
+static int insp_net(RataWinState* ws, const RataTheme* th, const RataNode* nd, int who, const RataAudioStreamInfo* in, int px, int pw, int y) {
+    const COLORREF amber = RGB(217, 119, 6);
+    char    s[160];
+    wchar_t l[160];
+    const RataPerson* p = rata_share_person(ws->share, who);
+    if (!p) {
+        insp_hint(ws, th, px, pw, y, L"Its computer is not here now", amber);
+        return y + 20;
+    }
+    snprintf(s, sizeof(s), nd->kind == RATA_NODE_OUTPUT ? "Plays on %s's computer" : nd->kind == RATA_NODE_EXPORT ? "Recorded and saved on %s's computer" :
+             nd->kind == RATA_NODE_STREAM ? "Sent from %s's computer" : "On %s's computer", p->name);
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, l, 160) > 0) insp_hint(ws, th, px, pw, y, l, th->text_soft);
+    y += 18;
+    if (!in || in->state == RATA_STREAM_NONE) return y + 4;
+    if (in->state != RATA_STREAM_RUNNING) {
+        insp_hint(ws, th, px, pw, y, L"Nothing comes from it over the network yet", amber);
+        return y + 22;
+    }
+    swprintf(l, 160, L"Network \u00B7 %.1f kHz \u00B7 32-bit float \u00B7 latency %.1f ms", (double)in->sample_rate * 0.001, (double)in->latency_ms);
+    insp_hint(ws, th, px, pw, y, l, th->text_muted);
+    y += 18;
+    if (in->underruns + in->overruns > 0u) {
+        swprintf(l, 160, L"Dropouts: %u", in->underruns + in->overruns);
+        insp_hint(ws, th, px, pw, y, l, amber);
+        y += 18;
+    }
+    return y + 4;
+}
+
+/* Group Voice: what one says, and everyone else. A click on them is not to hear them */
+static int insp_voice(RataWinState* ws, const RataTheme* th, int idx, int px, int pw, int y, POINT mpt) {
+    const COLORREF amber = RGB(217, 119, 6);
+    const RataAppState* st = ws->app;
+    RataSurface* s = &ws->surf;
+    bool in = false, out = false;
+    for (int w = 0; w < rata_top.wires; ++w) {
+        if (!st->wires[w].used) continue;
+        if (st->wires[w].dst_node == idx) in = true;
+        if (st->wires[w].src_node == idx) out = true;
+    }
+    y = insp_level(ws, th, idx, false, L"You", px, pw, y);
+    if (!in)  { insp_hint(ws, th, px, pw, y, L"Wire your microphone to its top to be heard", amber); y += 18; }
+    if (!out) { insp_hint(ws, th, px, pw, y, L"Wire its bottom to your headphones to hear the others", amber); y += 18; }
+    y += 4;
+    draw_insp_sep(s, th, px, pw, y);
+    y += 8;
+    int n = 0;
+    for (int i = 0; i < rata_top.nodes && ws->ih.bus_ui_cnt < 48; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (i == idx || !nd->used || nd->kind != RATA_NODE_VOICE) continue;
+        const int who = rata_share_owner(ws->share, nd->owner);
+        const RataPerson* p = rata_share_person(ws->share, who);
+        if (!p) continue;
+        const bool off = rata_audio_voice_is_off(ws->audio, i);
+        RataAudioStreamInfo si;
+        float   pk[2];
+        wchar_t v[48] = L"";
+        rata_audio_node_stream(ws->audio, i, &si);
+        rata_audio_node_level(ws->audio, i, false, pk, NULL);
+        const RECT r = { px + 12, y, px + pw - 14, y + 30 };
+        const bool hov = PtInRect(&r, mpt);
+        rata_fill_round_rect(s, r, 5.0f, hov ? th->bg_hover : th->bg_chrome, th->border, 0.7f);
+        rata_draw_circle_aa(s, (float)r.left + 12.0f, (float)y + 11.0f, 4.0f, rata_share_color(who), off ? 0.35f : 1.0f);
+        const float mx = pk[0] > pk[1] ? pk[0] : pk[1];
+        float t = mx > 0.001f ? (20.0f * log10f(mx) + 60.0f) / 60.0f : 0.0f;
+        t = t > 1.0f ? 1.0f : t;
+        rata_fill_rect(s, (RECT){ r.left + 8, r.bottom - 7, r.right - 8, r.bottom - 4 }, th->bg_surface, 1.0f);
+        if (!off) rata_fill_rect(s, (RECT){ r.left + 8, r.bottom - 7, r.left + 8 + (int)(t * (float)(r.right - r.left - 16)), r.bottom - 4 }, th->accent, 1.0f);
+        if (off)                                   swprintf(v, 48, L"Not heard here");
+        else if (nd->muted)                        swprintf(v, 48, L"Muted");
+        else if (si.state == RATA_STREAM_RUNNING)  swprintf(v, 48, L"%.1f ms", (double)si.latency_ms);
+        GdiFlush();
+        rata_draw_text_utf8(s->hdc, (RECT){ r.left + 22, y + 1, r.right - 100, y + 21 }, p->name, off ? th->text_muted : th->text, ws->f_sm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        rata_draw_text(s->hdc, (RECT){ r.right - 110, y + 1, r.right - 8, y + 21 }, v, off ? amber : th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+        const int k = ws->ih.bus_ui_cnt++;
+        ws->ih.bus_ui[k].r = r; ws->ih.bus_ui[k].what = 0; ws->ih.bus_ui[k].val = i;
+        y += 34;
+        n++;
+    }
+    insp_hint(ws, th, px, pw, y, n ? L"Click on someone not to hear them \u00B7 only here" : L"Nobody else is here yet", th->text_muted);
+    return y + 26;
+}
+
 /* Input / Loopback / App / Output: what the stream is doing, and which channels of the device */
 static int insp_stream(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd, int px, int pw, int y, POINT mpt) {
     static const wchar_t* const kState[7] = {
@@ -10841,7 +11058,9 @@ static int insp_stream(RataWinState* ws, const RataTheme* th, int idx, const Rat
     };
     const COLORREF amber = RGB(217, 119, 6);
     RataAudioStreamInfo in;
+    int who = -1;
     rata_audio_node_stream(ws->audio, idx, &in);
+    if (rata_canvas_node_elsewhere(ws->app, nd, &who)) return insp_net(ws, th, nd, who, &in, px, pw, y);
     if (in.state != RATA_STREAM_RUNNING) {
         if (in.state > 0 && in.state < 7) insp_hint(ws, th, px, pw, y, kState[in.state], in.state == RATA_STREAM_OPENING ? th->text_muted : amber);
         return in.state == RATA_STREAM_NONE ? y : y + 20;
@@ -10989,6 +11208,12 @@ static int insp_bus(RataWinState* ws, const RataTheme* th, int idx, const RataNo
     y = bus_boxes(ws, th, L"Buffer",      BUS_SET_BUFFER,    kBuf,  kBufN, 8, bus->buffer,         px, pw, y, mpt);
     y = bus_boxes(ws, th, L"Sample rate", BUS_SET_RATE,      kRate, kN, 2, bus->rate_lock ? 1 : 0, px, pw, y, mpt);
     y = bus_boxes(ws, th, L"Names",       BUS_SET_NAMES,     kName, kN, 2, bus->names ? 1 : 0,     px, pw, y, mpt);
+    int who;
+    if (rata_canvas_node_elsewhere(ws->app, nd, &who)) {         /* Windows and the programs of its computer */
+        RataAudioStreamInfo si;
+        rata_audio_node_stream(ws->audio, idx, &si);
+        return insp_net(ws, th, nd, who, &si, px, pw, y);
+    }
     RECT rr = { px + 12, y, px + pw - 14, y + 22 };
     draw_insp_box(ws, th, rr, bus->registered ? L"ASIO driver in Windows \u00B7 Unregister" : L"Register as an ASIO driver", false, mpt);
     int k = ws->ih.bus_ui_cnt++;
@@ -11040,7 +11265,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     ws->r_insp_close = (RECT){ px + pw - 30, hy, px + pw - 8, hy + 22 };
     /* Mute exists on nodes that carry audio */
     bool has_mute = rata_node_is_wasapi(nd->kind) || nd->kind == RATA_NODE_BUS ||
-                    nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_AUDIO_ENC;
+                    nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_AUDIO_ENC || nd->kind == RATA_NODE_VOICE;
     if (has_mute) ws->r_insp_mute = (RECT){ px + pw - 88, hy, px + pw - 34, hy + 22 };
     else          SetRectEmpty(&ws->r_insp_mute);
     bool h_cls = PtInRect(&ws->r_insp_close, mpt);
@@ -11054,7 +11279,8 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     }
 
     const wchar_t* klbl = L"INPUT";
-    if (nd->kind == RATA_NODE_LOOPBACK) klbl = L"LOOPBACK";
+    if (nd->kind == RATA_NODE_VOICE) klbl = L"GROUP VOICE";
+    else if (nd->kind == RATA_NODE_LOOPBACK) klbl = L"LOOPBACK";
     else if (nd->kind == RATA_NODE_APP) klbl = L"APP";
     else if (nd->kind == RATA_NODE_BUS) klbl = L"APP BUS";
     else if (nd->kind == RATA_NODE_OUTPUT) klbl = L"OUTPUT";
@@ -11100,6 +11326,9 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
         y += 22;
     }
 
+    int far_who;
+    if ((nd->kind == RATA_NODE_SCREEN || nd->kind == RATA_NODE_EXPORT || nd->kind == RATA_NODE_STREAM) && rata_canvas_node_elsewhere(ws->app, nd, &far_who)) y = insp_net(ws, th, nd, far_who, NULL, px, pw, y);
+
     switch (nd->kind) {
     case RATA_NODE_SCREEN:     y = render_screen_only_inspector(ws, th, nd, px, pw, y, mpt);     break;
     case RATA_NODE_LAYOUT:     y = render_layout_inspector(ws, th, idx, nd, px, pw, y, mpt);     break;
@@ -11114,6 +11343,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     case RATA_NODE_STREAM:
         y = render_stream_inspector(ws, th, idx, nd, px, pw, y, mpt);
         break;
+    case RATA_NODE_VOICE: y = insp_voice(ws, th, idx, px, pw, y, mpt); break;
     case RATA_NODE_BUS: {
         /* Buses run at the engine rate */
         uint32_t live_sr = rata_audio_get_sr(ws->audio);
@@ -11335,6 +11565,12 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     } else if (ws->modal_mode == MODAL_PRESET_RENAME) {
         title  = L"Rename Preset";
         ok_lbl = L"Rename";
+    } else if (ws->modal_mode == MODAL_SHARE_NAME) {
+        title  = L"Name of the Workspace";
+        ok_lbl = L"Next";
+    } else if (ws->modal_mode == MODAL_SHARE_USER) {
+        title  = L"Your Name, for the Others";
+        ok_lbl = ws->modal_bus_idx == 0 ? L"Share" : L"Join";
     } else if (ws->modal_mode == MODAL_RENAME_NODE) {
         title  = L"Rename Node";
         ok_lbl = L"Rename";
@@ -11529,6 +11765,11 @@ static bool draw_frame(HWND hwnd, RataWinState* ws, bool insp_only, bool from_ti
         } else {
             rata_canvas_render(&ws->surf, vp, st, &th, &ov, ws->f_bold, ws->f_sm);
         }
+        if (ws->share) {
+            rata_surface_set_clip(&ws->surf, vp);
+            rata_team_draw_holds(&ws->surf, ws->share, st, &th, ws->f_sm, vp);
+            rata_surface_clear_clip(&ws->surf);
+        }
         /* The library never changes during animation, so on a timer-driven repaint copy it back
            from the cache (over the freshly drawn canvas) instead of redrawing it. */
         if (from_timer && ws->lib_cache_valid && ws->left_open && !ws->lib.search_focus && !st->map_scope) {
@@ -11562,12 +11803,30 @@ static bool draw_frame(HWND hwnd, RataWinState* ws, bool insp_only, bool from_ti
     rata_text_hook_ctx = NULL;
     nu->anchor_clip = ws->r_insp_content;
     if (an >= 0) rata_notes_draw_param(nu, &ws->surf, vp, ws->app, &th);
+    for (int p = 0; an >= 0 && ws->share && p < RATA_SHARE_PEOPLE; ++p) {      /* who has which of its settings */
+        const RataHold* h;
+        if (p == rata_share_me(ws->share) || !rata_share_person(ws->share, p)) continue;
+        for (int k = 0, n = rata_share_holds(ws->share, p, &h); k < n; ++k) {
+            if (h[k].node != an || !h[k].mark) continue;
+            for (int a = 0; a < nu->n_anchors; ++a) {
+                if (rata_share_key(nu->anchors[a].key) != h[k].mark) continue;
+                const RECT r = nu->anchors[a].r;
+                if (r.top >= ws->r_insp_content.top && r.bottom <= ws->r_insp_content.bottom) rata_team_tag(&ws->surf, ws->share, p, ws->f_sm, ws->w - 14, r.top - 2);
+                break;
+            }
+        }
+    }
     if (!anim) {
         /* Title bar, status bar, drag ghost, menu and modal do not change while only a meter
            animates, so an animation frame leaves them as the surface already holds them. */
         render_titlebar(ws, hwnd, &th);
         render_statusbar(ws, &th);
         render_drag_ghost(ws, &th);
+        if (ws->share) {
+            const RataTeamFonts tf = { ws->f_bold, ws->f_reg, ws->f_sm };
+            rata_team_draw(&ws->team, &ws->surf, ws->share, &th, &tf, team_area(ws), (POINT){ ws->mouse_x, ws->mouse_y });
+            rata_team_draw_alert(&ws->team, &ws->surf, &th, ws->f_sm, (RECT){ 4, RATA_TB_H, ws->w - 4, ws->h - RATA_SB_H });
+        }
         rata_menu_render(&ws->menu, &ws->surf, ws->app, &th, ws->f_reg);
         render_modal(ws, &th);
     }
@@ -11849,7 +12108,7 @@ static bool undo_step_ex(HWND hwnd, RataWinState* ws, bool redo, const RataAppSt
     }
     if (get_active_insp_node(ws) >= 0) rata_screen_preview_sync(get_active_insp_node(ws), st);   /* the one previewed */
     rata_stream_sync_cameras(st);
-    rata_asio_sync_registry(st);
+    rata_asio_sync_registry(st, rata_share_mine);
     rata_audio_sync(ws->audio);
     rata_export_update_live(st);
     rata_config_save(st);
@@ -12559,7 +12818,7 @@ static int recording_or_live(const RataWinState* ws) {
     const RataAppState* st = ws->app;
     int act = 0;
     for (int k = 0; k < rata_top.nodes; ++k) {
-        if (!st->nodes[k].used) continue;
+        if (!st->nodes[k].used || !rata_share_mine(st->nodes[k].owner)) continue;
         bool on = false;
         if (st->nodes[k].kind == RATA_NODE_EXPORT) {
             RataExportStatus es;
@@ -12639,7 +12898,705 @@ static void show_bus(HWND hwnd, RataWinState* ws, uint32_t bus_id) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+/* ---- Shared workspace ----
+   rata_share finds by itself what changed here and tells it; this keeps it from doing so in the middle of a drag, says
+   what is being held, brings the engines in line with what others did, and draws them (rata_team). As a guest the own
+   map waits in ws->own, and in its file, which is not written meanwhile. */
+
+static RECT team_area(const RataWinState* ws) {
+    RECT r = get_base_vp(ws);
+    if (ws->left_open && !IsRectEmpty(&ws->r_bus_panel)) r.left = ws->r_bus_panel.right;
+    if (get_active_insp_node(ws) >= 0 && !IsRectEmpty(&ws->r_insp_panel)) r.right = ws->r_insp_panel.left;
+    return r;
+}
+
+/* Where on the map the others may be seen, and this mouse told */
+static RECT team_visible(const RataWinState* ws) {
+    RECT a = team_area(ws), vp = get_canvas_vp(ws), r;
+    if (!IntersectRect(&r, &a, &vp)) SetRectEmpty(&r);
+    return r;
+}
+
+static void team_name(const RataWinState* ws, int no, char* out, size_t cap) {
+    const RataPerson* p = rata_share_person(ws->share, no);
+    snprintf(out, cap, "%s", p ? p->name : "Someone else");
+}
+
+/* What is being dragged or typed here */
+static int share_holds(const RataWinState* ws, RataHold* h) {
+    int n = 0;
+    if (ws->dragging_nodes) {
+        for (int i = 0; i < rata_top.nodes; ++i) if (ws->sel_nodes[i] && ws->app->nodes[i].used) h[n++] = (RataHold){ (uint16_t)i, 0, 0u, 0u };
+    }
+    if (ws->dragging_nodes || ws->note_drag >= 0) {
+        for (int i = 0; i < rata_top.notes; ++i)
+            if ((ws->sel_notes[i] || i == ws->note_drag) && ws->app->notes[i].used) h[n++] = (RataHold){ (uint16_t)(i | 0x8000), 0, 0u, 0u };
+    }
+    int      node = get_active_insp_node(ws);
+    uint32_t key  = 0u;
+    const int d = ws->insp_drag_slider, id = ws->modal_param_id;
+    if (d >= FX_DRAG_VALUE)                 key = 0x10000u | (uint32_t)(100 + d - FX_DRAG_VALUE);
+    else if (d == 29)                       key = 0x50000u | (uint32_t)ws->lay_op_wire;
+    else if (d && d != 33)                  key = 0x10000u | (uint32_t)d;
+    else if (ws->eq_drag_pt >= 0)           key = 0x20000u | (uint32_t)ws->eq_drag_kind;
+    else if (ws->scr_crop_drag_mode >= 0)   key = 0x30000u;
+    else if (ws->lay_drag_wire >= 0)        key = 0x40000u | (uint32_t)ws->lay_drag_wire;
+    switch (ws->modal_mode) {
+    case MODAL_DSP_VAL:
+        node = ws->modal_node_idx;
+        key  = id >= FX_MODAL_CURVE ? 0x20000u | (uint32_t)((id >> 8) & 0xFF) : id >= FX_MODAL_PARAM ? 0x10000u | (uint32_t)(100 + (id & 0xFF)) : 0x60000u | (uint32_t)id;
+        break;
+    case MODAL_RENAME_NODE:   node = ws->modal_bus_idx;  key = 0x70000u; break;
+    case MODAL_STREAM_SERVER:
+    case MODAL_STREAM_KEY:
+    case MODAL_SRC_TEXT:
+    case MODAL_EXPORT_DIR:
+    case MODAL_EXPORT_NAME:   node = ws->modal_node_idx; key = 0x70000u | (uint32_t)ws->modal_mode; break;
+    case MODAL_NOTE:
+        if (ws->note_edit >= 0) h[n++] = (RataHold){ (uint16_t)(ws->note_edit | 0x8000), 0, 0u, 0u };
+        break;
+    default: break;
+    }
+    if (key && node >= 0) h[n++] = (RataHold){ (uint16_t)node, 0, key, 0u };
+    return n;
+}
+
+/* The label of the control the mouse is on: its row, or the last one above it */
+static uint32_t share_mark(const RataWinState* ws) {
+    const RataNoteAnchor* best = NULL;
+    for (int i = 0; i < ws->notes_ui.n_anchors; ++i) {
+        const RataNoteAnchor* a = &ws->notes_ui.anchors[i];
+        if (a->r.top > ws->mouse_y || (a->r.bottom >= ws->mouse_y && a->r.left > ws->mouse_x)) continue;
+        if (!best || a->r.top > best->r.top + 4 || (a->r.top > best->r.top - 4 && a->r.left > best->r.left)) best = a;
+    }
+    return best ? rata_share_key(best->key) : 0u;
+}
+
+static void share_let_go(HWND hwnd, RataWinState* ws, int who) {
+    char name[RATA_LAN_NAME], s[120];
+    team_name(ws, who, name, sizeof(name));
+    if (ws->modal_mode != MODAL_NONE) { ws->modal_mode = MODAL_NONE; ws->note_edit = -1; ws->replace_node = -1; }
+    end_drags(hwnd, ws, true);
+    snprintf(s, sizeof(s), "%s is changing that right now", name);
+    rata_team_alert(&ws->team, who, s, (POINT){ ws->mouse_x, ws->mouse_y });
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void share_before(void* ctx) { RataWinState* ws = (RataWinState*)ctx; ws->share_was = nodes_before(ws->app); }
+
+/* Host: what a guest can't change, because of what it is doing here */
+static bool share_allow(void* ctx, int t, int slot, const void* was, const void* now) {
+    RataWinState* ws = (RataWinState*)ctx;
+    if (t == RATA_T_NODES && was) {
+        const RataNode* a = (const RataNode*)was;
+        if (!now && a->kind == RATA_NODE_STREAM && rata_share_mine(ws->app->nodes[slot].owner) && ws->app->nodes[slot].str_cam_reg != RATA_VCAM_UNREGISTERED) return false;
+        if (!node_is_recording(ws->app, slot)) return true;
+        if (!now) return false;
+        static RataNode b;
+        b = *(const RataNode*)now;
+        b.x = a->x; b.y = a->y;
+        return memcmp(a, &b, sizeof(b)) == 0;
+    }
+    if (t == RATA_T_BUSES && was) {
+        const RataBus *a = (const RataBus*)was, *b = (const RataBus*)now;
+        if (ws->app->buses[slot].registered && rata_share_mine(ws->app->buses[slot].owner) && (!b || b->id != a->id || strcmp(a->name, b->name) != 0)) return false;
+    }
+    return true;
+}
+
+/* Something of the map changed in other hands */
+static void share_map_changed(HWND hwnd, RataWinState* ws) {
+    RataAppState* st = ws->app;
+    /* What was being dragged or typed may be gone */
+    if (ws->wiring && !st->nodes[ws->wire_src_node].used) end_drags(hwnd, ws, false);
+    if (ws->note_edit >= 0 && !st->notes[ws->note_edit].used) { ws->note_edit = -1; ws->modal_mode = MODAL_NONE; }
+    const bool node_modal = ws->modal_mode == MODAL_DSP_VAL || ws->modal_mode == MODAL_STREAM_SERVER || ws->modal_mode == MODAL_STREAM_KEY || ws->modal_mode == MODAL_SRC_TEXT || ws->modal_mode == MODAL_EXPORT_NAME || ws->modal_mode == MODAL_EXPORT_DIR;
+    if (node_modal && ws->modal_node_idx >= 0 && !st->nodes[ws->modal_node_idx].used) ws->modal_mode = MODAL_NONE;
+    if (ws->insp_node_idx >= 0 && !st->nodes[ws->insp_node_idx].used && (ws->insp_drag_slider || ws->eq_drag_pt >= 0 || ws->scr_crop_drag_mode >= 0 || ws->lay_drag_wire >= 0)) end_drags(hwnd, ws, false);
+    for (int n = 0; n < rata_top.notes; ++n) if (!st->notes[n].used) ws->sel_notes[n] = false;
+    if (ws->note_drag >= 0 && !st->notes[ws->note_drag].used) end_drags(hwnd, ws, false);
+    if (ws->replace_node >= 0 && !st->nodes[ws->replace_node].used) ws->replace_node = -1;
+    if (ws->menu.open && ws->menu.root_group != RATA_GRP_ROOT && ws->menu.root_group != RATA_GRP_PERSON && ws->share_was) {
+        /* It may be about something that is not there any more */
+        for (int i = 0; i < rata_top.nodes; ++i) if (ws->share_was[i].used && !st->nodes[i].used) { rata_menu_close(&ws->menu); break; }
+    }
+    rata_asio_sync_registry(st, rata_share_mine);
+    rata_stream_sync_cameras(st);
+    variant_resync(hwnd, ws, ws->share_was);
+    ws->share_told = rata_config_edits();
+}
+
+/* The map of the window is another one from here on */
+static void share_other_map(HWND hwnd, RataWinState* ws, const RataNode* before) {
+    RataAppState* st = ws->app;
+    rata_canvas_set_scope(st->map_scope);
+    ws->anim.active = false;
+    clear_selection(ws);
+    memset(ws->sel_pwires, 0, sizeof(ws->sel_pwires));
+    ws->notes_ui.open_node = ws->notes_ui.open_param_node = -1;
+    ws->insp_node_idx = -1;
+    ws->drag0_node = -1;
+    ws->replace_node = -1;
+    ws->note_edit = ws->note_drag = -1;
+    ws->hk_cap_wire = ws->vhk_cap = -1;
+    memset(ws->cv_sel, 0, sizeof(ws->cv_sel));
+    rata_analyzer_freeze(false);
+    rata_screen_preview_sync(-1, NULL);
+    variant_resync(hwnd, ws, before);
+}
+
+static void share_leave(HWND hwnd, RataWinState* ws) {
+    RataAppState* st = ws->app;
+    if (!ws->share) return;
+    simplify_stop(ws);
+    end_drags(hwnd, ws, false);
+    if (ws->menu.open) rata_menu_close(&ws->menu);
+    ws->modal_mode = MODAL_NONE;
+    const bool guest = !rata_share_is_host(ws->share);
+    if (!guest) rata_share_tell(ws->share);
+    if (guest) {
+        for (int i = 0; i < rata_top.nodes; ++i) {
+            if (!st->nodes[i].used) continue;
+            if (st->nodes[i].kind == RATA_NODE_EXPORT) rata_export_stop(i);
+            if (st->nodes[i].kind == RATA_NODE_STREAM) rata_stream_stop(i);
+        }
+        if (st->map_scope) variant_panel_close(hwnd, ws);
+    }
+    rata_netvid_sync(NULL);
+    rata_files_end();
+    rata_export_far(-1, NULL);
+    rata_stream_far(-1, NULL);
+    memset(ws->share_sum, 0, sizeof(ws->share_sum));
+    rata_share_close(ws->share);
+    ws->share = NULL;
+    rata_remote_stop();
+    memset(ws->share_port, 0, sizeof(ws->share_port));
+    memset(ws->share_port_told, 0, sizeof(ws->share_port_told));
+    rata_team_end(&ws->team);
+    ws->n_hold = 0;
+    if (guest && ws->own) {
+        const RataNode* before = nodes_before(st);
+        const RataViewConfig cfg = st->cfg;
+        memcpy(&ws->own->devs, &st->devs, sizeof(st->devs));
+        memcpy(st, ws->own, sizeof(*st));
+        st->cfg = cfg;                       /* the theme, the size of the window...: of the program, not of the map */
+        st->cfg.zoom = ws->own->cfg.zoom; st->cfg.pan_x = ws->own->cfg.pan_x; st->cfg.pan_y = ws->own->cfg.pan_y;
+        rata_undo_free(&ws->undo);
+        ws->undo = ws->own_undo;
+        memset(&ws->own_undo, 0, sizeof(ws->own_undo));
+        free(ws->own);
+        ws->own = NULL;
+        rata_config_hold(false);
+        rata_variant_rebuild(st);
+        share_other_map(hwnd, ws, before);
+        rata_undo_rebase(&ws->undo, st);
+    } else {
+        variant_resync(hwnd, ws, NULL);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* What records or is live here, told to everyone: they see it as if it were theirs. And what others said goes when they do */
+static void share_states(RataWinState* ws, bool again) {
+    const RataAppState* st = ws->app;
+    if (again) memset(ws->share_sum, 0, sizeof(ws->share_sum));
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        const bool ex = nd->kind == RATA_NODE_EXPORT;
+        int who;
+        if (!nd->used || (!ex && nd->kind != RATA_NODE_STREAM)) { if (ws->share_sum[i]) { ws->share_sum[i] = 0u; } rata_export_far(i, NULL); rata_stream_far(i, NULL); continue; }
+        if (rata_canvas_node_elsewhere(st, nd, &who)) { if (who < 0) { rata_export_far(i, NULL); rata_stream_far(i, NULL); } continue; }
+        struct { uint32_t node, pad; union { RataExportStatus e; RataStreamStatus s; } u; } m;
+        memset(&m, 0, sizeof(m));
+        m.node = (uint32_t)i;
+        if (ex) rata_export_get_status(i, &m.u.e); else rata_stream_get_status(i, &m.u.s);
+        const uint32_t len = 8u + (uint32_t)(ex ? sizeof(m.u.e) : sizeof(m.u.s));
+        uint32_t h = 2166136261u;
+        for (uint32_t k = 0u; k < len; ++k) h = (h ^ ((const uint8_t*)&m)[k]) * 16777619u;
+        if (h == ws->share_sum[i]) continue;
+        ws->share_sum[i] = h;
+        rata_share_send(ws->share, -1, ex ? SHARE_M_REC : SHARE_M_LIVE, &m, len, false);
+    }
+}
+
+/* Where the sound and the pictures of everyone go: each tells the port it has */
+
+static void share_ports(RataWinState* ws) {
+    const uint16_t port = rata_remote_port();
+    for (int i = 0; i < RATA_SHARE_PEOPLE; ++i) {
+        const RataPerson* p = rata_share_person(ws->share, i);
+        if (!p) { ws->share_port[i] = 0; ws->share_port_told[i] = false; }
+        else if (i != rata_share_me(ws->share) && !ws->share_port_told[i] && port) {
+            rata_share_send(ws->share, i, SHARE_M_PORT, &port, sizeof(port), false);
+            ws->share_port_told[i] = true;
+        }
+        rata_remote_peer(i, !p ? 0u : i == 0 && !rata_share_is_host(ws->share) ? ws->join.ip : p->ip, ws->share_port[i]);
+    }
+}
+
+static void share_other(void* ctx, int from, uint8_t type, const uint8_t* data, uint32_t len) {
+    RataWinState* ws = (RataWinState*)ctx;
+    if (from < 0 || from >= RATA_SHARE_PEOPLE) return;
+    RataAppState* st = ws->app;
+    if (type == SHARE_M_PORT && len == sizeof(uint16_t)) { memcpy(&ws->share_port[from], data, len); ws->share_people = true; return; }
+    if (type >= RATA_FILES_MSG) { if (rata_files_msg(ws->share, st, from, type, data, len)) ws->share_file = true; return; }
+    if (type == SHARE_M_SAID && len > 0u && len < 400u) {
+        char s[400];
+        memcpy(s, data, len);
+        s[len] = '\0';
+        toast_utf8(ws, s, 2600);
+        return;
+    }
+    uint32_t node = 0u;
+    if (len < 4u) return;
+    memcpy(&node, data, type == SHARE_M_REC || type == SHARE_M_LIVE ? 4u : 2u);
+    if (node >= RATA_MAX_NODES || !st->nodes[node].used) return;
+    const bool mine = rata_share_mine(st->nodes[node].owner);
+    if ((type == SHARE_M_REC || type == SHARE_M_LIVE) && !mine && rata_share_owner(ws->share, st->nodes[node].owner) == from) {
+        if (type == SHARE_M_REC && len == 8u + sizeof(RataExportStatus) && st->nodes[node].kind == RATA_NODE_EXPORT) {
+            RataExportStatus e;
+            memcpy(&e, data + 8, sizeof(e));
+            e.enc_text[sizeof(e.enc_text) - 1] = e.status_text[sizeof(e.status_text) - 1] = '\0';
+            rata_export_far((int)node, &e);
+        } else if (type == SHARE_M_LIVE && len == 8u + sizeof(RataStreamStatus) && st->nodes[node].kind == RATA_NODE_STREAM) {
+            RataStreamStatus s;
+            memcpy(&s, data + 8, sizeof(s));
+            s.enc_text[sizeof(s.enc_text) - 1] = s.status_text[sizeof(s.status_text) - 1] = '\0';
+            rata_stream_far((int)node, &s);
+        }
+        ws->share_drawn = true;
+    } else if (type == SHARE_M_DO && len == sizeof(ShareDo) && mine) {
+        ShareDo d;
+        char    said[200], line[300], name[RATA_LAN_NAME];
+        memcpy(&d, data, sizeof(d));
+        node_do_here(ws, d, said, sizeof(said));
+        if (said[0]) {
+            rata_share_send(ws->share, from, SHARE_M_SAID, said, (uint32_t)strlen(said), false);
+            team_name(ws, from, name, sizeof(name));
+            snprintf(line, sizeof(line), "%s: %s", name, said);
+            toast_utf8(ws, line, 2600);
+        }
+        share_states(ws, false);
+        ws->share_drawn = true;
+    } else if (type == SHARE_M_KEY_ASK && len == sizeof(ShareDo) && rata_share_is_host(ws->share) && st->nodes[node].kind == RATA_NODE_STREAM &&
+               rata_share_owner(ws->share, st->nodes[node].owner) == from) {        /* only to the computer that streams it */
+        uint8_t m[4 + 256];
+        memset(m, 0, sizeof(m));
+        memcpy(m, data, 4u);
+        memcpy(m + 4, st->nodes[node].str_key, 255u);
+        rata_share_send(ws->share, from, SHARE_M_KEY, m, sizeof(m), false);
+        SecureZeroMemory(m, sizeof(m));
+    } else if (type == SHARE_M_KEY && len == 4u + 256u && from == 0 && mine) {
+        char msg[160] = "";
+        char k[256];
+        memcpy(k, data + 4, 256u);
+        k[255] = '\0';
+        rata_stream_key((int)node, k);
+        const bool ok = rata_stream_start((int)node, st, msg, sizeof(msg));
+        rata_stream_key(-1, NULL);
+        SecureZeroMemory(k, sizeof(k));
+        toast_utf8(ws, ok ? "Live" : msg[0] ? msg : "Cannot go live", ok ? 1800 : 2600);
+        share_states(ws, false);
+        ws->share_drawn = true;
+    }
+}
+
+static RataShareHooks share_hooks(RataWinState* ws) {
+    RataShareHooks h = { 0 };
+    h.ctx = ws; h.allow = share_allow; h.before = share_before; h.other = share_other;
+    return h;
+}
+
+static void share_begin(HWND hwnd, RataWinState* ws, bool host) {
+    RataAppState* st = ws->app;
+    const RataTeamPrefs* p = rata_team_prefs();
+    if (ws->share) return;
+    simplify_stop(ws);
+    rata_undo_poll(&ws->undo, st, false, GetTickCount(), true);
+    const RataShareHooks hk = share_hooks(ws);
+    const RataNode* before = nodes_before(st);
+    if (host) {
+        ws->share = rata_share_host(hwnd, RATA_MSG_SHARE, st, &ws->undo, p->space, p->user, p->ban, p->n_ban, &hk);
+        if (!ws->share) { set_toast(ws, L"Windows does not let RATA listen on the network", 4000); return; }
+        rata_team_start(&ws->team);
+        variant_resync(hwnd, ws, before);
+        set_toast(ws, L"Shared: others in this network can join it from their map's menu", 4500);
+    } else {
+        if (recording_or_live(ws)) { set_toast(ws, L"Stop what is recording or live before joining", 3000); return; }
+        if (st->map_scope) variant_panel_close(hwnd, ws);
+        ws->own = (RataAppState*)malloc(sizeof(RataAppState));
+        if (!ws->own) { set_toast(ws, L"Not enough memory", 2600); return; }
+        rata_config_flush(st, true);
+        memcpy(ws->own, st, sizeof(*st));
+        ws->own_undo = ws->undo;
+        memset(&ws->undo, 0, sizeof(ws->undo));
+        rata_config_hold(true);
+        ws->share = rata_share_join(hwnd, RATA_MSG_SHARE, st, &ws->undo, ws->join.ip, ws->join.port, ws->join.name, p->user, &hk);
+        if (!ws->share) {
+            memcpy(st, ws->own, sizeof(*st));
+            ws->undo = ws->own_undo;
+            memset(&ws->own_undo, 0, sizeof(ws->own_undo));
+            free(ws->own);
+            ws->own = NULL;
+            rata_config_hold(false);
+            set_toast(ws, L"That workspace can't be reached", 3000);
+            return;
+        }
+        rata_undo_init(&ws->undo, st);
+        rata_team_start(&ws->team);
+        share_other_map(hwnd, ws, before);
+        set_toast(ws, L"Joining…", 8000);
+    }
+    rata_netvid_grade(p->pics);
+    rata_remote_start(hwnd, RATA_MSG_REMOTE);
+    ws->share_told = rata_config_edits();
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void share_mouse(HWND hwnd, RataWinState* ws) {
+    const RECT  v  = team_visible(ws);
+    const POINT pt = { ws->mouse_x, ws->mouse_y };
+    float x = 0.0f, y = 0.0f;
+    bool on = PtInRect(&v, pt) && !PtInRect(&ws->team.r_box, pt) && !ws->menu.open && ws->modal_mode == MODAL_NONE;
+    if (on && GetTickCount() - ws->share_moved > 1500u) {    /* gone from the window without a word */
+        POINT c;
+        RECT  wr;
+        if (GetCursorPos(&c) && GetWindowRect(hwnd, &wr) && !PtInRect(&wr, c)) on = false;
+    }
+    if (on) rata_canvas_screen_to_world(&ws->app->cfg, get_canvas_vp(ws), (float)pt.x, (float)pt.y, &x, &y);
+    rata_share_mouse(ws->share, on, ws->app->map_scope, x, y);
+}
+
+static void share_mice(HWND hwnd, RataWinState* ws) {
+    rata_team_mice(&ws->team, hwnd, ws->share, ws->app, get_canvas_vp(ws), team_visible(ws), ws->f_sm, ws->modal_mode != MODAL_NONE && !ws->modal_inline);
+}
+
+/* The network has something */
+static void share_in(HWND hwnd, RataWinState* ws) {
+    const bool busy = undo_busy(hwnd, ws);
+    rata_share_busy(ws->share, busy);
+    if (!busy && ws->share_told != rata_config_edits()) { rata_share_tell(ws->share); ws->share_told = rata_config_edits(); }
+    ws->share_was = NULL;
+    const uint32_t f = rata_share_pump(ws->share);
+    if (f & RATA_SHARE_OVER) {
+        char why[140];
+        snprintf(why, sizeof(why), "%s", rata_share_why(ws->share));
+        share_leave(hwnd, ws);
+        toast_utf8(ws, why, 5000);
+        return;
+    }
+    if ((f & (RATA_SHARE_PEOPLE_ | RATA_SHARE_IN)) || ws->share_people) {
+        ws->share_people = false;
+        share_ports(ws);
+        share_states(ws, true);
+        rata_audio_sync(ws->audio);
+    }
+    if (ws->share_file) {                    /* what could not be read before */
+        ws->share_file = false;
+        ws->share_drawn = true;
+        rata_audio_sync(ws->audio);
+        rata_export_update_live(ws->app);
+        rata_screen_preview_sync(get_active_insp_node(ws), ws->app);
+    }
+    if (ws->share_drawn) { ws->share_drawn = false; InvalidateRect(hwnd, NULL, FALSE); }
+    if (f & RATA_SHARE_MAP) { share_map_changed(hwnd, ws); rata_netvid_sync(ws->app); }
+    if (f & RATA_SHARE_IN) {
+        char s[140];
+        snprintf(s, sizeof(s), "You are in %s. Your own map comes back when you leave", rata_share_name(ws->share));
+        toast_utf8(ws, s, 4500);
+        map_fit(hwnd, ws, false);
+        rata_team_wake(&ws->team);
+    }
+    if (f & RATA_SHARE_DENIED) {
+        ws->n_hold = 0;
+        ws->share_no = rata_share_denied(ws->share);
+        share_let_go(hwnd, ws, ws->share_no);
+    }
+    if (f & RATA_SHARE_BACK) set_toast(ws, L"Not all of that could be done: someone else was changing it", 2600);
+    if (f & RATA_SHARE_CHAT) rata_team_wake(&ws->team);
+    if (f & (RATA_SHARE_CHAT | RATA_SHARE_PEOPLE_ | RATA_SHARE_IN | RATA_SHARE_BACK)) InvalidateRect(hwnd, NULL, FALSE);
+    if (f & (RATA_SHARE_MOUSE | RATA_SHARE_PEOPLE_)) share_mice(hwnd, ws);
+}
+
+/* Who is being heard now, a bit each */
+static uint32_t share_talks(const RataWinState* ws) {
+    const RataAppState* st = ws->app;
+    uint32_t r = 0u;
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        if (!st->nodes[i].used || st->nodes[i].kind != RATA_NODE_VOICE) continue;
+        const int who = rata_share_owner(ws->share, st->nodes[i].owner);
+        float pk[2];
+        if (who >= 0 && !st->nodes[i].muted && rata_audio_node_level(ws->audio, i, false, pk, NULL) && (pk[0] > 0.006f || pk[1] > 0.006f)) r |= 1u << who;
+    }
+    return r;
+}
+
+/* After every message: what was done here goes out, what is being done is held */
+static void share_after(HWND hwnd, RataWinState* ws, UINT msg) {
+    static RataHold h[RATA_MAX_NODES + RATA_MAX_NOTES + 2];
+    if (msg == WM_PAINT || msg == WM_NCHITTEST || msg == WM_SETCURSOR || msg == RATA_MSG_SHARE) return;
+    int n = share_holds(ws, h);
+    const bool busy = undo_busy(hwnd, ws);
+    rata_share_busy(ws->share, busy);
+    const DWORD now = GetTickCount();
+    if (!busy && (ws->share_told != rata_config_edits() || (msg == WM_TIMER && now - ws->share_told_ms > 400u))) {
+        ws->share_told    = rata_config_edits();
+        ws->share_told_ms = now;
+        rata_share_tell(ws->share);
+        rata_netvid_sync(ws->app);
+        rata_files_sync(ws->share, ws->app);
+        share_states(ws, false);
+    }
+    if (n != ws->n_hold || (n && memcmp(h, ws->hold0, (size_t)(n < 4 ? n : 4) * sizeof(RataHold)) != 0)) {
+        memcpy(ws->hold0, h, (size_t)(n < 4 ? n : 4) * sizeof(RataHold));
+        ws->n_hold = n;
+        int who = -1;
+        for (int i = 0; i < n && who < 0; ++i) who = rata_share_held(ws->share, h[i].node, h[i].key, false);
+        if (who >= 0) { share_let_go(hwnd, ws, who); n = ws->n_hold = 0; }
+        if (n && h[n - 1].key) h[n - 1].mark = share_mark(ws);
+        rata_share_hold(ws->share, h, n);
+    }
+    if (msg == WM_MOUSEMOVE) ws->share_moved = now;
+    if (msg == WM_MOUSEMOVE || msg == WM_TIMER) share_mouse(hwnd, ws);
+    if (msg == WM_TIMER) {
+        bool draw = rata_team_tick(&ws->team);
+        const uint32_t talks = share_talks(ws);
+        if (talks != ws->team.talks) { ws->team.talks = talks; draw = true; }
+        if (ws->team.focus && now / 500u != ws->share_blink) { ws->share_blink = now / 500u; draw = true; }
+        if (draw) InvalidateRect(hwnd, NULL, FALSE);
+    }
+    if (msg != WM_MOUSEMOVE || ws->panning) share_mice(hwnd, ws);
+}
+
+/* What the chat and the people take; true: nobody else gets it */
+static bool share_takes(HWND hwnd, RataWinState* ws, UINT msg, WPARAM wp, LPARAM lp) {
+    RataTeam* t = &ws->team;
+    const bool free_ui = ws->modal_mode == MODAL_NONE && !ws->menu.open;
+    POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    switch (msg) {
+    case RATA_MSG_SHARE: share_in(hwnd, ws); return true;
+    case RATA_MSG_REMOTE: rata_audio_sync(ws->audio); rata_netvid_sync(ws->app); return true;
+    case WM_ENDSESSION:  if (wp) share_leave(hwnd, ws); return false;
+    case WM_DESTROY:     share_leave(hwnd, ws); return false;
+    case WM_MOUSEMOVE: {
+        if (t->te.mouse_sel) { rata_te_mouse_move(&t->te, ws->surf.hdc, pt.x); InvalidateRect(hwnd, NULL, FALSE); return true; }
+        const bool over = free_ui && GetCapture() != hwnd && PtInRect(&t->r_box, pt);
+        int who = -1;
+        for (int i = 0; over && i < RATA_SHARE_PEOPLE; ++i) if (PtInRect(&t->r_who[i], pt)) who = i;
+        if (over != t->over || who != t->hov_who) { t->over = over; InvalidateRect(hwnd, NULL, FALSE); }
+        if (!over) return false;
+        ws->mouse_x = pt.x; ws->mouse_y = pt.y;
+        return true;
+    }
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        if (!free_ui || !PtInRect(&t->r_box, pt)) {
+            if (t->focus) { t->focus = false; InvalidateRect(hwnd, NULL, FALSE); }
+            return false;
+        }
+        ws->mouse_x = pt.x; ws->mouse_y = pt.y;
+        ws->lib.search_focus = false;
+        for (int i = 0; i < RATA_SHARE_PEOPLE; ++i) {
+            if (!PtInRect(&t->r_who[i], pt)) continue;
+            rata_menu_open_ctx(&ws->menu, RATA_GRP_PERSON, i, pt.x, pt.y + 6, ws->w, ws->h - RATA_SB_H, ws->app);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return true;
+        }
+        t->focus = true;
+        if (PtInRect(&t->r_input, pt) && t->buf[0]) {
+            rata_te_mouse_down(&t->te, ws->surf.hdc, pt.x, key_down(VK_SHIFT), msg == WM_LBUTTONDBLCLK);
+            SetCapture(hwnd);
+        }
+        rata_team_wake(t);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return true;
+    }
+    case WM_LBUTTONUP:
+        if (!t->te.mouse_sel) return false;
+        rata_te_mouse_up(&t->te);
+        release_mouse(ws);
+        return true;
+    case WM_RBUTTONDOWN:
+        if (ws->modal_mode != MODAL_NONE || !PtInRect(&t->r_box, pt)) return false;
+        for (int i = 0; i < RATA_SHARE_PEOPLE; ++i)
+            if (PtInRect(&t->r_who[i], pt)) rata_menu_open_ctx(&ws->menu, RATA_GRP_PERSON, i, pt.x, pt.y, ws->w, ws->h - RATA_SB_H, ws->app);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return true;
+    case WM_MOUSEWHEEL:
+        ScreenToClient(hwnd, &pt);
+        if (!free_ui || !PtInRect(&t->r_box, pt)) return false;
+        t->scroll += GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 3 : -3;
+        rata_team_wake(t);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return true;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) != HTCLIENT || !free_ui) return false;
+        pt.x = ws->mouse_x; pt.y = ws->mouse_y;
+        if (!PtInRect(&t->r_box, pt)) return false;
+        SetCursor(LoadCursor(NULL, PtInRect(&t->r_input, pt) ? IDC_IBEAM : t->hov_who >= 0 ? IDC_HAND : IDC_ARROW));
+        return true;
+    case WM_KEYDOWN:
+        if (!free_ui || ws->hk_cap_wire >= 0 || ws->vhk_cap >= 0) return false;
+        if (!t->focus) {
+            if (wp != VK_RETURN || ws->lib.search_focus || GetCapture() == hwnd) return false;
+            t->focus = true;
+        } else if (wp == VK_RETURN) {
+            char s[RATA_SHARE_TEXT * 2];
+            if (t->buf[0] && WideCharToMultiByte(CP_UTF8, 0, t->buf, -1, s, (int)sizeof(s), NULL, NULL) > 0) {
+                rata_share_say(ws->share, s);
+                t->buf[0] = L'\0';
+                t->scroll = 0;
+                rata_te_reset(&t->te, false);
+            } else t->focus = false;
+        } else if (wp == VK_ESCAPE) t->focus = false;
+        else if (wp == VK_PRIOR)    t->scroll += t->room > 1 ? t->room - 1 : 1;
+        else if (wp == VK_NEXT)     t->scroll -= t->room > 1 ? t->room - 1 : 1;
+        else {
+            bool changed = false;
+            rata_te_key(&t->te, hwnd, (UINT)wp, NULL, &changed);
+        }
+        rata_team_wake(t);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return true;
+    case WM_CHAR:
+        if (!t->focus || !free_ui) return false;
+        if (wp != L'\r') rata_te_char(&t->te, (wchar_t)wp, NULL);
+        rata_team_wake(t);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return true;
+    default: return false;
+    }
+}
+
+static void share_action(HWND hwnd, RataWinState* ws, RataMenuResult res, int who) {
+    RataTeamPrefs* p = rata_team_prefs();
+    RataAppState* st = ws->app;
+    switch (res.action) {
+    case RATA_ACT_SHARE_START: {
+        char name[RATA_LAN_NAME + 16];
+        snprintf(name, sizeof(name), "%s", p->space);
+        if (!name[0]) snprintf(name, sizeof(name), "%.24s's map", p->user[0] ? p->user : "My");
+        open_modal(ws, MODAL_SHARE_NAME, -1, name);
+        break;
+    }
+    case RATA_ACT_SHARE_JOIN: {
+        RataLanSpace sp[32];
+        const int n = rata_lan_spaces(sp, 32);
+        int k = -1;
+        for (int i = 0; i < n; ++i) if ((int32_t)(uint32_t)sp[i].id == res.param) k = i;
+        if (k < 0) { set_toast(ws, L"That workspace is not being shared any more", 2600); break; }
+        ws->join = sp[k];
+        open_modal(ws, MODAL_SHARE_USER, 1, p->user);
+        break;
+    }
+    case RATA_ACT_SHARE_STOP: {
+        const bool host = rata_share_is_host(ws->share);
+        share_leave(hwnd, ws);
+        set_toast(ws, host ? L"This map is only yours again" : L"You left. This is your own map", 2600);
+        break;
+    }
+    case RATA_ACT_SHARE_VOICE:
+        for (int i = 0; i < rata_top.nodes; ++i) {
+            RataNode* nd = &st->nodes[i];
+            if (!nd->used || nd->kind != RATA_NODE_VOICE || !rata_share_mine(nd->owner)) continue;
+            nd->hidden = !nd->hidden;
+            ws->sel_nodes[i] = false;
+            if (nd->hidden && ws->insp_node_idx == i) ws->insp_node_idx = -1;
+            if (!nd->hidden) { clear_selection(ws); ws->sel_nodes[i] = true; map_fit(hwnd, ws, true); }
+            rata_config_save(st);
+        }
+        break;
+    case RATA_ACT_SHARE_GO: {
+        float x, y;
+        const RataPerson* q = rata_share_person(ws->share, who);
+        if (q && q->scope != st->map_scope) {
+            if (q->scope && st->variants[q->scope - 1].used) variant_panel_open(hwnd, ws, q->scope - 1); else variant_panel_close(hwnd, ws);
+        }
+        if (!rata_team_mouse_at(q, st, &x, &y)) { set_toast(ws, L"Their mouse is not on the map now", 2000); break; }
+        rata_canvas_animate_to(&st->cfg, &ws->anim, st->cfg.zoom, x, y);
+        break;
+    }
+    case RATA_ACT_SHARE_OUT:
+    case RATA_ACT_SHARE_BAN: {
+        const RataPerson* q = rata_share_person(ws->share, who);
+        if (!q || who <= 0) break;
+        const bool ban = res.action == RATA_ACT_SHARE_BAN;
+        if (ban) {
+            rata_team_ban(q->ip, q->name);
+            rata_share_set_bans(ws->share, p->ban, p->n_ban);
+            const uint32_t ip = q->ip;
+            for (int i = 1; i < RATA_SHARE_PEOPLE; ++i) {       /* everyone at that computer */
+                const RataPerson* o = rata_share_person(ws->share, i);
+                if (o && o->ip == ip) rata_share_expel(ws->share, i, true);
+            }
+        } else rata_share_expel(ws->share, who, false);
+        rata_team_wake(&ws->team);
+        share_mice(hwnd, ws);
+        break;
+    }
+    case RATA_ACT_SHARE_PICS:
+        p->pics = res.param;
+        rata_team_prefs_save();
+        rata_netvid_grade(p->pics);
+        if (ws->share) rata_netvid_sync(st);
+        break;
+    case RATA_ACT_SHARE_UNBAN:
+        rata_team_unban(res.param);
+        rata_share_set_bans(ws->share, p->ban, p->n_ban);
+        set_toast(ws, L"That computer can join again", 2200);
+        break;
+    default: break;
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* The names, one after the other; false: the dialog stays */
+static bool share_commit_modal(HWND hwnd, RataWinState* ws) {
+    RataTeamPrefs* p = rata_team_prefs();
+    char s[RATA_LAN_NAME];
+    const char* a = ws->modal_buf;
+    while (*a == ' ') a++;
+    copy_trunc(s, sizeof(s), a);
+    for (size_t n = strlen(s); n > 0 && s[n - 1] == ' ';) s[--n] = '\0';
+    if (!s[0]) return false;
+    if (ws->modal_mode == MODAL_SHARE_NAME) {
+        memcpy(p->space, s, sizeof(s));
+        open_modal(ws, MODAL_SHARE_USER, 0, p->user);
+        return false;
+    }
+    memcpy(p->user, s, sizeof(s));
+    rata_team_prefs_save();
+    const bool host = ws->modal_bus_idx == 0;
+    ws->modal_mode = MODAL_NONE;
+    share_begin(hwnd, ws, host);
+    return true;
+}
+
+/* Only looks for workspaces while the list is in sight */
+static void share_look(HWND hwnd, RataWinState* ws) {
+    const bool want = !ws->share && ws->menu.open && ws->menu.root_group == RATA_GRP_ROOT && ws->menu.open_sub[0] == RATA_GRP_SHARE;
+    if (want == ws->share_looking) return;
+    ws->share_looking = want;
+    rata_lan_look(hwnd, RATA_MSG_SPACES, want);
+}
+
+static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
 static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    RataWinState* ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    LRESULT r = msg == WM_SETCURSOR;
+    if (ws && msg == RATA_MSG_SPACES) {
+        if (ws->menu.open) { rata_menu_relayout(&ws->menu, ws->app); InvalidateRect(hwnd, NULL, FALSE); }
+        return 0;
+    }
+    if (!ws || !ws->share || !share_takes(hwnd, ws, msg, wp, lp)) r = window_proc(hwnd, msg, wp, lp);
+    ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);    /* it may have gone */
+    if (ws && ws->share) share_after(hwnd, ws, msg);
+    if (ws && (msg == WM_MOUSEMOVE || msg == WM_TIMER || msg == WM_LBUTTONDOWN)) share_look(hwnd, ws);
+    return r;
+}
+
+static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     RataWinState* ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     static UINT s_panel;
     if (!s_panel) s_panel = RegisterWindowMessageW(RATA_SHM_PANEL_MSG);
@@ -12884,7 +13841,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 int sni = get_active_insp_node(ws);
                 if (sni >= 0 && (ws->underlay ||
-                                 rata_node_is_wasapi(ws->app->nodes[sni].kind) || ws->app->nodes[sni].kind == RATA_NODE_BUS ||
+                                 rata_node_is_wasapi(ws->app->nodes[sni].kind) || ws->app->nodes[sni].kind == RATA_NODE_BUS || ws->app->nodes[sni].kind == RATA_NODE_VOICE ||
                                  (dyn_is_graph_node(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on) ||
                                  (rata_node_has_notes(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on))) {
                     redraw_insp = true;
@@ -14053,6 +15010,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 for (int i = 0; i < 2; ++i) {
                     if (!PtInRect(&ws->ih.r_insp_level[i], pt)) continue;
                     rata_audio_node_level(ws->audio, sni, i == 1, NULL, &s_clip_seen[sni][i]);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                for (int i = 0; nd->kind == RATA_NODE_VOICE && i < ws->ih.bus_ui_cnt; ++i) {
+                    if (!PtInRect(&ws->ih.bus_ui[i].r, pt)) continue;
+                    rata_audio_voice_off(ws->audio, ws->ih.bus_ui[i].val, !rata_audio_voice_is_off(ws->audio, ws->ih.bus_ui[i].val));
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }

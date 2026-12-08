@@ -8,6 +8,7 @@
 #include "video/rata_export.h"
 #include "video/rata_stream.h"
 #include "common/rata_node.h"
+#include "net/rata_share.h"
 #include "ui/rata_notes.h"
 
 #include <math.h>
@@ -21,7 +22,22 @@ void rata_canvas_set_scope(uint8_t scope) { g_scope = scope; }
 uint8_t rata_canvas_scope(void) { return g_scope; }
 
 bool rata_canvas_node_shown(const RataAppState* st, int i) {
-    return st && i >= 0 && i < RATA_MAX_NODES && st->nodes[i].used && st->nodes[i].variant == g_scope;
+    if (!st || i < 0 || i >= RATA_MAX_NODES || !st->nodes[i].used || st->nodes[i].variant != g_scope) return false;
+    /* The Group Voice of everyone is only theirs, and only there while there is a group */
+    return st->nodes[i].kind != RATA_NODE_VOICE || (rata_share_now() && rata_share_mine(st->nodes[i].owner) && !st->nodes[i].hidden);
+}
+
+/* Of whom the node is, when it is not of this computer */
+bool rata_canvas_node_elsewhere(const RataAppState* st, const RataNode* nd, int* who) {
+    RataOwner o = nd->owner;
+    if (nd->kind == RATA_NODE_BUS) {
+        const RataBus* b = rata_graph_bus(st, nd->bus_id);
+        if (!b) return false;
+        o = b->owner;
+    } else if (!rata_node_owned(nd->kind)) return false;
+    if (rata_share_mine(o)) return false;
+    *who = rata_share_owner(rata_share_now(), o);
+    return true;
 }
 
 static float clamp_zoom(float z) {
@@ -111,7 +127,7 @@ bool rata_canvas_locate(RataViewConfig* cfg, RataCanvasAnim* anim, const RataNod
 
     if (nodes) {
         for (int i = 0; i < max_nodes; ++i) {
-            if (!nodes[i].used || nodes[i].variant != g_scope) continue;
+            if (!nodes[i].used || nodes[i].variant != g_scope || nodes[i].kind == RATA_NODE_VOICE) continue;
             float cx = nodes[i].x + 0.5f * nodes[i].w;
             float cy = nodes[i].y + 0.5f * nodes[i].h;
             float x0 = nodes[i].x, x1 = nodes[i].x + nodes[i].w;
@@ -781,6 +797,8 @@ static void draw_pin(RataSurface* s,float cx, float cy, float r, COLORREF col, b
 bool rata_canvas_node_missing(const RataAppState* st, int idx) {
     if (!st || idx < 0 || idx >= RATA_MAX_NODES || !st->nodes[idx].used) return false;
     const RataNode* nd = &st->nodes[idx];
+    int who;
+    if (rata_canvas_node_elsewhere(st, nd, &who)) return who < 0;
     const RataDeviceList* d = &st->devs;
     bool audio_known = (d->num_inputs + d->num_outputs) > 0;
     switch (nd->kind) {
@@ -992,6 +1010,10 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             ic = RATA_ICON_SPEAKER;
             kind_col = is_dark ? RGB(251, 146, 60) : RGB(234, 88, 12);
             kind_lbl = "OUTPUT";
+        } else if (nd->kind == RATA_NODE_VOICE) {
+            ic = RATA_ICON_STREAM;
+            kind_col = is_dark ? RGB(103, 232, 249) : RGB(8, 145, 178);
+            kind_lbl = "MIC IN \xC2\xB7 OTHERS OUT";
         } else if (nd->kind == RATA_NODE_SCREEN) {
             ic = RATA_ICON_SCREEN;
             kind_col = is_dark ? RGB(244, 63, 94) : RGB(225, 29, 72);
@@ -1044,6 +1066,14 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         bool is_live = (nd->kind == RATA_NODE_STREAM) && rata_stream_is_live(i);
 
         if (soft > 0.0f) rata_draw_soft_shadow(s, rc, rad, 11.0f * z + 3.0f, 3.0f * z, (is_dark ? 0.38f : 0.14f) * soft);
+        int  who = -1;
+        char whose[96];
+        const bool away = rata_canvas_node_elsewhere(st, nd, &who);
+        if (away && who >= 0) {
+            snprintf(whose, sizeof(whose), "%s \xC2\xB7 %s", kind_lbl, rata_share_person(rata_share_now(), who)->name);
+            kind_lbl = whose;
+            kind_col = (COLORREF)rata_share_color(who);
+        }
         COLORREF edge = missing ? th->danger : (nd->muted ? (sel ? th->danger : th->border_strong) : (sel ? th->accent : th->border_strong));
         COLORREF fill = sel && !rata_node_is_analyzer(nd) ? th->accent_soft : th->bg_surface;
         if (tint > 0.0f) {
@@ -1119,7 +1149,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
                    and the pins on the edges stay clear */
                 int name_r = rc.right - pad;
                 if ((bypassed || missing) && cw >= 100) {
-                    const wchar_t* tag = missing ? L"MISSING" : L"BYPASS";
+                    const wchar_t* tag = missing ? (away ? L"AWAY" : L"MISSING") : L"BYPASS";
                     COLORREF tc = missing ? th->danger : RGB(217, 119, 6);
                     SIZE tsz = { 0, 0 };
                     HGDIOBJ of = SelectObject(s->hdc, f_sm);

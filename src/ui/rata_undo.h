@@ -54,4 +54,10 @@ bool rata_undo_load(RataUndo* u, RataAppState* st, const RataAppState* from);
    own adjustments to a restored state) */
 void rata_undo_rebase(RataUndo* u, const RataAppState* st);
 
+/* Someone else changed one item of a table (rata_tables.h) from `was` to `now`, NULL: it was not there,
+   or is not any more. It becomes part of every step, so undoing only takes back what was done here. */
+void rata_undo_merge(RataUndo* u, int t, int slot, const void* was, const void* now);
+/* The next ids moved on because of them */
+void rata_undo_ids(RataUndo* u, const RataAppState* st);
+
 #endif

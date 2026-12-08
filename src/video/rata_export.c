@@ -776,6 +776,16 @@ void rata_export_init_all(void) {
     g_exp_inited = true;
 }
 
+static RataExportStatus* g_far[RATA_MAX_NODES];      /* only the thread of the window */
+
+void rata_export_far(int node, const RataExportStatus* s) {
+    if (node < 0) { for (int i = 0; i < RATA_MAX_NODES; i++) rata_export_far(i, NULL); return; }
+    if (node >= RATA_MAX_NODES) return;
+    if (!s) { free(g_far[node]); g_far[node] = NULL; return; }
+    if (!g_far[node]) g_far[node] = (RataExportStatus*)malloc(sizeof(RataExportStatus));
+    if (g_far[node]) *g_far[node] = *s;
+}
+
 static ExportSession* sess_of(int node) {
     return g_exp_inited && node >= 0 && node < RATA_MAX_NODES ? g_sess[node] : NULL;
 }
@@ -2090,6 +2100,7 @@ static void session_reap(ExportSession* s) {
 }
 
 bool rata_export_is_recording(int export_node) {
+    if (export_node >= 0 && export_node < RATA_MAX_NODES && g_far[export_node]) return g_far[export_node]->recording;
     ExportSession* s = sess_of(export_node);
     if (!s) return false;
     session_reap(s);
@@ -2109,6 +2120,7 @@ void rata_export_get_status(int export_node, RataExportStatus* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->remain_s = UINT32_MAX;
+    if (export_node >= 0 && export_node < RATA_MAX_NODES && g_far[export_node]) { *out = *g_far[export_node]; return; }
     ExportSession* s = sess_of(export_node);
     if (!s) return;
     session_reap(s);
