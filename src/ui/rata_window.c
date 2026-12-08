@@ -4573,11 +4573,8 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
     RataViewConfig* cfg = &st->cfg;
 
     switch (res.action) {
-        case RATA_ACT_ZOOM_20:  case RATA_ACT_ZOOM_40:  case RATA_ACT_ZOOM_60:
-        case RATA_ACT_ZOOM_80:  case RATA_ACT_ZOOM_100: case RATA_ACT_ZOOM_120:
-        case RATA_ACT_ZOOM_140: case RATA_ACT_ZOOM_160: case RATA_ACT_ZOOM_180:
-        case RATA_ACT_ZOOM_200: {
-            int pct = ((int)(res.action - RATA_ACT_ZOOM_20) + 1) * 20;
+        case RATA_ACT_ZOOM_PCT: {
+            int pct = res.param;
             rata_canvas_animate_to(cfg, &ws->anim, (float)pct / 100.0f, cfg->pan_x, cfg->pan_y);
             wchar_t msg[48];
             swprintf(msg, 48, L"Zoom: %d%%", pct);
@@ -10663,6 +10660,10 @@ static int insp_stream(RataWinState* ws, const RataTheme* th, int idx, const Rat
         insp_hint(ws, th, px, pw, y, L"The device refused exclusive mode", amber);
         y += 18;
     }
+    if (!in.exclusive && (nd->kind == RATA_NODE_INPUT || nd->kind == RATA_NODE_OUTPUT)) {
+        insp_hint(ws, th, px, pw, y, in.raw ? L"Without effects of Windows or the driver" : L"The device does not let its effects be skipped", th->text_muted);
+        y += 18;
+    }
     if (in.underruns + in.overruns > 0u) {
         swprintf(l, 128, L"Dropouts: %u \u00B7 a larger Buf helps", in.underruns + in.overruns);
         insp_hint(ws, th, px, pw, y, l, amber);
@@ -15313,6 +15314,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             float new_z = old_z * powf((GetKeyState(VK_SHIFT) & 0x8000) ? 1.03f : 1.1f, n);
             if (delta % WHEEL_DELTA == 0) {
                 new_z = roundf(new_z * 100.0f) / 100.0f;
+                if (fabsf(new_z - old_z) < 0.005f) new_z = old_z + (n > 0.0f ? 0.01f : -0.01f);       /* far away 10 % of it is less than 1 % */
                 if ((old_z < 1.0f && new_z > 1.0f) || (old_z > 1.0f && new_z < 1.0f)) new_z = 1.0f;   /* never past 100 % */
             }
             rata_canvas_zoom_at_screen(&ws->app->cfg, &ws->anim, vp, (float)pt.x, (float)pt.y, new_z);
@@ -15438,7 +15440,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         return 0;
                     }
                     if (wp == '0' || wp == VK_NUMPAD0) {
-                        RataMenuResult z = { RATA_ACT_ZOOM_100, 0 };
+                        RataMenuResult z = { RATA_ACT_ZOOM_PCT, 100 };
                         apply_menu_action(hwnd, ws, z, -1);
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;

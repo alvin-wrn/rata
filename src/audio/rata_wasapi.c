@@ -17,11 +17,15 @@
 
 #define WA_MAX_STEP   1024u
 #define WA_FADE       96u         /* frames a stream takes to come in or go out around a gap */
-#define WA_JIT_SHARED 0.006       /* seconds kept for late wake-ups, on top of the device's own period */
-#define WA_JIT_EXCL   0.002
-#define WA_JIT_MAX    0.040       /* grows up to this when it was not enough */
+#define WA_JIT        0.0015      /* seconds kept on top of the furthest the level falls */
+#define WA_LATE       0.005       /* how far it is taken to fall, besides half a period, until it was seen */
+#define WA_LATE_EXCL  0.001
+#define WA_SEE_FIRST  4.0         /* seconds looked at before the level comes down */
+#define WA_SEE        60.0        /* the furthest fall of the last one or two of these counts */
+#define WA_JIT_MAX    0.010       /* grows up to this when it was not enough */
+#define WA_FALL_MAX   0.040       /* and the fall besides half a period */
 #define WA_DEEP_MIN   0.065       /* the least the deep reader keeps for late packets */
-#define WA_SLACK      0.15        /* of a period: the level may be this far from where it should */
+#define WA_SLACK      0.05        /* of a period: the level may be this far from where it should */
 #define WA_HNS        10000000.0  /* 100 ns units per second */
 #define WA_STUCK      50000000    /* 5 s without moving: the device hangs */
 #define WA_E_RESOURCES_INVALIDATED ((HRESULT)0x88890026L)
@@ -86,6 +90,8 @@ static const IID r_IID_IActivateCompletion =
     {0x41D949AB, 0x9862, 0x444A, {0x80, 0xF6, 0xC2, 0x61, 0x33, 0x4D, 0xA5, 0xEB}};
 static const IID r_IID_IAgileObject =
     {0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
+static const IID r_IID_IAudioClient2 =
+    {0x726778CD, 0xF60A, 0x4EDA, {0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA}};
 static const GUID r_SUBTYPE_IEEE_FLOAT =
     {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 
@@ -170,6 +176,7 @@ typedef struct WaHead {
     RataDrift drift;                        /* the deep one: only the level, the rate is the live one's */
     bool      on, primed;
     uint32_t  fade_in;                      /* frames already faded in, WA_FADE = done */
+    double    run_s;                        /* seconds since it started or had a gap, up to one */
     float     last[2];
     int64_t   rp;
     double    age;                          /* seconds: live, measured; deep, wanted */
@@ -180,6 +187,7 @@ struct RataWaStream {
     bool                 capture;
     bool                 loop;              /* loopback / App: silence there is not a fault */
     bool                 exclusive, excl_refused;
+    bool                 raw;               /* shared, past the effects of Windows and of the driver */
     uint32_t             app_pid;
     wchar_t              ep_id[256];        /* endpoint opened, empty for process loopback */
     IAudioClient*        client;
@@ -199,6 +207,10 @@ struct RataWaStream {
     WaHead               h, deep;           /* deep: RATA_WA_DEEP_S behind, for what is only recorded */
     double               base;              /* input frames per output frame at equal clocks */
     double               jit;               /* seconds */
+    /* How far the level falls below its average, in frames: that is what has to wait in the buffer */
+    double               fall, fall_now, fall_prev;
+    double               seen_s;            /* seconds of this look, the first one is short */
+    bool                 seen;
 
     /* Capture: ring at the device's rate. Render: only wp, the frames written so far */
     float*               ring;
@@ -206,6 +218,7 @@ struct RataWaStream {
     int64_t              wp;
     int64_t              clk_idx, clk_t;    /* the converter was at frame clk_idx at clk_t */
     bool                 clk_ok, got_first;
+    double               dry_t;             /* when an input ran out, 0 = it did not */
     bool                 loop_dry;          /* loopback ran out: silence, or a late packet? */
     int64_t              map_idx;           /* frame map_idx happened at second map_t */
     double               map_t;
@@ -213,8 +226,10 @@ struct RataWaStream {
     int64_t              clk_next;          /* render: when to read the clock again */
     int64_t              alive_t;           /* last time the device moved */
     uint32_t             last_pad;
+    int64_t              push_t;            /* render: the last block while it was not playing */
+    double               wait_s;            /* render: seconds waiting for the device to take a period */
     uint32_t             quiet;             /* render: silent frames in a row */
-    uint32_t             pushed;            /* render: frames since it was opened, up to a second */
+    uint32_t             pushed;            /* render: frames since it was opened, up to two seconds */
     uint32_t             err_run;
     float*               tmp;               /* render: converted block */
     uint32_t             tmp_len;
@@ -421,6 +436,21 @@ static IAudioClient* activate(IMMDevice* dev, HRESULT* hr)
     return SUCCEEDED(*hr) ? c : NULL;
 }
 
+/* The sound as it is: loudness, equalizers, noise suppression and the like of Windows and of the
+   driver stay out of this stream. Not every device can; before asking for its format. */
+static bool go_raw(IAudioClient* c)
+{
+    IAudioClient2* c2 = NULL;
+    AudioClientProperties p;
+    memset(&p, 0, sizeof(p));
+    p.cbSize  = sizeof(p);
+    p.Options = AUDCLNT_STREAMOPTIONS_RAW;
+    if (FAILED(IAudioClient_QueryInterface(c, &r_IID_IAudioClient2, (void**)&c2)) || !c2) return false;
+    bool ok = SUCCEEDED(IAudioClient2_SetClientProperties(c2, &p));
+    IAudioClient2_Release(c2);
+    return ok;
+}
+
 /* Exclusive: the device's own formats, best first (drivers take integers more often than the
    float format Windows mixes in), short periods and several of them in the buffer. */
 static IAudioClient* open_exclusive(IMMDevice* dev, const RataWaKey* k, const WAVEFORMATEXTENSIBLE* mix,
@@ -504,7 +534,7 @@ static double level_target(const RataWaStream* s, uint32_t frames)
 {
     double f    = (double)s->hw_sr / (double)s->key.eng_sr;
     double min2 = 2.0 * (double)s->key.buf * f;          /* a larger Buf always means a larger margin */
-    double t    = s->jit * (double)s->hw_sr + 0.5 * s->period;
+    double t    = s->jit * (double)s->hw_sr + s->fall;
     if (s->capture) t += (double)frames * f;
     if (t < min2) t = min2;
     if (!s->capture && t > 0.75 * (double)s->buf_frames) t = 0.75 * (double)s->buf_frames;
@@ -516,6 +546,24 @@ static double head_age(const RataWaStream* s, const WaHead* h, int64_t rp, uint3
 {
     double hz = (double)s->hw_sr * rata_drift_rate(&s->h.drift);
     return now - s->map_t - ((double)(rp - s->map_idx) - rata_rs_delay(h->rs)) / hz - (double)frames / (double)s->key.eng_sr;
+}
+
+/* Looks at the level of every block against its average */
+static void see_fall(RataWaStream* s, double level, double avg, double dt)
+{
+    double d = avg - level;
+    if (s->h.run_s < 1.0) { s->h.run_s += dt; return; }  /* the average is not one yet */
+    if (d > WA_FALL_MAX * (double)s->hw_sr + 0.5 * s->period) return;
+    if (d > s->fall_now) s->fall_now = d;
+    if (d > s->fall) s->fall = d;                        /* at once: the level starts to go up before it runs out */
+    s->seen_s += dt;
+    if (s->seen_s < (s->seen ? WA_SEE : WA_SEE_FIRST)) return;
+    double most = s->fall_now > s->fall_prev ? s->fall_now : s->fall_prev;
+    s->fall      = most > 0.5 * s->period ? most : 0.5 * s->period;
+    s->fall_prev = s->fall_now;
+    s->fall_now  = 0.0;
+    s->seen_s    = 0.0;
+    s->seen      = true;
 }
 
 static HRESULT render_silence(RataWaStream* s, uint32_t n)
@@ -530,7 +578,7 @@ static HRESULT render_silence(RataWaStream* s, uint32_t n)
 
 /* The client for a named device, or for the whole system where Windows has no process loopback */
 static HRESULT open_endpoint(RataWaEnv* env, RataWaStream* s, DWORD flags, REFERENCE_TIME dur,
-                             WAVEFORMATEXTENSIBLE* wf, double* period_s)
+                             WAVEFORMATEXTENSIBLE* wf, double* period_s, bool raw)
 {
     const RataWaKey* key = &s->key;
     HRESULT hr = E_FAIL;
@@ -538,6 +586,7 @@ static HRESULT open_endpoint(RataWaEnv* env, RataWaStream* s, DWORD flags, REFER
     if (!dev) return hr;
     IAudioClient* c = activate(dev, &hr);
     WAVEFORMATEX* m = NULL;
+    s->raw = c && raw && go_raw(c);
     if (c) hr = IAudioClient_GetMixFormat(c, &m);
     if (!c || FAILED(hr) || !m) {
         if (c) IAudioClient_Release(c);
@@ -556,6 +605,7 @@ static HRESULT open_endpoint(RataWaEnv* env, RataWaStream* s, DWORD flags, REFER
         s->excl_refused = !s->exclusive;
     }
     if (s->client) {
+        s->raw = false;
         IAudioClient_Release(c);
         IMMDevice_Release(dev);
         return S_OK;
@@ -611,7 +661,14 @@ RataWaStream* rata_wa_open(RataWaEnv* env, const RataWaKey* key, uint32_t app_pi
             if (FAILED(hr)) { IAudioClient_Release(s->client); s->client = NULL; }
         }
     }
-    if (!s->client && !is_app) hr = open_endpoint(env, s, flags, dur, &wf, &period_s);
+    if (!s->client && !is_app) {
+        hr = open_endpoint(env, s, flags, dur, &wf, &period_s, !s->loop);
+        if (FAILED(hr) && s->raw && s->client) {         /* it said it could */
+            IAudioClient_Release(s->client);
+            s->client = NULL;
+            hr = open_endpoint(env, s, flags, dur, &wf, &period_s, false);
+        }
+    }
     if (!s->client || FAILED(hr)) {
         *why = why_of(hr);
         stream_free(s);
@@ -625,7 +682,8 @@ RataWaStream* rata_wa_open(RataWaEnv* env, const RataWaKey* key, uint32_t app_pi
     s->valid_bits = wf.Format.wBitsPerSample;
     if (wf.Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf.Samples.wValidBitsPerSample) s->valid_bits = wf.Samples.wValidBitsPerSample;
     s->period     = period_s * (double)s->hw_sr;
-    s->jit        = s->exclusive ? WA_JIT_EXCL : WA_JIT_SHARED;
+    s->jit        = WA_JIT;
+    s->fall       = 0.5 * s->period + (s->exclusive ? WA_LATE_EXCL : WA_LATE) * (double)s->hw_sr;
     set_channels(s, mask_of(&wf));
     REFERENCE_TIME lat = 0;
     if (SUCCEEDED(IAudioClient_GetStreamLatency(s->client, &lat)) && lat > 0 && lat < 10000000) s->dev_lat = (double)lat / WA_HNS;
@@ -722,6 +780,7 @@ void rata_wa_info(const RataWaStream* s, RataAudioStreamInfo* o)
     o->state        = rata_wa_lost(s) ? RATA_STREAM_NO_DEVICE : RATA_STREAM_RUNNING;
     o->exclusive    = s->exclusive;
     o->excl_refused = s->excl_refused;
+    o->raw          = s->raw;
     o->is_float     = s->fmt == WA_F32;
     o->sample_rate  = s->hw_sr;
     o->bits         = s->valid_bits;
@@ -778,9 +837,14 @@ static void let_down(WaHead* h, float* lr, uint32_t frames)
     h->last[0] = h->last[1] = 0.0f;
 }
 
-static void grow_margin(RataWaStream* s)
+/* It ran out: by this many seconds, as far as that is known. It counts as a fall, and a little stays for good. */
+static void grow_margin(RataWaStream* s, double by)
 {
-    s->jit *= 1.4;
+    const double hw = (double)s->hw_sr, most = WA_FALL_MAX * hw + 0.5 * s->period;
+    s->fall += (by > 0.002 ? by : 0.002) * hw;
+    if (s->fall > most) s->fall = most;
+    if (s->fall > s->fall_now) s->fall_now = s->fall;
+    s->jit += 0.001;
     if (s->jit > WA_JIT_MAX) s->jit = WA_JIT_MAX;
 }
 
@@ -820,13 +884,17 @@ static void drain(RataWaStream* s, int64_t now)
         int64_t age = now - (int64_t)qpc;
         s->clk_ok = !(fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && qpc != 0 && age > -2000000 && age < 5000000 && (int64_t)qpc > s->clk_t;
         map_time(s, nf, qpc, now);
+        if (s->dry_t > 0.0) {                            /* an input: this one was waited for */
+            grow_margin(s, (double)now / WA_HNS - s->dry_t);
+            s->dry_t = 0.0;
+        }
         if (s->loop_dry) {
             /* Goes on exactly where it stopped: the packet was late. Otherwise nothing was playing. */
             double gap = (double)((int64_t)qpc - s->clk_t) / WA_HNS - (double)(s->wp - s->clk_idx) / (double)s->hw_sr;
             s->loop_dry = false;
             if (s->clk_ok && s->clk_t && fabs(gap) < 0.003) {
                 InterlockedIncrement(&s->under);
-                if (s->h.on && !s->h.primed) grow_margin(s);
+                if (s->h.on && !s->h.primed) grow_margin(s, 0.0);
             }
         }
         if (s->clk_ok) {
@@ -900,6 +968,7 @@ static void head_pull(RataWaStream* s, bool deep, float* out, uint32_t frames, b
         level  = (double)(s->wp - h->rp);
         rata_rs_reset(h->rs);
         rata_drift_restart(&h->drift);
+        h->run_s   = 0.0;
         h->primed  = true;
         h->fade_in = 0u;
     }
@@ -908,7 +977,10 @@ static void head_pull(RataWaStream* s, bool deep, float* out, uint32_t frames, b
     double   age  = head_age(s, h, h->rp, frames, now);
     double   corr = deep ? rata_drift_level(&h->drift, age * hw, h->age * hw, 0.0001 * hw, dt)
                          : rata_drift_level(&h->drift, level, target, WA_SLACK * s->period, dt);
-    if (!deep) h->age += (age - h->age) * (1.0 - exp(-dt / 2.0));
+    if (!deep) {
+        h->age += (age - h->age) * (1.0 - exp(-dt / 2.0));
+        see_fall(s, level, h->drift.level, dt);
+    }
     double   step = s->base * rata_drift_rate(&s->h.drift) * (1.0 + corr);
     uint32_t need = rata_rs_need(h->rs, frames, step);
     uint32_t have = level > 0.0 ? (uint32_t)level : 0u;
@@ -923,7 +995,7 @@ static void head_pull(RataWaStream* s, bool deep, float* out, uint32_t frames, b
         h->primed = false;
         if (!s->loop) {
             InterlockedIncrement(dry ? &s->under : &s->over);
-            if (dry && !deep) grow_margin(s);
+            if (dry && !deep) s->dry_t = now;
         } else if (dry) {
             s->loop_dry = true;
         }
@@ -977,26 +1049,44 @@ void rata_wa_push(RataWaStream* s, const float* in, uint32_t frames, int64_t now
     double target = level_target(s, frames);
 
     if (pad == 0u && s->h.primed) {
-        if (s->pushed > s->key.eng_sr / 2u) {            /* not while the device gets going: it takes a period more */
+        if (s->pushed > 2u * s->key.eng_sr) {            /* not while the device gets going: it takes a period more */
             InterlockedIncrement(&s->under);
-            grow_margin(s);
+            grow_margin(s, 0.0);
             target = level_target(s, frames);
         }
         s->h.primed = false;
     }
-    if (s->pushed <= s->key.eng_sr) s->pushed += frames;
+    if (s->pushed <= 2u * s->key.eng_sr) s->pushed += frames;
     if (!s->h.primed) {
-        if ((double)pad > target) { s->last_pad = pad; return; }         /* too much waiting: let it play */
-        uint32_t fill = (uint32_t)(target - (double)pad);
-        if (FAILED(hr = render_silence(s, fill))) { stream_error(s, hr); return; }
-        pad += fill;
+        /* The device takes a period at a time. Right after it took one the level is at its lowest:
+           half a period under its average. Anywhere else nobody knows where in between it is. */
+        bool   rush = now - s->push_t < (int64_t)(0.25 * WA_HNS * (double)frames / (double)s->key.eng_sr);
+        s->push_t = now;
+        if (rush) { s->last_pad = pad; return; }         /* the engine makes up for lost time: these blocks are late already */
+        bool   took = (double)s->last_pad - (double)pad > 0.25 * s->period;
+        double top  = target + 0.5 * s->period;
+        if (top > (double)s->buf_frames) top = (double)s->buf_frames;
+        double want = took ? target - 0.5 * s->period : top;
+        s->wait_s += (double)frames / (double)s->key.eng_sr;
+        bool   late = s->wait_s * (double)s->hw_sr > 6.0 * s->period + (double)s->buf_frames;       /* it moves in another way */
+        if (late && !took) want = target;
+        if ((double)pad < want) {
+            uint32_t fill = (uint32_t)(want - (double)pad);
+            if (FAILED(hr = render_silence(s, fill))) { stream_error(s, hr); return; }
+            pad += fill;
+        }
+        if ((!took && !late) || (double)pad > want + 0.1 * s->period + 2.0 * (double)frames / s->base) { s->last_pad = pad; return; }
+        s->wait_s = 0.0;
         rata_rs_reset(s->h.rs);
         rata_drift_restart(&s->h.drift);
+        s->h.run_s   = 0.0;
         s->h.primed  = true;
         s->h.fade_in = 0u;
     }
 
     double corr = rata_drift_level(&s->h.drift, (double)pad, target, WA_SLACK * s->period, (double)frames / (double)s->key.eng_sr);
+
+    see_fall(s, (double)pad, s->h.drift.level, (double)frames / (double)s->key.eng_sr);
 
     /* In silence a block more or less is not heard: the level goes back at once */
     float pk = 0.0f;

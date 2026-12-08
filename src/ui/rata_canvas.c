@@ -839,8 +839,8 @@ static void render_var_tabs(RataSurface* s, RECT vp, const RataAppState* st, con
 }
 
 /* Fonts of the cards, one per pixel height, made when first needed. They follow the zoom but stay
-   readable: 11 to 28 px (the kind label a little smaller). */
-#define CARD_FONT_MAX 28
+   readable: 11 to 42 px (the kind label a little smaller). */
+#define CARD_FONT_MAX 42
 static HFONT g_card_font[2][CARD_FONT_MAX + 1];
 
 static HFONT card_font(bool bold, float px, HFONT fallback) {

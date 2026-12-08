@@ -15,8 +15,8 @@
 #define RATA_MAX_LAYOUTS    256
 #define RATA_MAX_DEVICES    256
 #define RATA_MAX_STR        128
-#define RATA_ZOOM_MIN       0.04f
-#define RATA_ZOOM_MAX       2.00f
+#define RATA_ZOOM_MIN       0.01f
+#define RATA_ZOOM_MAX       3.00f
 #define RATA_GRID_STEP      28.0f
 #define RATA_EQ_MAX_PTS     16
 

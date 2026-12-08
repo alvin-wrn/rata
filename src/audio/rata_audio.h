@@ -53,6 +53,7 @@ typedef struct RataAudioStreamInfo {
     int      state;              /* RataStreamState; the rest only while RUNNING */
     bool     exclusive;
     bool     excl_refused;       /* Exclusive was asked for, the device plays shared */
+    bool     raw;                /* Input / Output, shared: without the effects of Windows and of the driver */
     bool     is_float;
     bool     downmix;            /* loopback: every channel folded into stereo */
     uint32_t sample_rate, bits, channels;

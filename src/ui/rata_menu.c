@@ -470,11 +470,12 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_ZOOM: {
             *out_w = 148;
-            for (int p = 20; p <= 200; p += 20) {
+            static const int kPct[] = { 1, 5, 10, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 250, 300 };
+            for (size_t i = 0; i < sizeof(kPct) / sizeof(kPct[0]); ++i) {
+                const int p = kPct[i];
                 wchar_t lbl[16];
                 swprintf(lbl, 16, L"%d%%", p);
-                add_item(out, out_cnt, lbl, 0, false, -1,
-                         (RataMenuAction)(RATA_ACT_ZOOM_20 + (p / 20) - 1), p);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_ZOOM_PCT, p);
                 out[*out_cnt - 1].zoom_pct = p;
             }
             add_sep(out, out_cnt);

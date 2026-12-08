@@ -163,6 +163,15 @@ Signals can be distributed across multiple processing paths, monitored independe
 
 RATA's ASIO driver allows compatible applications to exchange audio with the routing environment.
 
+### Devices as they are
+
+Windows and the drivers often change the sound on their own: loudness, equalizers, noise suppression. RATA opens inputs and outputs in raw mode, so in shared mode the sound arrives and leaves without those effects and the other programs keep playing. The inspector says when a device does not allow it.
+
+- What a device needs waiting in its buffer is measured while it runs instead of being a fixed margin. It comes down when the device is regular and goes up when it is not.
+- The sound of an app is captured after the effects its own output device has on. To capture it untouched, turn off the audio enhancements of that device in Windows.
+
+On the laptop it is developed on, the copy of an app sent back to the same headphones in shared mode went from 80 to 60 ms after the original, with blocks of 64 samples. Most of what is left is Windows capturing the app and mixing it.
+
 ### ASIO buses
 
 Every bus is an ASIO driver of its own, created from the map and registered in Windows with one click.
