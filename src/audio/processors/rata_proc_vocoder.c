@@ -1,7 +1,8 @@
-/* Vocoder (table-driven): the node around rata_vocoder.c. */
+/* Vocoder (table-driven): the node around rata_vocoder.c. The voice of Mix waits as long as the mouth
+   of the instrument takes, so both say the same at once. */
 
 #include "rata_fx_family.h"
-#include "rata_proc.h"
+#include "rata_dry.h"
 #include "audio/rata_vocoder.h"
 
 #include <math.h>
@@ -11,10 +12,10 @@ typedef struct Voc {
     uint32_t     sr;
     RataVocoder* core;
     RataNoteSrc  src;
-    float        s_mix;
-    bool         s_init;
-    float        wet[RATA_PROC_MAX_STEP * 2u];
+    RataDry      dry;
 } Voc;
+
+uint32_t rata_voc_latency(const RataFxSettings* fx, uint32_t sr) { return fx ? rata_vocoder_latency(fx->val[RATA_VOC_P_DELAY], sr) : 0u; }
 
 void* rata_voc_create(uint32_t sr)
 {
@@ -22,7 +23,7 @@ void* rata_voc_create(uint32_t sr)
     if (!d) return NULL;
     d->sr   = sr;
     d->core = rata_vocoder_create(sr);
-    if (!d->core) { free(d); return NULL; }
+    if (!d->core || !rata_dry_alloc(&d->dry, rata_vocoder_latency(RATA_VOCODER_MAX_MS, sr))) { rata_voc_destroy(d); return NULL; }
     return d;
 }
 
@@ -31,6 +32,7 @@ void rata_voc_destroy(void* p)
     Voc* d = (Voc*)p;
     if (!d) return;
     rata_vocoder_destroy(d->core);
+    rata_dry_free(&d->dry);
     free(d);
 }
 
@@ -40,7 +42,7 @@ void rata_voc_reset(void* p)
     if (!d) return;
     rata_vocoder_reset(d->core);
     rata_notesrc_reset(&d->src);
-    d->s_init = false;
+    rata_dry_clear(&d->dry);
 }
 
 void rata_voc_process(void* p, const RataNode* nd, float* lr, uint32_t n, const RataProcCtx* ctx)
@@ -66,18 +68,11 @@ void rata_voc_process(void* p, const RataNode* nd, float* lr, uint32_t n, const 
     q.ref        = v[RATA_VOC_P_REF];
     q.lo_hz      = v[RATA_VOC_P_LO];
     q.hi_hz      = v[RATA_VOC_P_HI];
-    q.delay      = (int)(v[RATA_VOC_P_DELAY] + 0.5f);
+    q.delay_ms   = v[RATA_VOC_P_DELAY];
     q.gain       = powf(10.0f, v[RATA_VOC_P_LEVEL] / 20.0f);
-    const float mix = rata_proc_clampf(v[RATA_VOC_P_MIX] * 0.01f, 0.0f, 1.0f), ks = rata_coef_ms(15.0f, (float)d->sr);
-    if (!d->s_init) { d->s_mix = mix; d->s_init = true; }
-
-    for (uint32_t i = 0; i < n * 2u; ++i) d->wet[i] = lr[i];
-    rata_vocoder_process(d->core, &q, d->wet, ctx ? ctx->sc : NULL, n);
-    for (uint32_t f = 0; f < n; ++f) {
-        d->s_mix += (mix - d->s_mix) * ks;
-        lr[f * 2u]      += d->s_mix * (d->wet[f * 2u]      - lr[f * 2u]);
-        lr[f * 2u + 1u] += d->s_mix * (d->wet[f * 2u + 1u] - lr[f * 2u + 1u]);
-    }
+    rata_dry_take(&d->dry, lr, n);
+    rata_vocoder_process(d->core, &q, lr, ctx ? ctx->sc : NULL, n);
+    rata_dry_blend(&d->dry, lr, n, rata_vocoder_latency(q.delay_ms, d->sr), rata_proc_clampf(v[RATA_VOC_P_MIX] * 0.01f, 0.0f, 1.0f), rata_coef_ms(15.0f, (float)d->sr));
 }
 
 void rata_voc_status(const void* p, RataNoteStatus* o)

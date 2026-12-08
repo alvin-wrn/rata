@@ -865,6 +865,7 @@ static void repair(RataRepair* r)
     } else if (r->use[S_LIM]) {
         set(r, S_LIM, RATA_LIM_CEILING, r->goal.ceiling_db);
         set(r, S_LIM, RATA_LIM_ADAPT, 50.0f);
+        set(r, S_LIM, RATA_LIM_LOOKAHEAD, 1.5f);
         set(r, S_LIM, RATA_LIM_TRUE_PEAK, 1.0f);
         if (r->use[S_LEVEL]) {
             set(r, S_LEVEL, RATA_NRM_TARGET, clampf(fl.lufs, -50.0f, -6.0f));

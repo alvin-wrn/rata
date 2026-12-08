@@ -218,6 +218,7 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->vib_trig_db     = -40.0f;
     nd->vib_wait_s      = 1.0f;
     nd->vib_mix         = 1.0f;
+    nd->vib_delay_ms    = 3.0f;
     rata_eq_init_default(&nd->eq);
     nd->eq.enabled      = proc && pt == RATA_APROC_EQ;
     nd->comp_on         = proc && pt == RATA_APROC_COMPRESSOR;

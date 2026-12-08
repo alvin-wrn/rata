@@ -190,10 +190,15 @@ It started because I wanted to play my guitar as if it were a bass without sacri
 
 - Both channels share the same analysis and the same phases, so the stereo image stays as it was in the original signal.
 - Formants can stay in place or move on their own.
-- The delay can be chosen: 1, 3, 5 (default), 11, or 21 ms. A shorter delay responds faster; a longer one is cleaner, above all with low notes and sustained chords.
+- **Output Delay** is any time from 0.67 to 21 ms (5.3 by default). A shorter delay responds faster; a longer one is cleaner, above all with low notes and sustained chords, and costs less CPU.
 - The dry signal of its Mix control waits as long as the shifted one, so both are heard together.
 
-The original pitch-shifting engine, developed for LAD, still drives Vibrato.
+### Vibrato
+
+**Vibrato** reads the sound faster and slower, with the same reading head as Auto-Tune, so all frequencies arrive together.
+
+- **Output Delay** is any time from 0.5 to 40 ms (3 by default). When it is enough for the whole swing, the waveform is only read faster and slower. With less, whole periods are repeated or skipped to fit. One semitone each way five times a second needs 2.3 ms; slower or wider swings need more.
+- The dry signal of its Dry/Wet control waits as long as the moved one.
 
 ### Auto-Tune
 
@@ -203,7 +208,7 @@ The original pitch-shifting engine, developed for LAD, still drives Vibrato.
 - **Note Hold** keeps a note from flickering between two neighbors.
 - **Keep Formants** and **Formant Shift** control the character of the voice separately from its note.
 - **Listen For** chooses between a single voice and full chords, or decides on its own. The notes of a chord move together.
-- The delay can be chosen: 1, 3, 6 (default), or 12 ms. At 1 ms, low voices average a few milliseconds more, because their periods are longer than the delay.
+- **Output Delay** is any time from 0.5 to 40 ms (6 by default). At 1 ms, low voices average a few milliseconds more, because their periods are longer than the delay.
 - The inspector shows the note it hears and the note it plays.
 
 ### Vocoder
@@ -215,7 +220,7 @@ The original pitch-shifting engine, developed for LAD, still drives Vibrato.
 - Consonants are made apart, so words stay understandable.
 - Background noise can be removed before it reaches the instrument.
 - Harmony, Glide, Formant Shift, Attack, and Release.
-- The sound is never held back, and how fast the instrument follows the voice can be chosen: 1, 3 (default), or 6 ms. These are targets. Measured on speech, they average about 2.5, 4, and 6.5 ms.
+- **Output Delay** is how long the instrument may take to follow the voice: any time from 2.5 to 8.5 ms (4 by default), as it averages on speech. The voice of its Mix control waits as long, so both say the same at once.
 
 ### Where their notes come from
 
@@ -265,6 +270,21 @@ The implementation explores:
 Rather than relying exclusively on spectral reconstruction, the processor uses the analysis to control filters operating on the audio signal.
 
 The intention is to provide useful noise reduction while retaining control over processing latency and behavior.
+
+### Output delay
+
+Some processors sound better when they can wait for what comes next. How long they wait is always a setting, and the choice between quality and time is yours.
+
+| Processor | Setting | Default |
+|---|---|---|
+| Pitch, Auto-Tune, Vocoder, Vibrato | Output Delay | 5.3, 6, 4, and 3 ms |
+| Compressor, Limiter, Gate, Transient Shaper, Noise Reduction | Lookahead (Output Delay) | 0 ms |
+| Limiter, peaks between samples | True Peak, 0.25 ms more at 48 kHz | Off |
+| Overdrive, Distortion, Fuzz, Mic Placement | Oversampling, 0 to 0.13 ms at 48 kHz | The one in each |
+
+Every other processor works without delay. RATA knows the delay of each one, and parallel paths of the same sound wait for each other.
+
+In the Limiter, lookahead brings the level down before a peak instead of at the peak. With peaks 6 dB over the ceiling and a 200 Hz tone, distortion measured -42 dB without it, -67 dB with 1.5 ms, and none with 3 ms. No sample goes over the ceiling in any case.
 
 ## Master FX and sound design
 

@@ -246,13 +246,18 @@ static bool load_fx_key(RataNode* nd, const char* k, const char* v) {
         return false;
     }
     if (strncmp(k, "fx_", 3) != 0) return false;
-    if (def->proc_type == RATA_APROC_PITCH && nd->kind == RATA_NODE_AUDIO_PROC && strcmp(k, "fx_delay") == 0) {
-        rata_fx_set_value(&nd->fx, def, RATA_PTX_DELAY, (float)(atoi(v) + 2));   /* 5, 11 and 21 ms, before 1 and 3 existed */
-        return true;
-    }
-    if (def->proc_type == RATA_APROC_AUTOTUNE && nd->kind == RATA_NODE_AUDIO_PROC && strcmp(k, "fx_delay") == 0) {
-        rata_fx_set_value(&nd->fx, def, RATA_ATN_DELAY, (float)(atoi(v) + 1));   /* 3, 6 and 12 ms, before 1 existed */
-        return true;
+    if (nd->kind == RATA_NODE_AUDIO_PROC && (strcmp(k, "fx_delay") == 0 || strcmp(k, "fx_latency") == 0)) {
+        /* Before any time could be asked for, one of these ("delay": without the shortest) */
+        static const float kPtx[] = { 1.3333f, 2.6667f, 5.3333f, 10.6667f, 21.3333f }, kAtn[] = { 1.0f, 3.0f, 6.0f, 12.0f }, kVoc[] = { 2.5f, 4.0f, 6.5f };     /* it said 1, 3 and 6, and took this */
+        const bool   first = k[3] == 'd';
+        const int    t = def->proc_type, par = t == RATA_APROC_PITCH ? RATA_PTX_DELAY : t == RATA_APROC_AUTOTUNE ? RATA_ATN_DELAY : RATA_VOC_P_DELAY;
+        const float* ms = t == RATA_APROC_PITCH ? kPtx : t == RATA_APROC_AUTOTUNE ? kAtn : t == RATA_APROC_VOCODER && !first ? kVoc : NULL;
+        const int    n = t == RATA_APROC_PITCH ? 5 : t == RATA_APROC_AUTOTUNE ? 4 : 3;
+        if (ms) {
+            int i = atoi(v) + (first ? (t == RATA_APROC_PITCH ? 2 : 1) : 0);
+            rata_fx_set_value(&nd->fx, def, par, ms[i < 0 ? 0 : i >= n ? n - 1 : i]);
+            return true;
+        }
     }
     for (int i = 0; i < def->n_params; ++i) {
         if (strcmp(k + 3, def->params[i].key) != 0) continue;
@@ -455,6 +460,7 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "vib_trig") == 0)       nd->vib_trig_db = parse_clamped(v, -60.0f, 0.0f, -40.0f);
     else if (strcmp(k, "vib_wait") == 0)       nd->vib_wait_s = parse_clamped(v, 0.05f, 5.0f, 1.0f);
     else if (strcmp(k, "vib_mix") == 0)        nd->vib_mix = parse_mix_val(v);
+    else if (strcmp(k, "vib_delay") == 0)      nd->vib_delay_ms = parse_clamped(v, 0.5f, 40.0f, 3.0f);
     /* Pitch, Auto-Tune */
     else if (load_old_pitch_key(nd, k, v)) {}
     else if (load_old_autotune_key(nd, k, v)) {}
@@ -1166,9 +1172,9 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
             if (nd->at_midi_ch) fprintf(f, "at_midi_ch=%u\n", (unsigned)nd->at_midi_ch);
             break;
         case RATA_APROC_VIBRATO:
-            fprintf(f, "vib_on=%d\nvib_min=%.2f\nvib_max=%.2f\nvib_unit=%d\nvib_ms=%.1f\nvib_bpm=%.1f\nvib_trig_on=%d\nvib_trig=%.2f\nvib_wait=%.2f\nvib_mix=%.3f\n",
+            fprintf(f, "vib_on=%d\nvib_min=%.2f\nvib_max=%.2f\nvib_unit=%d\nvib_ms=%.1f\nvib_bpm=%.1f\nvib_trig_on=%d\nvib_trig=%.2f\nvib_wait=%.2f\nvib_mix=%.3f\nvib_delay=%.3f\n",
                     nd->vib_on ? 1 : 0, nd->vib_min_st, nd->vib_max_st, (int)nd->vib_rate_unit, nd->vib_rate_ms,
-                    nd->vib_rate_bpm, nd->vib_trig_on ? 1 : 0, nd->vib_trig_db, nd->vib_wait_s, nd->vib_mix);
+                    nd->vib_rate_bpm, nd->vib_trig_on ? 1 : 0, nd->vib_trig_db, nd->vib_wait_s, nd->vib_mix, nd->vib_delay_ms);
             break;
         default:
             save_fx(f, nd);

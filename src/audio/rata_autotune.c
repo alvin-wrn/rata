@@ -34,7 +34,7 @@
 #define HFFT   1024             /* design of the formant filter */
 #define FIRN   384
 
-static const float kDelayMs[RATA_AUTOTUNE_DELAYS] = { 1.0f, 3.0f, 6.0f, 12.0f };
+#define LEAST  (TAPS / 2 + 1)   /* samples the head needs ahead */
 static const float kCut[CUTS] = { 1.0f, 0.86f, 0.72f, 0.58f, 0.43f, 0.28f };
 
 struct RataAutotune {
@@ -52,6 +52,8 @@ struct RataAutotune {
     float     *sinc;            /* CUTS x (PHASES + 1) x TAPS */
     int        cut;
     float      rate;
+    double     want;            /* delay in use, samples; 0 = none yet */
+    bool       moved;           /* it is another one, the head still has to go there */
 
     /* The correction */
     bool       on;              /* there is a pitch */
@@ -148,6 +150,8 @@ void rata_autotune_reset(RataAutotune* a)
     a->fade = 0;
     a->cut  = 0;
     a->rate = 1.0f;
+    a->want = 0.0;
+    a->moved = false;
     a->on   = a->is_chord = false;
     a->cur = a->slow = a->dec = a->mid = a->hi = a->lo = a->cor = a->c = a->chord = a->st_in = a->st_out = a->tr_slope = 0.0f;
     a->age = a->leap = a->quiet = 0;
@@ -155,9 +159,11 @@ void rata_autotune_reset(RataAutotune* a)
     a->tr_last = 0;
 }
 
-uint32_t rata_autotune_latency(int delay, uint32_t sr)
+uint32_t rata_autotune_latency(float ms, uint32_t sr)
 {
-    return (uint32_t)(kDelayMs[delay < 0 ? 0 : delay >= RATA_AUTOTUNE_DELAYS ? RATA_AUTOTUNE_DELAYS - 1 : delay] * 0.001f * (float)sr + 0.5f);
+    ms = ms > RATA_AUTOTUNE_MIN_MS ? (ms < RATA_AUTOTUNE_MAX_MS ? ms : RATA_AUTOTUNE_MAX_MS) : RATA_AUTOTUNE_MIN_MS;
+    const uint32_t n = (uint32_t)(ms * 0.001f * (float)sr + 0.5f);
+    return n > LEAST ? n : LEAST + 1u;
 }
 
 void rata_autotune_status(const RataAutotune* a, RataAutotuneStatus* o)
@@ -532,31 +538,140 @@ static void formants_step(RataAutotune* a, const RataAutotuneParams* q, const Ra
 
 /* ---- */
 
+static void set_delay(RataAutotune* a, float ms)
+{
+    const double want = (double)rata_autotune_latency(ms, (uint32_t)a->sr);
+    if (a->want > 0.0 && want != a->want) a->moved = true;
+    a->want = want;
+    if (a->pos < (double)a->now - (double)a->size * 0.5) { a->pos = (double)a->now - want; a->fade = 0; a->moved = false; }
+}
+
+static void store(RataAutotune* a, const float* lr, float* mono, uint32_t m)
+{
+    const int mask = a->size - 1;
+    for (uint32_t i = 0; i < m; ++i) {
+        float l = lr[i * 2u], r = lr[i * 2u + 1u];
+        if (!isfinite(l)) l = 0.0f;
+        if (!isfinite(r)) r = 0.0f;
+        const int p = (int)((a->now + i) & mask);
+        a->hl[p] = a->hl[p + a->size] = l;
+        a->hr[p] = a->hr[p + a->size] = r;
+        a->hm[p] = a->hm[p + a->size] = mono[i] = 0.5f * (l + r);
+    }
+    a->now += m;
+}
+
+/* m samples are about to be read at r0..r1: too near the newest sound, or too far from it? */
+static void stay(RataAutotune* a, const RataVoiceInfo* v, float r0, float r1, uint32_t m)
+{
+    if (a->fade != 0) return;
+    const double want = a->want, least = LEAST, d = (double)(a->now - (int64_t)m) - a->pos;        /* delay now */
+    if (a->moved) { a->moved = false; settle(a, want + (double)m); return; }
+    const float  up = r1 > r0 ? r1 : r0, run = (float)m * fabsf(up - 1.0f);
+    float room = (float)(2.0 * (want - least));                         /* how far a jump may go and stay around the middle */
+    const float half = 0.5f * (v->voiced ? whole(a, v, room) : room);
+    const double low = want - half > least ? want - half : least;
+    if (v->sure_noise && !v->voiced && fabsf(r1 - 1.0f) < 0.003f && fabs(d - want) > 0.0007 * (double)a->sr) settle(a, want + (double)m);
+    else if (r1 > 1.0f) {
+        const double hard = least + run + (double)(up - 1.0f) * fmaxf(v->voiced ? v->period : 0.0f, 0.008f * a->sr) * 0.5 + 1.0;
+        if (d < (low > hard ? low : hard)) jump(a, v, true, room, d < hard + 2.0 * run || v->voiced);
+    } else if (r1 < 1.0f) {
+        const double high = low + 2.0 * half + run + 2.0;
+        if (d > high) jump(a, v, false, room, d > high + 0.25 * want || v->voiced);
+    }
+}
+
+/* The last m samples stored, heard while the speed goes to r1 */
+static void read_out(RataAutotune* a, float* lr, uint32_t m, float r1)
+{
+    const int64_t t0 = a->now - (int64_t)m;
+    const float   dr = (r1 - a->rate) / (float)m;
+    for (uint32_t i = 0; i < m; ++i) {
+        a->rate += dr;
+        const double lim = (double)(t0 + (int64_t)i) - (double)LEAST + 1.0;
+        float l, r;
+        if (a->pos > lim) a->pos = lim;
+        read_at(a, a->pos, &l, &r);
+        if (a->fade > 0) {
+            float l2, r2;
+            if (a->old > lim) a->old = lim;
+            read_at(a, a->old, &l2, &r2);
+            const float u = (float)a->fade / (float)(a->fade_n + 1), g = 0.5f - 0.5f * cosf(0.5f * PI2 * u), h = 1.0f - g;
+            const float k = 1.0f / sqrtf(g * g + h * h + 2.0f * a->rho * g * h);
+            l = k * (h * l + g * l2); r = k * (h * r + g * r2);
+            a->old += a->rate;
+            --a->fade;
+        }
+        a->pos += a->rate;
+        lr[i * 2u] = l; lr[i * 2u + 1u] = r;
+    }
+    a->rate = r1;
+}
+
+static void pick_cut(RataAutotune* a, float r1)
+{
+    a->cut = 0;
+    for (int c = 1; c < CUTS; ++c) if (r1 * kCut[c - 1] > 1.06f) a->cut = c;
+}
+
+void rata_autotune_vibrato(RataAutotune* a, const RataVibratoParams* q, double* phase, float* lr, uint32_t frames)
+{
+    if (!a || !q || !lr) return;
+    set_delay(a, q->delay_ms);
+    const float  mid = 0.5f * (q->lo + q->hi), amp = 0.5f * fabsf(q->hi - q->lo), hz = q->hz > 0.01f ? q->hz : 0.01f;
+    const float  k = 0.0577622650f * amp, w = PI2 * hz / a->sr;
+    const double swing = (double)(k / w);                                       /* samples each way */
+    /* A vibrato around the note goes and comes back: the delay swings around the one asked for. The
+       average speed of equal steps up and down is a hair over 1 (1.4 cents with a semitone each way):
+       without it the head would creep forward and have to jump now and then. */
+    const float  mean = powf(2.0f, mid / 12.0f) * (1.0f + 0.25f * k * k * (1.0f + 0.0625f * k * k));
+    const bool   loop = fabsf(mean - 1.0f) < 0.002f && a->want - swing > (double)LEAST + 2.0;
+    if (q->start && q->on && loop) a->moved = true;                             /* nothing was sounding: to the start of the swing */
+    while (frames > 0u) {
+        uint32_t m = 32u * (uint32_t)a->mul;
+        if (!loop && rata_voice_left(a->voice) < m) m = rata_voice_left(a->voice);
+        if (m > frames) m = frames;
+        float mono[128];
+        RataVoiceInfo v;
+        memset(&v, 0, sizeof(v));
+        store(a, lr, mono, m);
+        if (!loop) { rata_voice_feed(a->voice, mono, m); rata_voice_info(a->voice, &v); }
+
+        float r1 = 1.0f;
+        const double aim = a->want + (double)m + (loop && q->on ? swing * cos(*phase) : 0.0);      /* as the piece begins */
+        if (q->on) {
+            *phase += (double)w * (double)m;
+            while (*phase >= 6.283185307179586) *phase -= 6.283185307179586;
+            r1 = powf(2.0f, (mid + amp * (float)sin(*phase)) / 12.0f);
+        }
+        if (loop) {
+            const double d = (double)a->now - a->pos;
+            if (q->on) r1 /= mean;
+            if (a->moved && a->fade == 0) { a->moved = false; settle(a, aim); }
+            else if (a->fade == 0) {                                            /* what is left of a change of settings goes slowly */
+                double e = (d - aim) / (0.15 * (double)a->sr);
+                r1 += (float)(e > 0.02 ? 0.02 : e < -0.02 ? -0.02 : e);
+            }
+        } else stay(a, &v, a->rate, r1, m);
+        pick_cut(a, r1);
+        read_out(a, lr, m, r1);
+        lr += m * 2u;
+        frames -= m;
+    }
+}
+
 void rata_autotune_process(RataAutotune* a, const RataAutotuneParams* q, float* lr, uint32_t frames)
 {
     if (!a || !q || !lr) return;
-    const double want  = (double)rata_autotune_latency(q->delay, (uint32_t)a->sr);
-    const double least = TAPS / 2 + 1;
+    set_delay(a, q->delay_ms);
     rata_voice_range(a->voice, q->lo_hz, q->hi_hz);
-    if (a->pos < (double)a->now - (double)a->size * 0.5) { a->pos = (double)a->now - want; a->fade = 0; }
 
     while (frames > 0u) {
         uint32_t m = rata_voice_left(a->voice);
         if (m > frames) m = frames;
-        const int mask = a->size - 1;
         float mono[1024];
         if (m > 1024u) m = 1024u;
-        for (uint32_t i = 0; i < m; ++i) {
-            float l = lr[i * 2u], r = lr[i * 2u + 1u];
-            if (!isfinite(l)) l = 0.0f;
-            if (!isfinite(r)) r = 0.0f;
-            const int p = (int)((a->now + i) & mask);
-            a->hl[p] = a->hl[p + a->size] = l;
-            a->hr[p] = a->hr[p + a->size] = r;
-            a->hm[p] = a->hm[p + a->size] = mono[i] = 0.5f * (l + r);
-        }
-        const int64_t t0 = a->now;
-        a->now += m;
+        store(a, lr, mono, m);
         RataVoiceInfo v;
         if (rata_voice_feed(a->voice, mono, m)) {
             decide(a, q);
@@ -565,49 +680,10 @@ void rata_autotune_process(RataAutotune* a, const RataAutotuneParams* q, float* 
         }
         rata_voice_info(a->voice, &v);
 
-        /* Speed over this piece */
-        const float r0 = a->rate, r1 = powf(2.0f, track_at(a, a->pos + (double)m * a->rate) / 12.0f);
-        a->cut = 0;
-        for (int c = 1; c < CUTS; ++c) if (r1 * kCut[c - 1] > 1.06f) a->cut = c;
-
-        /* Too near the newest sound, or too far from it? */
-        if (a->fade == 0) {
-            const double d = (double)t0 - a->pos;                               /* delay now */
-            const float  up = r1 > r0 ? r1 : r0, run = (float)m * fabsf(up - 1.0f);
-            float room = (float)(2.0 * (want - least));                         /* how far a jump may go and stay around the middle */
-            const float half = 0.5f * (v.voiced ? whole(a, &v, room) : room);
-            const double low = want - half > least ? want - half : least;
-            if (v.sure_noise && !v.voiced && fabsf(r1 - 1.0f) < 0.003f && fabs(d - want) > 0.0007 * (double)a->sr) settle(a, want + (double)m);
-            else if (r1 > 1.0f) {
-                const double hard = least + run + (double)(up - 1.0f) * fmaxf(v.voiced ? v.period : 0.0f, 0.008f * a->sr) * 0.5 + 1.0;
-                if (d < (low > hard ? low : hard)) jump(a, &v, true, room, d < hard + 2.0 * run || v.voiced);
-            } else if (r1 < 1.0f) {
-                const double high = low + 2.0 * half + run + 2.0;
-                if (d > high) jump(a, &v, false, room, d > high + 0.25 * want || v.voiced);
-            }
-        }
-
-        const float dr = (r1 - r0) / (float)m;
-        for (uint32_t i = 0; i < m; ++i) {
-            a->rate += dr;
-            const double lim = (double)(t0 + (int64_t)i) - least + 1.0;
-            float l, r;
-            if (a->pos > lim) a->pos = lim;
-            read_at(a, a->pos, &l, &r);
-            if (a->fade > 0) {
-                float l2, r2;
-                if (a->old > lim) a->old = lim;
-                read_at(a, a->old, &l2, &r2);
-                const float u = (float)a->fade / (float)(a->fade_n + 1), g = 0.5f - 0.5f * cosf(0.5f * PI2 * u), h = 1.0f - g;
-                const float k = 1.0f / sqrtf(g * g + h * h + 2.0f * a->rho * g * h);
-                l = k * (h * l + g * l2); r = k * (h * r + g * r2);
-                a->old += a->rate;
-                --a->fade;
-            }
-            a->pos += a->rate;
-            lr[i * 2u] = l; lr[i * 2u + 1u] = r;
-        }
-        a->rate = r1;
+        const float r1 = powf(2.0f, track_at(a, a->pos + (double)m * a->rate) / 12.0f);        /* speed over this piece */
+        pick_cut(a, r1);
+        stay(a, &v, a->rate, r1, m);
+        read_out(a, lr, m, r1);
         formants(a, lr, m);
         lr += m * 2u;
         frames -= m;

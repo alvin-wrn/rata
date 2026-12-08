@@ -35,7 +35,10 @@ static const float kDivBeats[RATA_FX_DIV_COUNT] = {
     0.5f, 1.0f / 3.0f, 0.375f, 0.25f, 1.0f / 6.0f, 0.1875f, 0.125f, 1.0f / 12.0f, 0.0625f
 };
 
-static const char* const kOs[]     = { "Off (1x)", "2x", "4x", "8x", "16x" };
+/* Processors that need time say how much with one setting: Output Delay, Lookahead or, where it comes
+   from the filters (0 to 0.125 ms at 48 kHz), Oversampling */
+#define LA_LABEL "Lookahead (Output Delay)"
+static const char* const kOs[]     = { "Off (1x), no delay", "2x, 0.08 ms delay", "4x, 0.10 ms delay", "8x, 0.13 ms delay", "16x, 0.13 ms delay" };
 static const char* const kSync[]   = { "Milliseconds", "Tempo (BPM)" };
 static const char* const kStages[] = { "1", "2", "3", "4" };
 static const char* const kDlyModes[] = { "Stereo", "Ping-Pong", "Mono" };
@@ -217,6 +220,7 @@ static const RataFxParamDesc kMicParams[] = {
     NUM("room", "Room", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Output"),
     TOG("time_of_flight", "Time of Flight", 0, -1, 0, NULL),
     TOG("level_comp", "Distance Level Comp", 1, -1, 0, NULL),
+    CHO("os", "Oversampling", kOs, 1, -1, 0, NULL),
     NUM("output", "Output", "dB", 2, 0, 0.0f, -24.0f, 12.0f, -60.0f, 24.0f, -1, 0, NULL),
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
@@ -235,7 +239,7 @@ static const RataFxParamDesc kTrsParams[] = {
     NUM("sustain_time", "Sustain Length", "ms", 0, 1, 250.0f, 20.0f, 2000.0f, 5.0f, 10000.0f, -1, 0, NULL),
     NUM("sensitivity", "Sensitivity", "dB", 2, 0, 12.0f, 3.0f, 30.0f, 1.0f, 48.0f, -1, 0, NULL),
     NUM("smoothing", "Gain Smoothing", "ms", 2, 1, 1.0f, 0.1f, 20.0f, 0.05f, 100.0f, -1, 0, NULL),
-    NUM("lookahead", "Lookahead", "ms", 2, 1, 0.0f, 0.0f, 5.0f, 0.0f, 20.0f, -1, 0, NULL),
+    NUM("lookahead", LA_LABEL, "ms", 2, 1, 0.0f, 0.0f, 5.0f, 0.0f, 20.0f, -1, 0, NULL),
     NUMW(RATA_FXW_RANGE, "detect_low_cut", "Detect Low Cut", "Hz", 0, 1, 10.0f, 10.0f, 2000.0f, 10.0f, 10000.0f, -1, 0, "Detection"),
     NUMW(RATA_FXW_RANGE_HI, "detect_high_cut", "Detect High Cut", "Hz", 0, 1, 20000.0f, 200.0f, 20000.0f, 50.0f, 22000.0f, -1, 0, NULL),
     NUMW(RATA_FXW_RANGE, "band_low", "Band Low", "Hz", 0, 1, 10.0f, 10.0f, 2000.0f, 10.0f, 10000.0f, -1, 0, "Band"),
@@ -263,7 +267,7 @@ static const RataFxParamDesc kCmpParams[] = {
     NUM("sc_low_cut", "Sidechain Low Cut", "Hz", 0, 1, 20.0f, 20.0f, 500.0f, 20.0f, 2000.0f, -1, 0, NULL),
     NUM("sc_high_cut", "Sidechain High Cut", "Hz", 0, 1, 20000.0f, 500.0f, 20000.0f, 100.0f, 20000.0f, -1, 0, NULL),
     NUM("link", "Stereo Link", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
-    NUM("lookahead", "Lookahead", "ms", 2, 1, 0.0f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
+    NUM("lookahead", LA_LABEL, "ms", 2, 1, 0.0f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
     TOG("sc_listen", "Hear the Detector", 0, -1, 0, NULL),
     NUM("up_range", "Raise Quiet Sounds Up To", "dB", 1, 0, 0.0f, 0.0f, 24.0f, 0.0f, 48.0f, -1, 0, "Upward"),
     NUM("up_threshold", "Below", "dB", 1, 0, -40.0f, -80.0f, 0.0f, -100.0f, 0.0f, RATA_CMP_UP_RANGE, 0, NULL),
@@ -281,9 +285,9 @@ static const RataFxParamDesc kLimParams[] = {
     NUMW(RATA_FXW_DIAL, "knee", "Knee", "dB", 1, 0, 0.0f, 0.0f, 12.0f, 0.0f, 24.0f, -1, 0, NULL),
     NUM("release", "Release", "ms", 1, 1, 60.0f, 1.0f, 1000.0f, 0.5f, 5000.0f, -1, 0, "Timing"),
     NUMW(RATA_FXW_DIAL, "adaptive", "Adaptive Release", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
-    NUM("lookahead", "Lookahead", "ms", 2, 1, 1.5f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
+    NUM("lookahead", LA_LABEL, "ms", 2, 1, 0.0f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
     NUM("link", "Stereo Link", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
-    TOG("true_peak", "Limit Peaks Between Samples (True Peak)", 1, -1, 0, NULL),
+    TOG("true_peak", "True Peak, Between Samples (+0.25 ms)", 0, -1, 0, NULL),
 };
 typedef char kChk7[(NCH(kLimParams) == RATA_LIM_COUNT) ? 1 : -1];
 
@@ -363,7 +367,7 @@ static const RataFxParamDesc kDnsParams[] = {
     NUM("adapt", "Follows Changes In", "s", 1, 1, 3.0f, 0.5f, 20.0f, 0.2f, 120.0f, RATA_DNS_PROFILE, 1u << RATA_DNSP_FOLLOW, NULL),
     NUMW(RATA_FXW_RANGE, "range_lo", "From", "Hz", 0, 1, 20.0f, 20.0f, 20000.0f, 10.0f, 20000.0f, -1, 0, "Range"),
     NUMW(RATA_FXW_RANGE_HI, "range_hi", "To", "Hz", 0, 1, 20000.0f, 20.0f, 20000.0f, 10.0f, 24000.0f, -1, 0, NULL),
-    NUM("lookahead", "Lookahead", "ms", 1, 1, 0.0f, 0.0f, 20.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
+    NUM("lookahead", LA_LABEL, "ms", 1, 1, 0.0f, 0.0f, 20.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
     NUM("hum", "Hum Removal", "dB", 1, 0, 0.0f, 0.0f, 48.0f, 0.0f, 80.0f, -1, 0, "Hum"),
     NUM("hum_freq", "Mains Frequency", "Hz", 2, 0, 50.0f, 49.0f, 61.0f, 20.0f, 400.0f, RATA_DNS_HUM, 0, NULL),
     NUMW(RATA_FXW_STEPS, "hum_harmonics", "Harmonics", "", 0, 0, 6.0f, 1.0f, 16.0f, 1.0f, 24.0f, RATA_DNS_HUM, 0, NULL),
@@ -375,19 +379,17 @@ static const RataFxCurveDesc kDnsCurves[] = {
     { "weight", "Reduction by Frequency", RATA_FXC_EQ, -1, 0 },
 };
 /* ---- Pitch ---------------------------------------------------------------------------------- */
-static const char* const kPtxDelay[] = { "1 ms", "3 ms", "5 ms", "11 ms", "21 ms" };
 static const RataFxParamDesc kPtxParams[] = {
     NUM("shift", "Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -48.0f, 48.0f, -1, 0, NULL),
     TOG("keep_formants", "Keep Formants", 0, -1, 0, "Voice"),
     NUM("formant", "Formant Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -24.0f, 24.0f, RATA_PTX_KEEP, 1u << 1, NULL),
-    CHO("latency", "Delay", kPtxDelay, 2, -1, 0, "Output"),    /* "delay" in files: the three it had before (load_fx_key) */
+    NUM("output_delay", "Output Delay", "ms", 2, 1, 5.33f, 0.67f, 21.33f, 0.67f, 21.34f, -1, 0, "Output"),    /* "delay" and "latency" in old files: one of a few (load_fx_key) */
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
 typedef char kChkPtx[(NCH(kPtxParams) == RATA_PTX_COUNT) ? 1 : -1];
 
 /* ---- Auto-Tune ------------------------------------------------------------------------------ */
 static const char* const kAtnListen[] = { "Auto", "Voice", "Chords" };
-static const char* const kAtnDelay[]  = { "1 ms", "3 ms", "6 ms", "12 ms" };
 static const RataFxParamDesc kAtnParams[] = {
     TOG("played", "Played", 0, -2, 0, NULL),
     NUM("tune", "Tune", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Correction"),
@@ -401,13 +403,12 @@ static const RataFxParamDesc kAtnParams[] = {
     NUMW(RATA_FXW_RANGE, "voice_low", "Lowest Note", "Hz", 0, 1, 65.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, RATA_ATN_LISTEN, 3u, NULL),
     NUMW(RATA_FXW_RANGE_HI, "voice_high", "Highest Note", "Hz", 0, 1, 1100.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, RATA_ATN_LISTEN, 3u, NULL),
     NUM("reference", "Reference A4", "Hz", 1, 0, 440.0f, 415.0f, 466.0f, 390.0f, 494.0f, -1, 0, NULL),
-    CHO("latency", "Delay", kAtnDelay, 2, -1, 0, "Output"),    /* "delay" in files: without 1 ms (load_fx_key) */
+    NUM("output_delay", "Output Delay", "ms", 2, 1, 6.0f, 0.5f, 20.0f, 0.5f, 40.0f, -1, 0, "Output"),
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
 
 /* ---- Vocoder -------------------------------------------------------------------------------- */
 static const char* const kVocCarrier[] = { "Saw", "Square", "Strings", "Noise", "Sidechain" };
-static const char* const kVocDelay[]   = { "1 ms", "3 ms", "6 ms" };
 static const char* const kVocHarmony[] = { "One Note", "Octave", "Fifth", "Triad", "Seventh" };
 #define VNOTES 7u       /* carriers with notes */
 static const RataFxParamDesc kVocParams[] = {
@@ -428,7 +429,7 @@ static const RataFxParamDesc kVocParams[] = {
     NUMW(RATA_FXW_RANGE, "voice_low", "Lowest Note", "Hz", 0, 1, 65.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, -1, 0, "Listening"),
     NUMW(RATA_FXW_RANGE_HI, "voice_high", "Highest Note", "Hz", 0, 1, 1100.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, -1, 0, NULL),
     NUM("reference", "Reference A4", "Hz", 1, 0, 440.0f, 415.0f, 466.0f, 390.0f, 494.0f, RATA_VOC_P_CARRIER, VNOTES, NULL),
-    CHO("latency", "Delay", kVocDelay, 1, -1, 0, "Output"),
+    NUM("output_delay", "Output Delay", "ms", 2, 1, 4.0f, 2.5f, 8.5f, 2.5f, 8.5f, -1, 0, "Output"),
     NUM("level", "Level", "dB", 1, 0, 0.0f, -24.0f, 24.0f, -60.0f, 48.0f, -1, 0, NULL),
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
@@ -452,7 +453,7 @@ static const RataFxParamDesc kGteParams[] = {
     NUMW(RATA_FXW_RANGE, "detect_low_cut", "Detect Low Cut", "Hz", 0, 1, 10.0f, 10.0f, 2000.0f, 10.0f, 10000.0f, -1, 0, "Detector"),
     NUMW(RATA_FXW_RANGE_HI, "detect_high_cut", "Detect High Cut", "Hz", 0, 1, 20000.0f, 200.0f, 20000.0f, 50.0f, 22000.0f, -1, 0, NULL),
     NUM("link", "Stereo Link", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
-    NUM("lookahead", "Lookahead", "ms", 2, 1, 0.0f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
+    NUM("lookahead", LA_LABEL, "ms", 2, 1, 0.0f, 0.0f, 10.0f, 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS, -1, 0, NULL),
     TOG("sc_listen", "Hear the Detector", 0, -1, 0, NULL),
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Output"),
 };

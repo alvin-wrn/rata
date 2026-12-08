@@ -415,6 +415,7 @@ typedef struct RataNode {
     float           vib_trig_db;     /* -60.0f..0.0f dB (default -40.0f) */
     float           vib_wait_s;      /* 0.05f..5.0f s (default 1.0f) */
     float           vib_mix;         /* 0.0f..1.0f */
+    float           vib_delay_ms;    /* 0.5f..40.0f: sound the reading head has to move in */
     RataEqCurve  eq;            /* eq.enabled is the EQ bypass switch */
     bool         comp_on;
     float        comp_thresh_db;

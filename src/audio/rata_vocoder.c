@@ -37,14 +37,16 @@
 #define WARP    600.0f
 #define PINK    5.3f            /* ln(F_HI / F_LO) */
 
-/* What each delay does to be in time */
+/* What each delay does to be in time, and in between what is between them. ms: what it takes
+   on speech, on average, from the voice to the instrument */
 typedef struct Speed {
+    float ms;
     float left;                 /* ms: lateness of the measurement that is not made up for */
     float noise;                /* ms: window where there is no note */
     float width;                /* Hz: narrowest band that listens to the voice */
     float less;                 /* ms: taken from Release */
 } Speed;
-static const Speed kSpeed[RATA_VOCODER_DELAYS] = { { -1.0f, 1.0f, 220.0f, 5.0f }, { 1.5f, 3.0f, 150.0f, 3.6f }, { 6.0f, 5.0f, 0.0f, 0.0f } };
+static const Speed kSpeed[] = { { 2.5f, -1.0f, 1.0f, 220.0f, 5.0f }, { 4.0f, 1.5f, 3.0f, 150.0f, 3.6f }, { 6.5f, 6.0f, 5.0f, 0.0f, 0.0f }, { 8.5f, 12.0f, 8.0f, 0.0f, 0.0f } };
 
 typedef struct Bank { float g1[NB], a1[NB], b1[NB], c1[NB], g2[NB], a2[NB], b2[NB], c2[NB]; } Bank;
 typedef struct BankState { float s[4][NB]; } BankState;
@@ -64,7 +66,7 @@ struct RataVocoder {
 
     int        nb, want;        /* bands in use */
     Bank       bank, ear;       /* for the instrument, and for the voice */
-    int        delay;
+    Speed      sp;
     float      wide[NB], late[NB];     /* of what is heard, the part of the band; and ms the filter takes */
     float      f[NB], width[NB], edge[NB + 1], sign[NB];
     BankState  sv, sl, sr_, sn;
@@ -122,17 +124,30 @@ static void band(Bank* b, int i, double lo, double hi, float sr)
     section((float)wb, (float)kb, (float)(bw * bw / (ka * wa * kb * wb)), &b->g2[i], &b->a2[i], &b->b2[i], &b->c2[i]);
 }
 
+static float delay_in(float ms) { return ms > RATA_VOCODER_MIN_MS ? (ms < RATA_VOCODER_MAX_MS ? ms : RATA_VOCODER_MAX_MS) : RATA_VOCODER_MIN_MS; }
+
+static Speed speed_of(float ms)
+{
+    ms = delay_in(ms);
+    int i = 0;
+    while (i < 2 && ms > kSpeed[i + 1].ms) ++i;
+    const Speed *a = &kSpeed[i], *b = a + 1;
+    const float  u = (ms - a->ms) / (b->ms - a->ms);
+    return (Speed){ ms, a->left + u * (b->left - a->left), a->noise + u * (b->noise - a->noise), a->width + u * (b->width - a->width), a->less + u * (b->less - a->less) };
+}
+
+uint32_t rata_vocoder_latency(float ms, uint32_t sr) { return (uint32_t)(delay_in(ms) * 0.001f * (float)sr + 0.5f); }
+
 /* The bands that listen to the voice. A narrow filter is a slow one: with a short delay none is narrower
    than it can be. The instrument keeps its own, and loses nothing. */
-static void ears_set(RataVocoder* v, int delay)
+static void ears_set(RataVocoder* v)
 {
-    v->delay = delay;
     memset(&v->ear, 0, sizeof(v->ear));
     for (int i = 0; i < v->nb; ++i) {
         float lo = v->edge[i], hi = v->edge[i + 1];
-        const float more = kSpeed[delay].width - (hi - lo);
+        const float more = v->sp.width - (hi - lo);
         if (more > 0.0f) {                                  /* same middle, in the scale of the filter: lo x hi */
-            const float w = kSpeed[delay].width, f2 = lo * hi;
+            const float w = v->sp.width, f2 = lo * hi;
             lo = sqrtf(0.25f * w * w + f2) - 0.5f * w;
             hi = lo + w;
         }
@@ -155,7 +170,7 @@ static void bands_set(RataVocoder* v, int nb)
         v->width[i] = (v->edge[i + 1] - v->edge[i]) * 1.02f;
         v->sign[i]  = i & 1 ? -1.0f : 1.0f;                 /* neighbours meet in opposite phase */
     }
-    ears_set(v, v->delay);
+    ears_set(v);
     memset(&v->sv, 0, sizeof(v->sv)); memset(&v->sl, 0, sizeof(v->sl)); memset(&v->sr_, 0, sizeof(v->sr_)); memset(&v->sn, 0, sizeof(v->sn));
     memset(v->ring, 0, sizeof(v->ring)); memset(v->env, 0, sizeof(v->env)); memset(v->slow, 0, sizeof(v->slow)); memset(v->cd, 0, sizeof(v->cd));
     memset(v->gt, 0, sizeof(v->gt)); memset(v->gn, 0, sizeof(v->gn));
@@ -211,6 +226,7 @@ RataVocoder* rata_vocoder_create(uint32_t sr)
         }
     free(t);
     v->want = 0;
+    v->sp   = speed_of(4.0f);
     rata_vocoder_reset(v);
     return v;
 }
@@ -443,7 +459,7 @@ static void gains(RataVocoder* v, const RataVocoderParams* q, int n, float* gt, 
 
     /* Over whole periods of the voice, or some milliseconds when there is none */
     const float ms = 0.001f * v->sr / (float)n;
-    const Speed* sp = &kSpeed[v->delay];
+    const Speed* sp = &v->sp;
     float w = in.voiced ? in.period / (float)n : sp->noise * ms;
     if (in.voiced) { const float p = w; while (w < 2.8f * ms) w += p; }
     if (w > RING / 2 - 1) w = RING / 2 - 1;
@@ -591,8 +607,7 @@ void rata_vocoder_process(RataVocoder* v, const RataVocoderParams* q, float* lr,
     if (!v || !q || !lr) return;
     int want = q->bands < 8 ? 8 : q->bands > NB ? NB : q->bands;
     if (want != v->want) { v->want = want; memset(v->acc, 0, sizeof(v->acc)); bands_set(v, want); }
-    const int delay = q->delay < 0 ? 0 : q->delay >= RATA_VOCODER_DELAYS ? RATA_VOCODER_DELAYS - 1 : q->delay;
-    if (delay != v->delay) ears_set(v, delay);
+    if (delay_in(q->delay_ms) != v->sp.ms) { v->sp = speed_of(q->delay_ms); ears_set(v); }
     rata_voice_range(v->voice, q->lo_hz, q->hi_hz);
     while (frames > 0u) {
         uint32_t m = rata_voice_left(v->voice);

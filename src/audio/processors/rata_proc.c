@@ -72,7 +72,7 @@ static void fx_idle(RataProcState* d)
 
 void rata_proc_restart(RataProcState* d)
 {
-    if (d->vib_pitch_l) rata_proc_vibrato_bypass(d);
+    if (d->vib) rata_vib_reset(d->vib);
     if (d->fx) fx_idle(d);
 }
 
@@ -116,12 +116,11 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     }
 
     bool  on = !nd->bypass, ready = true, fx = false;
-    float mix = 1.0f;
+    /* Mix, latency alignment and tails are handled inside */
     switch (type) {
-    case RATA_APROC_VIBRATO:  on = on && nd->vib_on;   ready = d->vib_pitch_l != NULL; mix = nd->vib_mix;   break;
+    case RATA_APROC_VIBRATO:  on = on && nd->vib_on;   ready = d->vib != NULL;   break;
     default:
         if (!rata_fx_is_fx(type)) return;
-        /* Table-driven processors: Mix, latency alignment and tails are handled inside */
         fx = true;
         on = on && nd->fx.on;
         ready = d->fx && rata_fx_dsp_type(d->fx) == type;
@@ -132,17 +131,16 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     if (!ready) d->on_fade = 0.0f;
     if (!ready || !fade_step(d, on, step, ctx->sr, &from, &to)) {
         switch (type) {
-        case RATA_APROC_VIBRATO:  rata_proc_vibrato_bypass(d);  break;
+        case RATA_APROC_VIBRATO:  if (d->vib) rata_vib_reset(d->vib);  break;
         default:                  if (fx) fx_idle(d);           break;
         }
         return;
     }
 
-    mix = rata_proc_clampf(mix, 0.0f, 1.0f);
-    bool keep = ctx->dry_tmp && (mix < 0.9999f || from < 0.9999f || to < 0.9999f);
+    bool keep = ctx->dry_tmp && (from < 0.9999f || to < 0.9999f);
     if (keep) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
     switch (type) {
-    case RATA_APROC_VIBRATO:  rata_proc_vibrato_process(d, nd, lr, step, ctx->sr); break;
+    case RATA_APROC_VIBRATO:  rata_vib_process(d->vib, nd, lr, step); break;
     default: {
         float in_db, gr_db;
         rata_fx_dsp_process(d->fx, nd, lr, step, ctx);
@@ -158,7 +156,7 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
 
     /* No clamp here: chained processors keep headroom; Output and encoders clamp. */
     no_nan(lr, step * 2u);
-    if (keep) blend_fade(lr, ctx->dry_tmp, step, from * mix, to * mix);
+    if (keep) blend_fade(lr, ctx->dry_tmp, step, from, to);
 }
 
 void rata_proc_many(RataProcState* const* d, const RataNode* const* nd, float* const* lr, const RataProcCtx* ctx, int count, uint32_t step)
@@ -191,6 +189,8 @@ void rata_proc_many(RataProcState* const* d, const RataNode* const* nd, float* c
 
 uint32_t rata_proc_latency(const RataProcState* d, const RataNode* nd, uint32_t sr)
 {
-    if (!d || !nd || nd->bypass || nd->kind != RATA_NODE_AUDIO_PROC || !d->fx || !nd->fx.on) return 0u;
+    if (!d || !nd || nd->bypass || nd->kind != RATA_NODE_AUDIO_PROC) return 0u;
+    if (nd->proc_type == RATA_APROC_VIBRATO) return d->vib && nd->vib_on ? rata_vib_latency(nd, sr) : 0u;
+    if (!d->fx || !nd->fx.on) return 0u;
     return rata_fx_dsp_type(d->fx) == nd->proc_type ? rata_fx_dsp_latency(d->fx, &nd->fx, sr) : 0u;
 }

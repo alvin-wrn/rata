@@ -123,7 +123,7 @@ typedef struct NodeDsp {             /* heavy instances of one Audio Processor n
     int           refs;
     uint32_t      uid, sr;
     int           type;
-    RataPitch    *vib_l, *vib_r;
+    RataVib*      vib;
     RataFxDsp*    fx;
     float*        tuner;
 } NodeDsp;
@@ -646,8 +646,7 @@ static void midi_put(RataAudioEngine* eng, MidiDev* m)
 static void dsp_put(NodeDsp* d)
 {
     if (!d || --d->refs > 0) return;
-    if (d->vib_l)   rata_pitch_destroy(d->vib_l);
-    if (d->vib_r)   rata_pitch_destroy(d->vib_r);
+    if (d->vib)     rata_vib_destroy(d->vib);
     if (d->fx)      rata_fx_dsp_destroy(d->fx);
     free(d->tuner);
     free(d);
@@ -720,7 +719,7 @@ static NodeDsp* dsp_make(const RataNode* nd, uint32_t uid, uint32_t sr)
     d->sr   = sr;
     d->type = nd->proc_type;
     switch (nd->proc_type) {
-    case RATA_APROC_VIBRATO:  d->vib_l = rata_pitch_create(sr); d->vib_r = rata_pitch_create(sr); break;
+    case RATA_APROC_VIBRATO:  d->vib = rata_vib_create(sr); break;
     case RATA_APROC_TUNER:    d->tuner = (float*)calloc(RATA_PROC_TUNER_RING, sizeof(float)); break;
     default:
         if (rata_fx_is_fx(nd->proc_type)) d->fx = rata_fx_dsp_create(nd->proc_type, sr, &nd->fx);
@@ -731,8 +730,9 @@ static NodeDsp* dsp_make(const RataNode* nd, uint32_t uid, uint32_t sr)
 
 static uint32_t node_latency(RataAudioEngine* eng, const NodeDsp* d, const RataNode* nd, uint32_t sr)
 {
-    if (!d || !d->fx || !eng->lat_state || nd->muted) return 0u;
-    eng->lat_state->fx = d->fx;
+    if (!d || (!d->fx && !d->vib) || !eng->lat_state || nd->muted) return 0u;
+    eng->lat_state->fx  = d->fx;
+    eng->lat_state->vib = d->vib;
     uint32_t l = rata_proc_latency(eng->lat_state, nd, sr);
     return l < WIRE_RING_MAX / 2u ? l : WIRE_RING_MAX / 2u;
 }
@@ -2125,7 +2125,7 @@ static DWORD WINAPI io_thread_proc(LPVOID param)
 
 static void clear_instances(RataProcState* d)
 {
-    d->vib_pitch_l = d->vib_pitch_r = NULL;
+    d->vib        = NULL;
     d->fx         = NULL;
     d->tuner_ring = NULL;
 }
@@ -2196,8 +2196,7 @@ static void adopt_graph(RataAudioEngine* eng, Graph* g)
             eng->ran[i]   = eng->quiet[i] = eng->warm[i] = 0u;
             clear_instances(d);
             if (n->dsp) {
-                d->vib_pitch_l = n->dsp->vib_l;
-                d->vib_pitch_r = n->dsp->vib_r;
+                d->vib         = n->dsp->vib;
                 d->fx          = n->dsp->fx;
                 d->tuner_ring  = n->dsp->tuner;
             }

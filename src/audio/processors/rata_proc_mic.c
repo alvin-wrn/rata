@@ -7,13 +7,13 @@
                 the dust cap towards the edge (HF shelf from the angle seen by the cone), dust-cap
                 brightness and edge warmth that grow as the mic gets close.
    Electronics: phantom voltage against the capsule's minimum (fade-out below it, less headroom
-                below 48 V), max SPL against the source level (FET clipping, 2x oversampled with
+                below 48 V), max SPL against the source level (FET clipping, oversampled with
                 antiderivative anti-aliasing), pad, low cut, self noise.
    Output     : distance level compensation, time of flight, a few room reflections whose ratio
                 to the direct sound grows with distance, Response EQ curve, output, mix.
 
    All linear parts are biquads designed from the parameters (zero latency); the clipper's
-   oversampler adds a fixed 4 samples that the dry path is aligned to. */
+   oversampler adds what its setting asks for (none at 1x), and the dry path is aligned to it. */
 
 #include "rata_fx_family.h"
 #include "rata_proc.h"
@@ -239,6 +239,8 @@ void rata_mic_update(void* p, const RataFxSettings* fx, uint32_t sr)
     if (!m || !fx) return;
     MicDesign nd;
     mic_design(fx, (double)sr, &nd);
+    int stages = (int)lroundf(rata_proc_clampf(fx->val[RATA_MIC_OS], 0.0f, (float)RATA_OS_MAX_STAGES));
+    if (stages != m->os.stages) rata_os_setup(&m->os, stages);
     /* Keep filter states where the chain keeps its layout (no click while a knob moves) */
     for (int i = 0; i < nd.nbq; ++i) {
         memcpy(nd.bq[i].s1, m->ds.bq[i].s1, sizeof(nd.bq[i].s1));
@@ -317,11 +319,11 @@ void rata_mic_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
     /* Capsule + placement response */
     for (int i = 0; i < ds->nbq; ++i) rata_bq_run(&m->ds.bq[i], lr, n);
 
-    /* Capsule electronics: FET clipping relative to max SPL (2x, ADAA tanh with a slight
+    /* Capsule electronics: FET clipping relative to max SPL (ADAA tanh with a slight
        asymmetry); the oversampler always runs so the latency never changes */
     float clip = ds->clip;
     float* u = rata_os_up(&m->os, lr, n);
-    const uint32_t N = n << 1;
+    const uint32_t N = n << m->os.stages;
     if (clip < 100.0f) {
         const float inv = 1.0f / clip, b = 0.08f;
         const double tb = tanh((double)b);

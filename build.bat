@@ -40,7 +40,6 @@ echo [RATA] Building bin\rata.exe...
     src\common\rata_room.c ^
     src\common\rata_asio_reg.c ^
     src\audio\rata_devices.c ^
-    src\audio\rata_pitch.c ^
     src\audio\rata_pitchx.c ^
     src\audio\rata_voice.c ^
     src\audio\rata_notesrc.c ^

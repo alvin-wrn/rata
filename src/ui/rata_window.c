@@ -117,6 +117,7 @@ typedef enum RataDspParamId {
     DSP_PARAM_VIB_RATE,
     DSP_PARAM_VIB_TRIG,
     DSP_PARAM_VIB_WAIT,
+    DSP_PARAM_VIB_DELAY,
     DSP_PARAM_SCR_W,
     DSP_PARAM_SCR_H,
     DSP_PARAM_SCR_FPS,
@@ -268,6 +269,8 @@ typedef struct RataInspHits {
     RECT               r_insp_vib_trig_val;
     RECT               r_insp_vib_wait_slider;
     RECT               r_insp_vib_wait_val;
+    RECT               r_insp_vib_delay_slider;
+    RECT               r_insp_vib_delay_val;
     RECT               r_insp_vib_mix_slider;
     RECT               r_insp_vib_mix_val;
     RECT               r_insp_comp_btn;
@@ -2687,6 +2690,9 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     if (val < 0.05f) val = 0.05f;
                     if (val > 5.00f) val = 5.00f;
                     nd->vib_wait_s = val;
+                    break;
+                case DSP_PARAM_VIB_DELAY:
+                    nd->vib_delay_ms = clampf_ui(val, 0.5f, 40.0f);
                     break;
                 case DSP_PARAM_SCR_W: {
                     uint32_t w = (uint32_t)roundf(val);
@@ -10409,6 +10415,17 @@ static int render_audio_proc_inspector(RataWinState* ws, const RataTheme* th, in
         SetRectEmpty(&ws->ih.r_insp_vib_wait_val);
     }
 
+    ws->ih.r_insp_vib_delay_slider = (RECT){ px + 106, after_vib_y + 3, px + pw - 86, after_vib_y + 15 };
+    ws->ih.r_insp_vib_delay_val    = (RECT){ px + pw - 80, after_vib_y - 1, px + pw - 14, after_vib_y + 19 };
+    rata_fill_round_rect(s, ws->ih.r_insp_vib_delay_val, 4.0f, th->bg_chrome, PtInRect(&ws->ih.r_insp_vib_delay_val, mpt) ? th->accent : th->border, 0.75f);
+    draw_insp_slider(ws, th, ws->ih.r_insp_vib_delay_slider, logf(fminf(nd->vib_delay_ms, 20.0f)), logf(0.5f), logf(20.0f),
+                     nd->vib_on ? th->accent_hi : th->text_muted);
+    wchar_t vd_lbl[24];
+    swprintf(vd_lbl, 24, L"%.2f ms", (double)nd->vib_delay_ms);
+    rata_draw_text(s->hdc, (RECT){ px + 12, after_vib_y - 1, px + 100, after_vib_y + 19 }, L"Output Delay", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, ws->ih.r_insp_vib_delay_val, vd_lbl, th->accent_hi, ws->f_sm, DT_CENTER | DT_VCENTER);
+    after_vib_y += 26;
+
     y = render_insp_mix_row(ws, th, px, pw, after_vib_y, nd->vib_on, nd->vib_mix, &ws->ih.r_insp_vib_mix_slider, &ws->ih.r_insp_vib_mix_val, mpt) + 21;
     draw_insp_sep(s, th, px, pw, y);
     y += 22;
@@ -12792,6 +12809,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         case 18: tr = ws->ih.r_insp_vib_rate_slider; break;
                         case 19: tr = ws->ih.r_insp_vib_trig_slider; break;
                         case 20: tr = ws->ih.r_insp_vib_wait_slider; break;
+                        case 21: tr = ws->ih.r_insp_vib_delay_slider; break;
                         case 24: tr = ws->ih.r_insp_vp_hue_slider; break;
                         case 25: tr = ws->ih.r_insp_vp_sat_slider; break;
                         case 26: tr = ws->ih.r_insp_vp_light_slider; break;
@@ -12846,6 +12864,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             break;
                         case 20:
                             nd->vib_wait_s = 0.05f + t * 4.95f;
+                            break;
+                        case 21:
+                            nd->vib_delay_ms = roundf(0.5f * powf(40.0f, t) * 100.0f) / 100.0f;      /* to 20 ms; more by typing it */
                             break;
                         case 24:
                             nd->vp_hsl_on = true;
@@ -13344,6 +13365,11 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     if (PtInRect(&ws->ih.r_insp_vib_wait_slider, pt)) {
                         nd->vib_wait_s = 1.0f;
+                        rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&ws->ih.r_insp_vib_delay_slider, pt)) {
+                        nd->vib_delay_ms = 3.0f;
                         rata_audio_sync(ws->audio); rata_config_save(ws->app); InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
                     }
@@ -14206,6 +14232,21 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         nd->vib_rate_ms = roundf(20.0f * powf(5000.0f / 20.0f, t));
                     }
                     ws->insp_drag_slider = 18;
+                    SetCapture(hwnd);
+                    rata_audio_sync(ws->audio);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->ih.r_insp_vib_delay_val, pt)) {
+                    open_dsp_modal(ws, sni, DSP_PARAM_VIB_DELAY, "Vibrato Output Delay (ms)", nd->vib_delay_ms, 2);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&ws->ih.r_insp_vib_delay_slider, pt)) {
+                    const RECT r = ws->ih.r_insp_vib_delay_slider;
+                    const float t = clampf_ui((float)(x - r.left) / (float)(r.right > r.left ? r.right - r.left : 1), 0.0f, 1.0f);
+                    nd->vib_delay_ms = roundf(0.5f * powf(40.0f, t) * 100.0f) / 100.0f;
+                    ws->insp_drag_slider = 21;
                     SetCapture(hwnd);
                     rata_audio_sync(ws->audio);
                     InvalidateRect(hwnd, NULL, FALSE);

@@ -239,6 +239,7 @@ uint32_t rata_fx_dsp_latency(const RataFxDsp* f, const RataFxSettings* fx, uint3
     case RATA_APROC_DENOISE:    ms = fx->val[RATA_DNS_LOOKAHEAD]; break;
     case RATA_APROC_PITCH:      return rata_ptx_latency(fx, sr);
     case RATA_APROC_AUTOTUNE:   return rata_atn_latency(fx, sr);
+    case RATA_APROC_VOCODER:    return rata_voc_latency(fx, sr);
     case RATA_APROC_OVERDRIVE:
     case RATA_APROC_DISTORTION:
     case RATA_APROC_FUZZ:       return rata_drive_latency(f->impl);

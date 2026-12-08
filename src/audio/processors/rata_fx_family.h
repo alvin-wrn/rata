@@ -124,6 +124,7 @@ void* rata_voc_create(uint32_t sr);
 void  rata_voc_destroy(void* p);
 void  rata_voc_process(void* p, const RataNode* nd, float* lr, uint32_t step, const struct RataProcCtx* ctx);
 void  rata_voc_reset(void* p);
+uint32_t rata_voc_latency(const RataFxSettings* fx, uint32_t sr);
 void  rata_voc_status(const void* p, RataNoteStatus* o);
 
 void* rata_dns_create(uint32_t sr);

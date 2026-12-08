@@ -1,27 +1,56 @@
-/* Vibrato: sine LFO on a pitch shifter, optionally started by an audio threshold. */
+/* Vibrato: a sine moves the reading head of rata_autotune.c, optionally started by an audio threshold.
+   Output Delay is how much sound the head has to move in. */
 
-#include "rata_proc.h"
+#include "rata_dry.h"
+#include "rata_fx_family.h"
+#include "../rata_autotune.h"
 
 #include <math.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+struct RataVib {
+    uint32_t      sr;
+    RataAutotune* core;
+    RataDry       dry;
+    double        phase;
+    bool          active, was;
+    uint64_t      silence;      /* frames under the threshold */
+};
 
-void rata_proc_vibrato_bypass(RataProcState* d)
+uint32_t rata_vib_latency(const RataNode* nd, uint32_t sr) { return nd ? rata_autotune_latency(nd->vib_delay_ms, sr) : 0u; }
+
+RataVib* rata_vib_create(uint32_t sr)
 {
-    if (d->vib_pitch_l) rata_pitch_reset(d->vib_pitch_l);
-    if (d->vib_pitch_r) rata_pitch_reset(d->vib_pitch_r);
-    d->vib_phase          = 0.0;
-    d->vib_active         = false;
-    d->vib_silence_frames = 0;
+    RataVib* d = (RataVib*)calloc(1, sizeof(RataVib));
+    if (!d) return NULL;
+    d->sr   = sr ? sr : 48000u;
+    d->core = rata_autotune_create(d->sr);
+    if (!d->core || !rata_dry_alloc(&d->dry, rata_autotune_latency(RATA_AUTOTUNE_MAX_MS, d->sr))) { rata_vib_destroy(d); return NULL; }
+    return d;
 }
 
-static void update_trigger(RataProcState* d, const RataNode* nd, const float* lr, uint32_t step, double sr)
+void rata_vib_destroy(RataVib* d)
+{
+    if (!d) return;
+    rata_autotune_destroy(d->core);
+    rata_dry_free(&d->dry);
+    free(d);
+}
+
+void rata_vib_reset(RataVib* d)
+{
+    if (!d) return;
+    rata_autotune_reset(d->core);
+    rata_dry_clear(&d->dry);
+    d->phase   = 0.0;
+    d->active  = d->was = false;
+    d->silence = 0u;
+}
+
+static void update_trigger(RataVib* d, const RataNode* nd, const float* lr, uint32_t step)
 {
     if (!nd->vib_trig_on) {
-        d->vib_active         = true;
-        d->vib_silence_frames = 0;
+        d->active  = true;
+        d->silence = 0u;
         return;
     }
     float peak = 0.0f;
@@ -29,71 +58,35 @@ static void update_trigger(RataProcState* d, const RataNode* nd, const float* lr
         float a = fabsf(lr[f]);
         if (a > peak) peak = a;
     }
-    float trig_lin = powf(10.0f, rata_proc_clampf(nd->vib_trig_db, -60.0f, 0.0f) / 20.0f);
-    uint64_t wait_frames = (uint64_t)llround((double)rata_proc_clampf(nd->vib_wait_s, 0.05f, 5.0f) * sr);
-
-    if (peak >= trig_lin) {
-        if (!d->vib_active) {
-            d->vib_phase  = 0.0;
-            d->vib_active = true;
-        }
-        d->vib_silence_frames = 0;
-    } else if (d->vib_active) {
-        d->vib_silence_frames += step;
-        if (d->vib_silence_frames >= wait_frames) {
-            d->vib_active         = false;
-            d->vib_phase          = 0.0;
-            d->vib_silence_frames = 0;
+    const float    trig = powf(10.0f, rata_proc_clampf(nd->vib_trig_db, -60.0f, 0.0f) / 20.0f);
+    const uint64_t wait = (uint64_t)llround((double)rata_proc_clampf(nd->vib_wait_s, 0.05f, 5.0f) * (double)d->sr);
+    if (peak >= trig) {
+        d->active  = true;
+        d->silence = 0u;
+    } else if (d->active) {
+        d->silence += step;
+        if (d->silence >= wait) {
+            d->active  = false;
+            d->silence = 0u;
         }
     }
 }
 
-void rata_proc_vibrato_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr)
+void rata_vib_process(RataVib* d, const RataNode* nd, float* lr, uint32_t step)
 {
-    if (!d->vib_pitch_l || step == 0u) return;
-
-    float lo = rata_proc_clampf(nd->vib_min_st, -24.0f, 24.0f);
-    float hi = rata_proc_clampf(nd->vib_max_st, -24.0f, 24.0f);
-    if (lo > hi) { float tmp = lo; lo = hi; hi = tmp; }
-    float center = 0.5f * (lo + hi);
-    float amp    = 0.5f * (hi - lo);
-
-    double lfo_hz = (nd->vib_rate_unit == RATA_VIB_BPM)
-        ? ((double)rata_proc_clampf(nd->vib_rate_bpm, 20.0f, 300.0f) / 60.0)
-        : (1000.0 / (double)rata_proc_clampf(nd->vib_rate_ms, 20.0f, 5000.0f));
-    double two_pi = 2.0 * M_PI;
-    double sr_d   = (double)(sr ? sr : 48000u);
-
-    update_trigger(d, nd, lr, step, sr_d);
-
-    uint32_t done = 0u;
-    float in_l[32], in_r[32], out_l[32], out_r[32];
-    while (done < step) {
-        uint32_t sub = step - done;
-        if (sub > 32u) sub = 32u;
-
-        float st = 0.0f;
-        if (d->vib_active) {
-            double ph_step = two_pi * lfo_hz * ((double)sub / sr_d);
-            st = center + amp * (float)sin(d->vib_phase + 0.5 * ph_step);
-            d->vib_phase += ph_step;
-            while (d->vib_phase >= two_pi) d->vib_phase -= two_pi;
-        }
-
-        for (uint32_t f = 0; f < sub; ++f) {
-            in_l[f] = lr[(done + f) * 2u];
-            in_r[f] = lr[(done + f) * 2u + 1u];
-        }
-        rata_pitch_set_params(d->vib_pitch_l, st, false);
-        rata_pitch_process(d->vib_pitch_l, in_l, out_l, sub);
-        if (d->vib_pitch_r) {
-            rata_pitch_set_params(d->vib_pitch_r, st, false);
-            rata_pitch_process(d->vib_pitch_r, in_r, out_r, sub);
-        }
-        for (uint32_t f = 0; f < sub; ++f) {
-            lr[(done + f) * 2u]      = out_l[f];
-            lr[(done + f) * 2u + 1u] = d->vib_pitch_r ? out_r[f] : out_l[f];
-        }
-        done += sub;
-    }
+    if (!d || !nd || step == 0u) return;
+    update_trigger(d, nd, lr, step);
+    RataVibratoParams q;
+    q.lo       = rata_proc_clampf(nd->vib_min_st, -24.0f, 24.0f);
+    q.hi       = rata_proc_clampf(nd->vib_max_st, -24.0f, 24.0f);
+    q.hz       = nd->vib_rate_unit == RATA_VIB_BPM ? rata_proc_clampf(nd->vib_rate_bpm, 20.0f, 300.0f) / 60.0f
+                                                   : 1000.0f / rata_proc_clampf(nd->vib_rate_ms, 20.0f, 5000.0f);
+    q.on       = d->active;
+    q.start    = d->active && !d->was;
+    q.delay_ms = nd->vib_delay_ms;
+    if (q.start) d->phase = 0.0;
+    d->was = d->active;
+    rata_dry_take(&d->dry, lr, step);
+    rata_autotune_vibrato(d->core, &q, &d->phase, lr, step);
+    rata_dry_blend(&d->dry, lr, step, rata_vib_latency(nd, d->sr), rata_proc_clampf(nd->vib_mix, 0.0f, 1.0f), rata_coef_ms(15.0f, (float)d->sr));
 }

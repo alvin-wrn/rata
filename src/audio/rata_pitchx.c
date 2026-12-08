@@ -18,17 +18,12 @@
 
 #define PI2    6.28318530717958647692f
 #define NRES   3
-#define NSET   RATA_PITCHX_DELAYS
 #define GUARD  4                /* mirrored bins kept below 0 Hz */
 #define PERN   1024             /* transform that finds the period of the voice */
 #define ENV    1024             /* lines of the outline, up to half the sampling rate */
 
-/* By delay, in samples at 48 kHz: the piece of each frame that is heard (a power of two, at most
-   1024), from one frame to the next, and the fall of the analysis window. With a short piece a fall
-   of half of it loses about 3 dB of the low notes. */
-static const int kHeard[NSET] = { 64, 128, 256, 512, 1024 };
-static const int kHop[NSET]   = { 32, 32, 64, 128, 128 };
-static const int kFall[NSET]  = { 64, 128, 256, 256, 512 };
+#define OUTN   2048             /* output ring */
+#define QSIN   4096             /* a quarter of a sine, for the windows */
 
 typedef struct Peak {
     int   pk, start, end;
@@ -39,7 +34,7 @@ typedef struct Peak {
 typedef struct Res {
     int    n;                   /* frame length */
     int    k0, k1, e0, e1;      /* bins heard: rising k0..e0, full, falling e1..k1 */
-    float *wa[NSET], *ws[NSET]; /* analysis window; synthesis window (s samples), by delay */
+    float *wa, *ws;             /* analysis window; synthesis window (s samples) */
     float *gw;                  /* share of each bin at the crossings */
     float *twr, *twi;
     float *pr, *pi, *qr, *qi;   /* last frame: L and R spectra */
@@ -57,13 +52,14 @@ struct RataPitchX {
     int      nmax;
     float   *hl, *hr;           /* input, written twice: any frame is one piece */
     int      hpos, fill;
-    float   *ol, *or_;          /* output being summed, a ring of s samples */
+    float   *ol, *or_;          /* output being summed, a ring */
     int      opos;
     Res      r[NRES];
     float   *zr, *zi, *xr, *xi; /* work */
     float   *yl, *yli, *yr, *yri;
     Res      per;               /* only its FFT tables are used */
-    int      set;               /* delay in use */
+    float   *qs;
+    bool     fresh;             /* nothing heard yet */
     int      mul;
     float   *env, *cum;         /* outline (fourth root of the power, by line), running sum */
     float    width;             /* lines averaged */
@@ -140,46 +136,77 @@ static bool spectrum(float** v, int n)
 
 static void spectrum_free(float* v) { if (v) free(v - GUARD); }
 
+static int mul_of(uint32_t sr) { return sr > 100000u ? 4 : sr > 50000u ? 2 : 1; }
+
+/* The piece of each frame that is heard is the delay. Frames overlap from 2 to 8 times, more the
+   longer it is, and a whole number of them fits in it: they add up to one. */
+static void layout(float ms, uint32_t sr, int* s, int* hop)
+{
+    const int   mul = mul_of(sr);
+    const float lo = RATA_PITCHX_MIN_MS, hi = RATA_PITCHX_MAX_MS;
+    ms = ms > lo ? (ms < hi ? ms : hi) : lo;
+    float w = ms * 0.001f * (float)sr;
+    if (w > (float)(1024 * mul)) w = (float)(1024 * mul);
+    const float u = w / (float)mul - 0.25f;                                         /* the setting has two decimals */
+    int few = (int)((u + 0.5f) / 32.0f), k = (int)(u / 128.0f) + 1;        /* frames at 32 samples or more, and at 128 at most */
+    few = few < 2 ? 2 : few > 4 ? 4 : few;
+    k   = k > few ? k : few;
+    int h = (int)(w / (float)k + 0.5f);
+    if (k & 1) h = (int)(w / (float)(2 * k) + 0.5f) * 2;                    /* the middle is a sample */
+    while (h * k > 1024 * mul) h -= 1 + (k & 1);
+    *hop = h; *s = h * k;
+}
+
+static inline float qsin(const RataPitchX* p, float x)                      /* of x quarters of a turn, 0..1 */
+{
+    x *= (float)QSIN;
+    int i = (int)x;
+    if (i > QSIN - 1) i = QSIN - 1;
+    return p->qs[i] + (x - (float)i) * (p->qs[i + 1] - p->qs[i]);
+}
+
+static void windows(RataPitchX* p)
+{
+    /* With a short piece a fall of half of it loses about 3 dB of the low notes */
+    const int s = p->s, most = 256 * p->mul, fall = s / 2 > most ? s / 2 : s < most ? s : most;
+    for (int b = 0; b < NRES; ++b) {
+        Res* r = &p->r[b];
+        const int   n = r->n, up = n - fall;
+        const float ku = 1.0f / (float)up, kf = 1.0f / (float)fall, ks = 2.0f / (float)s, g = 2.0f * (float)p->hop / (float)s / (float)n;
+        for (int i = 0; i < up; ++i)   r->wa[i]      = qsin(p, ((float)i + 0.5f) * ku);         /* slow rise */
+        for (int i = 0; i < fall; ++i) r->wa[up + i] = qsin(p, 1.0f - ((float)i + 0.5f) * kf);  /* quick fall at the end */
+        for (int i = 0; i < s; ++i) {
+            const float x = ((float)i + 0.5f) * ks, h = qsin(p, x < 1.0f ? x : 2.0f - x);
+            r->ws[i] = h * h / r->wa[n - s + i] * g;
+        }
+    }
+}
+
 RataPitchX* rata_pitchx_create(uint32_t sr)
 {
     RataPitchX* p = (RataPitchX*)calloc(1, sizeof(*p));
     if (!p) return NULL;
     if (sr < 8000u) sr = 48000u;
     p->sr = sr;
-    int mul = sr > 100000u ? 4 : sr > 50000u ? 2 : 1;
+    const int mul = mul_of(sr);
     p->mul  = mul;
     p->nmax = 4096 * mul;
-    p->set  = RATA_PITCHX_DEFAULT;
-    p->s    = kHeard[p->set] * mul;
-    p->hop  = kHop[p->set] * mul;
+    p->qs   = fa(QSIN + 1u);
     const float split[NRES + 1] = { 0.0f, 520.0f, 2600.0f, 22050.0f };
-    bool ok = tables(&p->per, PERN);
+    bool ok = p->qs && tables(&p->per, PERN);
     for (int b = 0; b < NRES && ok; ++b) {
         Res* r = &p->r[b];
         const int n = p->nmax >> b;
         const float bin = (float)sr / (float)n;
         const size_t h = (size_t)n / 2u + 1u;
         r->gw = fa(h);
-        for (int k = 0; k < NSET; ++k) {
-            r->wa[k] = fa((size_t)n);
-            r->ws[k] = fa((size_t)(kHeard[k] * mul));
-            ok = ok && r->wa[k] && r->ws[k];
-        }
+        r->wa = fa((size_t)n); r->ws = fa((size_t)(1024 * mul));
         r->th = fa(h); r->dw = fa(h); r->pw = fa(h);
         r->pkv = (Peak*)calloc(h, sizeof(Peak));
         ok = ok && tables(r, n) && spectrum(&r->pr, n) && spectrum(&r->pi, n) && spectrum(&r->qr, n) && spectrum(&r->qi, n) &&
              spectrum(&r->lr, n) && spectrum(&r->li, n) && spectrum(&r->rr, n) && spectrum(&r->ri, n) &&
-             r->gw && r->th && r->dw && r->pw && r->pkv;
+             r->wa && r->ws && r->gw && r->th && r->dw && r->pw && r->pkv;
         if (!ok) break;
-        for (int k = 0; k < NSET; ++k) {
-            const int s = kHeard[k] * mul, fall = kFall[k] * mul, up = n - fall, hop = kHop[k] * mul;
-            for (int i = 0; i < n; ++i)      /* slow rise, quick fall at the end */
-                r->wa[k][i] = (float)(i < up ? sin(1.5707963267948966 * (i + 0.5) / up) : cos(1.5707963267948966 * (i - up + 0.5) / fall));
-            for (int i = 0; i < s; ++i) {
-                double h2 = 0.5 - 0.5 * cos(6.283185307179586 * (i + 0.5) / s);
-                r->ws[k][i] = (float)(h2 / r->wa[k][n - s + i] * (2.0 * hop / s) / n);
-            }
-        }
         /* Edges in whole bins of the shorter frame: both sides of a crossing add up to one */
         const float wd = 0.3f;
         r->k0 = b == 0 ? 0 : (int)(split[b] * (1.0f - wd) / bin);
@@ -194,8 +221,8 @@ RataPitchX* rata_pitchx_create(uint32_t sr)
         }
     }
     size_t n = (size_t)p->nmax;
-    const size_t om = (size_t)(1024 * mul);
-    p->hl = fa(n * 2u); p->hr = fa(n * 2u); p->ol = fa(om * 2u); p->or_ = fa(om * 2u);
+    const size_t om = (size_t)(OUTN * mul);
+    p->hl = fa(n * 2u); p->hr = fa(n * 2u); p->ol = fa(om); p->or_ = fa(om);
     p->env = fa(ENV + 1u); p->cum = fa(ENV + 1u);
     p->zr = fa(n); p->zi = fa(n); p->xr = fa(n); p->xi = fa(n);
     p->yl = fa(n); p->yli = fa(n); p->yr = fa(n); p->yri = fa(n);
@@ -203,6 +230,9 @@ RataPitchX* rata_pitchx_create(uint32_t sr)
         rata_pitchx_destroy(p);
         return NULL;
     }
+    for (int i = 0; i <= QSIN; ++i) p->qs[i] = (float)sin(1.5707963267948966 * i / QSIN);
+    layout(5.0f, sr, &p->s, &p->hop);
+    windows(p);
     rata_pitchx_reset(p);
     return p;
 }
@@ -212,13 +242,12 @@ void rata_pitchx_destroy(RataPitchX* p)
     if (!p) return;
     for (int b = 0; b < NRES; ++b) {
         Res* r = &p->r[b];
-        for (int k = 0; k < NSET; ++k) { free(r->wa[k]); free(r->ws[k]); }
-        free(r->gw); free(r->twr); free(r->twi);
+        free(r->wa); free(r->ws); free(r->gw); free(r->twr); free(r->twi);
         spectrum_free(r->pr); spectrum_free(r->pi); spectrum_free(r->qr); spectrum_free(r->qi);
         spectrum_free(r->lr); spectrum_free(r->li); spectrum_free(r->rr); spectrum_free(r->ri);
         free(r->pw); free(r->th); free(r->dw); free(r->pkv);
     }
-    free(p->per.twr); free(p->per.twi);
+    free(p->per.twr); free(p->per.twi); free(p->qs);
     free(p->hl); free(p->hr); free(p->ol); free(p->or_); free(p->env); free(p->cum); free(p->zr); free(p->zi); free(p->xr); free(p->xi);
     free(p->yl); free(p->yli); free(p->yr); free(p->yri);
     free(p);
@@ -229,8 +258,8 @@ void rata_pitchx_reset(RataPitchX* p)
     if (!p) return;
     memset(p->hl, 0, (size_t)p->nmax * 2u * sizeof(float));
     memset(p->hr, 0, (size_t)p->nmax * 2u * sizeof(float));
-    memset(p->ol, 0, (size_t)(2048 * p->mul) * sizeof(float));
-    memset(p->or_, 0, (size_t)(2048 * p->mul) * sizeof(float));
+    memset(p->ol, 0, (size_t)(OUTN * p->mul) * sizeof(float));
+    memset(p->or_, 0, (size_t)(OUTN * p->mul) * sizeof(float));
     p->width = 10.0f;
     for (int b = 0; b < NRES; ++b) {
         Res* r = &p->r[b];
@@ -240,12 +269,14 @@ void rata_pitchx_reset(RataPitchX* p)
         memset(r->th, 0, h); memset(r->dw, 0, h);
     }
     p->hpos = p->fill = p->opos = 0;
+    p->fresh = true;
 }
 
-uint32_t rata_pitchx_latency(int delay, uint32_t sr)
+uint32_t rata_pitchx_latency(float ms, uint32_t sr)
 {
-    int mul = sr > 100000u ? 4 : sr > 50000u ? 2 : 1;
-    return (uint32_t)(kHeard[delay < 0 ? 0 : delay >= NSET ? NSET - 1 : delay] * mul);
+    int s, hop;
+    layout(ms, sr < 8000u ? 48000u : sr, &s, &hop);
+    return (uint32_t)s;
 }
 
 /* ---- One frame: spectrum and peaks of each resolution ---- */
@@ -261,7 +292,7 @@ static void analyse(RataPitchX* p, int b, float ratio)
     /* The middle of the heard piece is time 0 of the spectrum */
     const float* restrict xl = p->hl + p->hpos + p->nmax - n;
     const float* restrict xr = p->hr + p->hpos + p->nmax - n;
-    const float* restrict wa = r->wa[p->set];
+    const float* restrict wa = r->wa;
     for (int i = c; i < n; ++i) { p->zr[i - c] = xl[i] * wa[i]; p->zi[i - c] = xr[i] * wa[i]; }
     for (int i = 0; i < c; ++i) { p->zr[n - c + i] = xl[i] * wa[i]; p->zi[n - c + i] = xr[i] * wa[i]; }
     fft(r, &p->zr, &p->zi, &p->xr, &p->xi);
@@ -470,12 +501,12 @@ static void synth(RataPitchX* p, int b)
         p->zi[n - q] = ar + bi; p->zr[n - q] = br - ai;
     }
     fft(r, &p->zr, &p->zi, &p->xr, &p->xi);
-    const float* ws = r->ws[p->set];
+    const float* ws = r->ws;
     for (int half = 0; half < 2; ++half) {
         const float* restrict yl = half ? p->zi : p->zi + n - s / 2;
         const float* restrict yr = half ? p->zr : p->zr + n - s / 2;
         const float* restrict w  = ws + half * s / 2;
-        int at = (p->opos + half * s / 2) & (s - 1), m = s / 2 < s - at ? s / 2 : s - at;
+        int at = (p->opos + half * s / 2) & (OUTN * p->mul - 1), m = s / 2 < OUTN * p->mul - at ? s / 2 : OUTN * p->mul - at;
         float* restrict ol = p->ol + at;
         float* restrict or_ = p->or_ + at;
         for (int i = 0; i < m; ++i) { ol[i] += w[i] * yl[i]; or_[i] += w[i] * yr[i]; }
@@ -498,22 +529,25 @@ static void step(RataPitchX* p, const RataPitchXParams* q, float ratio)
 void rata_pitchx_process(RataPitchX* p, const RataPitchXParams* q, float* lr, uint32_t frames)
 {
     if (!p || !q || !lr) return;
-    const int set = q->delay < 0 ? 0 : q->delay >= NSET ? NSET - 1 : q->delay;
-    if (set != p->set) {
-        rata_pitchx_reset(p);
-        p->set = set;
-        p->s   = kHeard[set] * p->mul;
-        p->hop = kHop[set] * p->mul;
-    }
+    int s, hop;
+    layout(q->delay_ms, p->sr, &s, &hop);
     float st = isfinite(q->semitones) ? q->semitones : 0.0f;
     st = st < -48.0f ? -48.0f : st > 48.0f ? 48.0f : st;
     const float ratio = powf(2.0f, st / 12.0f);
     while (frames > 0u) {
+        if (p->fill == 0 && s != p->s) {
+            /* Another delay, between two frames: what the old ones still have to say fades out as the new
+               ones come in. The next one needs a frame like itself before it. */
+            p->s = s; p->hop = hop;
+            windows(p);
+            if (!p->fresh) for (int b = 0; b < NRES; ++b) analyse(p, b, ratio);
+        }
+        p->fresh = false;
         /* Up to the next frame or the end of a ring */
         int m = p->hop - p->fill;
         if ((uint32_t)m > frames) m = (int)frames;
         if (m > p->nmax - p->hpos) m = p->nmax - p->hpos;
-        if (m > p->s - p->opos) m = p->s - p->opos;
+        if (m > OUTN * p->mul - p->opos) m = OUTN * p->mul - p->opos;
         float *hl = p->hl + p->hpos, *hr = p->hr + p->hpos;
         for (int i = 0; i < m; ++i) {
             float l = lr[i * 2], r = lr[i * 2 + 1];
@@ -527,7 +561,7 @@ void rata_pitchx_process(RataPitchX* p, const RataPitchXParams* q, float* lr, ui
             lr[i * 2] = ol[i]; lr[i * 2 + 1] = or_[i];
             ol[i] = or_[i] = 0.0f;
         }
-        p->opos = (p->opos + m) & (p->s - 1);
+        p->opos = (p->opos + m) & (OUTN * p->mul - 1);
         if (p->fill >= p->hop) { p->fill = 0; step(p, q, ratio); }
         lr += m * 2;
         frames -= (uint32_t)m;

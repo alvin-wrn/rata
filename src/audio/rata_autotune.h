@@ -8,8 +8,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define RATA_AUTOTUNE_DELAYS 4      /* 1, 3, 6 and 12 ms. The shift itself moves the delay by up to half
-                                       a period around that (more at 1 ms with low notes: a whole one ahead is needed) */
+/* The delay, any time. The shift itself moves it by up to half a period around that (more when it is
+   short and the notes low: a whole period ahead is needed) */
+#define RATA_AUTOTUNE_MIN_MS 0.5f
+#define RATA_AUTOTUNE_MAX_MS 40.0f
 
 typedef enum RataAtListen { RATA_AT_LISTEN_AUTO = 0, RATA_AT_LISTEN_VOICE, RATA_AT_LISTEN_CHORDS } RataAtListen;
 
@@ -24,7 +26,7 @@ typedef struct RataAutotuneParams {
     bool     keep;          /* formants stay */
     float    formant;       /* and move by these semitones */
     int      listen;        /* RataAtListen */
-    int      delay;         /* 0 .. RATA_AUTOTUNE_DELAYS - 1 */
+    float    delay_ms;
 } RataAutotuneParams;
 
 typedef struct RataAutotuneStatus {
@@ -41,7 +43,16 @@ RataAutotune* rata_autotune_create(uint32_t sample_rate);
 void          rata_autotune_destroy(RataAutotune* at);
 void          rata_autotune_reset(RataAutotune* at);
 void          rata_autotune_process(RataAutotune* at, const RataAutotuneParams* q, float* lr, uint32_t frames);
-uint32_t      rata_autotune_latency(int delay, uint32_t sr);
+uint32_t      rata_autotune_latency(float delay_ms, uint32_t sr);
+/* The same reading head moved by a vibrato instead of by what is sung. When the delay is enough for the
+   whole swing nothing is ever skipped nor repeated: the sound is only read faster and slower. */
+typedef struct RataVibratoParams {
+    float lo, hi;           /* semitones */
+    float hz;
+    bool  on, start;        /* it moves; it begins with this block */
+    float delay_ms;
+} RataVibratoParams;
+void          rata_autotune_vibrato(RataAutotune* at, const RataVibratoParams* q, double* phase, float* lr, uint32_t frames);     /* phase: radians */
 void          rata_autotune_status(const RataAutotune* at, RataAutotuneStatus* o);
 
 #endif /* RATA_AUTOTUNE_H */

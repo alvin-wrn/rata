@@ -7,7 +7,6 @@
 
 #include <windows.h>
 #include "../../common/rata_types.h"
-#include "../rata_pitch.h"
 #include "../rata_notesrc.h"
 
 #define RATA_PROC_MAX_STEP   1024u
@@ -69,7 +68,7 @@ typedef struct RataLoudMeter {
     float         max_mom, max_sht;    /* LUFS, -200: none yet */
 } RataLoudMeter;
 
-/* Runtime state of one Audio Processor node. Heavy instances (pitch shifters, effects,
+/* Runtime state of one Audio Processor node. Heavy instances (effects,
    tuner ring) are created outside the audio thread and handed over by the engine. */
 typedef struct RataProcState {
     bool          inited;
@@ -82,11 +81,7 @@ typedef struct RataProcState {
     float         on_fade;       /* 0 = the dry signal, 1 = processed (switching on / off) */
 
     /* Vibrato */
-    RataPitch*    vib_pitch_l;
-    RataPitch*    vib_pitch_r;
-    double        vib_phase;
-    bool          vib_active;
-    uint64_t      vib_silence_frames;
+    struct RataVib* vib;
 
     /* Auto-Tune / Vocoder: what they hear and play now, for the inspector */
     RataNoteStatus notes;
@@ -141,8 +136,13 @@ float rata_proc_loudness_range(const uint32_t* st_ig);
 void  rata_proc_tuner_process(RataProcState* d, const float* lr, uint32_t step, uint32_t sr, float ref);   /* ref: A4 in Hz */
 void  rata_proc_tuner_bypass(RataProcState* d);
 
-void  rata_proc_vibrato_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
-void  rata_proc_vibrato_bypass(RataProcState* d);
+/* Vibrato: one heap instance per node, as the table-driven ones below */
+typedef struct RataVib RataVib;
+RataVib* rata_vib_create(uint32_t sr);
+void     rata_vib_destroy(RataVib* d);
+void     rata_vib_reset(RataVib* d);
+void     rata_vib_process(RataVib* d, const RataNode* nd, float* lr, uint32_t step);
+uint32_t rata_vib_latency(const RataNode* nd, uint32_t sr);
 
 
 /* prepare() builds the tables of a sample rate (tens of ms, once): call it outside the audio
