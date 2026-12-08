@@ -14,6 +14,7 @@
               band out, switches and fades back in (5 ms each way). */
 
 #include "rata_fx_family.h"
+#include "rata_lanes.h"
 #include "rata_proc.h"
 
 #include <stdlib.h>
@@ -46,6 +47,7 @@ typedef struct Equ {
     Band       b[RATA_EQ_NB];
     float      s_out, s_mix, s_listen;
     bool       s_init;
+    bool       settled;          /* nothing on its way to a new value, no dynamics, all bands stereo: plain filters until the settings change */
     float      tmp[RATA_PROC_MAX_STEP * 2u];
     float      lis[RATA_PROC_MAX_STEP * 2u];
     volatile float m_gain[RATA_EQ_NB];
@@ -386,13 +388,14 @@ void rata_equ_reset(void* p)
         e->b[b].glide_init = false;
         e->m_gain[b] = 0.0f;
     }
-    e->s_init = false;
+    e->s_init = e->settled = false;
 }
 
 void rata_equ_update(void* p, const RataFxSettings* fx, uint32_t sr)
 {
     Equ* e = (Equ*)p;
     if (e && fx) rata_eq_bank_design(&e->drawn, &fx->curve[RATA_EQ_C_DRAWN], sr);
+    if (e) e->settled = false;
 }
 
 static inline void run_sect(Sect* q, int ch, float* x, int stride, uint32_t n)
@@ -542,8 +545,133 @@ static void run_band(Equ* e, Band* b, const float* v, float* lr, uint32_t n, boo
     *meter = rata_eqt_has_gain(b->type) ? gain_now : 0.0f;
 }
 
+/* ---- settled: several at once ---- */
+
+#define EL (2 * LW)              /* left and right of every node */
+
+/* One band of every node over n frames: W nodes, up to ns sections each (c: b0 b1 b2 a1 a2) */
+static inline
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+void equ_band_body(float (*restrict x)[EL], double (*restrict c)[5][EL], double (*restrict s1)[EL], double (*restrict s2)[EL], int ns, uint32_t n, const int W)
+{
+    float in[LB][EL];
+    for (uint32_t f = 0; f < n; ++f) for (int l = 0; l < W; ++l) in[f][l] = x[f][l];
+    for (int i = 0; i < ns; ++i) {
+        double a[EL], b[EL];
+        for (int l = 0; l < W; ++l) { a[l] = s1[i][l]; b[l] = s2[i][l]; }
+        for (uint32_t f = 0; f < n; ++f) {
+            for (int l = 0; l < W; ++l) {
+                double v = (double)x[f][l], y = c[i][0][l] * v + a[l];
+                a[l] = c[i][1][l] * v - c[i][3][l] * y + b[l];
+                b[l] = c[i][2][l] * v - c[i][4][l] * y;
+                x[f][l] = (float)y;
+            }
+        }
+        for (int l = 0; l < W; ++l) { s1[i][l] = a[l]; s2[i][l] = b[l]; }
+    }
+    for (uint32_t f = 0; f < n; ++f) for (int l = 0; l < W; ++l) x[f][l] = in[f][l] + (x[f][l] - in[f][l]);
+}
+
+#define EQU_ARGS (float (*restrict x)[EL], double (*restrict c)[5][EL], double (*restrict s1)[EL], double (*restrict s2)[EL], int ns, uint32_t n, bool one)
+RATA_LANES_BODY equ_band_l_body EQU_ARGS
+{
+    if (one) equ_band_body(x, c, s1, s2, ns, n, 2);
+    else     equ_band_body(x, c, s1, s2, ns, n, EL);
+}
+RATA_LANES_MAKE(equ_band_l, EQU_ARGS, (x, c, s1, s2, ns, n, one))
+
+static double no_denormal(double s) { return fabs(s) > 1e-20 ? s : 0.0; }
+
+static void equ_settled(Equ* const* e, float* const* lr, int count, uint32_t n)
+{
+    int nb[LW], band[LW][RATA_EQ_NB], most = 0;
+    for (int l = 0; l < count; ++l) {
+        memcpy(e[l]->tmp, lr[l], n * 2u * sizeof(float));
+        nb[l] = 0;
+        for (int b = 0; b < RATA_EQ_NB; ++b) if (e[l]->b[b].type != RATA_EQT_OFF) band[l][nb[l]++] = b;
+        if (nb[l] > most) most = nb[l];
+    }
+    const int W = count == 1 ? 1 : LW;
+    float  x[LB][EL];
+    double c[RATA_EQ_NB][EQ_SECT][5][EL], s1[RATA_EQ_NB][EQ_SECT][EL], s2[RATA_EQ_NB][EQ_SECT][EL];
+    int    ns[RATA_EQ_NB];
+    for (int k = 0; k < most; ++k) {
+        ns[k] = 0;
+        for (int l = 0; l < count; ++l) if (k < nb[l] && e[l]->b[band[l][k]].n > ns[k]) ns[k] = e[l]->b[band[l][k]].n;
+        for (int i = 0; i < ns[k]; ++i) for (int l = 0; l < W; ++l) {
+            const Band* b = l < count && k < nb[l] ? &e[l]->b[band[l][k]] : NULL;
+            const Sect* q = b && i < b->n ? &b->s[i] : NULL;
+            for (int h = 0; h < 2; ++h) {
+                const int a = 2 * l + h;
+                c[k][i][0][a] = q ? q->b0 : 1.0; c[k][i][1][a] = q ? q->b1 : 0.0; c[k][i][2][a] = q ? q->b2 : 0.0;
+                c[k][i][3][a] = q ? q->a1 : 0.0; c[k][i][4][a] = q ? q->a2 : 0.0;
+                s1[k][i][a] = q ? q->s1[h] : 0.0; s2[k][i][a] = q ? q->s2[h] : 0.0;
+            }
+        }
+    }
+    for (uint32_t at = 0; most > 0 && at < n; at += LB) {
+        const uint32_t m = n - at < LB ? n - at : LB;
+        for (int l = 0; l < W; ++l) {
+            const float* s = lr[l < count ? l : 0] + 2u * at;
+            for (uint32_t f = 0; f < m; ++f) { x[f][2 * l] = s[2u * f]; x[f][2 * l + 1] = s[2u * f + 1u]; }
+        }
+        for (int k = 0; k < most; ++k) equ_band_l(x, c[k], s1[k], s2[k], ns[k], m, count == 1);
+        for (int l = 0; l < count; ++l) {
+            float* d = lr[l] + 2u * at;
+            for (uint32_t f = 0; f < m; ++f) { d[2u * f] = x[f][2 * l]; d[2u * f + 1u] = x[f][2 * l + 1]; }
+        }
+    }
+    for (int l = 0; l < count; ++l) for (int k = 0; k < nb[l]; ++k) {
+        Band* b = &e[l]->b[band[l][k]];
+        for (int i = 0; i < b->n; ++i) for (int h = 0; h < 2; ++h) { b->s[i].s1[h] = no_denormal(s1[k][i][2 * l + h]); b->s[i].s2[h] = no_denormal(s2[k][i][2 * l + h]); }
+    }
+    for (int l = 0; l < count; ++l) {
+        rata_eq_bank_process(&e[l]->drawn, lr[l], n);
+        const float mix = e[l]->s_mix, out = e[l]->s_out, *restrict dry = e[l]->tmp;
+        float* restrict y = lr[l];
+        for (uint32_t i = 0; i < n * 2u; ++i) y[i] = dry[i] + mix * (y[i] * out - dry[i]);
+    }
+}
+
+/* What rata_equ_process does with each of them */
+void rata_equ_many(void* const* p, const RataFxSettings* const* fx, float* const* lr, int count, uint32_t n)
+{
+    Equ*   e[LW];
+    float* x[LW];
+    int    k = 0;
+    if (n > RATA_PROC_MAX_STEP) return;
+    for (int l = 0; l < count; ++l) {
+        if (((Equ*)p[l])->settled) { e[k] = (Equ*)p[l]; x[k++] = lr[l]; }
+        else                       rata_equ_process(p[l], fx[l], lr[l], n);
+    }
+    if (k > 0) equ_settled(e, x, k, n);
+}
+
+static bool equ_is_settled(const Equ* e, const float* v)
+{
+    for (int i = 0; i < RATA_EQ_NB; ++i) {
+        const Band*  b = &e->b[i];
+        const float* q = &v[RATA_EQ_BAND(i, 0)];
+        int type = (int)lroundf(q[RATA_EQB_TYPE]);
+        if (type <= RATA_EQT_OFF || type >= RATA_EQT_COUNT) { if (b->type != RATA_EQT_OFF) return false; continue; }
+        if (b->type != type || b->slope != (int)lroundf(q[RATA_EQB_SLOPE]) || b->chan != (int)lroundf(q[RATA_EQB_CHAN]) || b->chan != RATA_EQCH_STEREO) return false;
+        if (rata_eqt_has_gain(type) && (int)lroundf(q[RATA_EQB_DYN]) != RATA_EQD_OFF) return false;
+        if (!b->glide_init || b->fade != 1.0f || b->dyn != 0.0f || b->lf != b->dsg_lf || b->lq != b->dsg_lq) return false;
+        if (b->lf != log((double)rata_proc_clampf(q[RATA_EQB_FREQ], 5.0f, 40000.0f)) || b->lq != log((double)rata_proc_clampf(q[RATA_EQB_Q], 0.05f, 200.0f)) ||
+            b->g != (double)rata_proc_clampf(q[RATA_EQB_GAIN], -60.0f, 48.0f)) return false;
+    }
+    return true;
+}
+
 void rata_equ_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
 {
+    if (p && fx && n <= RATA_PROC_MAX_STEP && ((Equ*)p)->settled) {
+        Equ* one = (Equ*)p;
+        equ_settled(&one, &lr, 1, n);
+        return;
+    }
     Equ* e = (Equ*)p;
     if (!e || !fx || n > RATA_PROC_MAX_STEP) return;
     const float* v = fx->val;
@@ -571,6 +699,12 @@ void rata_equ_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
             if (use_lis) y += e->s_listen * (e->lis[f * 2u + c] - y);
             lr[f * 2u + c] = y;
         }
+    }
+    if (fabsf(e->s_out - t_out) < 1e-6f * t_out && fabsf(e->s_mix - t_mix) < 1e-6f && !lis && e->s_listen < 1e-4f && equ_is_settled(e, v)) {
+        e->s_out     = t_out;
+        e->s_mix     = t_mix;
+        e->s_listen  = 0.0f;
+        e->settled   = true;
     }
 }
 

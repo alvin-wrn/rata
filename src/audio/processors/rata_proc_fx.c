@@ -1,7 +1,7 @@
 /* Dispatcher of the table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic,
    Transient Shaper, dynamics, Modulation, Filter, EQ, Gain, Normalize, Noise Reduction, Pitch, Auto-Tune, Vocoder). One heap instance per node, created outside the audio thread for the
    engine's sample rate; in the audio thread a change of the node's settings is detected with
-   one memcmp per block and only then are coefficients recomputed. */
+   one memcmp per graph and only then are coefficients recomputed. */
 
 #include "rata_fx_family.h"
 #include "rata_proc.h"
@@ -15,6 +15,7 @@ struct RataFxDsp {
     void*          impl;
     RataFxSettings last;
     bool           have_last;
+    uint32_t       rev;
     bool           cleared;
 };
 
@@ -142,16 +143,47 @@ void rata_fx_dsp_destroy(RataFxDsp* f)
 int      rata_fx_dsp_type(const RataFxDsp* f) { return f ? f->type : -1; }
 uint32_t rata_fx_dsp_sr(const RataFxDsp* f)   { return f ? f->sr : 0u; }
 
+/* Settings that changed since the last block reach the processor */
+static void take_settings(RataFxDsp* f, const RataFxSettings* fx, const RataProcCtx* ctx)
+{
+    if (!ctx || ctx->rev == 0u || ctx->rev != f->rev) {
+        if (!f->have_last || memcmp(fx, &f->last, sizeof(RataFxSettings)) != 0) {
+            impl_update(f, fx);
+            f->last = *fx;
+            f->have_last = true;
+        }
+        f->rev = ctx ? ctx->rev : 0u;
+    }
+}
+
+bool rata_fx_dsp_lanes(int proc_type) { return proc_type == RATA_APROC_COMPRESSOR || proc_type == RATA_APROC_GATE || proc_type == RATA_APROC_EQ; }
+
+void rata_fx_dsp_many(RataFxDsp* const* f, const RataNode* const* nd, float* const* lr, const RataProcCtx* ctx, int count, uint32_t step)
+{
+    void* impl[RATA_FX_LANES];
+    const RataFxSettings* fx[RATA_FX_LANES];
+    if (count < 1 || count > RATA_FX_LANES || step == 0u) return;
+    if (count == 1) { rata_fx_dsp_process(f[0], nd[0], lr[0], step, &ctx[0]); return; }
+    const int type = f[0]->type;
+    for (int l = 0; l < count; ++l) {
+        impl[l] = f[l]->impl;
+        fx[l]   = &nd[l]->fx;
+        take_settings(f[l], fx[l], &ctx[l]);
+        if (type == RATA_APROC_COMPRESSOR) rata_comp_sidechain(impl[l], ctx[l].sc);
+        if (type == RATA_APROC_GATE)       rata_gate_sidechain(impl[l], ctx[l].sc);
+        f[l]->cleared = false;
+    }
+    if (type == RATA_APROC_COMPRESSOR) rata_comp_many(impl, lr, count, step);
+    if (type == RATA_APROC_GATE)       rata_gate_many(impl, lr, count, step);
+    if (type == RATA_APROC_EQ)         rata_equ_many(impl, fx, lr, count, step);
+}
+
 void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx)
 {
     if (!f || !nd || !lr || step == 0u) return;
     const RataFxSettings* fx = &nd->fx;
     const float* sidechain = ctx ? ctx->sc : NULL;
-    if (!f->have_last || memcmp(fx, &f->last, sizeof(RataFxSettings)) != 0) {
-        impl_update(f, fx);
-        f->last = *fx;
-        f->have_last = true;
-    }
+    take_settings(f, fx, ctx);
     switch (f->type) {
     case RATA_APROC_OVERDRIVE:
     case RATA_APROC_DISTORTION:

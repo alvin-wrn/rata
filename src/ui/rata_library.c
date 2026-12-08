@@ -111,7 +111,7 @@ static RataLibItem* new_item(RataLibrary* lib, int group, RataMenuAction act, in
 static int count_nodes(const RataAppState* st, RataNodeKind k, const wchar_t* dev_id, bool icase, int proc_type,
                        uint32_t obj_id) {
     int c = 0;
-    for (int n = 0; n < RATA_MAX_NODES; ++n) {
+    for (int n = 0; n < rata_top.nodes; ++n) {
         const RataNode* nd = &st->nodes[n];
         if (!nd->used || nd->kind != k) continue;
         if (dev_id && (icase ? _wcsicmp(nd->dev_id, dev_id) : wcscmp(nd->dev_id, dev_id)) != 0) continue;
@@ -172,7 +172,7 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
         it = new_item(lib, G_DRAWN, RATA_ACT_ADD_DRAWN, i, RATA_NODE_SCREEN, kDrawn[i].ic, kind_col(RATA_NODE_SCREEN, dark, th), kDrawn[i].name);
         if (!it) break;
         wcscpy(it->meta, kDrawn[i].meta);
-        for (int n = 0; n < RATA_MAX_NODES; ++n)
+        for (int n = 0; n < rata_top.nodes; ++n)
             it->on_map += st->nodes[n].used && st->nodes[n].kind == RATA_NODE_SCREEN && wcsncmp(st->nodes[n].dev_id, kDrawn[i].id, 4) == 0;
     }
     /* Processors change the signal; analyzers only look at it (it passes unchanged) */
@@ -192,7 +192,7 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
             }
         }
     }
-    for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+    for (int b = 0; b < rata_top.buses; ++b) {
         const RataBus* bs = &st->buses[b];
         if (!bs->used) continue;
         it = new_item(lib, G_BUSES, RATA_ACT_ADD_BUS, b, RATA_NODE_BUS, RATA_ICON_BUS, kind_col(RATA_NODE_BUS, dark, th), bs->name);
@@ -206,7 +206,7 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
         it = new_item(lib, G_BUSES, RATA_ACT_ADD_BUS_NEW, 0, RATA_NODE_BUS, RATA_ICON_PLUS, th->accent_hi, "New bus\xE2\x80\xA6");
         if (it) it->action_row = true;
     }
-    for (int l = 0; l < RATA_MAX_LAYOUTS; ++l) {
+    for (int l = 0; l < rata_top.layouts; ++l) {
         const RataLayout* ly = &st->layouts[l];
         if (!ly->used) continue;
         it = new_item(lib, G_LAYOUTS, RATA_ACT_ADD_LAYOUT, l, RATA_NODE_LAYOUT, RATA_ICON_LAYOUT, kind_col(RATA_NODE_LAYOUT, dark, th), ly->name);

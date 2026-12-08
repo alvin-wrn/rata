@@ -46,17 +46,12 @@ static bool note_matches(const RataNote* n, int kind, int node, const char* key)
 
 int rata_notes_count(const RataAppState* st, int kind, int node, const char* key) {
     int c = 0;
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) if (note_matches(&st->notes[i], kind, node, key)) c++;
+    for (int i = 0; i < rata_top.notes; ++i) if (note_matches(&st->notes[i], kind, node, key)) c++;
     return c;
 }
 
 int rata_notes_first(const RataAppState* st, int kind, int node, const char* key) {
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) if (note_matches(&st->notes[i], kind, node, key)) return i;
-    return -1;
-}
-
-int rata_notes_free_slot(const RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) if (!st->notes[i].used && !st->notes[i].parked) return i;   /* parked: another variant position's */
+    for (int i = 0; i < rata_top.notes; ++i) if (note_matches(&st->notes[i], kind, node, key)) return i;
     return -1;
 }
 
@@ -440,7 +435,7 @@ static float note_tilt(int i) {
 void rata_notes_draw_map(RataNotesUi* ui, RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th) {
     float z = st->cfg.zoom;
     bool dark = (st->cfg.theme == RATA_THEME_DARK);
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+    for (int i = 0; i < rata_top.notes; ++i) {
         const RataNote* n = &st->notes[i];
         if (!n->used || n->kind != RATA_NOTE_MAP || n->variant != rata_canvas_scope()) continue;
         RECT rc = rata_note_map_rect(st, vp, n);
@@ -490,7 +485,7 @@ static int draw_cards(RataNotesUi* ui, RataSurface* s, RECT clip, int x, int y, 
                       const RataAppState* st, const RataTheme* th, int kind, int node, const char* key) {
     bool dark = (st->cfg.theme == RATA_THEME_DARK);
     rata_surface_set_clip(s, clip);
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+    for (int i = 0; i < rata_top.notes; ++i) {
         const RataNote* n = &st->notes[i];
         if (!note_matches(n, kind, node, key)) continue;
         int text_wd = CARD_W - CARD_PAD * 2 - 6 - 18;

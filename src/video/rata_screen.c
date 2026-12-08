@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include <stddef.h>
 #include "video/rata_screen.h"
 #include "video/rata_gpu.h"
 #include "video/rata_wgc.h"
@@ -523,7 +524,8 @@ typedef struct WinTarget {
     ULONGLONG next_ms;   /* no new search before */
 } WinTarget;
 
-static WinTarget g_win_tgt[64];
+#define WIN_TGTS 512
+static WinTarget g_win_tgt[WIN_TGTS];
 static int       g_win_tgt_next;
 static SRWLOCK   g_win_tgt_lock = SRWLOCK_INIT;   /* never held while listing windows: reading the
                                                      title of one of our own needs the UI thread */
@@ -532,7 +534,7 @@ static HWND window_target(const wchar_t* dev_id) {
     WinTarget e;
     memset(&e, 0, sizeof(e));
     AcquireSRWLockShared(&g_win_tgt_lock);
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < WIN_TGTS; i++) {
         if (g_win_tgt[i].dev_id[0] && _wcsicmp(g_win_tgt[i].dev_id, dev_id) == 0) { e = g_win_tgt[i]; break; }
     }
     ReleaseSRWLockShared(&g_win_tgt_lock);
@@ -557,8 +559,8 @@ static HWND window_target(const wchar_t* dev_id) {
 
     AcquireSRWLockExclusive(&g_win_tgt_lock);
     int k = -1;
-    for (int i = 0; i < 64 && k < 0; i++) if (g_win_tgt[i].dev_id[0] && _wcsicmp(g_win_tgt[i].dev_id, dev_id) == 0) k = i;
-    if (k < 0) { k = g_win_tgt_next; g_win_tgt_next = (g_win_tgt_next + 1) % 64; }
+    for (int i = 0; i < WIN_TGTS && k < 0; i++) if (g_win_tgt[i].dev_id[0] && _wcsicmp(g_win_tgt[i].dev_id, dev_id) == 0) k = i;
+    if (k < 0) { k = g_win_tgt_next; g_win_tgt_next = (g_win_tgt_next + 1) % WIN_TGTS; }
     g_win_tgt[k] = e;
     ReleaseSRWLockExclusive(&g_win_tgt_lock);
     return hw;
@@ -600,13 +602,14 @@ static void get_aspect_pair(RataScreenAspect asp, uint32_t sw, uint32_t sh, uint
     }
 }
 
+#define CAMS_MAX RATA_MAX_DEVICES      /* cameras known at once */
 typedef struct CamDimEntry {
     wchar_t  dev_id[256];
     uint32_t w;
     uint32_t h;
 } CamDimEntry;
 
-static CamDimEntry g_cam_dims[16];
+static CamDimEntry g_cam_dims[CAMS_MAX];
 static int         g_cam_dim_cnt = 0;
 
 static void cam_cache_set_dims(const wchar_t* dev_id, uint32_t w, uint32_t h) {
@@ -619,7 +622,7 @@ static void cam_cache_set_dims(const wchar_t* dev_id, uint32_t w, uint32_t h) {
             return;
         }
     }
-    if (g_cam_dim_cnt < 16) {
+    if (g_cam_dim_cnt < CAMS_MAX) {
         wcsncpy(g_cam_dims[g_cam_dim_cnt].dev_id, dev_id, 255);
         g_cam_dims[g_cam_dim_cnt].dev_id[255] = L'\0';
         g_cam_dims[g_cam_dim_cnt].w = w;
@@ -668,7 +671,7 @@ typedef struct CamUseEntry {
     uint32_t ctls;                  /* controls it has: bit RATA_CAMC_* */
 } CamUseEntry;
 
-static CamUseEntry      g_cam_use[16];
+static CamUseEntry      g_cam_use[CAMS_MAX];
 static int              g_cam_use_cnt = 0;
 static CRITICAL_SECTION g_cam_use_lock;
 static LONG             g_cam_use_lock_state = 0; /* 0 = uninit, 1 = initializing, 2 = ready */
@@ -689,7 +692,7 @@ static CamUseEntry* cam_use_find(const wchar_t* dev_id, bool create) {
     for (int i = 0; i < g_cam_use_cnt; i++) {
         if (_wcsicmp(g_cam_use[i].dev_id, dev_id) == 0) return &g_cam_use[i];
     }
-    if (!create || g_cam_use_cnt >= 16) return NULL;
+    if (!create || g_cam_use_cnt >= CAMS_MAX) return NULL;
     CamUseEntry* e = &g_cam_use[g_cam_use_cnt++];
     memset(e, 0, sizeof(*e));
     wcsncpy(e->dev_id, dev_id, 255);
@@ -882,6 +885,28 @@ float rata_screen_get_aspect_float(const RataNode* screen_nd, RataScreenAspect a
     return ar;
 }
 
+/* A job has room for many views and processors and uses few: only what is in use is cleared, copied
+   and compared */
+static void job_clear(RataVideoJob* j) {
+    memset(&j->num_layers, 0, sizeof(*j) - offsetof(RataVideoJob, num_layers));
+}
+
+static void job_copy(RataVideoJob* d, const RataVideoJob* s) {
+    for (int k = 0; k < s->num_layers; k++)
+        memcpy(&d->layers[k], &s->layers[k], offsetof(RataLayoutLayer, fx) + (size_t)s->layers[k].n_fx * sizeof(RataVideoFx));
+    memcpy(&d->num_layers, &s->num_layers, sizeof(*d) - offsetof(RataVideoJob, num_layers));
+}
+
+static bool job_same(const RataVideoJob* a, const RataVideoJob* b) {
+    if (a->num_layers != b->num_layers || a->n_post != b->n_post) return false;
+    for (int k = 0; k < a->num_layers; k++) {
+        if (a->layers[k].n_fx != b->layers[k].n_fx ||
+            memcmp(&a->layers[k], &b->layers[k], offsetof(RataLayoutLayer, fx) + (size_t)a->layers[k].n_fx * sizeof(RataVideoFx)) != 0) return false;
+    }
+    if (memcmp(a->post, b->post, (size_t)a->n_post * sizeof(RataVideoFx)) != 0) return false;
+    return memcmp(&a->post_x, &b->post_x, sizeof(*a) - offsetof(RataVideoJob, post_x)) == 0;
+}
+
 static void fill_layer_source_props(RataLayoutLayer* l, const RataNode* src) {
     wcsncpy(l->dev_id, src->dev_id, 255);
     l->dev_id[255] = L'\0';
@@ -939,7 +964,7 @@ int rata_screen_collect_layout_layers(const RataAppState* st, int layout_node_id
     int widxs[RATA_MAX_WIRES];
     int roots[RATA_MAX_WIRES];
     int cnt = 0;
-    for (int w = 0; w < RATA_MAX_WIRES; w++) {
+    for (int w = 0; w < rata_top.wires; w++) {
         const RataWire* wr = &st->wires[w];
         if (!wr->used || wr->dst_node != layout_node_idx || wr->dst_pin != 0) continue;
         int root = rata_graph_video_upstream(st, wr->src_node, NULL, 0, NULL);
@@ -969,7 +994,7 @@ int rata_screen_collect_layout_layers(const RataAppState* st, int layout_node_id
         if (out_wire_idxs) out_wire_idxs[i] = wi;
         if (out_layers) {
             RataLayoutLayer* l = &out_layers[i];
-            memset(l, 0, sizeof(*l));
+            memset(l, 0, offsetof(RataLayoutLayer, fx));
             fill_layer_source_props(l, src);
             int procs[RATA_GRAPH_MAX_CHAIN], np = 0;
             rata_graph_video_upstream(st, wr->src_node, procs, RATA_GRAPH_MAX_CHAIN, &np);
@@ -1010,8 +1035,9 @@ static void place_root(float root_ar, uint32_t out_w, uint32_t out_h, RataScreen
 bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w, uint32_t out_h,
                            RataScreenFit fit, RataVideoJob* job) {
     if (!job) return false;
-    memset(job, 0, sizeof(*job));
+    job_clear(job);
     job->post_w = job->post_h = 1.0f;
+    job->skip_covered = st && (st->cfg.perf & RATA_PERF_COVERED) != 0u;
     if (!st || node_idx < 0 || node_idx >= RATA_MAX_NODES || !st->nodes[node_idx].used) return false;
 
     int src = node_idx;
@@ -1027,6 +1053,7 @@ bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w,
     if (rn->kind == RATA_NODE_SCREEN) {
         root_ar = rata_screen_get_aspect_float(rn, RATA_ASP_SOURCE);
         RataLayoutLayer* l = &job->layers[0];
+        memset(l, 0, offsetof(RataLayoutLayer, fx));
         fill_layer_source_props(l, rn);
         l->aspect = RATA_ASP_FREE;
         l->fit    = RATA_SCR_FIT; /* Canvas already has the source aspect; Fit absorbs any estimate error */
@@ -1061,7 +1088,7 @@ bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w,
         }
         job->solo_sig = solo_in ? (uint32_t)solo + 1u : 0u;
         if (rn->lay_trans_variant) {   /* a Variant change also starts the transition */
-            for (int v = 0; v < RATA_MAX_VARIANTS; v++) {
+            for (int v = 0; v < rata_top.variants; v++) {
                 if (st->variants[v].used) job->solo_sig = job->solo_sig * 31u + (uint32_t)st->variants[v].active + 7u;
             }
         }
@@ -2901,7 +2928,7 @@ static void ensure_drawn_async(RataScreenCap* c, const RataLayoutLayer* l) {
 /* A monitor in HDR keeps the desktop duplication: how the two turn its colours into 8 bits has not been compared */
 static bool monitor_is_hdr(const wchar_t* dev_name) {
     static SRWLOCK   lock = SRWLOCK_INIT;
-    static struct { wchar_t name[32]; bool hdr; } list[16];
+    static struct { wchar_t name[32]; bool hdr; } list[64];
     static int       n;
     static ULONGLONG next_ms;
     AcquireSRWLockExclusive(&lock);
@@ -2915,7 +2942,7 @@ static bool monitor_is_hdr(const wchar_t* dev_name) {
         if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np > 0 && nm > 0 &&
             (pi = (DISPLAYCONFIG_PATH_INFO*)calloc(np, sizeof(*pi))) != NULL && (mi = (DISPLAYCONFIG_MODE_INFO*)calloc(nm, sizeof(*mi))) != NULL &&
             QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, pi, &nm, mi, NULL) == ERROR_SUCCESS) {
-            for (UINT32 i = 0; i < np && n < 16; i++) {
+            for (UINT32 i = 0; i < np && n < 64; i++) {
                 DISPLAYCONFIG_SOURCE_DEVICE_NAME s;
                 struct { DISPLAYCONFIG_DEVICE_INFO_HEADER header; UINT32 value; UINT32 encoding; UINT32 bits; } c;   /* advanced color info */
                 memset(&s, 0, sizeof(s));
@@ -3744,22 +3771,42 @@ static void caps_follow(RataScreenCap* caps, const RataLayoutLayer* layers, int 
     }
 }
 
+/* Pixels of the frame a view fills; false: none */
+static bool layer_box(const RataLayoutLayer* l, const DibSurf* dst, RECT* r) {
+    if (l->hidden || l->transp >= 0.999f) return false;
+    int x = (int)llround((double)l->x * (double)dst->w), y = (int)llround((double)l->y * (double)dst->h);
+    int w = (int)llround((double)l->w * (double)dst->w), h = (int)llround((double)l->h * (double)dst->h);
+    *r = (RECT){ x > 0 ? x : 0, y > 0 ? y : 0, x + w < dst->w ? x + w : dst->w, y + h < dst->h ? y + h : dst->h };
+    return w >= 2 && h >= 2 && r->right > r->left && r->bottom > r->top;
+}
+
+/* Nothing under the view is seen. It repaints every pixel of its box: a Fit view clears its own
+   bars, a failed capture fills it black. A keyer or a transparent Transform edge does not. */
+static bool layer_opaque(const RataLayoutLayer* l) {
+    if (l->transp >= 0.001f && !l->black) return false;
+    if (l->black) return true;
+    if (l->blend != RATA_BLEND_NORMAL || rata_screen_is_drawn(l->dev_id)) return false;
+    for (int k = 0; k < l->n_fx; k++) if (rata_vfx_writes_alpha(&l->fx[k])) return false;
+    return true;
+}
+
 /* Layer k is captured with cap_at[k], which has the upload texture slot[k] of gpu to itself */
 static void render_composite_layers(DibSurf* dst, RataGpu* gpu, const RataLayoutLayer* layers, int n,
-                                    RataScreenCap* const* cap_at, const int* slot, FrameMonCache* fmc, bool deep) {
-    /* A base view whose box is the whole frame repaints every pixel of it (a Fit view
-     * clears its own letterbox bars, a failed capture fills its box black), so the 8 MB
-     * clear is only needed when the base leaves part of the frame uncovered. */
+                                    RataScreenCap* const* cap_at, const int* slot, FrameMonCache* fmc, bool deep, bool skip_covered) {
+    /* From the top: a view inside the box of an opaque one above it is not seen, and the clear (8 MB on
+       the CPU) is only needed when no view fills the whole frame */
+    bool skip[RATA_MAX_LAYOUT_LAYERS] = { false };
+    RECT over[8];
+    int  n_over = 0;
     bool full_opaque_base = false;
-    if (n > 0 && !layers[0].hidden) {
-        int bx = (int)llround((double)layers[0].x * (double)dst->w);
-        int by = (int)llround((double)layers[0].y * (double)dst->h);
-        int bw = (int)llround((double)layers[0].w * (double)dst->w);
-        int bh = (int)llround((double)layers[0].h * (double)dst->h);
-        full_opaque_base = (bx <= 0 && by <= 0 && bx + bw >= dst->w && by + bh >= dst->h) &&
-                           layers[0].transp < 0.001f && layers[0].blend == RATA_BLEND_NORMAL && !rata_screen_is_drawn(layers[0].dev_id);
-        /* A keyer or a transparent Transform edge lets the cleared frame show through */
-        for (int k = 0; k < layers[0].n_fx; k++) if (rata_vfx_writes_alpha(&layers[0].fx[k])) full_opaque_base = false;
+    for (int k = (n < RATA_MAX_LAYOUT_LAYERS ? n : RATA_MAX_LAYOUT_LAYERS) - 1; k >= 0 && (skip_covered || k == 0); k--) {
+        RECT r;
+        if (!layer_box(&layers[k], dst, &r)) continue;
+        for (int c = 0; c < n_over && !skip[k]; c++)
+            skip[k] = r.left >= over[c].left && r.top >= over[c].top && r.right <= over[c].right && r.bottom <= over[c].bottom;
+        if (skip[k] || !layer_opaque(&layers[k])) continue;
+        if (r.left == 0 && r.top == 0 && r.right == dst->w && r.bottom == dst->h) full_opaque_base = true;
+        if (n_over < 8) over[n_over++] = r;
     }
     if (gpu) {
         rata_gpu_clear(gpu, deep); /* also binds the frame; a clear is free on the GPU */
@@ -3768,7 +3815,7 @@ static void render_composite_layers(DibSurf* dst, RataGpu* gpu, const RataLayout
     }
     for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) cap_at[k]->drawn = false;
     for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) {
-        draw_layer_into_dst(dst, gpu, slot[k], &layers[k], cap_at[k], fmc);
+        if (!skip[k]) draw_layer_into_dst(dst, gpu, slot[k], &layers[k], cap_at[k], fmc);
     }
 }
 
@@ -3777,7 +3824,7 @@ static void render_composite_layers(DibSurf* dst, RataGpu* gpu, const RataLayout
    caller; without it, into dst on the CPU. */
 static void render_job_from(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, RataScreenCap* const* cap_at, const int* slot,
                             FrameMonCache* fmc) {
-    render_composite_layers(dst, gpu, job->layers, job->num_layers, cap_at, slot, fmc, job->n_post > 0);
+    render_composite_layers(dst, gpu, job->layers, job->num_layers, cap_at, slot, fmc, job->n_post > 0, job->skip_covered);
     if (job->n_post > 0) {
         int px = (int)llround((double)job->post_x * (double)dst->w);
         int py = (int)llround((double)job->post_y * (double)dst->h);
@@ -4037,7 +4084,7 @@ static void bgra_to_nv12_bt709(const uint8_t* bgra, int w, int h, uint8_t* nv12)
  * hands it to the export. With FPS Lock frames sit on the exact 1/fps grid; without it a
  * frame is only produced when a visible view delivered something new (keep-alive 250 ms). */
 
-#define VENC_MAX_SUBS 8
+#define VENC_MAX_SUBS 64
 
 typedef struct VencCore VencCore;
 
@@ -4048,13 +4095,18 @@ struct RataVencRun {
     void*           user;
     RataVencPix     pix;
     LONGLONG        t0_qpc;     /* the subscriber's own start time */
+    int             enc_node;
+    VencCore*       from;       /* it still gets its frames from there, until `core` has one */
+    LONGLONG        last_pts;
 };
 
 struct VencCore {
     CRITICAL_SECTION lock;
     RataVideoJob     job;          /* under lock */
     volatile LONG    job_gen;      /* new number with every new job */
-    int              enc_node;
+    volatile LONG    enc_node;     /* one of the encoders it works for: equal pictures are made once */
+    volatile LONG    takes;        /* subscribers wait for its first frame to leave another */
+    VencCore*        next_dead;
     uint32_t         w, h, fps;
     uint32_t         fps_num, fps_den;   /* exact rate */
     volatile LONG    fps_lock;
@@ -4073,6 +4125,65 @@ struct VencCore {
 static VencCore* volatile g_vencs[RATA_MAX_NODES];
 static SRWLOCK            g_vencs_lock = SRWLOCK_INIT;   /* start / stop of subscriptions */
 
+static volatile LONG      g_venc_lead[RATA_MAX_NODES];   /* enc_node of its core + 1 */
+static VencCore*          g_vencs_dead;                  /* stopped by another core's thread, which cannot wait for it */
+
+static void venc_point(int enc_node, VencCore* r) {      /* under g_vencs_lock */
+    InterlockedExchangePointer((PVOID*)&g_vencs[enc_node], r);
+    InterlockedExchange(&g_venc_lead[enc_node], r ? r->enc_node + 1 : 0);
+}
+
+/* The node whose pictures and numbers an encoder shows */
+static int venc_lead(int enc_node) {
+    LONG l = enc_node >= 0 && enc_node < RATA_MAX_NODES ? InterlockedCompareExchange(&g_venc_lead[enc_node], 0, 0) : 0;
+    return l > 0 ? (int)l - 1 : enc_node;
+}
+
+/* Takes s out of r; the encoders left are told when the one r was named after has gone. Both under g_vencs_lock. */
+static void core_leave(VencCore* r, const RataVencRun* s) {
+    AcquireSRWLockExclusive(&r->subs_lock);
+    for (int i = 0; i < r->nsubs; i++) {
+        if (r->subs[i] != s) continue;
+        memmove(&r->subs[i], &r->subs[i + 1], (size_t)(r->nsubs - i - 1) * sizeof(r->subs[0]));
+        r->nsubs--;
+        break;
+    }
+    ReleaseSRWLockExclusive(&r->subs_lock);
+    bool node = false, lead = false;
+    for (int i = 0; i < r->nsubs; i++) {
+        if (r->subs[i]->from == r) continue;                        /* on its way to another */
+        node = node || r->subs[i]->enc_node == s->enc_node;
+        lead = lead || r->subs[i]->enc_node == r->enc_node;
+    }
+    if (!node && g_vencs[s->enc_node] == r) venc_point(s->enc_node, NULL);
+    if (lead) return;
+    for (int i = 0; i < r->nsubs; i++) {
+        if (r->subs[i]->from == r) continue;
+        InterlockedExchange(&r->enc_node, r->subs[i]->enc_node);
+        break;
+    }
+    for (int i = 0; i < r->nsubs; i++) if (g_vencs[r->subs[i]->enc_node] == r) venc_point(r->subs[i]->enc_node, r);
+}
+
+/* A core with its first frame: from here on its subscribers get theirs from it. False: not now. */
+static bool core_take(VencCore* r) {
+    if (!InterlockedCompareExchange(&r->takes, 0, 0)) return true;
+    if (!TryAcquireSRWLockExclusive(&g_vencs_lock)) return false;   /* somebody starts or stops: the next frame */
+    for (int i = 0; i < r->nsubs; i++) {
+        VencCore* old = r->subs[i]->from;
+        if (!old) continue;
+        r->subs[i]->from = NULL;
+        core_leave(old, r->subs[i]);
+        if (old->nsubs > 0) continue;
+        InterlockedExchange(&old->stop, 1);
+        old->next_dead = g_vencs_dead;
+        g_vencs_dead   = old;
+    }
+    InterlockedExchange(&r->takes, 0);
+    ReleaseSRWLockExclusive(&g_vencs_lock);
+    return true;
+}
+
 /* Formats the subscribers want (RATA_GPU_OUT_*) */
 static unsigned core_formats(VencCore* r) {
     unsigned f = 0u;
@@ -4084,11 +4195,13 @@ static unsigned core_formats(VencCore* r) {
 
 /* Hands a frame to every subscriber of its format, with times relative to each one's own start */
 static void core_dispatch(VencCore* r, IMFMediaBuffer* buf, RataVencPix pix, LONGLONG pts, LONGLONG now) {
+    if (!core_take(r)) return;
     AcquireSRWLockShared(&r->subs_lock);
     for (int i = 0; i < r->nsubs; i++) {
         RataVencRun* s = r->subs[i];
         LONGLONG d = ((r->t0_qpc - s->t0_qpc) * 10000000LL) / r->freq;
-        if (s->pix != pix || pts + d < 0) continue;      /* on screen before that one started */
+        if (s->pix != pix || pts + d < 0 || pts + d <= s->last_pts) continue;      /* on screen before that one started, or had from another core */
+        s->last_pts = pts + d;
         s->fn(s->user, buf, pts + d, now + d);
     }
     ReleaseSRWLockShared(&r->subs_lock);
@@ -4322,7 +4435,7 @@ static DWORD WINAPI venc_thread(LPVOID param) {
 
         if (InterlockedCompareExchange(&r->job_gen, 0, 0) != job_gen) {
             EnterCriticalSection(&r->lock);
-            memcpy(job, &r->job, sizeof(*job));
+            job_copy(job, &r->job);
             job_gen = r->job_gen;
             LeaveCriticalSection(&r->lock);
         }
@@ -4363,10 +4476,10 @@ static DWORD WINAPI venc_thread(LPVOID param) {
         bool fading = fade_apply(&fade, &frame, gpu);
         frame_on_cpu = (gpu == NULL);
         if (gpu && !rata_gpu_ok(gpu)) gpu = venc_drop_gpu(r, gpu, &frame, job, caps, &frame_on_cpu);
-        if (meters) view_fps_update(meters, job->layers, n_layers, caps, r->enc_node);
+        if (meters) view_fps_update(meters, job->layers, n_layers, caps, (int)InterlockedCompareExchange(&r->enc_node, 0, 0));
 
         DWORD now_ms = GetTickCount();
-        if (InterlockedCompareExchange(&g_pv.target_node, 0, 0) == r->enc_node &&
+        if (venc_lead((int)InterlockedCompareExchange(&g_pv.target_node, 0, 0)) == (int)InterlockedCompareExchange(&r->enc_node, 0, 0) &&
             (uint32_t)(now_ms - last_pv_ms) >= 50u) {
             last_pv_ms = now_ms;
             if (!frame_on_cpu && gpu) {
@@ -4494,39 +4607,64 @@ static DWORD WINAPI venc_thread(LPVOID param) {
     return 0;
 }
 
-static void venc_build_job(VencCore* r, const RataAppState* st, RataVideoJob* job) {
-    const RataNode* nd = &st->nodes[r->enc_node];
-    if (!rata_screen_build_job(st, r->enc_node, r->w, r->h, nd->scr_fit, job)) {
-        memset(job, 0, sizeof(*job)); /* No source connected: black frames */
+static void venc_build_job(const VencCore* r, int enc_node, const RataAppState* st, RataVideoJob* job) {
+    if (!rata_screen_build_job(st, enc_node, r->w, r->h, st->nodes[enc_node].scr_fit, job)) {
+        job_clear(job); /* No source connected: black frames */
     }
 }
 
-static VencCore* core_start(int enc_node, const RataAppState* st, int64_t t0_qpc) {
-    const RataNode* nd = &st->nodes[enc_node];
-    VencCore* r = (VencCore*)calloc(1, sizeof(VencCore));
-    if (!r) return NULL;
-    InitializeCriticalSection(&r->lock);
-    InitializeSRWLock(&r->subs_lock);
-    r->enc_node = enc_node;
+/* What of a core does not come from its job */
+static void core_settings(VencCore* r, const RataNode* nd) {
     rata_screen_resolve_dims(nd, &r->w, &r->h);
     r->fps = nd->scr_fps;
     if (r->fps < 5u) r->fps = 5u;
     if (r->fps > 120u) r->fps = 120u;
     r->fps_num = nd->scr_fps_den == 1001 ? r->fps * 1000u : r->fps;
     r->fps_den = nd->scr_fps_den == 1001 ? 1001u : 1u;
+    r->fps_lock = nd->scr_fps_lock ? 1 : 0;
+}
+
+/* A running core whose frames are those this encoder would make (under g_vencs_lock) */
+static VencCore* core_like(int enc_node, const RataAppState* st) {
+    if (!(st->cfg.perf & RATA_PERF_VSHARE)) return NULL;
+    VencCore*     want  = (VencCore*)calloc(1, sizeof(VencCore));
+    VencCore*     found = NULL;
+    if (!want) return NULL;
+    core_settings(want, &st->nodes[enc_node]);
+    venc_build_job(want, enc_node, st, &want->job);
+    for (int i = 0; i < rata_top.nodes && !found && want->job.num_layers > 0; i++) {
+        VencCore* r = g_vencs[i];
+        if (!r || r->nsubs >= VENC_MAX_SUBS || r->w != want->w || r->h != want->h || r->fps_num != want->fps_num || r->fps_den != want->fps_den || r->fps_lock != want->fps_lock) continue;
+        EnterCriticalSection(&r->lock);
+        if (job_same(&r->job, &want->job)) found = r;
+        LeaveCriticalSection(&r->lock);
+    }
+    free(want);
+    return found;
+}
+
+/* like: one whose frames have the size and rate the new ones must have, or NULL */
+static VencCore* core_start(int enc_node, const RataAppState* st, int64_t t0_qpc, const VencCore* like) {
+    const RataNode* nd = &st->nodes[enc_node];
+    VencCore* r = (VencCore*)calloc(1, sizeof(VencCore));
+    if (!r) return NULL;
+    InitializeCriticalSection(&r->lock);
+    InitializeSRWLock(&r->subs_lock);
+    r->enc_node = enc_node;
+    core_settings(r, nd);
+    if (like) { r->w = like->w; r->h = like->h; r->fps = like->fps; r->fps_num = like->fps_num; r->fps_den = like->fps_den; }
     r->job_gen = 1;
-    r->fps_lock   = nd->scr_fps_lock ? 1 : 0;
     r->actual_fps = (LONG)r->fps;
     r->t0_qpc     = t0_qpc;
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     r->freq = f.QuadPart;
-    venc_build_job(r, st, &r->job);
+    venc_build_job(r, enc_node, st, &r->job);
 
-    InterlockedExchangePointer((PVOID*)&g_vencs[enc_node], r);
+    venc_point(enc_node, r);
     r->thread = CreateThread(NULL, 0, venc_thread, r, 0, NULL);
     if (!r->thread) {
-        InterlockedExchangePointer((PVOID*)&g_vencs[enc_node], NULL);
+        venc_point(enc_node, NULL);
         DeleteCriticalSection(&r->lock);
         free(r);
         return NULL;
@@ -4540,13 +4678,21 @@ static void core_stop(VencCore* r) {
         WaitForSingleObject(r->thread, INFINITE);
         CloseHandle(r->thread);
     }
-    InterlockedCompareExchangePointer((PVOID*)&g_vencs[r->enc_node], NULL, r);
+    for (int i = 0; i < rata_top.nodes; i++) if (g_vencs[i] == r) venc_point(i, NULL);
     DeleteCriticalSection(&r->lock);
     free(r);
 }
 
+static void cores_bury(void) {                               /* under g_vencs_lock */
+    while (g_vencs_dead) {
+        VencCore* r = g_vencs_dead;
+        g_vencs_dead = r->next_dead;
+        core_stop(r);
+    }
+}
+
 /* Subscribes to the encoder: the first subscriber starts its capture thread, later ones
-   (another export using the same encoder) share it */
+   (another export using the same encoder, or an encoder with the same picture) share it */
 RataVencRun* rata_venc_start_ex(int enc_node, const RataAppState* st, int64_t t0_qpc, RataVencPix pix,
                                 RataVencFrameFn fn, void* user) {
     if (!g_scr_inited) rata_screen_init_all();
@@ -4560,10 +4706,17 @@ RataVencRun* rata_venc_start_ex(int enc_node, const RataAppState* st, int64_t t0
     s->user   = user;
     s->pix    = pix;
     s->t0_qpc = t0_qpc;
+    s->enc_node = enc_node;
+    s->last_pts = -1;
     AcquireSRWLockExclusive(&g_vencs_lock);
+    cores_bury();
     VencCore* r = (VencCore*)InterlockedCompareExchangePointer((PVOID*)&g_vencs[enc_node], NULL, NULL);
     if (r && r->nsubs >= VENC_MAX_SUBS) r = NULL, s->core = NULL;
-    else if (!r) r = core_start(enc_node, st, t0_qpc);
+    else if (!r) {
+        r = core_like(enc_node, st);
+        if (r) venc_point(enc_node, r);
+        else   r = core_start(enc_node, st, t0_qpc, NULL);
+    }
     if (r) {
         AcquireSRWLockExclusive(&r->subs_lock);
         r->subs[r->nsubs++] = s;
@@ -4585,38 +4738,65 @@ RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qp
 void rata_venc_stop(RataVencRun* s) {
     if (!s) return;
     AcquireSRWLockExclusive(&g_vencs_lock);
-    VencCore* r = s->core;
-    int left = 0;
-    if (r) {
-        AcquireSRWLockExclusive(&r->subs_lock);
-        for (int i = 0; i < r->nsubs; i++) {
-            if (r->subs[i] == s) {
-                memmove(&r->subs[i], &r->subs[i + 1], (size_t)(r->nsubs - i - 1) * sizeof(r->subs[0]));
-                r->nsubs--;
-                break;
-            }
-        }
-        left = r->nsubs;
-        ReleaseSRWLockExclusive(&r->subs_lock);
-        if (left == 0) core_stop(r);
+    VencCore* both[2] = { s->core, s->from };
+    for (int i = 0; i < 2; i++) {
+        if (!both[i]) continue;
+        core_leave(both[i], s);
+        if (both[i]->nsubs == 0) core_stop(both[i]);
     }
+    cores_bury();
     ReleaseSRWLockExclusive(&g_vencs_lock);
     free(s);
 }
 
-void rata_venc_update_live(RataVencRun* s, const RataAppState* st) {
-    if (!s || !s->core || !st) return;
-    VencCore* r = s->core;
-    RataVideoJob* job = (RataVideoJob*)malloc(sizeof(RataVideoJob));
-    if (!job) return;
-    venc_build_job(r, st, job);
-    InterlockedExchange(&r->fps_lock, st->nodes[r->enc_node].scr_fps_lock ? 1 : 0);
-    EnterCriticalSection(&r->lock);
-    if (memcmp(&r->job, job, sizeof(*job)) != 0) {
-        memcpy(&r->job, job, sizeof(*job));
-        InterlockedIncrement(&r->job_gen);
+/* An encoder whose picture is no longer that of the others of its core gets one of its own. Until that
+   one has a frame it keeps getting the old ones, so there is no gap. Under g_vencs_lock. */
+static void core_split(VencCore* r, int enc_node, const RataAppState* st, LONGLONG t0_qpc) {
+    VencCore* own = core_start(enc_node, st, t0_qpc, r);
+    if (!own) { venc_point(enc_node, r); return; }
+    InterlockedExchange(&own->takes, 1);
+    AcquireSRWLockExclusive(&own->subs_lock);
+    for (int i = 0; i < r->nsubs; i++) {
+        RataVencRun* s = r->subs[i];
+        if (s->enc_node != enc_node || s->from) continue;
+        s->from = r;
+        s->core = own;
+        own->subs[own->nsubs++] = s;
     }
-    LeaveCriticalSection(&r->lock);
+    ReleaseSRWLockExclusive(&own->subs_lock);
+}
+
+void rata_venc_update_live(RataVencRun* s, const RataAppState* st) {
+    if (!s || !st) return;
+    RataVideoJob* job = (RataVideoJob*)malloc(2u * sizeof(RataVideoJob));
+    if (!job) return;
+    AcquireSRWLockExclusive(&g_vencs_lock);
+    cores_bury();
+    VencCore* r = s->core;
+    if (r) {
+        const LONG lock = st->nodes[s->enc_node].scr_fps_lock ? 1 : 0;
+        venc_build_job(r, s->enc_node, st, &job[0]);
+        bool change = lock != r->fps_lock, together = true;
+        EnterCriticalSection(&r->lock);
+        change = change || !job_same(&r->job, &job[0]);
+        LeaveCriticalSection(&r->lock);
+        for (int i = 0; change && together && i < r->nsubs; i++) {      /* do the others change with it? */
+            const int e = r->subs[i]->enc_node;
+            if (e == s->enc_node || r->subs[i]->from == r || !st->nodes[e].used || st->nodes[e].kind != RATA_NODE_VIDEO_ENC) continue;
+            venc_build_job(r, e, st, &job[1]);
+            together = job_same(&job[0], &job[1]) && (st->nodes[e].scr_fps_lock ? 1 : 0) == lock;
+        }
+        if (change && together) {
+            InterlockedExchange(&r->fps_lock, lock);
+            EnterCriticalSection(&r->lock);
+            job_copy(&r->job, &job[0]);
+            InterlockedIncrement(&r->job_gen);
+            LeaveCriticalSection(&r->lock);
+        } else if (change && !r->takes) {
+            core_split(r, s->enc_node, st, s->t0_qpc);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_vencs_lock);
     free(job);
 }
 
@@ -4683,7 +4863,7 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
 
         uint32_t ow = 1920u, oh = 1080u;
         EnterCriticalSection(&g_pv.lock);
-        memcpy(job, &g_pv.job, sizeof(*job));
+        job_copy(job, &g_pv.job);
         ow = g_pv.out_w;
         oh = g_pv.out_h;
         LeaveCriticalSection(&g_pv.lock);
@@ -4885,7 +5065,7 @@ static DWORD WINAPI screen_analysis_thread(LPVOID param) {
         int       n = 0;
         bool      wanted = (DWORD)(GetTickCount() - (DWORD)InterlockedCompareExchange(&g_ana.asked_ms, 0, 0)) < SCR_ANA_LEASE;
         EnterCriticalSection(&g_ana.lock);
-        for (int i = 0; i < RATA_MAX_NODES; i++) {
+        for (int i = 0; i < rata_top.nodes; i++) {
             AnaJob* a = g_ana.jobs[i];
             if (!a) continue;
             if (a->dead) {
@@ -4894,7 +5074,7 @@ static DWORD WINAPI screen_analysis_thread(LPVOID param) {
                 continue;
             }
             if (a->my_gen != a->gen) {
-                memcpy(&a->my, &a->job, sizeof(a->my));
+                job_copy(&a->my, &a->job);
                 a->my_gen = a->gen;
             }
             if (wanted) run[n++] = a;
@@ -5004,19 +5184,18 @@ void rata_screen_analysis_want(const RataAppState* st, const int* nodes, int n) 
         RataScreenFit fit;
         if (x < 0 || x >= RATA_MAX_NODES || !st->nodes[x].used || !is_video_node(st->nodes[x].kind)) continue;
         node_frame_size(st, x, &ow, &oh, &fit);
-        memset(job, 0, sizeof(*job));
         if (!rata_screen_build_job(st, x, ow, oh, fit, job)) continue;
         EnterCriticalSection(&g_ana.lock);
         AnaJob* a = NULL;
-        for (int k = 0; k < RATA_MAX_NODES && !a; k++) {   /* nodes that show the same share it */
+        for (int k = 0; k < rata_top.nodes && !a; k++) {   /* nodes that show the same share it */
             AnaJob* j = g_ana.jobs[k];
-            if (j && !j->dead && j->ow == ow && j->oh == oh && memcmp(&j->job, job, sizeof(*job)) == 0) a = j;
+            if (j && !j->dead && j->ow == ow && j->oh == oh && job_same(&j->job, job)) a = j;
         }
         if (!a && g_ana.of[x] && !g_ana.of[x]->dead) {     /* the one it had, unless another node shows it as it was */
             a = g_ana.of[x];
-            for (int k = 0; k < RATA_MAX_NODES && a; k++) if (k != x && (g_ana.of[k] == a || of[k] == a)) a = NULL;
+            for (int k = 0; k < rata_top.nodes && a; k++) if (k != x && (g_ana.of[k] == a || of[k] == a)) a = NULL;
             if (a) {
-                memcpy(&a->job, job, sizeof(*job));
+                job_copy(&a->job, job);
                 a->ow = ow;
                 a->oh = oh;
                 a->gen++;
@@ -5024,10 +5203,10 @@ void rata_screen_analysis_want(const RataAppState* st, const int* nodes, int n) 
         }
         if (!a) {
             int at = -1;
-            for (int k = 0; k < RATA_MAX_NODES && at < 0; k++) if (!g_ana.jobs[k]) at = k;
+            for (int k = 0; k < rata_top.nodes && at < 0; k++) if (!g_ana.jobs[k]) at = k;
             a = at >= 0 ? (AnaJob*)calloc(1, sizeof(AnaJob)) : NULL;
             if (a) {
-                memcpy(&a->job, job, sizeof(*job));
+                job_copy(&a->job, job);
                 a->ow = ow;
                 a->oh = oh;
                 a->gen   = 1;
@@ -5041,10 +5220,10 @@ void rata_screen_analysis_want(const RataAppState* st, const int* nodes, int n) 
         of[x] = a;
     }
     EnterCriticalSection(&g_ana.lock);
-    for (int k = 0; k < RATA_MAX_NODES; k++) {
+    for (int k = 0; k < rata_top.nodes; k++) {
         AnaJob* j = g_ana.jobs[k];
         bool    used = false;
-        for (int x = 0; x < RATA_MAX_NODES && j && !used; x++) used = of[x] == j;
+        for (int x = 0; x < rata_top.nodes && j && !used; x++) used = of[x] == j;
         if (j && !used) j->dead = true;
     }
     memcpy(g_ana.of, of, sizeof(of));
@@ -5059,7 +5238,7 @@ bool rata_screen_analysis_new(void) {
     if (!g_scr_inited || !g_ana.thread) return false;
     InterlockedExchange(&g_ana.asked_ms, (LONG)GetTickCount());
     EnterCriticalSection(&g_ana.lock);
-    for (int k = 0; k < RATA_MAX_NODES && !fresh; k++) fresh = g_ana.jobs[k] && g_ana.jobs[k]->fresh;
+    for (int k = 0; k < rata_top.nodes && !fresh; k++) fresh = g_ana.jobs[k] && g_ana.jobs[k]->fresh;
     LeaveCriticalSection(&g_ana.lock);
     return fresh;
 }
@@ -5067,7 +5246,7 @@ bool rata_screen_analysis_new(void) {
 void rata_screen_analysis_latch(void) {
     if (!g_scr_inited || !g_ana.thread) return;
     EnterCriticalSection(&g_ana.lock);
-    for (int k = 0; k < RATA_MAX_NODES; k++) {
+    for (int k = 0; k < rata_top.nodes; k++) {
         AnaJob* a = g_ana.jobs[k];
         if (!a || !a->fresh) continue;
         int t = a->ui;
@@ -5095,7 +5274,7 @@ static void ana_shutdown(void) {
     g_ana.thread = NULL;
     memset(g_ana.of, 0, sizeof(g_ana.of));
     if (!done) return;                     /* it may still touch the rest; the process is ending */
-    for (int k = 0; k < RATA_MAX_NODES; k++) { ana_job_free(g_ana.jobs[k]); g_ana.jobs[k] = NULL; }
+    for (int k = 0; k < rata_top.nodes; k++) { ana_job_free(g_ana.jobs[k]); g_ana.jobs[k] = NULL; }
     CloseHandle(g_ana.wake);
     DeleteCriticalSection(&g_ana.lock);
 }
@@ -5212,7 +5391,7 @@ bool rata_screen_running_from_virtual_drive(void) {
 
 int rata_screen_get_view_fps(int node_idx, uint32_t* out_cur, uint32_t* out_peak, int max_views) {
     if (!g_scr_inited || node_idx < 0 || node_idx >= RATA_MAX_NODES || max_views <= 0) return 0;
-    ViewFpsPub* pub = &g_view_fps[node_idx];
+    ViewFpsPub* pub = &g_view_fps[venc_lead(node_idx)];
     DWORD stamp = (DWORD)InterlockedCompareExchange(&pub->stamp_ms, 0, 0);
     if (stamp == 0u || (uint32_t)((DWORD)GetTickCount64() - stamp) > 2500u) return 0;
     int n = (int)InterlockedCompareExchange(&pub->count, 0, 0);
@@ -5265,9 +5444,9 @@ void rata_screen_preview_sync(int node_idx, const RataAppState* st) {
     bool wake = false;
     EnterCriticalSection(&g_pv.lock);
     if (g_pv.target_node != node_idx || g_pv.out_w != ow || g_pv.out_h != oh ||
-        memcmp(&g_pv.job, job, sizeof(*job)) != 0) {
+        !job_same(&g_pv.job, job)) {
         if (g_pv.target_node != node_idx) g_pv.valid = false;
-        memcpy(&g_pv.job, job, sizeof(*job));
+        job_copy(&g_pv.job, job);
         g_pv.out_w = ow;
         g_pv.out_h = oh;
         wake = true;

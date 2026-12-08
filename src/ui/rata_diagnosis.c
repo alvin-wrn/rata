@@ -71,7 +71,7 @@ void rata_diagnosis_close(int node)
 
 const RataRepairResult* rata_diagnosis_accepted(int* node)
 {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (!g_d[i] || !g_d[i]->accepted) continue;
         g_d[i]->accepted = false;
         *node = i;
@@ -82,7 +82,7 @@ const RataRepairResult* rata_diagnosis_accepted(int* node)
 
 int rata_diagnosis_woken(void)
 {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) if (g_d[i] && g_d[i]->wake) { g_d[i]->wake = false; return i; }
+    for (int i = 0; i < rata_top.nodes; ++i) if (g_d[i] && g_d[i]->wake) { g_d[i]->wake = false; return i; }
     return -1;
 }
 
@@ -93,7 +93,7 @@ int rata_diagnosis_chain(const RataAppState* st, int node, int* out, int cap)
     int n = 0;
     while (st && n < cap) {
         int to = -1;
-        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        for (int w = 0; w < rata_top.wires; ++w) {
             const RataWire* q = &st->wires[w];
             if (!q->used || q->src_node != node) continue;
             if (q->dst_pin > 1 || (to >= 0 && to != q->dst_node)) return n;
@@ -101,7 +101,7 @@ int rata_diagnosis_chain(const RataAppState* st, int node, int* out, int cap)
         }
         if (to < 0 || st->nodes[to].kind != RATA_NODE_AUDIO_PROC || !st->nodes[to].advised) return n;
         /* nothing else may come in: its settings are for this sound */
-        for (int w = 0; w < RATA_MAX_WIRES; ++w)
+        for (int w = 0; w < rata_top.wires; ++w)
             if (st->wires[w].used && st->wires[w].dst_node == to && st->wires[w].src_node != node) return n;
         for (int i = 0; i < n; ++i) if (out[i] == to) return n;
         out[n++] = to;
@@ -131,7 +131,7 @@ static int drive_before(int node)
     q[b++] = node; seen[node] = true;
     while (a < b) {
         int n = q[a++];
-        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        for (int w = 0; w < rata_top.wires; ++w) {
             const RataWire* wr = &g_st->wires[w];
             if (!wr->used || wr->dst_node != n || wr->dst_pin > 1 || wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES || seen[wr->src_node]) continue;
             const RataNode* s = &g_st->nodes[wr->src_node];

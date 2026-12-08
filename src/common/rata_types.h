@@ -6,13 +6,15 @@
 #include <wchar.h>
 
 #define RATA_APP_NAME       "RATA"
-#define RATA_MAX_NODES      64
-#define RATA_MAX_WIRES      128
-#define RATA_MAX_BUSES      16
-#define RATA_MAX_LAYOUTS    16
-#define RATA_MAX_DEVICES    32
+/* Capacities. Big enough for a TV station's map: the memory of what is not used is never
+   touched, and loops go up to rata_top instead (see below), so a small map costs the same. */
+#define RATA_MAX_NODES      4096
+#define RATA_MAX_WIRES      16384
+#define RATA_MAX_BUSES      256
+#define RATA_MAX_LAYOUTS    256
+#define RATA_MAX_DEVICES    256
 #define RATA_MAX_STR        128
-#define RATA_ZOOM_MIN       0.20f
+#define RATA_ZOOM_MIN       0.04f
 #define RATA_ZOOM_MAX       2.00f
 #define RATA_GRID_STEP      28.0f
 #define RATA_EQ_MAX_PTS     16
@@ -41,7 +43,7 @@ typedef enum RataVibRateUnit {
     RATA_VIB_BPM = 1
 } RataVibRateUnit;
 
-#define RATA_MAX_MIDI_IN 16
+#define RATA_MAX_MIDI_IN 64
 
 typedef struct RataMidiInputInfo {
     int  id;
@@ -344,13 +346,15 @@ typedef struct RataFxSettings {
     RataEqCurve curve[RATA_FX_MAX_CURVES];  /* .enabled switches the EQ-type curves */
 } RataFxSettings;
 
-#define RATA_EXPORT_MAX_FILES 8
+#define RATA_EXPORT_MAX_FILES 128
+#define RATA_EXPORT_NAME      64
 
-/* File settings of one encoder connected to an Export node */
+/* File settings of one encoder connected to an Export node. The texts are kept once for the
+   whole program (common/rata_text.h), so a node can have many sections and stay small. */
 typedef struct RataExportFile {
     int32_t  enc_node;      /* Encoder node this section belongs to (-1 = free) */
-    wchar_t  dir[260];      /* Own folder when !exp_same_dir (empty = Videos\\RATA) */
-    char     name[64];      /* File name without extension */
+    uint32_t dir;           /* rata_text_w: own folder when !exp_same_dir (0 = Videos\\RATA) */
+    uint32_t name;          /* rata_text: file name without extension, UTF-8 */
 } RataExportFile;
 
 typedef struct RataNode {
@@ -567,9 +571,9 @@ typedef struct RataWire {
    Variant node receives) and Variant Out (what it gives). Its pins: video and audio L/R, in
    and out. The wires that reach a pin from outside and the ones that leave it inside are
    port wires; the engine plays plain wires made from them. */
-#define RATA_MAX_VARIANTS     16
-#define RATA_VARIANT_MAX_POS  16
-#define RATA_MAX_PORT_WIRES   128
+#define RATA_MAX_VARIANTS     255     /* slot + 1 is kept in a byte */
+#define RATA_VARIANT_MAX_POS  64
+#define RATA_MAX_PORT_WIRES   8192
 #define RATA_VPORT_PINS       3       /* 0 video, 1 audio L, 2 audio R */
 #define RATA_VARIANT_POS_NAME 24
 
@@ -602,7 +606,7 @@ typedef struct RataPortWire {
    Map notes are sticky notes on the map (world rectangle).
    Node notes hang under a node and move with it.
    Param notes belong to one setting of a node's inspector (key = that setting's label). */
-#define RATA_MAX_NOTES   128
+#define RATA_MAX_NOTES   2048
 #define RATA_NOTE_TEXT   480
 #define RATA_NOTE_KEY    48
 #define RATA_NOTE_TITLE  64
@@ -630,6 +634,29 @@ typedef struct RataNote {
     bool     parked;
 } RataNote;
 
+typedef enum RataPerf {
+    RATA_PERF_SHARE  = 1,    /* nodes of one device use one stream */
+    RATA_PERF_SLEEP  = 2,    /* processors rest while nothing comes in and their tail is over */
+    RATA_PERF_UNHEARD= 4,    /* processors that reach no output, bus, encoder or analyzer rest */
+    RATA_PERF_MERGE  = 8,    /* processors that do the same to the same sound are worked out once */
+    RATA_PERF_VSHARE = 16,   /* encoders with the same picture share one */
+    RATA_PERF_COVERED= 32,   /* views covered by others are not drawn */
+    RATA_PERF_LANES  = 64,   /* several processors of a type, whatever their settings and sound, are worked out at once */
+    RATA_PERF_FOLD   = 128,  /* equal filters whose sound ends up in one mix are worked out once, on the sum */
+    RATA_PERF_NEAR   = 256,  /* settings less than 1% apart count as equal, and echoes and reverbs are folded too */
+    RATA_PERF_DEEP   = 512,  /* many ways of ordering the work are tried, and the cheapest is kept */
+    RATA_PERF_O1     = RATA_PERF_SHARE | RATA_PERF_SLEEP | RATA_PERF_UNHEARD | RATA_PERF_VSHARE,
+    RATA_PERF_O2     = RATA_PERF_O1 | RATA_PERF_MERGE | RATA_PERF_LANES | RATA_PERF_FOLD | RATA_PERF_COVERED,   /* the default: the same sound and pictures */
+    RATA_PERF_ALL    = RATA_PERF_O2 | RATA_PERF_NEAR | RATA_PERF_DEEP
+} RataPerf;
+
+typedef enum RataMapDetail {
+    RATA_DETAIL_AUTO = 0,    /* as much as can be seen at each distance */
+    RATA_DETAIL_LOW  = 1,    /* less, sooner */
+    RATA_DETAIL_FULL = 2,    /* everything at any distance */
+    RATA_DETAIL_COUNT
+} RataMapDetail;
+
 typedef struct RataViewConfig {
     RataThemeId   theme;
     uint32_t      buffer_samples; /* 32, 64 (default), 128, 256, 512, 1024 */
@@ -650,6 +677,12 @@ typedef struct RataViewConfig {
     bool          win_max;
     bool          win_pos_valid;
     int32_t       insp_w;         /* Inspector width (340 .. 640) */
+
+    /* Performance: what RATA does by itself so a map costs as little as it can (bits of RataPerf) */
+    uint32_t      perf;
+    uint8_t       perf_cores;     /* audio: most processors it may use, 0 = Auto (half of them) */
+    uint8_t       perf_detail;    /* RataMapDetail */
+    uint8_t       perf_fps;       /* map: pictures per second, 0 = Auto */
 } RataViewConfig;
 
 typedef struct RataAppState {
@@ -672,5 +705,14 @@ typedef struct RataAppState {
     float             main_zoom, main_pan_x, main_pan_y;
     RataDeviceList    devs;
 } RataAppState;
+
+/* One past the highest slot of each table any state ever used: what loops go up to. They only
+   grow (by the slot finders of rata_variant.h and the loader), so a slot beyond them is empty
+   in every state and in every table indexed by slot. Loops that fill a table with something
+   else than zeros, and the ones that look for room, go over the whole capacity. */
+typedef struct RataTop {
+    volatile int nodes, wires, pwires, notes, buses, layouts, variants;
+} RataTop;
+extern RataTop rata_top;
 
 #endif

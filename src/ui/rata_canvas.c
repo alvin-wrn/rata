@@ -163,7 +163,7 @@ bool rata_canvas_organize_selected(RataAppState* st, const bool* sel_nodes, Rata
     float ux0 = 0.0f, uy0 = 0.0f, ux1 = 0.0f, uy1 = 0.0f;
     int s_cnt = 0, u_cnt = 0;
 
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
         if (!rata_canvas_node_shown(st, i)) continue;
         float x0 = nd->x, y0 = nd->y, x1 = nd->x + nd->w, y1 = nd->y + nd->h;
@@ -210,7 +210,7 @@ bool rata_canvas_organize_selected(RataAppState* st, const bool* sel_nodes, Rata
         }
     }
 
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (rata_canvas_node_shown(st, i) && sel_nodes[i]) {
             st->nodes[i].x += dx;
             st->nodes[i].y += dy;
@@ -251,7 +251,7 @@ bool rata_canvas_hit_pin(const RataAppState* st, RECT vp, int sx, int sy, int* o
     float best_d2 = 121.0f; /* 11 px hit radius */
     bool found = false;
 
-    for (int i = RATA_MAX_NODES - 1; i >= 0; --i) {
+    for (int i = rata_top.nodes - 1; i >= 0; --i) {
         if (!rata_canvas_node_shown(st, i)) continue;
         int nin = 0, nout = 0;
         rata_canvas_node_pin_counts(st, i, &nin, &nout);
@@ -289,7 +289,7 @@ bool rata_canvas_hit_pin(const RataAppState* st, RECT vp, int sx, int sy, int* o
 int rata_canvas_hit_node(const RataAppState* st, RECT vp, int sx, int sy) {
     if (!st) return -1;
     POINT pt = { sx, sy };
-    for (int i = RATA_MAX_NODES - 1; i >= 0; --i) {
+    for (int i = rata_top.nodes - 1; i >= 0; --i) {
         const RataNode* nd = &st->nodes[i];
         if (!rata_canvas_node_shown(st, i)) continue;
         float x0, y0, x1, y1;
@@ -347,7 +347,7 @@ int rata_canvas_hit_wire(const RataAppState* st, RECT vp, int sx, int sy) {
     float best_d2 = 64.0f; /* 8 px hit radius */
     int best = -1;
 
-    for (int w = RATA_MAX_WIRES - 1; w >= 0; --w) {
+    for (int w = rata_top.wires - 1; w >= 0; --w) {
         const RataWire* wr = &st->wires[w];
         if (!wire_shown(st, w)) continue;
         float x0, y0, x1, y1;
@@ -404,7 +404,7 @@ bool rata_canvas_add_wire(RataAppState* st, int src_node, int src_pin, int dst_n
     if (!rata_graph_can_connect(st, src_node, src_pin, dst_node, dst_pin)) return false;
     bool is_video_wire = (st->nodes[dst_node].kind == RATA_NODE_LAYOUT);
     int max_z = -1;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+    for (int w = 0; w < rata_top.wires; ++w) {
         if (!st->wires[w].used) continue;
         if (st->wires[w].src_node == src_node && st->wires[w].src_pin == src_pin &&
             st->wires[w].dst_node == dst_node && st->wires[w].dst_pin == dst_pin) {
@@ -415,28 +415,25 @@ bool rata_canvas_add_wire(RataAppState* st, int src_node, int src_pin, int dst_n
             max_z = st->wires[w].vid_z;
         }
     }
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-        if (rata_wire_slot_free(st, w)) {
-            RataWire nw;
-            memset(&nw, 0, sizeof(nw));
-            nw.used     = true;
-            nw.src_node = src_node;
-            nw.src_pin  = src_pin;
-            nw.dst_node = dst_node;
-            nw.dst_pin  = dst_pin;
-            nw.vid_w      = 1.0f;
-            nw.vid_h      = 1.0f;
-            nw.vid_aspect = RATA_ASP_FREE;
-            nw.vid_fit    = RATA_SCR_FIT;
-            nw.vid_z      = is_video_wire ? (max_z + 1) : 0;
-            nw.variant    = st->nodes[src_node].variant;   /* a wire inside a variant belongs to its position */
-            nw.vpos       = st->nodes[src_node].vpos;
-            nw.pw_owner   = -1;
-            st->wires[w] = nw;
-            return true;
-        }
-    }
-    return false;
+    int w = rata_take_wire_slot(st);
+    if (w < 0) return false;
+    RataWire nw;
+    memset(&nw, 0, sizeof(nw));
+    nw.used       = true;
+    nw.src_node   = src_node;
+    nw.src_pin    = src_pin;
+    nw.dst_node   = dst_node;
+    nw.dst_pin    = dst_pin;
+    nw.vid_w      = 1.0f;
+    nw.vid_h      = 1.0f;
+    nw.vid_aspect = RATA_ASP_FREE;
+    nw.vid_fit    = RATA_SCR_FIT;
+    nw.vid_z      = is_video_wire ? (max_z + 1) : 0;
+    nw.variant    = st->nodes[src_node].variant;   /* a wire inside a variant belongs to its position */
+    nw.vpos       = st->nodes[src_node].vpos;
+    nw.pw_owner   = -1;
+    st->wires[w]  = nw;
+    return true;
 }
 
 /* ---- Variants: port wires and the position tabs of a Variant node ---- */
@@ -455,7 +452,7 @@ int rata_canvas_hit_pwire(const RataAppState* st, RECT vp, int sx, int sy) {
     if (!st) return -1;
     float best_d2 = 64.0f;
     int best = -1;
-    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+    for (int i = 0; i < rata_top.pwires; ++i) {
         float x0, y0, x1, y1;
         if (!pwire_ends(st, vp, i, &x0, &y0, &x1, &y1)) continue;
         float c1x, c1y, c2x, c2y;
@@ -524,12 +521,37 @@ bool rata_canvas_hit_var_tab(const RataAppState* st, RECT vp, int sx, int sy, in
     }
     return false;
 }
+
+/* ---- What is drawn from how far ----
+   A detail goes when it is too small to be seen as one, and fades on the way there. */
+
+/* The zoom that decides it: with the map at Low it is as if seen from further away */
+static float detail_zoom(const RataViewConfig* cfg) {
+    return cfg->perf_detail == RATA_DETAIL_FULL ? 10.0f : cfg->perf_detail == RATA_DETAIL_LOW ? 0.5f * cfg->zoom : cfg->zoom;
+}
+
+static COLORREF rata_mix_color(COLORREF a, COLORREF b, float t) {
+    int v[3];
+    for (int c = 0; c < 3; ++c) {
+        float x = (float)((a >> (8 * c)) & 255u), y = (float)((b >> (8 * c)) & 255u);
+        v[c] = (int)(x + (y - x) * t + 0.5f);
+    }
+    return RGB(v[0], v[1], v[2]);
+}
+
+/* 0 from `out` on, 1 from `in` on */
+static float detail_fade(float z, float out, float in) {
+    float t = (z - out) / (in - out);
+    return t <= 0.0f ? 0.0f : t >= 1.0f ? 1.0f : t * t * (3.0f - 2.0f * t);
+}
+
 static void draw_grid_pattern(RataSurface* s, RECT vp, const RataViewConfig* cfg, const RataTheme* th) {
     float wx0, wy0, wx1, wy1;
     rata_canvas_screen_to_world(cfg, vp, (float)vp.left,  (float)vp.top,    &wx0, &wy0);
     rata_canvas_screen_to_world(cfg, vp, (float)vp.right, (float)vp.bottom, &wx1, &wy1);
 
     float step = RATA_GRID_STEP;
+    while (step * cfg->zoom < 5.0f) step *= 4.0f;       /* from here on only its major lines were left */
     float screen_step = step * cfg->zoom;
 
     float minor_alpha = 1.0f;
@@ -607,7 +629,7 @@ static void draw_bezier_wire(RataSurface* s, float x0, float y0, float x1, float
     float ax = x0 - 2.0f * c1x + c2x, ay = y0 - 2.0f * c1y + c2y, bx = c1x - 2.0f * c2x + x1, by = c1y - 2.0f * c2y + y1;
     float bend = sqrtf(fmaxf(ax * ax + ay * ay, bx * bx + by * by));
     int steps = (int)ceilf(sqrtf(bend * 7.5f));
-    if (steps < 8)   steps = 8;
+    if (steps < 3)   steps = 3;
     if (steps > 256) steps = 256;
     const int dashes = 11;                                          /* as long as the gaps */
     if (dashed) steps = (steps + 2 * dashes - 1) / (2 * dashes);    /* pieces of each dash */
@@ -643,12 +665,13 @@ static void draw_styled_wire(RataSurface* s, const RataAppState* st, const RataT
         float thick = wr->muted
             ? (sel ? 3.0f : (hov ? 2.7f : 2.1f))
             : ((sel || hov) ? 2.8f : 2.1f);
+        if (!sel && !hov) thick *= 0.5f + 0.5f * detail_fade(detail_zoom(&st->cfg), 0.08f, 0.30f);
         float alpha = wr->muted
             ? (sel ? 0.98f : (hov ? 0.85f : 0.55f))
             : ((sel || hov) ? 1.0f : 0.85f);
         draw_bezier_wire(s, x0, y0, x1, y1, z, thick, col, alpha, wr->muted);
 
-        if (wr->muted) {
+        if (wr->muted && (sel || hov || detail_zoom(&st->cfg) >= 0.30f)) {
             float c1x, c1y, c2x, c2y, mx, my;
             calc_wire_bezier(x0, y0, x1, y1, z, &c1x, &c1y, &c2x, &c2y);
             eval_bezier(x0, y0, c1x, c1y, c2x, c2y, x1, y1, 0.5f, &mx, &my);
@@ -665,23 +688,35 @@ static void draw_styled_wire(RataSurface* s, const RataAppState* st, const RataT
     }
 }
 
+/* The curve stays inside the box of its four points */
+static bool wire_in_view(RECT vp, float x0, float y0, float x1, float y1, float zoom) {
+    float c1x, c1y, c2x, c2y;
+    const float m = 24.0f;                                      /* its thickness and the MUTE tag */
+    calc_wire_bezier(x0, y0, x1, y1, zoom, &c1x, &c1y, &c2x, &c2y);
+    return fmaxf(x0, x1) > (float)vp.left - m && fminf(x0, x1) < (float)vp.right + m &&
+           fmaxf(fmaxf(y0, y1), fmaxf(c1y, c2y)) > (float)vp.top - m && fminf(fminf(y0, y1), fminf(c1y, c2y)) < (float)vp.bottom + m;
+}
+
 static void render_wires(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th,
                          const RataCanvasOverlay* ov, HFONT f_sm) {
     float z = st->cfg.zoom;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+    bool  one = detail_zoom(&st->cfg) < 0.16f;                  /* L and R have come together: the second is not seen */
+    for (int w = 0; w < rata_top.wires; ++w) {
         const RataWire* wr = &st->wires[w];
         if (!wire_shown(st, w)) continue;
+        bool sel = ov && ov->sel_wires && ov->sel_wires[w];
+        bool hov = ov && (ov->hov_wire == w);
+        if (one && w > 0 && !sel && !hov && wr[-1].used && wr[-1].src_node == wr->src_node && wr[-1].dst_node == wr->dst_node && wr[-1].muted == wr->muted && wire_shown(st, w - 1)) continue;
         float x0, y0, x1, y1;
         if (!rata_canvas_get_pin_pos(st, vp, wr->src_node, false, wr->src_pin, &x0, &y0)) continue;
         if (!rata_canvas_get_pin_pos(st, vp, wr->dst_node, true,  wr->dst_pin, &x1, &y1)) continue;
-        bool sel = ov && ov->sel_wires && ov->sel_wires[w];
-        bool hov = ov && (ov->hov_wire == w);
+        if (!wire_in_view(vp, x0, y0, x1, y1, z)) continue;
         bool is_vid = (rata_graph_pin_media(st, wr->src_node, false, wr->src_pin) == RATA_MEDIA_VIDEO);
         draw_styled_wire(s, st, th, f_sm, x0, y0, x1, y1, sel, hov, wr->muted, is_vid);
     }
-    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+    for (int i = 0; i < rata_top.pwires; ++i) {
         float x0, y0, x1, y1;
-        if (!pwire_ends(st, vp, i, &x0, &y0, &x1, &y1)) continue;
+        if (!pwire_ends(st, vp, i, &x0, &y0, &x1, &y1) || !wire_in_view(vp, x0, y0, x1, y1, z)) continue;
         const RataPortWire* p = &st->pwires[i];
         bool sel = ov && ov->sel_pwires && ov->sel_pwires[i];
         bool hov = ov && ov->hov_pwire == i;
@@ -703,7 +738,7 @@ static void render_wires(RataSurface* s, RECT vp, const RataAppState* st, const 
 }
 
 static const RataBus* find_bus_by_id(const RataAppState* st, uint32_t bus_id) {
-    for (int i = 0; i < RATA_MAX_BUSES; ++i) {
+    for (int i = 0; i < rata_top.buses; ++i) {
         if (st->buses[i].used && st->buses[i].id == bus_id) return &st->buses[i];
     }
     return NULL;
@@ -914,8 +949,12 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
     f_bold = card_font(true,  14.0f * z, f_bold);
     f_sm   = card_font(false, 13.0f * z, f_sm);
     float bz = z > 1.0f ? z : 1.0f;   /* tags grow with their text */
+    const float dz = detail_zoom(cfg);
+    const float soft = detail_fade(dz, 0.20f, 0.34f), pins = detail_fade(dz, 0.16f, 0.26f);   /* shadows; pins */
+    const bool  names = dz >= 0.24f;
+    const float tint  = cfg->perf_detail == RATA_DETAIL_FULL ? 0.0f : 1.0f - detail_fade(dz, 0.18f, 0.34f);   /* cards take the color of their kind */
 
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
         if (!rata_canvas_node_shown(st, i)) continue;
 
@@ -933,13 +972,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         if (rad < 4.0f) rad = 4.0f;
 
         /* Note tab first, so it sticks out from under the node */
-        if (ov && ov->notes) rata_notes_draw_node_tab(ov->notes, s, rc, z, i, st, th);
-
-        rata_draw_soft_shadow(s, rc, rad, 11.0f * z + 3.0f, 3.0f * z, is_dark ? 0.38f : 0.14f);
-        rata_fill_round_rect(s, rc, rad,
-                             sel && !rata_node_is_analyzer(nd) ? th->accent_soft : th->bg_surface,
-                             missing ? th->danger : (nd->muted ? (sel ? th->danger : th->border_strong) : (sel ? th->accent : th->border_strong)),
-                             (sel || missing) ? 0.95f : (nd->muted ? 0.65f : 0.85f));
+        if (ov && ov->notes && dz >= 0.12f) rata_notes_draw_node_tab(ov->notes, s, rc, z, i, st, th);
 
         RataIconId ic = RATA_ICON_MIC;
         COLORREF kind_col = is_dark ? RGB(74, 222, 128) : RGB(22, 163, 74);
@@ -1013,6 +1046,19 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         if (is_rec) rata_export_get_status(i, &ex_st);
         bool is_live = (nd->kind == RATA_NODE_STREAM) && rata_stream_is_live(i);
 
+        if (soft > 0.0f) rata_draw_soft_shadow(s, rc, rad, 11.0f * z + 3.0f, 3.0f * z, (is_dark ? 0.38f : 0.14f) * soft);
+        COLORREF edge = missing ? th->danger : (nd->muted ? (sel ? th->danger : th->border_strong) : (sel ? th->accent : th->border_strong));
+        COLORREF fill = sel && !rata_node_is_analyzer(nd) ? th->accent_soft : th->bg_surface;
+        if (tint > 0.0f) {
+            fill = sel ? th->accent : rata_mix_color(fill, missing ? th->danger : is_rec || is_live ? RGB(239, 68, 68) : kind_col, 0.6f * tint);
+            edge = sel ? th->accent_hi : rata_mix_color(edge, fill, tint);
+        }
+        if (rc.right - rc.left < 7 || rc.bottom - rc.top < 5) {
+            rata_fill_rect(s, (RECT){ rc.left, rc.top, rc.right > rc.left ? rc.right : rc.left + 1, rc.bottom > rc.top ? rc.bottom : rc.top + 1 }, fill, 1.0f);
+            continue;
+        }
+        rata_fill_round_rect(s, rc, rad, fill, edge, (sel || missing) ? 0.95f : (nd->muted ? 0.65f : 0.85f));
+
         int cw = rc.right - rc.left;
         int ch = rc.bottom - rc.top;
         if (ov && ov->f_big && z >= AN_ZOOM_MIN && rata_node_is_analyzer(nd)) {
@@ -1025,7 +1071,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             RECT nr = { rc.left + 3, rc.top + 2, rc.right - 3, rc.bottom - 2 };
             if (nd->kind == RATA_NODE_VARIANT && st->variants[(nd->var_ref ? nd->var_ref : 1) - 1].used) nr.bottom = var_tab_rect(st, vp, i, 0).top;
             COLORREF nc = missing ? th->danger : (nd->muted || bypassed) ? th->text_muted : is_rec || is_live ? RGB(239, 68, 68) : th->text;
-            if (cw >= 30 && nr.bottom - nr.top >= 10) {
+            if (names && cw >= 30 && nr.bottom - nr.top >= 10) {
                 GdiFlush();
                 int nh = rata_measure_text_wrap(s->hdc, wn, f_bold, nr.right - nr.left);
                 if (nh <= nr.bottom - nr.top) {
@@ -1036,7 +1082,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
                 }
                 GdiFlush();
             }
-            if (nd->kind == RATA_NODE_VARIANT) render_var_tabs(s, vp, st, th, ov, i, f_sm);
+            if (names && nd->kind == RATA_NODE_VARIANT) render_var_tabs(s, vp, st, th, ov, i, f_sm);
         } else if (cw >= 72 && ch >= 32) {
             int pad = (int)roundf(10.0f * z);
             if (pad < 5) pad = 5;
@@ -1105,11 +1151,13 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             if (nd->kind == RATA_NODE_VARIANT) render_var_tabs(s, vp, st, th, ov, i, f_sm);
         }
 
+        if (pins <= 0.0f && !(ov && ov->hov_pin_node == i)) continue;
         int nin = 0, nout = 0;
         rata_canvas_node_pin_counts(st, i, &nin, &nout);
         float pin_r = 4.2f * z;
         if (pin_r < 2.8f) pin_r = 2.8f;
         if (pin_r > 5.8f) pin_r = 5.8f;
+        if (pins < 1.0f && !(ov && ov->hov_pin_node == i)) pin_r *= pins;
 
         COLORREF vid_pin_col = is_dark ? RGB(244, 63, 94) : RGB(225, 29, 72);
         for (int p = 0; p < nin; ++p) {

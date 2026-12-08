@@ -126,7 +126,7 @@ bool rata_hotkey_owner(const RataAppState* st, uint16_t hk, const RataHotkeyOwne
     if (!desc || cap <= 0) { desc = tmp; cap = (int)sizeof(tmp); }
     desc[0] = '\0';
     /* Variant positions */
-    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+    for (int v = 0; v < rata_top.variants; ++v) {
         const RataVariant* va = &st->variants[v];
         if (!va->used) continue;
         for (int p = 0; p < va->n_pos && p < RATA_VARIANT_MAX_POS; ++p) {
@@ -140,7 +140,7 @@ bool rata_hotkey_owner(const RataAppState* st, uint16_t hk, const RataHotkeyOwne
         }
     }
     /* Layout views: plain wires (every position's) and port wires into a Layout */
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+    for (int w = 0; w < rata_top.wires; ++w) {
         const RataWire* wr = &st->wires[w];
         if ((!wr->used && !wr->parked) || wr->derived || wr->vid_hotkey != hk) continue;
         if (self->kind == RATA_HKO_VIEW && self->b == 0 && self->a == w) continue;
@@ -149,7 +149,7 @@ bool rata_hotkey_owner(const RataAppState* st, uint16_t hk, const RataHotkeyOwne
         if (out) { out->kind = RATA_HKO_VIEW; out->a = w; out->b = 0; }
         return true;
     }
-    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+    for (int i = 0; i < rata_top.pwires; ++i) {
         const RataPortWire* p = &st->pwires[i];
         if (!p->used || p->props.vid_hotkey != hk) continue;
         if (self->kind == RATA_HKO_VIEW && self->b == 1 && self->a == i) continue;
@@ -163,7 +163,7 @@ bool rata_hotkey_owner(const RataAppState* st, uint16_t hk, const RataHotkeyOwne
     }
     /* The QWERTY piano of an Auto-Tune or Vocoder in Keyboard mode */
     if (piano_takes(hk)) {
-        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        for (int i = 0; i < rata_top.nodes; ++i) {
             const RataNode* nd = &st->nodes[i];
             if (!rata_node_plays_keyboard(nd)) continue;
             snprintf(desc, (size_t)cap, "the keyboard piano of %s", nd->name);

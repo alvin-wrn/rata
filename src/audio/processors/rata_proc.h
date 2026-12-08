@@ -112,6 +112,7 @@ typedef struct RataProcState {
 /* Per-block context supplied by the engine */
 typedef struct RataProcCtx {
     uint32_t sr;                 /* Engine sample rate */
+    uint32_t rev;                /* The settings are those of the last block with the same one; 0 = they may be others */
     uint32_t ext_notes[4];       /* Auto-Tune / Vocoder: held notes of the MIDI input or the keyboard (128-bit mask) */
     const RataMidiSeq* seq;      /* and their MIDI file, NULL = none */
     const float* sc;             /* Compressor / Gate / Vocoder: what the Sidechain pin (dst_pin 2) receives, stereo; NULL = not wired */
@@ -120,6 +121,10 @@ typedef struct RataProcCtx {
 
 /* rata_proc.c */
 void  rata_proc_state_reset(RataProcState* d); /* Clears everything: release instances first */
+/* rata_proc_process with up to RATA_FX_LANES of one type at once: the same sound for a fraction of the work */
+void  rata_proc_many(RataProcState* const* d, const RataNode* const* nd, float* const* lr, const RataProcCtx* ctx, int count, uint32_t step);
+/* It has not run for a while and is about to: what its tail was then is not played now */
+void  rata_proc_restart(RataProcState* d);
 void  rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx);
 /* Samples the processor delays the signal with its current settings (lookahead, oversampling,
    Gain delay not included: that one is asked for) */
@@ -163,6 +168,9 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
 void       rata_fx_dsp_destroy(RataFxDsp* f);
 int        rata_fx_dsp_type(const RataFxDsp* f);
 uint32_t   rata_fx_dsp_sr(const RataFxDsp* f);
+#define RATA_FX_LANES 8
+bool       rata_fx_dsp_lanes(int proc_type);     /* rata_fx_dsp_many knows how to do several of this type at once */
+void       rata_fx_dsp_many(RataFxDsp* const* f, const RataNode* const* nd, float* const* lr, const RataProcCtx* ctx, int count, uint32_t step);
 void       rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx);   /* ctx NULL: nothing but the sound */
 uint32_t   rata_fx_dsp_latency(const RataFxDsp* f, const RataFxSettings* fx, uint32_t sr);
 void       rata_fx_dsp_bypass(RataFxDsp* f);   /* Clears tails once, cheap to call every block */

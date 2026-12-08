@@ -119,7 +119,7 @@ bool rata_stream_vcam_supported(char* why, size_t why_cap) {
 
 void rata_stream_sync_cameras(RataAppState* st) {
     if (!st) return;
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         RataNode* nd = &st->nodes[i];
         if (nd->used && nd->kind == RATA_NODE_STREAM) nd->str_cam_reg = (uint8_t)rata_vcam_reg_state(nd->str_cam_id);
     }
@@ -740,7 +740,7 @@ bool rata_stream_is_live(int node) {
 }
 
 bool rata_stream_any_active(void) {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) if (rata_stream_is_live(i)) return true;
+    for (int i = 0; i < rata_top.nodes; ++i) if (rata_stream_is_live(i)) return true;
     return false;
 }
 
@@ -776,7 +776,7 @@ void rata_stream_get_status(int node, RataStreamStatus* out) {
 
 void rata_stream_update_live(const RataAppState* st) {
     if (!st) return;
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         StreamSlot* s = &g_slots[i];
         if (!rata_stream_is_live(i) || !s->venc) continue;
         const RataNode* en = &st->nodes[s->venc_node];
@@ -785,9 +785,9 @@ void rata_stream_update_live(const RataAppState* st) {
 }
 
 void rata_stream_shutdown_all(void) {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) rata_stream_stop(i);         /* all together, then wait */
+    for (int i = 0; i < rata_top.nodes; ++i) rata_stream_stop(i);         /* all together, then wait */
     ULONGLONG end = GetTickCount64() + 10000;
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         ULONGLONG now = GetTickCount64();
         slot_reap(&g_slots[i], now < end ? (DWORD)(end - now) : 0);
     }

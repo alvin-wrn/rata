@@ -782,6 +782,40 @@ Rendering a massive image, encoding several video sources, performing complex DS
 
 I'd simply prefer those resources to be used when they're actually needed.
 
+### Large projects
+
+A map can hold up to 4096 nodes and 16384 wires, with up to 256 ASIO buses, so a studio, a station, or a set with many cameras and microphones fits in one.
+
+The map shows what was drawn. What runs is a plan RATA works out from it, like a compiler does with code:
+
+- Nodes of one device share its stream.
+- Processors without sound rest, and so does everything that leads nowhere. A chain nobody hears wakes up only as far as the node that is open, and analyzers are always fed.
+- Processors that do the same to the same sound are worked out once, and so are equal filters that end up in one mix, whatever the level and pan of the fader behind each.
+- Up to 8 compressors, gates, or EQs with different settings and different sounds are calculated together in one vector register, and separated again without any difference.
+- Encoders with the same picture compose it once, and views covered by others are not drawn.
+- The map draws what can be seen at each distance, down to 4%.
+
+**Customize > Performance** has the level, with the idea of the `-O` of a compiler:
+
+| Level | What it does |
+| --- | --- |
+| O0 | Everything is worked out as drawn. |
+| O1 | Nothing needless: shared devices, silence and dead ends rest. |
+| O2 | The default. The same result with less work: what is equal is merged and what is different is calculated together. |
+| O3 | Nearly the same result: settings less than 1% apart count as equal, reverbs and delays are merged into one before a mix, and many plans are tried to find the cheapest. |
+
+Each technique can be switched on its own, and the cores for the sound, the detail, and the frame rate of the map can be set.
+
+As an example, on a laptop with 16 logical processors, with blocks of 64 samples at 48 kHz:
+
+| Map | O0 | O2 |
+| --- | --- | --- |
+| 60 microphones, each with a compressor, two equal EQs and its own fader and pan | 0.87 cores | 0.50 cores |
+| 200 microphones with a gate, two EQs, a compressor, a gain and a limiter each, nearly all with different settings (1401 nodes) | 4.9 cores | 3.2 to 3.8 cores |
+| 3 encoders with the same 1080p60 picture | 3.5 cores | 2.1 cores |
+
+The sound of the second was identical at both levels; that of the first differed by less than -150 dB, the rounding of the numbers.
+
 ### Audio engine diagnostics
 
 RATA includes internal audio engine statistics intended to provide information about real-time processing behavior.

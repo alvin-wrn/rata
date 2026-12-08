@@ -30,9 +30,10 @@ if errorlevel 1 (
 )
 
 echo [RATA] Building bin\rata.exe...
-"%GCC%" -std=c99 -O3 -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src ^
+"%GCC%" -std=c99 -O3 -fno-math-errno -fno-trapping-math -Wa,-muse-unaligned-vector-move -Wall -Wextra -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -I src ^
     src\app\rata_main.c ^
     src\common\rata_config.c ^
+    src\common\rata_text.c ^
     src\common\rata_graph.c ^
     src\common\rata_variant.c ^
     src\common\rata_arrange.c ^

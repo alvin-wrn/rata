@@ -1,4 +1,5 @@
 #include "rata_fxdsp.h"
+#include "rata_lanes.h"
 #include "../rata_eq.h"
 
 #include <math.h>
@@ -498,3 +499,12 @@ void rata_dl_clear(RataDl* d)
     if (d->buf) memset(d->buf, 0, ((size_t)d->mask + 1u) * sizeof(float));
     d->w = 0u;
 }
+
+#if defined(__GNUC__) && defined(__x86_64__)
+bool rata_lanes_avx2(void)
+{
+    static int have = -1;                    /* the same from every thread */
+    if (have < 0) have = __builtin_cpu_supports("avx2") ? 1 : 0;
+    return have == 1;
+}
+#endif

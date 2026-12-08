@@ -3167,63 +3167,68 @@ static void tuner_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFONT 
 
 /* ---- the same moment in every branch ---------------------------------------------------------- */
 
-/* The sources an audio node hears: those before it that nothing is wired into */
-static uint64_t sources_of(const RataAppState* st, int node) {
-    uint64_t seen = 1ull << node, src = 0;
-    int      q[RATA_MAX_NODES], a = 0, b = 0;
-    q[b++] = node;
-    while (a < b) {
-        int  n = q[a++];
-        bool fed = false;
-        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-            const RataWire* wr = &st->wires[w];
-            if (!wr->used || wr->dst_node != n || wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES) continue;
-            if (st->nodes[n].kind == RATA_NODE_AUDIO_PROC && wr->dst_pin > 1) continue;      /* a Sidechain is not heard */
-            fed = true;
-            if (seen >> wr->src_node & 1ull) continue;
-            seen |= 1ull << wr->src_node;
-            q[b++] = wr->src_node;
-        }
-        if (!fed && n != node) src |= 1ull << n;
-    }
-    return src;
+static int g_group[RATA_MAX_NODES];                 /* align: nodes heard together, joined */
+
+static int group_of(int i) {
+    while (g_group[i] != i) i = g_group[i] = g_group[g_group[i]];
+    return i;
 }
 
-/* Those that hear a common source wait for the one it takes longest to get to */
+/* Analyzers that hear a common source wait for the one it takes longest to get to. Everything one
+   hears joins its group; where another has been already, so has all that is before it. */
 static void align(const RataAppState* st, struct RataAudioEngine* audio) {
-    int      at[RATA_MAX_NODES], n = 0;
-    uint64_t src[RATA_MAX_NODES];
-    uint32_t age[RATA_MAX_NODES];
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    static int      at[RATA_MAX_NODES], first[RATA_MAX_NODES], next[RATA_MAX_WIRES], q[RATA_MAX_NODES];
+    static uint32_t age[RATA_MAX_NODES], last[RATA_MAX_NODES];
+    static bool     seen[RATA_MAX_NODES];
+    const int N = rata_top.nodes;
+    int n = 0;
+    for (int i = 0; i < N; ++i) {
         if (!g_state[i] || g_state[i]->kind != RATA_NODE_AUDIO_PROC) continue;
         at[n]    = i;
-        src[n]   = sources_of(st, i);
         age[n++] = rata_audio_tap_age(audio, i);
     }
-    for (bool more = true; more; ) {                /* whoever shares a source with one of a group is of it */
-        more = false;
-        for (int i = 0; i < n; ++i)
-            for (int k = 0; k < n; ++k)
-                if ((src[i] & src[k]) && src[i] != src[k]) { src[i] = src[k] = src[i] | src[k]; more = true; }
+    if (n == 0) return;
+    if (n == 1) { g_state[at[0]]->delay = 0; return; }
+    for (int i = 0; i < N; ++i) { g_group[i] = i; first[i] = -1; seen[i] = false; last[i] = 0u; }
+    for (int w = 0; w < rata_top.wires; ++w) {
+        const RataWire* wr = &st->wires[w];
+        if (!wr->used || wr->dst_node < 0 || wr->dst_node >= N || wr->src_node < 0 || wr->src_node >= N) continue;
+        if (st->nodes[wr->dst_node].kind == RATA_NODE_AUDIO_PROC && wr->dst_pin > 1) continue;      /* a Sidechain is not heard */
+        next[w] = first[wr->dst_node];
+        first[wr->dst_node] = w;
     }
-    for (int i = 0; i < n; ++i) {
-        uint32_t last = age[i];
-        for (int k = 0; k < n; ++k) if ((src[i] & src[k]) && age[k] > last) last = age[k];
-        uint32_t d = last - age[i];
-        g_state[at[i]]->delay = d > DELAY_MAX ? DELAY_MAX : d;
+    for (int k = 0; k < n; ++k) {
+        int a = 0, b = 0;
+        if (seen[at[k]]) continue;
+        seen[at[k]] = true;
+        q[b++] = at[k];
+        while (a < b) {
+            int d = q[a++];
+            for (int w = first[d]; w >= 0; w = next[w]) {
+                int s = st->wires[w].src_node;
+                g_group[group_of(s)] = group_of(d);
+                if (!seen[s]) { seen[s] = true; q[b++] = s; }
+            }
+        }
+    }
+    for (int k = 0; k < n; ++k) { int g = group_of(at[k]); if (age[k] > last[g]) last[g] = age[k]; }
+    for (int k = 0; k < n; ++k) {
+        uint32_t d = last[group_of(at[k])] - age[k];
+        g_state[at[k]]->delay = d > DELAY_MAX ? DELAY_MAX : d;
     }
 }
 
 /* ---- entry --------------------------------------------------------------------------------- */
 
 void rata_analyzer_frame(const RataAppState* st, struct RataAudioEngine* audio, const bool* shown) {
-    int  want[RATA_MAX_NODES], n = 0;
+    static int want[RATA_MAX_NODES];
+    int  n = 0;
     bool any = false;
     if (++g_frame == 0) g_frame = 1;
     g_sr = audio ? rata_audio_get_sr(audio) : 48000u;
     if (!g_sr) g_sr = 48000u;
     if (!g_hold && audio) g_clock = rata_audio_tap_clock(audio);
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
         if (!nd->used || !rata_node_is_analyzer(nd)) { if (g_state[i]) an_free(i); continue; }
         any = true;

@@ -293,8 +293,8 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->exp_split_mb      = 0u;
     for (int i = 0; i < RATA_EXPORT_MAX_FILES; ++i) {
         nd->exp_files[i].enc_node = -1;
-        nd->exp_files[i].dir[0]   = L'\0';
-        nd->exp_files[i].name[0]  = '\0';
+        nd->exp_files[i].dir      = 0u;
+        nd->exp_files[i].name     = 0u;
     }
 
     nd->str_vcam          = true;

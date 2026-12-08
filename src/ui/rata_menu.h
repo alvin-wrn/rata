@@ -167,6 +167,11 @@ typedef enum RataMenuAction {
     RATA_ACT_ARRANGE_ALL,       /* the whole map laid out by its wiring (rata_arrange) */
     RATA_ACT_SEL_ARRANGE,       /* only the selected nodes */
     RATA_ACT_ADD_DRAWN,         /* param: 0 image file, 1 color, 2 text */
+    RATA_ACT_PERF_LEVEL,        /* param: RataPerf bits of the level */
+    RATA_ACT_PERF_BIT,          /* param: one RataPerf bit; the menu stays open */
+    RATA_ACT_PERF_CORES,        /* param: 0 auto, else the most for the sound */
+    RATA_ACT_PERF_DETAIL,       /* param: RataMapDetail */
+    RATA_ACT_PERF_FPS,          /* param: 0 auto, else pictures per second */
     RATA_ACT_SCREENSHOT         /* param: RataShotFormat, + RATA_SHOT_FORMATS for the whole window */
 } RataMenuAction;
 
@@ -200,6 +205,11 @@ typedef enum RataMenuGroup {
     RATA_GRP_AT_MIDI_CH,
     RATA_GRP_CUSTOMIZE,
     RATA_GRP_BG,
+    RATA_GRP_PERF,            /* Customize > Performance */
+    RATA_GRP_PERF_BITS,
+    RATA_GRP_PERF_CORES,
+    RATA_GRP_PERF_DETAIL,
+    RATA_GRP_PERF_FPS,
     RATA_GRP_BG_OPACITY,
     RATA_GRP_SR,
     RATA_GRP_NODE_MODE,
@@ -316,6 +326,7 @@ typedef struct RataMenuState {
     int  hov_row[4];
     int  open_sub[3];
     RECT panel_rc[4];
+    int  scroll[4];      /* first row shown of a panel too long for the window */
     bool panel_vis[4];
 } RataMenuState;
 
@@ -331,6 +342,8 @@ int  rata_menu_replace_group(const RataAppState* st, int node);
 /* Lays the panels out again after the caller changed the state the items depend on */
 void rata_menu_relayout(RataMenuState* m, const RataAppState* st);
 
+/* The wheel over a panel that does not fit: true when it moved it */
+bool rata_menu_on_wheel(RataMenuState* m, int x, int y, int rows, const RataAppState* st);
 bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st);
 RataMenuResult rata_menu_on_click(RataMenuState* m, int x, int y, const RataAppState* st, bool* out_consumed);
 void rata_menu_render(RataMenuState* m, RataSurface* s, const RataAppState* st, const RataTheme* th, HFONT font);

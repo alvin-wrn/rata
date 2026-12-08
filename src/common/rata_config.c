@@ -4,6 +4,7 @@
 #include "common/rata_graph.h"
 #include "common/rata_variant.h"
 #include "common/rata_node.h"
+#include "common/rata_text.h"
 
 #include <windows.h>
 #include <wincrypt.h>
@@ -42,6 +43,10 @@ void rata_config_init_defaults(RataViewConfig* cfg) {
     cfg->win_max        = false;
     cfg->win_pos_valid  = false;
     cfg->insp_w         = 340;
+    cfg->perf           = RATA_PERF_O2;
+    cfg->perf_cores     = 0;
+    cfg->perf_detail    = RATA_DETAIL_AUTO;
+    cfg->perf_fps       = 0;
 }
 
 void rata_config_clamp(RataViewConfig* cfg) {
@@ -67,11 +72,26 @@ void rata_config_clamp(RataViewConfig* cfg) {
     if (cfg->win_h > 4320) cfg->win_h = 4320;
     if (cfg->insp_w < 340) cfg->insp_w = 340;
     if (cfg->insp_w > 640) cfg->insp_w = 640;
+    cfg->perf &= RATA_PERF_ALL;
+    if (cfg->perf_cores > 64u) cfg->perf_cores = 0;
+    if (cfg->perf_detail >= RATA_DETAIL_COUNT) cfg->perf_detail = RATA_DETAIL_AUTO;
+    if (cfg->perf_fps > 144u) cfg->perf_fps = 0;
 }
 
 void rata_state_init_defaults(RataAppState* st) {
     if (!st) return;
-    memset(st, 0, sizeof(*st));
+    /* What is past the tops was never touched: big and empty */
+    for (int i = 0; i < rata_top.nodes; ++i)    memset(&st->nodes[i],    0, sizeof(st->nodes[i]));
+    for (int i = 0; i < rata_top.wires; ++i)    memset(&st->wires[i],    0, sizeof(st->wires[i]));
+    for (int i = 0; i < rata_top.notes; ++i)    memset(&st->notes[i],    0, sizeof(st->notes[i]));
+    for (int i = 0; i < rata_top.pwires; ++i)   memset(&st->pwires[i],   0, sizeof(st->pwires[i]));
+    for (int i = 0; i < rata_top.variants; ++i) memset(&st->variants[i], 0, sizeof(st->variants[i]));
+    for (int i = 0; i < rata_top.buses; ++i)    memset(&st->buses[i],    0, sizeof(st->buses[i]));
+    for (int i = 0; i < rata_top.layouts; ++i)  memset(&st->layouts[i],  0, sizeof(st->layouts[i]));
+    memset(&st->devs, 0, sizeof(st->devs));
+    st->next_variant_id = 0u;
+    st->map_scope       = 0u;
+    st->main_zoom = st->main_pan_x = st->main_pan_y = 0.0f;
     rata_config_init_defaults(&st->cfg);
     /* No ASIO bus by default: RATA is not only audio, so buses are created when needed.
        Ids start at 1 (0 was the old "RATA Default", still loaded from older configs). */
@@ -508,8 +528,8 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
         if (fi >= 0 && fi < RATA_EXPORT_MAX_FILES && us) {
             RataExportFile* ef = &nd->exp_files[fi];
             if (strcmp(us, "_enc") == 0)       ef->enc_node = atoi(v);
-            else if (strcmp(us, "_dir") == 0)  utf8_to_wide(v, ef->dir, 260);
-            else if (strcmp(us, "_name") == 0) snprintf(ef->name, sizeof(ef->name), "%s", v);
+            else if (strcmp(us, "_dir") == 0)  { wchar_t d[260]; utf8_to_wide(v, d, 260); ef->dir = rata_text_w(d); }
+            else if (strcmp(us, "_name") == 0) { char n[RATA_EXPORT_NAME]; snprintf(n, sizeof(n), "%s", v); ef->name = rata_text(n); }
         }
     }
     /* Stream */
@@ -603,7 +623,7 @@ static void note_init(RataNote* n) {
 
 /* Notes whose node is gone (or never loaded) are dropped */
 static void prune_notes(RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+    for (int i = 0; i < rata_top.notes; ++i) {
         RataNote* n = &st->notes[i];
         if (!n->used || n->kind == RATA_NOTE_MAP) continue;
         if (n->node < 0 || n->node >= RATA_MAX_NODES || (!st->nodes[n->node].used && !st->nodes[n->node].parked)) n->used = false;
@@ -709,6 +729,10 @@ static void load_view_key(RataAppState* st, const char* k, const char* v, int* v
     else if (strcmp(k, "win_y") == 0)          { cfg->win_y = atoi(v); cfg->win_pos_valid = true; }
     else if (strcmp(k, "win_w") == 0)          cfg->win_w = atoi(v);
     else if (strcmp(k, "insp_w") == 0)         cfg->insp_w = atoi(v);
+    else if (strcmp(k, "perf_change") == 0)       cfg->perf ^= (uint32_t)atoi(v);   /* what is not as it comes: anything new starts as it should */
+    else if (strcmp(k, "perf_cores") == 0)     cfg->perf_cores = (uint8_t)atoi(v);
+    else if (strcmp(k, "perf_detail") == 0)    cfg->perf_detail = (uint8_t)atoi(v);
+    else if (strcmp(k, "perf_fps") == 0)       cfg->perf_fps = (uint8_t)atoi(v);
     else if (strcmp(k, "win_h") == 0)          cfg->win_h = atoi(v);
     else if (strcmp(k, "win_max") == 0)        cfg->win_max = parse_bool(v);
     else if (strcmp(k, "next_bus_id") == 0)    { uint32_t nb = (uint32_t)atoi(v); if (nb > st->next_bus_id) st->next_bus_id = nb; }
@@ -720,11 +744,11 @@ static void load_view_key(RataAppState* st, const char* k, const char* v, int* v
 /* Every Stream node owns a distinct camera id; nodes from older configs (or a clash) get
    a fresh one, never reusing an id handed out before */
 static void assign_camera_ids(RataAppState* st) {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         RataNode* nd = &st->nodes[i];
         if (nd->used && nd->kind == RATA_NODE_STREAM && nd->str_cam_id >= st->next_cam_id) st->next_cam_id = nd->str_cam_id + 1u;
     }
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         RataNode* nd = &st->nodes[i];
         if (!nd->used || nd->kind != RATA_NODE_STREAM) continue;
         bool clash = false;
@@ -802,6 +826,7 @@ static bool read_config(RataAppState* st, const wchar_t* path, int* out_version,
                 int i = atoi(line + 5);
                 if (i >= 0 && i < RATA_MAX_BUSES) {
                     cur_bus = i;
+                    rata_top_raise(&rata_top.buses, i);
                     memset(&st->buses[i], 0, sizeof(RataBus));
                     st->buses[i].used    = true;
                     st->buses[i].routing = RATA_ROUTING_STEREO;
@@ -811,6 +836,7 @@ static bool read_config(RataAppState* st, const wchar_t* path, int* out_version,
                 int i = atoi(line + 8);
                 if (graph_ok && i >= 0 && i < RATA_MAX_LAYOUTS) {
                     cur_layout = i;
+                    rata_top_raise(&rata_top.layouts, i);
                     memset(&st->layouts[i], 0, sizeof(RataLayout));
                     st->layouts[i].used = true;
                 }
@@ -818,6 +844,7 @@ static bool read_config(RataAppState* st, const wchar_t* path, int* out_version,
                 int i = atoi(line + 6);
                 if (graph_ok && i >= 0 && i < RATA_MAX_NODES) {
                     cur_node = i;
+                    rata_top_raise(&rata_top.nodes, i);
                     RataNode* nd = &st->nodes[i];
                     memset(nd, 0, sizeof(RataNode));
                     nd->used = true;
@@ -829,6 +856,7 @@ static bool read_config(RataAppState* st, const wchar_t* path, int* out_version,
                 int i = atoi(line + 6);
                 if (graph_ok && i >= 0 && i < RATA_MAX_WIRES) {
                     cur_wire = i;
+                    rata_top_raise(&rata_top.wires, i);
                     RataWire* wr = &st->wires[i];
                     memset(wr, 0, sizeof(RataWire));
                     wr->used       = true;
@@ -841,14 +869,15 @@ static bool read_config(RataAppState* st, const wchar_t* path, int* out_version,
                 int i = atoi(line + 6);
                 if (graph_ok && i >= 0 && i < RATA_MAX_NOTES) {
                     cur_note = i;
+                    rata_top_raise(&rata_top.notes, i);
                     note_init(&st->notes[i]);
                 }
             } else if (strncmp(line, "[variant ", 9) == 0) {
                 int i = atoi(line + 9);
-                if (graph_ok && i >= 0 && i < RATA_MAX_VARIANTS) { cur_var = i; variant_init(&st->variants[i]); }
+                if (graph_ok && i >= 0 && i < RATA_MAX_VARIANTS) { cur_var = i; rata_top_raise(&rata_top.variants, i); variant_init(&st->variants[i]); }
             } else if (strncmp(line, "[pwire ", 7) == 0) {
                 int i = atoi(line + 7);
-                if (graph_ok && i >= 0 && i < RATA_MAX_PORT_WIRES) { cur_pw = i; pwire_init(&st->pwires[i]); }
+                if (graph_ok && i >= 0 && i < RATA_MAX_PORT_WIRES) { cur_pw = i; rata_top_raise(&rata_top.pwires, i); pwire_init(&st->pwires[i]); }
             }
             skip_section = (cur_bus < 0 && cur_layout < 0 && cur_node < 0 && cur_wire < 0 && cur_note < 0 && cur_var < 0 && cur_pw < 0);
             continue;
@@ -956,20 +985,20 @@ void rata_config_load(RataAppState* st) {
 }
 
 static void finish_load(RataAppState* st, int version) {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) if (st->nodes[i].used) clean_node(&st->nodes[i]);
+    for (int i = 0; i < rata_top.nodes; ++i) if (st->nodes[i].used) clean_node(&st->nodes[i]);
     /* Parked nodes and wires keep their slot out of the engine and the map */
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (st->nodes[i].used && st->nodes[i].parked) st->nodes[i].used = false;
     }
-    for (int i = 0; i < RATA_MAX_WIRES; ++i) {
+    for (int i = 0; i < rata_top.wires; ++i) {
         if (st->wires[i].used && st->wires[i].parked) st->wires[i].used = false;
     }
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+    for (int i = 0; i < rata_top.notes; ++i) {
         RataNote* n = &st->notes[i];
         if (n->kind != RATA_NOTE_MAP) { n->variant = 0; n->vpos = 0; n->parked = false; }
         else if (n->used && n->parked) n->used = false;
     }
-    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+    for (int v = 0; v < rata_top.variants; ++v) {
         RataVariant* va = &st->variants[v];
         if (va->used && va->active >= va->n_pos) va->active = 0;
     }
@@ -982,7 +1011,7 @@ static void finish_load(RataAppState* st, int version) {
         st->next_layout_id  = 1u;
     }
     /* A layout with id 0 was the removed "RATA Default" entry */
-    for (int i = 0; i < RATA_MAX_LAYOUTS; ++i) {
+    for (int i = 0; i < rata_top.layouts; ++i) {
         if (st->layouts[i].used && st->layouts[i].id == 0u) st->layouts[i].used = false;
     }
     rata_graph_prune_invalid(st);
@@ -1018,7 +1047,7 @@ static void save_wire(FILE* f, int i, const RataWire* wr, int src, int dst, bool
 static void save_pwire(FILE* f, int i, const RataAppState* st, int pi, int node, int variant) {
     const RataPortWire* p = &st->pwires[pi];
     RataWire props = p->props;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+    for (int w = 0; w < rata_top.wires; ++w) {
         const RataWire* wr = &st->wires[w];
         if (wr->used && wr->derived && wr->pw_owner == pi) {
             bool m = props.muted;
@@ -1072,12 +1101,12 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
     if (nd->var_ref) fprintf(f, "var_ref=%u\n", (unsigned)nd->var_ref);
     if (cx) {
         if (nd->kind == RATA_NODE_BUS) {
-            for (int b = 0; b < RATA_MAX_BUSES; ++b) {
+            for (int b = 0; b < rata_top.buses; ++b) {
                 const RataBus* bs = &cx->st->buses[b];
                 if (bs->used && bs->id == nd->bus_id) fprintf(f, "ref_name=%s\nref_mono=%d\n", bs->name, bs->routing == RATA_ROUTING_MONO ? 1 : 0);
             }
         } else if (nd->kind == RATA_NODE_LAYOUT) {
-            for (int l = 0; l < RATA_MAX_LAYOUTS; ++l) {
+            for (int l = 0; l < rata_top.layouts; ++l) {
                 const RataLayout* ly = &cx->st->layouts[l];
                 if (ly->used && ly->id == nd->layout_id) fprintf(f, "ref_name=%s\n", ly->name);
             }
@@ -1183,9 +1212,9 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
                 enc = (enc < RATA_MAX_NODES) ? cx->remap[enc] : -1;
                 if (enc < 0) continue;
             }
-            wide_to_utf8(ef->dir, u8, sizeof(u8));
+            wide_to_utf8(rata_text_w_get(ef->dir), u8, sizeof(u8));
             fprintf(f, "exp_file%d_enc=%d\nexp_file%d_dir=%s\nexp_file%d_name=%s\n",
-                    fi, enc, fi, u8, fi, ef->name);
+                    fi, enc, fi, u8, fi, rata_text_get(ef->name));
         }
         break;
 
@@ -1231,6 +1260,8 @@ static bool write_config(const RataAppState* st, const wchar_t* path) {
     fprintf(f, "win_y=%d\n",          (int)cfg->win_y);
     fprintf(f, "win_w=%d\n",          (int)cfg->win_w);
     fprintf(f, "insp_w=%d\n",         (int)cfg->insp_w);
+    fprintf(f, "perf_change=%u\nperf_cores=%u\nperf_detail=%u\nperf_fps=%u\n", (unsigned)(RATA_PERF_O2 ^ cfg->perf),
+            (unsigned)cfg->perf_cores, (unsigned)cfg->perf_detail, (unsigned)cfg->perf_fps);
     fprintf(f, "win_h=%d\n",          (int)cfg->win_h);
     fprintf(f, "win_max=%d\n",        cfg->win_max ? 1 : 0);
     fprintf(f, "next_bus_id=%u\n",    (unsigned)st->next_bus_id);
@@ -1238,35 +1269,35 @@ static bool write_config(const RataAppState* st, const wchar_t* path) {
     fprintf(f, "next_cam_id=%u\n",    (unsigned)st->next_cam_id);
     fprintf(f, "next_variant_id=%u\n", (unsigned)st->next_variant_id);
 
-    for (int i = 0; i < RATA_MAX_BUSES; ++i) {
+    for (int i = 0; i < rata_top.buses; ++i) {
         const RataBus* b = &st->buses[i];
         if (!b->used) continue;
         fprintf(f, "[bus %d]\nid=%u\nname=%s\nrouting=%d\n", i, (unsigned)b->id, b->name, (int)b->routing);
     }
-    for (int i = 0; i < RATA_MAX_LAYOUTS; ++i) {
+    for (int i = 0; i < rata_top.layouts; ++i) {
         const RataLayout* l = &st->layouts[i];
         if (!l->used) continue;
         fprintf(f, "[layout %d]\nid=%u\nname=%s\n", i, (unsigned)l->id, l->name);
     }
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (st->nodes[i].used || st->nodes[i].parked) save_node(f, i, &st->nodes[i], NULL);
     }
-    for (int i = 0; i < RATA_MAX_VARIANTS; ++i) {
+    for (int i = 0; i < rata_top.variants; ++i) {
         if (!st->variants[i].used) continue;
         RataVariant va = st->variants[i];
         if (st->map_scope == (uint8_t)(i + 1)) { va.view_zoom = cfg->zoom; va.view_pan_x = cfg->pan_x; va.view_pan_y = cfg->pan_y; }
         save_variant(f, i, &va, true);
     }
-    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+    for (int i = 0; i < rata_top.pwires; ++i) {
         if (st->pwires[i].used) save_pwire(f, i, st, i, st->pwires[i].node, st->pwires[i].variant);
     }
-    for (int i = 0; i < RATA_MAX_WIRES; ++i) {
+    for (int i = 0; i < rata_top.wires; ++i) {
         const RataWire* wr = &st->wires[i];
         if ((!wr->used && !wr->parked) || wr->derived) continue;   /* derived wires come from the port wires */
         bool to_layout = wr->dst_node >= 0 && wr->dst_node < RATA_MAX_NODES && st->nodes[wr->dst_node].kind == RATA_NODE_LAYOUT;
         save_wire(f, i, wr, wr->src_node, wr->dst_node, to_layout);
     }
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+    for (int i = 0; i < rata_top.notes; ++i) {
         const RataNote* n = &st->notes[i];
         if (n->used || n->parked) save_note(f, i, n, n->node, 0.0f, 0.0f);
     }
@@ -1556,13 +1587,13 @@ bool rata_preset_path_for(const char* name, wchar_t* out, size_t cap) {
 int rata_preset_numbers(const RataAppState* st, const bool* sel_nodes, int* num, bool* var_in) {
     int n = 0;
     memset(var_in, 0, RATA_MAX_VARIANTS * sizeof(bool));
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
         int v = (int)nd->var_ref - 1;
         if (nd->used && sel_nodes && sel_nodes[i] && nd->kind == RATA_NODE_VARIANT &&
             v >= 0 && v < RATA_MAX_VARIANTS && st->variants[v].used) var_in[v] = true;
     }
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         num[i] = -1;
         const RataNode* nd = &st->nodes[i];
         if (!nd->used && !nd->parked) continue;
@@ -1583,7 +1614,7 @@ bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool*
     bool strip[RATA_MAX_NODES];
     memset(strip, 0, sizeof(strip));
     n_nodes = rata_preset_numbers(st, sel_nodes, remap, var_in);
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
         if (remap[i] < 0) continue;
         strip[i] = nd->variant != 0 && !var_in[nd->variant - 1];
@@ -1592,7 +1623,7 @@ bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool*
         if (nd->y < oy) oy = nd->y;
     }
     int n_map = 0;
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+    for (int i = 0; i < rata_top.notes; ++i) {
         const RataNote* n = &st->notes[i];
         if (!n->used || n->kind != RATA_NOTE_MAP || !sel_notes || !sel_notes[i]) continue;
         n_map++;
@@ -1619,17 +1650,17 @@ bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool*
     fprintf(f, "rata_preset=1\n");
     if (cat >= 0) fprintf(f, "category=%s\n", kPresetCat[cat].key);
     if (tags[0])  fprintf(f, "tags=%s\n", tags);
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (remap[i] < 0) continue;
         RataNode nd = st->nodes[i];
         if (strip[i]) { nd.variant = 0; nd.vpos = 0; nd.parked = false; }
         save_node(f, remap[i], &nd, &cx);
     }
-    for (int v = 0; v < RATA_MAX_VARIANTS; ++v) {
+    for (int v = 0; v < rata_top.variants; ++v) {
         if (var_in[v]) save_variant(f, v, &st->variants[v], false);
     }
     int pi = 0;
-    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+    for (int i = 0; i < rata_top.pwires; ++i) {
         const RataPortWire* p = &st->pwires[i];
         if (!p->used || p->variant >= RATA_MAX_VARIANTS || !var_in[p->variant]) continue;
         int node = -1;
@@ -1640,7 +1671,7 @@ bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool*
         save_pwire(f, pi++, st, i, node, p->variant);
     }
     int wi = 0;
-    for (int i = 0; i < RATA_MAX_WIRES; ++i) {
+    for (int i = 0; i < rata_top.wires; ++i) {
         const RataWire* wr = &st->wires[i];
         if ((!wr->used && !wr->parked) || wr->derived) continue;
         if (wr->src_node < 0 || wr->src_node >= RATA_MAX_NODES || wr->dst_node < 0 || wr->dst_node >= RATA_MAX_NODES) continue;
@@ -1650,7 +1681,7 @@ bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool*
         save_wire(f, wi++, &c, remap[wr->src_node], remap[wr->dst_node], st->nodes[wr->dst_node].kind == RATA_NODE_LAYOUT);
     }
     int ni = 0;
-    for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+    for (int i = 0; i < rata_top.notes; ++i) {
         const RataNote* n = &st->notes[i];
         if (n->kind == RATA_NOTE_MAP) {
             /* Map notes of a variant that comes along go with it, every position's */
@@ -1695,14 +1726,15 @@ RataPreset* rata_preset_load(const wchar_t* path) {
             cur_node = cur_wire = cur_note = cur_var = cur_pw = -1;
             if (strncmp(line, "[variant ", 9) == 0) {
                 int i = atoi(line + 9);
-                if (i >= 0 && i < RATA_MAX_VARIANTS) { cur_var = i; variant_init(&p->variants[i]); }
+                if (i >= 0 && i < RATA_MAX_VARIANTS) { cur_var = i; rata_top_raise(&rata_top.variants, i); variant_init(&p->variants[i]); }
             } else if (strncmp(line, "[pwire ", 7) == 0) {
                 int i = atoi(line + 7);
-                if (i >= 0 && i < RATA_MAX_PORT_WIRES) { cur_pw = i; pwire_init(&p->pwires[i]); }
+                if (i >= 0 && i < RATA_MAX_PORT_WIRES) { cur_pw = i; rata_top_raise(&rata_top.pwires, i); pwire_init(&p->pwires[i]); }
             } else if (strncmp(line, "[node ", 6) == 0) {
                 int i = atoi(line + 6);
                 if (i >= 0 && i < RATA_MAX_NODES) {
                     cur_node = i;
+                    rata_top_raise(&rata_top.nodes, i);
                     RataNode* nd = &p->nodes[i];
                     memset(nd, 0, sizeof(*nd));
                     nd->used = true;
@@ -1715,6 +1747,7 @@ RataPreset* rata_preset_load(const wchar_t* path) {
                 int i = atoi(line + 6);
                 if (i >= 0 && i < RATA_MAX_WIRES) {
                     cur_wire = i;
+                    rata_top_raise(&rata_top.wires, i);
                     RataWire* wr = &p->wires[i];
                     memset(wr, 0, sizeof(*wr));
                     wr->used = true;
@@ -1728,6 +1761,7 @@ RataPreset* rata_preset_load(const wchar_t* path) {
                 int i = atoi(line + 6);
                 if (i >= 0 && i < RATA_MAX_NOTES) {
                     cur_note = i;
+                    rata_top_raise(&rata_top.notes, i);
                     note_init(&p->notes[i]);
                     if (i + 1 > p->n_notes) p->n_notes = i + 1;
                 }
@@ -1774,12 +1808,12 @@ RataPreset* rata_preset_load(const wchar_t* path) {
     }
     RataAppState* st = (RataAppState*)calloc(1, sizeof(RataAppState));   /* saved when its analyzers were cards: room for them */
     if (st) {
-        memcpy(st->nodes, p->nodes, sizeof(st->nodes));
-        memcpy(st->wires, p->wires, sizeof(st->wires));
-        memcpy(st->notes, p->notes, sizeof(st->notes));
+        memcpy(st->nodes, p->nodes, (size_t)p->n_nodes * sizeof(st->nodes[0]));
+        memcpy(st->wires, p->wires, (size_t)p->n_wires * sizeof(st->wires[0]));
+        memcpy(st->notes, p->notes, (size_t)p->n_notes * sizeof(st->notes[0]));
         if (rata_make_room(st)) {
-            memcpy(p->nodes, st->nodes, sizeof(p->nodes));
-            memcpy(p->notes, st->notes, sizeof(p->notes));
+            memcpy(p->nodes, st->nodes, (size_t)p->n_nodes * sizeof(st->nodes[0]));
+            memcpy(p->notes, st->notes, (size_t)p->n_notes * sizeof(st->notes[0]));
         }
         free(st);
     }

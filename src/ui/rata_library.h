@@ -46,8 +46,8 @@ typedef struct RataLibItem {
     bool           action_row;   /* "New bus...", "New layout..." */
 } RataLibItem;
 
-#define RATA_LIB_MAX_ITEMS 320
-#define RATA_LIB_MAX_ROWS  360
+#define RATA_LIB_MAX_ITEMS 4096
+#define RATA_LIB_MAX_ROWS  4200
 
 typedef struct RataLibRow {
     RECT    r;

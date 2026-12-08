@@ -59,6 +59,8 @@ static int cmp_y(const void* a, const void* b) {
     return p->oy < q->oy ? -1 : p->oy > q->oy ? 1 : 0;
 }
 
+static int g_into[RATA_MAX_NODES];      /* the last item of scope_room whose wires come from this node */
+
 static void scope_room(const RataAppState* st, Item* it, int n) {
     /* columns: those with the same middle move together, to the right */
     qsort(it, (size_t)n, sizeof(*it), cmp_x);
@@ -75,18 +77,21 @@ static void scope_room(const RataAppState* st, Item* it, int n) {
     }
     /* rows: those with the same top move together, down */
     qsort(it, (size_t)n, sizeof(*it), cmp_y);
+    for (int i = 0; i < rata_top.nodes; ++i) g_into[i] = -1;
     for (int a = 0, b; a < n; a = b) {
         float push = 0.0f;
         for (b = a + 1; b < n && it[b].oy - it[a].oy < 0.6f; ) ++b;
-        for (int j = a; j < b; ++j)
+        for (int j = a; j < b; ++j) {
+            for (int w = 0; w < rata_top.wires && it[j].node >= 0; ++w)
+                if (st->wires[w].used && st->wires[w].dst_node == it[j].node) g_into[st->wires[w].src_node] = j;
             for (int i = 0; i < a; ++i) {
                 float gap = it[j].oy - (it[i].oy + it[i].oh);
                 if (gap < -0.5f * fminf(it[i].oh, it[j].oh)) continue;      /* one over the other: so it was put */
                 bool under = lap(it[i].x, it[i].x + it[i].w, it[j].x, it[j].x + it[j].w);
-                for (int w = 0; w < RATA_MAX_WIRES && !under && it[i].node >= 0 && it[j].node >= 0; ++w)
-                    under = st->wires[w].used && st->wires[w].src_node == it[i].node && st->wires[w].dst_node == it[j].node;
+                if (!under && it[i].node >= 0) under = g_into[it[i].node] == j;
                 if (under) push = fmaxf(push, it[i].y + it[i].h + (gap < 0.0f ? 24.0f : fminf(gap, GAP_Y)) - it[j].y);
             }
+        }
         for (int j = a; j < b; ++j) it[j].y += push;
     }
     for (int i = 0; i < n; ++i) { *it[i].px = it[i].x; *it[i].py = it[i].y; }
@@ -95,7 +100,7 @@ static void scope_room(const RataAppState* st, Item* it, int n) {
 bool rata_make_room(RataAppState* st) {
     static Item it[RATA_MAX_NODES + RATA_MAX_NOTES];
     bool changed = false;
-    for (int s = 0; s < RATA_MAX_NODES; ++s) {
+    for (int s = 0; s < rata_top.nodes; ++s) {
         RataNode* a = &st->nodes[s];
         float w, h;
         if (!a->used && !a->parked) continue;
@@ -104,7 +109,7 @@ bool rata_make_room(RataAppState* st) {
         /* all of the map or of the position this one is in, at once */
         int  n = 0;
         bool grows = false;
-        for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        for (int i = 0; i < rata_top.nodes; ++i) {
             RataNode* nd = &st->nodes[i];
             if ((!nd->used && !nd->parked) || nd->variant != a->variant || (a->variant && nd->vpos != a->vpos && !nd->var_ref)) continue;
             rata_node_room(nd, &w, &h);
@@ -112,7 +117,7 @@ bool rata_make_room(RataAppState* st) {
             grows |= w > nd->w || h > nd->h;
             nd->w = w; nd->h = h;
         }
-        for (int i = 0; i < RATA_MAX_NOTES; ++i) {
+        for (int i = 0; i < rata_top.notes; ++i) {
             RataNote* q = &st->notes[i];
             if ((!q->used && !q->parked) || q->kind != RATA_NOTE_MAP || q->variant != a->variant || (a->variant && q->vpos != a->vpos)) continue;
             it[n++] = (Item){ &q->x, &q->y, q->x, q->y, q->w, q->h, q->x, q->y, q->w, q->h, -1 };

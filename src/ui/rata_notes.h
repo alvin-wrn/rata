@@ -40,8 +40,8 @@ typedef struct RataNoteAnchor {
     char key[RATA_NOTE_KEY];
 } RataNoteAnchor;
 
-#define RATA_NOTE_MAX_HITS    256
-#define RATA_NOTE_MAX_ANCHORS 128
+#define RATA_NOTE_MAX_HITS    4096
+#define RATA_NOTE_MAX_ANCHORS 512
 
 typedef struct RataNotesUi {
     HFONT       f_sm;
@@ -71,7 +71,6 @@ const wchar_t* rata_note_color_name(int c);
 
 int  rata_notes_count(const RataAppState* st, int kind, int node, const char* key);
 int  rata_notes_first(const RataAppState* st, int kind, int node, const char* key);   /* -1 */
-int  rata_notes_free_slot(const RataAppState* st);                                     /* -1 */
 
 /* Label a param key is shown with ("# Output" is the section title Output) */
 const char* rata_note_key_label(const char* key);

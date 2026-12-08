@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define MAX_DYN_ITEMS 40
+#define MAX_DYN_ITEMS 1024
 #define MENU_PAD_Y    6
 #define MENU_ROW_H    28
 #define MENU_SEP_H    9
@@ -34,6 +34,8 @@ typedef struct MenuItem {
     int            routing_val; /* -1 none, 0 stereo, 1 mono */
     int            op_pct;
 } MenuItem;
+
+static MenuItem g_items[4][MAX_DYN_ITEMS];       /* one list per level; the menu belongs to the UI thread */
 
 static void utf8_to_wide(const char* src, wchar_t* dst, int cap) {
     if (!dst || cap <= 0) return;
@@ -364,7 +366,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             *out_w = 196;
             /* The buses that exist (none by default), in creation order, then New... */
             bool any = false;
-            for (int i = 0; st && i < RATA_MAX_BUSES && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
+            for (int i = 0; st && i < rata_top.buses && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
                 if (!st->buses[i].used) continue;
                 wchar_t wname[96];
                 utf8_to_wide(st->buses[i].name, wname, 96);
@@ -418,7 +420,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_ADD_LAYOUTS: {
             *out_w = 196;
             if (st) {
-                for (int i = 0; i < RATA_MAX_LAYOUTS && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
+                for (int i = 0; i < rata_top.layouts && *out_cnt < MAX_DYN_ITEMS - 2; ++i) {
                     if (!st->layouts[i].used) continue;
                     wchar_t wname[96];
                     utf8_to_wide(st->layouts[i].name, wname, 96);
@@ -640,7 +642,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (full) out[*out_cnt - 1].disabled = true;
             bool var_byp = false;
             if (st && m && m->target_idx >= 0) {
-                for (int bi = 0; bi < RATA_MAX_NODES; ++bi) {
+                for (int bi = 0; bi < rata_top.nodes; ++bi) {
                     const RataNode* bn = &st->nodes[bi];
                     if (bn->used && bn->kind == RATA_NODE_VARIANT && bn->var_ref == (uint8_t)(m->target_idx + 1)) { var_byp = bn->bypass; break; }
                 }
@@ -653,7 +655,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_VTAB_CTX: {
             *out_w = 168;
-            int v = m ? m->target_idx / 32 : -1, p = m ? m->target_idx % 32 : -1;
+            int v = m ? m->target_idx / RATA_VARIANT_MAX_POS : -1, p = m ? m->target_idx % RATA_VARIANT_MAX_POS : -1;
             bool ok = st && v >= 0 && v < RATA_MAX_VARIANTS && st->variants[v].used && p < st->variants[v].n_pos;
             add_item(out, out_cnt, L"Rename...", RATA_ICON_EDIT, true, -1, RATA_ACT_VAR_POS_RENAME, 0);
             add_sep(out, out_cnt);
@@ -778,7 +780,74 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_CUSTOMIZE:
             *out_w = 156;
             add_item(out, out_cnt, L"Background", RATA_ICON_LAYERS, true, RATA_GRP_BG, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Performance", RATA_ICON_SLIDERS, true, RATA_GRP_PERF, RATA_ACT_NONE, 0);
             break;
+
+        case RATA_GRP_PERF:
+            *out_w = 226;
+            add_item(out, out_cnt, L"O0 \u00B7 Everything as Drawn",     0, false, -1, RATA_ACT_PERF_LEVEL, 0);
+            add_item(out, out_cnt, L"O1 \u00B7 Nothing Needless",        0, false, -1, RATA_ACT_PERF_LEVEL, RATA_PERF_O1);
+            add_item(out, out_cnt, L"O2 \u00B7 Same Result (Default)",   0, false, -1, RATA_ACT_PERF_LEVEL, RATA_PERF_O2);
+            add_item(out, out_cnt, L"O3 \u00B7 Nearly the Same, Least",  0, false, -1, RATA_ACT_PERF_LEVEL, RATA_PERF_ALL);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Techniques",      0, false, RATA_GRP_PERF_BITS,   RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Cores for Sound", 0, false, RATA_GRP_PERF_CORES,  RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Map Detail",      0, false, RATA_GRP_PERF_DETAIL, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Map Frame Rate",  0, false, RATA_GRP_PERF_FPS,    RATA_ACT_NONE, 0);
+            break;
+
+        case RATA_GRP_PERF_BITS:
+            *out_w = 262;
+            add_item(out, out_cnt, L"Share Devices",                     0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_SHARE);
+            add_item(out, out_cnt, L"Sleep in Silence",                  0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_SLEEP);
+            add_item(out, out_cnt, L"Rest What Leads Nowhere",           0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_UNHEARD);
+            add_item(out, out_cnt, L"Merge Equal Processors",            0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_MERGE);
+            add_item(out, out_cnt, L"Work on 8 Signals at Once",         0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_LANES);
+            add_item(out, out_cnt, L"Filter the Mix, Not Each Part",     0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_FOLD);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Compose Equal Pictures Once",       0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_VSHARE);
+            add_item(out, out_cnt, L"Skip Covered Views",                0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_COVERED);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Treat Settings 1% Apart as Equal",  0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_NEAR);
+            add_item(out, out_cnt, L"Search Deeper for the Best Plan",   0, false, -1, RATA_ACT_PERF_BIT, RATA_PERF_DEEP);
+            break;
+
+        case RATA_GRP_PERF_CORES: {
+            *out_w = 176;
+            SYSTEM_INFO si;
+            GetSystemInfo(&si);
+            const int cpus = (int)si.dwNumberOfProcessors;
+            wchar_t lbl[48];
+            swprintf(lbl, 48, L"Auto (up to %d)", (cpus + 1) / 2);
+            add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_PERF_CORES, 0);
+            add_sep(out, out_cnt);
+            static const int kN[10] = { 1, 2, 3, 4, 6, 8, 12, 16, 24, 32 };
+            for (int i = 0; i < 10 && (i == 0 || kN[i] < cpus); ++i) {
+                swprintf(lbl, 48, kN[i] == 1 ? L"%d core" : L"%d cores", kN[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_PERF_CORES, kN[i]);
+            }
+            break;
+        }
+
+        case RATA_GRP_PERF_DETAIL:
+            *out_w = 190;
+            add_item(out, out_cnt, L"Auto (What Can Be Seen)", 0, false, -1, RATA_ACT_PERF_DETAIL, RATA_DETAIL_AUTO);
+            add_item(out, out_cnt, L"Low",                     0, false, -1, RATA_ACT_PERF_DETAIL, RATA_DETAIL_LOW);
+            add_item(out, out_cnt, L"Full at Any Distance",    0, false, -1, RATA_ACT_PERF_DETAIL, RATA_DETAIL_FULL);
+            break;
+
+        case RATA_GRP_PERF_FPS: {
+            *out_w = 176;
+            add_item(out, out_cnt, L"Auto (up to 33 fps)", 0, false, -1, RATA_ACT_PERF_FPS, 0);
+            add_sep(out, out_cnt);
+            static const int kF[5] = { 5, 10, 15, 30, 60 };
+            for (int i = 0; i < 5; ++i) {
+                wchar_t lbl[16];
+                swprintf(lbl, 16, L"%d fps", kF[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_PERF_FPS, kF[i]);
+            }
+            break;
+        }
 
         case RATA_GRP_BG: {
             *out_w = 154;
@@ -1150,10 +1219,12 @@ static int calc_panel_h(const MenuItem* items, int cnt) {
     return h;
 }
 
-static RECT calc_row_rect(RECT panel, const MenuItem* items, int cnt, int row_idx) {
+/* first: the panel's first row shown. Empty for a row that is not shown. */
+static RECT calc_row_rect(RECT panel, const MenuItem* items, int cnt, int first, int row_idx) {
     int y = panel.top + MENU_PAD_Y;
-    for (int i = 0; i < cnt; ++i) {
+    for (int i = first; i < cnt; ++i) {
         int rh = items[i].is_sep ? MENU_SEP_H : MENU_ROW_H;
+        if (y + rh > panel.bottom - MENU_PAD_Y) break;
         if (i == row_idx) {
             return (RECT){ panel.left + 5, y + 1, panel.right - 5, y + rh - 1 };
         }
@@ -1162,12 +1233,12 @@ static RECT calc_row_rect(RECT panel, const MenuItem* items, int cnt, int row_id
     return (RECT){ 0, 0, 0, 0 };
 }
 
-static int hit_panel_row(RECT panel, const MenuItem* items, int cnt, int px, int py) {
+static int hit_panel_row(RECT panel, const MenuItem* items, int cnt, int first, int px, int py) {
     POINT pt = { px, py };
     if (!PtInRect(&panel, pt)) return -1;
     for (int i = 0; i < cnt; ++i) {
         if (items[i].is_sep || items[i].disabled) continue;
-        RECT rr = calc_row_rect(panel, items, cnt, i);
+        RECT rr = calc_row_rect(panel, items, cnt, first, i);
         if (PtInRect(&rr, pt)) return i;
     }
     return -1;
@@ -1177,7 +1248,20 @@ static RECT clamp_panel_y(int x, int y, int w, int h, int ch) {
     int py = y;
     if (py + h > ch - 8) py = ch - h - 8;
     if (py < 38) py = 38;
+    if (py + h > ch - 8) h = ch - 8 - py;                        /* the rest is scrolled to */
+    if (h < MENU_ROW_H + 2 * MENU_PAD_Y) h = MENU_ROW_H + 2 * MENU_PAD_Y;
     return (RECT){ x, py, x + w, py + h };
+}
+
+/* The last first row: from there on all fits */
+static int max_first(RECT panel, const MenuItem* items, int cnt) {
+    int room = panel.bottom - panel.top - 2 * MENU_PAD_Y, i = cnt;
+    while (i > 0) {
+        room -= items[i - 1].is_sep ? MENU_SEP_H : MENU_ROW_H;
+        if (room < 0) break;
+        i--;
+    }
+    return i < cnt ? i : cnt > 0 ? cnt - 1 : 0;
 }
 
 /* Places cascade cleanly: expands rightward while all open levels fit, or expands leftward cleanly
@@ -1186,7 +1270,7 @@ static void relayout_panels(RataMenuState* m, const RataAppState* st) {
     if (!m->open) return;
     memset(m->panel_vis, 0, sizeof(m->panel_vis));
 
-    MenuItem items[4][MAX_DYN_ITEMS];
+    MenuItem (*items)[MAX_DYN_ITEMS] = g_items;
     int cnt[4] = { 0, 0, 0, 0 }, w[4] = { 0, 0, 0, 0 }, h[4] = { 0, 0, 0, 0 };
     int grp[4] = { m->root_group, m->open_sub[0], m->open_sub[1], m->open_sub[2] };
 
@@ -1216,12 +1300,13 @@ static void relayout_panels(RataMenuState* m, const RataAppState* st) {
 
     m->panel_rc[0]  = clamp_panel_y(x0, m->anchor_y, w[0], h[0], m->client_h);
     m->panel_vis[0] = true;
+    { int mf = max_first(m->panel_rc[0], items[0], cnt[0]); if (m->scroll[0] > mf) m->scroll[0] = mf; }
 
     for (int lvl = 1; lvl <= max_lvl; ++lvl) {
         int parent_row_y = m->panel_rc[lvl - 1].top;
         for (int i = 0; i < cnt[lvl - 1]; ++i) {
             if (items[lvl - 1][i].sub_group == grp[lvl]) {
-                parent_row_y = calc_row_rect(m->panel_rc[lvl - 1], items[lvl - 1], cnt[lvl - 1], i).top - MENU_PAD_Y;
+                parent_row_y = calc_row_rect(m->panel_rc[lvl - 1], items[lvl - 1], cnt[lvl - 1], m->scroll[lvl - 1], i).top - MENU_PAD_Y;
                 break;
             }
         }
@@ -1239,6 +1324,8 @@ static void relayout_panels(RataMenuState* m, const RataAppState* st) {
         }
         m->panel_rc[lvl]  = clamp_panel_y(px, parent_row_y, w[lvl], h[lvl], m->client_h);
         m->panel_vis[lvl] = true;
+        int mf = max_first(m->panel_rc[lvl], items[lvl], cnt[lvl]);
+        if (m->scroll[lvl] > mf) m->scroll[lvl] = mf;
     }
 }
 
@@ -1349,6 +1436,27 @@ void rata_menu_relayout(RataMenuState* m, const RataAppState* st) {
     relayout_panels(m, st);
 }
 
+bool rata_menu_on_wheel(RataMenuState* m, int x, int y, int rows, const RataAppState* st) {
+    if (!m || !m->open) return false;
+    POINT pt = { x, y };
+    for (int lvl = 3; lvl >= 0; --lvl) {
+        if (!m->panel_vis[lvl] || !PtInRect(&m->panel_rc[lvl], pt)) continue;
+        int cnt = 0, w = 0;
+        build_group(lvl == 0 ? m->root_group : m->open_sub[lvl - 1], m, st, g_items[lvl], &cnt, &w);
+        int mf = max_first(m->panel_rc[lvl], g_items[lvl], cnt), f = m->scroll[lvl] + rows;
+        if (mf == 0) return false;
+        f = f < 0 ? 0 : f > mf ? mf : f;
+        if (f != m->scroll[lvl]) {
+            m->scroll[lvl] = f;
+            for (int k = lvl; k < 3; ++k) { m->open_sub[k] = -1; m->hov_row[k + 1] = -1; }
+            relayout_panels(m, st);
+            rata_menu_on_move(m, x, y, st);
+        }
+        return true;
+    }
+    return false;
+}
+
 bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st) {
     if (!m || !m->open) return false;
     bool changed = false;
@@ -1356,11 +1464,11 @@ bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st) {
     for (int lvl = 3; lvl >= 0; --lvl) {
         if (!m->panel_vis[lvl]) continue;
         int grp = (lvl == 0) ? m->root_group : m->open_sub[lvl - 1];
-        MenuItem items[MAX_DYN_ITEMS];
+        MenuItem* items = g_items[lvl];
         int cnt = 0, w = 0;
         build_group(grp, m, st, items, &cnt, &w);
 
-        int row = hit_panel_row(m->panel_rc[lvl], items, cnt, x, y);
+        int row = hit_panel_row(m->panel_rc[lvl], items, cnt, m->scroll[lvl], x, y);
         if (row >= 0) {
             if (m->hov_row[lvl] != row) {
                 m->hov_row[lvl] = row;
@@ -1371,7 +1479,7 @@ bool rata_menu_on_move(RataMenuState* m, int x, int y, const RataAppState* st) {
                 if (m->open_sub[lvl] != sg) {
                     m->open_sub[lvl] = sg;
                     for (int k = lvl + 1; k < 3; ++k) m->open_sub[k] = -1;
-                    for (int k = lvl + 1; k < 4; ++k) m->hov_row[k] = -1;
+                    for (int k = lvl + 1; k < 4; ++k) { m->hov_row[k] = -1; m->scroll[k] = 0; }
                     relayout_panels(m, st);
                     changed = true;
                 }
@@ -1394,22 +1502,23 @@ RataMenuResult rata_menu_on_click(RataMenuState* m, int x, int y, const RataAppS
 
         if (out_consumed) *out_consumed = true;
         int grp = (lvl == 0) ? m->root_group : m->open_sub[lvl - 1];
-        MenuItem items[MAX_DYN_ITEMS];
+        MenuItem* items = g_items[lvl];
         int cnt = 0, w = 0;
         build_group(grp, m, st, items, &cnt, &w);
 
-        int row = hit_panel_row(m->panel_rc[lvl], items, cnt, x, y);
+        int row = hit_panel_row(m->panel_rc[lvl], items, cnt, m->scroll[lvl], x, y);
         if (row >= 0) {
             if (items[row].sub_group >= 0 && lvl < 3) {
+                if (m->open_sub[lvl] != items[row].sub_group) m->scroll[lvl + 1] = 0;
                 m->open_sub[lvl] = items[row].sub_group;
-                for (int k = lvl + 1; k < 3; ++k) m->open_sub[k] = -1;
+                for (int k = lvl + 1; k < 3; ++k) { m->open_sub[k] = -1; m->scroll[k + 1] = 0; }
                 relayout_panels(m, st);
                 return res;
             }
             if (items[row].action != RATA_ACT_NONE) {
                 res.action = items[row].action;
                 res.param  = items[row].param;
-                rata_menu_close(m);
+                if (res.action != RATA_ACT_PERF_BIT) rata_menu_close(m);
                 return res;
             }
         }
@@ -1426,6 +1535,11 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
     const RataViewConfig* cfg = &st->cfg;
     if (it->action == RATA_ACT_VIEW_DOTS) return cfg->show_dots;
     if (it->action == RATA_ACT_VIEW_GRID) return cfg->show_grid;
+    if (it->action == RATA_ACT_PERF_LEVEL)  return cfg->perf == (uint32_t)it->param;
+    if (it->action == RATA_ACT_PERF_BIT)    return (cfg->perf & (uint32_t)it->param) != 0u;
+    if (it->action == RATA_ACT_PERF_CORES)  return cfg->perf_cores == it->param;
+    if (it->action == RATA_ACT_PERF_DETAIL) return cfg->perf_detail == it->param;
+    if (it->action == RATA_ACT_PERF_FPS)    return cfg->perf_fps == it->param;
     if (it->zoom_pct > 0) {
         int cur_pct = (int)roundf(cfg->zoom * 100.0f);
         return (cur_pct == it->zoom_pct);
@@ -1495,7 +1609,7 @@ void rata_menu_render(RataMenuState* m, RataSurface* s, const RataAppState* st, 
     for (int lvl = 0; lvl < 4; ++lvl) {
         if (!m->panel_vis[lvl]) continue;
         RECT pr = m->panel_rc[lvl];
-        MenuItem items[MAX_DYN_ITEMS];
+        MenuItem* items = g_items[lvl];
         int cnt = 0, w = 0;
         build_group(cur_grp[lvl], m, st, items, &cnt, &w);
 
@@ -1504,7 +1618,8 @@ void rata_menu_render(RataMenuState* m, RataSurface* s, const RataAppState* st, 
         rata_fill_round_rect(s, pr, 8.0f, th->bg_surface, th->border, 0.90f);
 
         for (int i = 0; i < cnt; ++i) {
-            RECT rr = calc_row_rect(pr, items, cnt, i);
+            RECT rr = calc_row_rect(pr, items, cnt, m->scroll[lvl], i);
+            if (rr.bottom <= rr.top) continue;
             if (items[i].is_sep) {
                 int sy = (rr.top + rr.bottom) / 2;
                 rata_fill_rect(s, (RECT){ pr.left + 10, sy, pr.right - 10, sy + 1 }, th->border, 0.85f);
@@ -1540,6 +1655,13 @@ void rata_menu_render(RataMenuState* m, RataSurface* s, const RataAppState* st, 
             RECT tr = { rr.left + 28, rr.top, rr.right - (items[i].sub_group >= 0 ? 22 : 10), rr.bottom };
             rata_draw_text(s->hdc, tr, items[i].label, fg, font, DT_LEFT | DT_VCENTER);
             GdiFlush();
+        }
+        int mf = max_first(pr, items, cnt);
+        if (mf > 0) {                                            /* where in the list */
+            int track = pr.bottom - pr.top - 12, vis = cnt - mf;
+            int th_h  = track * vis / cnt; if (th_h < 18) th_h = 18;
+            int ty    = pr.top + 6 + (track - th_h) * m->scroll[lvl] / mf;
+            rata_fill_round_rect(s, (RECT){ pr.right - 5, ty, pr.right - 2, ty + th_h }, 1.5f, th->border_strong, 0, 0.0f);
         }
     }
 }

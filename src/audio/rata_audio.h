@@ -14,12 +14,13 @@ RataAudioEngine* rata_audio_start(RataAppState* st);
 /* Reads the live internal engine sample rate (e.g. 44100, 48000, 88200, 96000). */
 uint32_t rata_audio_get_sr(RataAudioEngine* eng);
 
-/* Same as rata_audio_sync: what an Audio Processor node needs (pitch shifters, Auto-Tune, tuner,
-   MIDI file) is created by the engine's own threads. */
-void rata_audio_prepare_node(RataAudioEngine* eng, int node_idx);
+/* The nodes the user has in hand (selected, or open in the inspector): what RATA works out once for
+   several, or not at all because nobody hears it, works for itself there */
+void rata_audio_focus(RataAudioEngine* eng, const bool* sel, int open_node);
 
-/* Tells the engine that routing, mutes, DSP params, devices, buffer, or mode changed. Cheap:
-   copies the audio nodes and returns; devices are opened and instances created elsewhere. */
+/* Tells the engine that routing, mutes, DSP params, devices, buffer, or mode changed, once after all
+   of it. Copies the audio nodes and returns; devices are opened and what a processor needs is
+   created by the engine's own threads. */
 void rata_audio_sync(RataAudioEngine* eng);
 
 /* Sound reaches every Audio Encoder this long after it happened, whatever it comes from and the

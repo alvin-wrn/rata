@@ -156,9 +156,51 @@ static inline float rata_dl_read_int(const RataDl* d, uint32_t delay)
     return d->buf[(d->w - delay) & d->mask];
 }
 
+/* Channel c of an interleaved block goes in, and comes out `delay` samples later (0: as it is) at o[0], o[stride] ... */
+static inline void rata_dl_block(RataDl* d, const float* lr, uint32_t c, uint32_t delay, float* o, uint32_t stride, uint32_t n)
+{
+    for (uint32_t f = 0; f < n; ) {
+        const uint32_t w = d->w, r = (w - delay) & d->mask;
+        uint32_t k = d->mask + 1u - (w > r ? w : r);
+        if (k > n - f) k = n - f;
+        if (delay > 0u && k > delay) k = delay;                 /* what it reads is written by then */
+        float *in = d->buf + w, *out = d->buf + r;
+        for (uint32_t i = 0; i < k; ++i) in[i] = lr[(f + i) * 2u + c];
+        for (uint32_t i = 0; i < k; ++i) o[(f + i) * stride] = out[i];
+        d->w = (w + k) & d->mask;
+        f += k;
+    }
+}
+
 /* ---- Small helpers ------------------------------------------------------------------------ */
-static inline float rata_db_to_lin(float db) { return expf(db * 0.11512925465f); }
-static inline float rata_lin_to_db(float g)  { return (g > 1e-12f) ? 8.68588963807f * logf(g) : -240.0f; }
+/* Detectors do these for every sample. Written out they cost a third of the library's, and a loop
+   over several values becomes vectors. Good to a few units in the last place of a float. */
+static inline float rata_db_to_lin(float db)
+{
+    float x = db * 0.16609640474436813f;                 /* 2^x */
+    x = x > -126.0f ? x : -126.0f;
+    x = x < 127.0f ? x : 127.0f;
+    int32_t k = (int32_t)(x + 256.5f) - 256;
+    float   r = x - (float)k;
+    float   p = 1.0f + r * (0.69314718f + r * (0.24022651f + r * (0.055504109f + r * (0.0096181291f + r * (0.0013333558f + r * (0.00015403530f + r * 0.000015252734f))))));
+    union { int32_t i; float f; } e;
+    e.i = (k + 127) * 8388608;
+    return p * e.f;
+}
+
+static inline float rata_lin_to_db(float g)
+{
+    g = g > 1e-12f ? g : 1e-12f;
+    g = g < 1e30f ? g : 1e30f;
+    union { float f; int32_t i; } m;
+    m.f = g;
+    int32_t k = (m.i - 0x3F3504F3) >> 23;                /* the mantissa from 0.707 to 1.414 */
+    m.i -= k * 8388608;
+    float s = (m.f - 1.0f) / (m.f + 1.0f), q = s * s;
+    float l = s * (17.371779f + q * (5.7905931f + q * (3.4743558f + q * (2.4816827f + q * 1.9301977f))));
+    return g > 1e-12f ? l + (float)k * 6.0205999f : -240.0f;
+}
+
 static inline float rata_coef_ms(float ms, float sr) { return (ms > 0.0f) ? 1.0f - expf(-1000.0f / (ms * sr)) : 1.0f; }
 static inline float rata_flush(float v) { return (v > 1e-20f || v < -1e-20f) ? v : 0.0f; }
 

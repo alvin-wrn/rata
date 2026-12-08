@@ -98,6 +98,7 @@ void  rata_gain_destroy(void* p);
 void  rata_gain_update(void* p, const RataFxSettings* fx, uint32_t sr);
 void  rata_gain_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
 void  rata_gain_reset(void* p);
+bool  rata_gain_levels(const RataFxSettings* fx, float lv[2]);   /* false: it does more than setting the level of each side */
 
 void* rata_norm_create(uint32_t sr);
 void  rata_norm_destroy(void* p);
@@ -131,5 +132,10 @@ void  rata_dns_update(void* p, const RataFxSettings* fx, uint32_t sr);
 void  rata_dns_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
 void  rata_dns_reset(void* p);
 void  rata_dns_meters(const void* p, float* in_db, float* gr_db);
+
+/* Up to 8 at once (rata_lanes.h): the same as process() with each */
+void  rata_comp_many(void* const* p, float* const* lr, int count, uint32_t step);
+void  rata_gate_many(void* const* p, float* const* lr, int count, uint32_t step);
+void  rata_equ_many(void* const* p, const RataFxSettings* const* fx, float* const* lr, int count, uint32_t step);
 
 #endif

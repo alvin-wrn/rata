@@ -59,7 +59,7 @@ void rata_match_view_close(int node)
 
 const RataMatchResult* rata_match_view_accepted(int* node)
 {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (!g_m[i] || !g_m[i]->accepted) continue;
         g_m[i]->accepted = false;
         *node = i;
@@ -70,7 +70,7 @@ const RataMatchResult* rata_match_view_accepted(int* node)
 
 int rata_match_view_woken(void)
 {
-    for (int i = 0; i < RATA_MAX_NODES; ++i) if (g_m[i] && g_m[i]->wake) { g_m[i]->wake = false; return i; }
+    for (int i = 0; i < rata_top.nodes; ++i) if (g_m[i] && g_m[i]->wake) { g_m[i]->wake = false; return i; }
     return -1;
 }
 
@@ -120,7 +120,7 @@ static void fed_by(int idx, int side, wchar_t* o, int cap)
 {
     o[0] = 0;
     int n = 0;
-    for (int w = 0; g_st && w < RATA_MAX_WIRES; ++w) {
+    for (int w = 0; g_st && w < rata_top.wires; ++w) {
         const RataWire* q = &g_st->wires[w];
         if (!q->used || q->dst_node != idx || (q->dst_pin > 1) != (side == 1) || q->src_node < 0 || q->src_node >= RATA_MAX_NODES) continue;
         wchar_t nm[64];

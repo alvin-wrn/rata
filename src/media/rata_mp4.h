@@ -11,7 +11,7 @@
 
 #include "media/rata_mfile.h"
 
-#define RATA_MP4_MAX_TRACKS 33
+#define RATA_MP4_MAX_TRACKS 130
 
 typedef struct RataMp4Track {
     bool     video;

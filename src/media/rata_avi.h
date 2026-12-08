@@ -9,7 +9,7 @@
 
 #include "media/rata_wav.h"
 
-#define RATA_AVI_MAX_AUDIO 16
+#define RATA_AVI_MAX_AUDIO 99   /* a stream has two digits in the file */
 
 typedef enum RataAviVideoCodec {
     RATA_AVI_MJPEG = 0,      /* 'MJPG', one JPEG per frame (rata_jpeg) */

@@ -11,8 +11,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define RATA_MAX_LAYOUT_LAYERS 16
-#define RATA_MAX_VFX           16
+#define RATA_MAX_LAYOUT_LAYERS 64
+#define RATA_MAX_VFX           32
 
 /* One Video Processor resolved for rendering */
 typedef struct RataVideoFx {
@@ -52,11 +52,12 @@ typedef struct RataLayoutLayer {
 /* Everything needed to render the output of one video node into a frame */
 typedef struct RataVideoJob {
     RataLayoutLayer layers[RATA_MAX_LAYOUT_LAYERS];
-    int             num_layers;
+    int             num_layers;            /* from here on it is cleared and copied whole: job_clear, job_copy */
     int             n_post;                /* Video Processors after the root (Layout or Screen) */
     RataVideoFx     post[RATA_MAX_VFX];
     float           post_x, post_y, post_w, post_h; /* Frame area the root occupies (normalized) */
     uint32_t        solo_sig;              /* Layout: which picture it shows (view in fullscreen, active Variants) */
+    bool            skip_covered;          /* Views under an opaque one are not drawn */
     float           fade_ms;               /* Layout: transition when solo_sig changes (0 cut) */
     uint8_t         trans;                 /* RataTransition */
 } RataVideoJob;

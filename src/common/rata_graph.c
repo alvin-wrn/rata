@@ -1,6 +1,7 @@
 #include "common/rata_graph.h"
 #include "common/rata_node.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* ---------------------------------------------------------------------------------------------
@@ -8,7 +9,7 @@
    --------------------------------------------------------------------------------------------- */
 
 static int bus_channels(const RataAppState* st, uint32_t bus_id) {
-    for (int i = 0; i < RATA_MAX_BUSES; ++i) {
+    for (int i = 0; i < rata_top.buses; ++i) {
         if (st->buses[i].used && st->buses[i].id == bus_id) {
             return (st->buses[i].routing == RATA_ROUTING_MONO) ? 1 : 2;
         }
@@ -70,10 +71,47 @@ RataMedia rata_graph_pin_media(const RataAppState* st, int node, bool is_in, int
    (existing wires + the new one) and prunes a loaded graph (wires kept so far).
    --------------------------------------------------------------------------------------------- */
 
+typedef struct GEdge {
+    int sn, sp, dn, dp;
+    int next_out;      /* next edge that leaves sn, -1 */
+    int next_in;       /* next edge that reaches dn, -1: in the order they were added */
+} GEdge;
+
 typedef struct EdgeSet {
-    RataWire e[RATA_MAX_WIRES + 1];
-    int      n;
+    GEdge* e;
+    int    n;
+    int   *out, *in, *in_last;     /* per node: first edge that leaves it / first and last that reach it */
+    int   *seen, *stack;           /* reaches() */
+    int    stamp;
+    void*  mem;
 } EdgeSet;
+
+static bool edges_open(EdgeSet* es, int cap) {
+    size_t nn = (size_t)rata_top.nodes;
+    memset(es, 0, sizeof(*es));
+    es->mem = malloc((size_t)(cap + 1) * sizeof(GEdge) + 5u * (nn + 1u) * sizeof(int));
+    if (!es->mem) return false;
+    es->e       = (GEdge*)es->mem;
+    es->out     = (int*)(es->e + cap + 1);
+    es->in      = es->out + nn + 1u;
+    es->in_last = es->in + nn + 1u;
+    es->seen    = es->in_last + nn + 1u;
+    es->stack   = es->seen + nn + 1u;
+    memset(es->out,  0xFF, (nn + 1u) * sizeof(int));
+    memset(es->in,   0xFF, (nn + 1u) * sizeof(int));
+    memset(es->seen, 0,    (nn + 1u) * sizeof(int));
+    return true;
+}
+
+static void edges_close(EdgeSet* es) { free(es->mem); }
+
+static void edges_add(EdgeSet* es, int sn, int sp, int dn, int dp) {
+    GEdge* e = &es->e[es->n];
+    *e = (GEdge){ sn, sp, dn, dp, es->out[sn], -1 };
+    es->out[sn] = es->n;
+    if (es->in[dn] < 0) es->in[dn] = es->n; else es->e[es->in_last[dn]].next_in = es->n;
+    es->in_last[dn] = es->n++;
+}
 
 static bool wire_alone_ok(const RataAppState* st, int sn, int sp, int dn, int dp) {
     if (!node_ok(st, sn) || !node_ok(st, dn) || sn == dn) return false;
@@ -97,63 +135,49 @@ static bool wire_alone_ok(const RataAppState* st, int sn, int sp, int dn, int dp
     return true;
 }
 
-static int edge_input_src(const EdgeSet* es, int node) {
-    for (int i = 0; i < es->n; ++i) {
-        if (es->e[i].dst_node == node) return es->e[i].src_node;
+/* The Screen or Layout a Video Processor chain starts from, -1 */
+static int edges_root(const RataAppState* st, const EdgeSet* es, int cur) {
+    for (int guard = 0; guard < RATA_GRAPH_MAX_CHAIN && node_ok(st, cur); ++guard) {
+        RataNodeKind k = st->nodes[cur].kind;
+        if (k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT) return cur;
+        if (k != RATA_NODE_VIDEO_PROC || es->in[cur] < 0) return -1;
+        cur = es->e[es->in[cur]].sn;
     }
     return -1;
 }
 
-static int upstream_root(const RataAppState* st, const EdgeSet* es, int src, int* procs, int max_procs, int* nprocs) {
-    int tmp[RATA_GRAPH_MAX_CHAIN];
-    int cnt = 0;
-    int cur = src;
-    for (int guard = 0; guard < RATA_GRAPH_MAX_CHAIN && node_ok(st, cur); ++guard) {
-        RataNodeKind k = st->nodes[cur].kind;
-        if (k != RATA_NODE_VIDEO_PROC) {
-            break;
-        }
-        tmp[cnt++] = cur;
-        cur = edge_input_src(es, cur);
-    }
-    int root = -1;
-    if (node_ok(st, cur)) {
-        RataNodeKind k = st->nodes[cur].kind;
-        if (k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT) root = cur;
-    }
-    if (nprocs) {
-        int w = 0;
-        for (int i = cnt - 1; i >= 0 && w < max_procs; --i) procs[w++] = tmp[i];
-        *nprocs = w;
-    }
-    return root;
+static void seen_start(EdgeSet* es, int from) {
+    es->stamp++;
+    es->stack[0]   = from;
+    es->seen[from] = es->stamp;
 }
 
-static bool layouts_ok(const RataAppState* st, const EdgeSet* es) {
-    for (int i = 0; i < es->n; ++i) {
-        int dn = es->e[i].dst_node;
-        if (st->nodes[dn].kind != RATA_NODE_LAYOUT) continue;
-        int root = upstream_root(st, es, es->e[i].src_node, NULL, 0, NULL);
-        if (root >= 0 && st->nodes[root].kind == RATA_NODE_LAYOUT) return false;
-    }
-    return true;
-}
-
-static bool reaches(const RataAppState* st, const EdgeSet* es, int from, int to) {
-    bool seen[RATA_MAX_NODES];
-    int  stack[RATA_MAX_NODES];
-    int  sp = 0;
-    memset(seen, 0, sizeof(seen));
-    stack[sp++] = from;
-    seen[from] = true;
+static bool reaches(const RataAppState* st, EdgeSet* es, int from, int to) {
+    int sp = 1;
+    seen_start(es, from);
     while (sp > 0) {
-        int n = stack[--sp];
+        int n = es->stack[--sp];
         if (n == to) return true;
-        for (int i = 0; i < es->n; ++i) {
-            if (es->e[i].src_node != n) continue;
-            int d = es->e[i].dst_node;
+        for (int i = es->out[n]; i >= 0; i = es->e[i].next_out) {
+            int d = es->e[i].dn;
             if (st->nodes[d].kind == RATA_NODE_BUS) continue; /* Bus breaks the step order */
-            if (!seen[d]) { seen[d] = true; stack[sp++] = d; }
+            if (es->seen[d] != es->stamp) { es->seen[d] = es->stamp; es->stack[sp++] = d; }
+        }
+    }
+    return false;
+}
+
+/* A Layout never shows another Layout: what leaves dn by Video Processors must not end in one */
+static bool ends_in_layout(const RataAppState* st, EdgeSet* es, int dn) {
+    int sp = 1;
+    seen_start(es, dn);
+    while (sp > 0) {
+        int n = es->stack[--sp];
+        if (st->nodes[n].kind == RATA_NODE_LAYOUT) return true;
+        if (st->nodes[n].kind != RATA_NODE_VIDEO_PROC) continue;
+        for (int i = es->out[n]; i >= 0; i = es->e[i].next_out) {
+            int d = es->e[i].dn;
+            if (es->seen[d] != es->stamp) { es->seen[d] = es->stamp; es->stack[sp++] = d; }
         }
     }
     return false;
@@ -163,31 +187,15 @@ static bool reaches(const RataAppState* st, const EdgeSet* es, int from, int to)
 static bool wire_fits(const RataAppState* st, EdgeSet* es, int sn, int sp, int dn, int dp) {
     if (!wire_alone_ok(st, sn, sp, dn, dp)) return false;
     RataNodeKind dk = st->nodes[dn].kind;
-    for (int i = 0; i < es->n; ++i) {
-        const RataWire* w = &es->e[i];
-        if (w->src_node == sn && w->src_pin == sp && w->dst_node == dn && w->dst_pin == dp) return false;
-        if ((dk == RATA_NODE_VIDEO_PROC || dk == RATA_NODE_VIDEO_ENC) && w->dst_node == dn) return false;
+    for (int i = es->in[dn]; i >= 0; i = es->e[i].next_in) {
+        const GEdge* w = &es->e[i];
+        if (w->sn == sn && w->sp == sp && w->dp == dp) return false;
+        if (dk == RATA_NODE_VIDEO_PROC || dk == RATA_NODE_VIDEO_ENC) return false;
     }
     if (dk != RATA_NODE_BUS && reaches(st, es, dn, sn)) return false;
-
-    RataWire* nw = &es->e[es->n];
-    memset(nw, 0, sizeof(*nw));
-    nw->used = true;
-    nw->src_node = sn; nw->src_pin = sp; nw->dst_node = dn; nw->dst_pin = dp;
-    es->n++;
-    bool ok = layouts_ok(st, es);
-    es->n--;
-    return ok;
-}
-
-static void edges_from_state(const RataAppState* st, EdgeSet* es) {
-    es->n = 0;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-        const RataWire* wr = &st->wires[w];
-        if (!wr->used) continue;
-        if (!node_ok(st, wr->src_node) || !node_ok(st, wr->dst_node)) continue;
-        es->e[es->n++] = *wr;
-    }
+    if (rata_graph_pin_media(st, sn, false, sp) != RATA_MEDIA_VIDEO) return true;
+    int root = edges_root(st, es, sn);
+    return root < 0 || st->nodes[root].kind != RATA_NODE_LAYOUT || !ends_in_layout(st, es, dn);
 }
 
 bool rata_graph_can_connect(const RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin) {
@@ -198,27 +206,33 @@ bool rata_graph_can_connect(const RataAppState* st, int src_node, int src_pin, i
 }
 
 bool rata_graph_can_connect_any_scope(const RataAppState* st, int src_node, int src_pin, int dst_node, int dst_pin) {
-    if (!st) return false;
-    EdgeSet es; /* ~8 KB on the stack: callable from any thread */
-    edges_from_state(st, &es);
-    return wire_fits(st, &es, src_node, src_pin, dst_node, dst_pin);
+    if (!st || !wire_alone_ok(st, src_node, src_pin, dst_node, dst_pin)) return false;
+    EdgeSet es;
+    if (!edges_open(&es, rata_top.wires)) return false;
+    for (int w = 0; w < rata_top.wires; ++w) {
+        const RataWire* wr = &st->wires[w];
+        if (wr->used && node_ok(st, wr->src_node) && node_ok(st, wr->dst_node)) edges_add(&es, wr->src_node, wr->src_pin, wr->dst_node, wr->dst_pin);
+    }
+    bool ok = wire_fits(st, &es, src_node, src_pin, dst_node, dst_pin);
+    edges_close(&es);
+    return ok;
 }
 
 int rata_graph_prune_invalid(RataAppState* st) {
-    if (!st) return 0;
     EdgeSet es;
-    es.n = 0;
+    if (!st || !edges_open(&es, rata_top.wires)) return 0;
     int removed = 0;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+    for (int w = 0; w < rata_top.wires; ++w) {
         RataWire* wr = &st->wires[w];
         if (!wr->used) continue;
         if (wire_fits(st, &es, wr->src_node, wr->src_pin, wr->dst_node, wr->dst_pin)) {
-            es.e[es.n++] = *wr;
+            edges_add(&es, wr->src_node, wr->src_pin, wr->dst_node, wr->dst_pin);
         } else {
             wr->used = false;
             removed++;
         }
     }
+    edges_close(&es);
     return removed;
 }
 
@@ -227,37 +241,47 @@ int rata_graph_prune_invalid(RataAppState* st) {
    --------------------------------------------------------------------------------------------- */
 
 void rata_graph_topo_order(int n, const int* src, const int* dst, int n_edges, int* out_order, int* work) {
+    /* work: how many edges a node waits for, where its own start, and the edges by their source */
     int* indeg = work;
-    int* done  = work + n;
-    memset(work, 0, (size_t)n * 2u * sizeof(int));
-    for (int e = 0; e < n_edges; ++e) indeg[dst[e]]++;
+    int* at    = work + n;
+    int* by    = work + 2 * n + 1;
+    memset(work, 0, (size_t)(2 * n + 1) * sizeof(int));
+    for (int e = 0; e < n_edges; ++e) { indeg[dst[e]]++; at[src[e] + 1]++; }
+    for (int i = 0; i < n; ++i) at[i + 1] += at[i];
+    for (int e = n_edges - 1; e >= 0; --e) by[--at[src[e] + 1]] = dst[e];     /* [i + 1] is where i starts */
 
     int cnt = 0;
-    bool progress = true;
-    while (progress) {
-        progress = false;
-        for (int i = 0; i < n; ++i) {
-            if (done[i] || indeg[i] != 0) continue;
-            done[i] = 1;
-            out_order[cnt++] = i;
-            progress = true;
-            for (int e = 0; e < n_edges; ++e) if (src[e] == i) indeg[dst[e]]--;
-        }
+    for (int i = 0; i < n; ++i) if (indeg[i] == 0) out_order[cnt++] = i;
+    for (int k = 0; k < cnt; ++k) {
+        int i = out_order[k], end = i + 1 < n ? at[i + 2] : n_edges;
+        for (int e = at[i + 1]; e < end; ++e) if (--indeg[by[e]] == 0) out_order[cnt++] = by[e];
     }
     /* A cycle cannot be created through the UI; keep any leftover node processable anyway. */
-    for (int i = 0; i < n; ++i) if (!done[i]) out_order[cnt++] = i;
+    for (int i = 0; i < n && cnt < n; ++i) if (indeg[i] > 0) out_order[cnt++] = i;
 }
+
 int rata_graph_video_upstream(const RataAppState* st, int src_node, int* out_procs, int max_procs, int* out_nprocs) {
     if (out_nprocs) *out_nprocs = 0;
     if (!st) return -1;
-    EdgeSet es;
-    edges_from_state(st, &es);
-    return upstream_root(st, &es, src_node, out_procs, max_procs, out_nprocs);
+    int tmp[RATA_GRAPH_MAX_CHAIN];
+    int cnt = 0, cur = src_node;
+    for (int guard = 0; guard < RATA_GRAPH_MAX_CHAIN && node_ok(st, cur) && st->nodes[cur].kind == RATA_NODE_VIDEO_PROC; ++guard) {
+        tmp[cnt++] = cur;
+        cur = rata_graph_video_input(st, cur);
+    }
+    if (out_nprocs) {
+        int w = 0;
+        for (int i = cnt - 1; i >= 0 && w < max_procs; --i) out_procs[w++] = tmp[i];
+        *out_nprocs = w;
+    }
+    if (!node_ok(st, cur)) return -1;
+    RataNodeKind k = st->nodes[cur].kind;
+    return (k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT) ? cur : -1;
 }
 
 int rata_graph_video_input(const RataAppState* st, int node) {
     if (!node_ok(st, node)) return -1;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+    for (int w = 0; w < rata_top.wires; ++w) {
         const RataWire* wr = &st->wires[w];
         if (wr->used && wr->dst_node == node && wr->dst_pin == 0 && node_ok(st, wr->src_node)) return wr->src_node;
     }
@@ -277,7 +301,7 @@ void rata_graph_export_encoders(const RataAppState* st, int export_node,
                                 int* out_venc, int* out_nv, int* out_aenc, int* out_na, int max_each) {
     int nv = 0, na = 0;
     if (node_ok(st, export_node)) {
-        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        for (int w = 0; w < rata_top.wires; ++w) {
             const RataWire* wr = &st->wires[w];
             if (!wr->used || wr->dst_node != export_node || !node_ok(st, wr->src_node)) continue;
             RataNodeKind sk = st->nodes[wr->src_node].kind;

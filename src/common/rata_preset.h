@@ -16,7 +16,7 @@
 
 #include "rata_types.h"
 
-#define RATA_MAX_PRESETS 256
+#define RATA_MAX_PRESETS 2048
 
 /* Device ids that stand for a kind of device */
 #define RATA_ROLE_MIC    L"ROLE:MIC"     /* default audio input */

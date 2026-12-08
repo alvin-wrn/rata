@@ -70,6 +70,23 @@ static void fx_idle(RataProcState* d)
     d->notes.note = -1;
 }
 
+void rata_proc_restart(RataProcState* d)
+{
+    if (d->vib_pitch_l) rata_proc_vibrato_bypass(d);
+    if (d->fx) fx_idle(d);
+}
+
+/* A sample that is no number would poison every following node: it becomes silence */
+static void no_nan(float* x, uint32_t n)
+{
+    float s[8] = { 0.0f };
+    uint32_t i = 0;
+    for (; i + 8u <= n; i += 8u) for (int k = 0; k < 8; ++k) s[k] += x[i + (uint32_t)k] * 0.0f;
+    for (; i < n; ++i) s[0] += x[i] * 0.0f;
+    if ((s[0] + s[1]) + (s[2] + s[3]) + (s[4] + s[5]) + (s[6] + s[7]) == 0.0f) return;
+    for (i = 0; i < n; ++i) if (!isfinite(x[i])) x[i] = 0.0f;
+}
+
 void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx)
 {
     if (!d || !nd || !lr || step == 0u || step > RATA_PROC_MAX_STEP) return;
@@ -139,12 +156,37 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     }
     }
 
-    /* No clamp here: chained processors keep headroom; Output and encoders clamp. A
-       non-finite sample would poison every following node, so those are zeroed. */
-    for (uint32_t i = 0; i < step * 2u; ++i) {
-        if (!isfinite(lr[i])) lr[i] = 0.0f;
-    }
+    /* No clamp here: chained processors keep headroom; Output and encoders clamp. */
+    no_nan(lr, step * 2u);
     if (keep) blend_fade(lr, ctx->dry_tmp, step, from * mix, to * mix);
+}
+
+void rata_proc_many(RataProcState* const* d, const RataNode* const* nd, float* const* lr, const RataProcCtx* ctx, int count, uint32_t step)
+{
+    RataFxDsp*      f[RATA_FX_LANES];
+    const RataNode* n[RATA_FX_LANES];
+    float*          x[RATA_FX_LANES];
+    RataProcCtx     c[RATA_FX_LANES];
+    RataProcState*  s[RATA_FX_LANES];
+    int k = 0;
+    if (step == 0u || step > RATA_PROC_MAX_STEP) return;
+    for (int l = 0; l < count && l < RATA_FX_LANES; ++l) {
+        if (!d[l]->inited || nd[l]->bypass || !nd[l]->fx.on || d[l]->on_fade < 1.0f || !d[l]->fx || rata_fx_dsp_type(d[l]->fx) != nd[l]->proc_type) {
+            rata_proc_process(d[l], nd[l], lr[l], step, &ctx[l]);
+            continue;
+        }
+        f[k] = d[l]->fx; n[k] = nd[l]; x[k] = lr[l]; c[k] = ctx[l]; s[k++] = d[l];
+    }
+    if (k > 0) rata_fx_dsp_many(f, n, x, c, k, step);
+    for (int l = 0; l < k; ++l) {
+        float in_db, gr_db;
+        if (rata_fx_dsp_meters(f[l], &in_db, &gr_db)) {
+            s[l]->dyn_in_db = in_db;
+            if (n[l]->proc_type == RATA_APROC_COMPRESSOR) s[l]->comp_gr_db = gr_db;
+            else                                          s[l]->lim_gr_db  = gr_db;
+        }
+        no_nan(x[l], step * 2u);
+    }
 }
 
 uint32_t rata_proc_latency(const RataProcState* d, const RataNode* nd, uint32_t sr)

@@ -11,6 +11,7 @@
 #include "video/rata_screen.h"
 #include "common/rata_graph.h"
 #include "common/rata_node.h"
+#include "common/rata_text.h"
 #include "media/rata_avi.h"
 #include "media/rata_flac.h"
 #include "media/rata_jpeg.h"
@@ -757,16 +758,23 @@ typedef struct ExportSession {
     char           status[160];
 } ExportSession;
 
-static ExportSession g_sess[RATA_MAX_NODES];
+/* One per Export node that has recorded, made when it first does and kept: the audio thread goes
+   through them */
+static ExportSession*          g_sess[RATA_MAX_NODES];
+static ExportSession* volatile g_sess_list[RATA_MAX_NODES];
+static volatile LONG           g_n_sess;
 static bool          g_exp_inited = false;
 
 void rata_export_init_all(void) {
     if (g_exp_inited) return;
-    memset(g_sess, 0, sizeof(g_sess));
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     g_qpc_freq = f.QuadPart;
     g_exp_inited = true;
+}
+
+static ExportSession* sess_of(int node) {
+    return g_exp_inited && node >= 0 && node < RATA_MAX_NODES ? g_sess[node] : NULL;
 }
 
 /* ---- Names and paths ---- */
@@ -889,7 +897,7 @@ static void pick_take(ExportSession* s) {
 }
 
 static void resolve_dir(const RataNode* ex, const RataExportFile* ef, wchar_t* out) {
-    const wchar_t* d = ex->exp_same_dir ? ex->exp_dir : (ef ? ef->dir : ex->exp_dir);
+    const wchar_t* d = ex->exp_same_dir ? ex->exp_dir : (ef ? rata_text_w_get(ef->dir) : ex->exp_dir);
     if (d && d[0]) {
         wcsncpy(out, d, MAX_PATH - 1);
         out[MAX_PATH - 1] = L'\0';
@@ -923,8 +931,8 @@ bool rata_export_sync_sections(RataAppState* st, int export_node) {
         for (int k = 0; k < na; k++) if (aenc[k] == e) connected = true;
         if (!connected) {
             ex->exp_files[i].enc_node = -1;
-            ex->exp_files[i].dir[0]   = L'\0';
-            ex->exp_files[i].name[0]  = '\0';
+            ex->exp_files[i].dir      = 0u;
+            ex->exp_files[i].name     = 0u;
             changed = true;
         }
     }
@@ -934,8 +942,8 @@ bool rata_export_sync_sections(RataAppState* st, int export_node) {
         RataExportFile* slot = find_section(ex, -1);
         if (!slot) break;
         slot->enc_node = e;
-        slot->dir[0]   = L'\0';
-        slot->name[0]  = '\0';
+        slot->dir      = 0u;
+        slot->name     = 0u;
         changed = true;
     }
     return changed;
@@ -975,7 +983,7 @@ bool rata_export_check(const RataAppState* st, int export_node, char* msg, size_
                 if (ex->exp_files[i].enc_node == e) ef = &ex->exp_files[i];
             }
             wchar_t nm[128] = L"";
-            if (ef) sanitize_name(ef->name, nm, 128);
+            if (ef) sanitize_name(rata_text_get(ef->name), nm, 128);
             if (!nm[0]) {
                 if (msg) snprintf(msg, cap, "Enter a file name for %s", st->nodes[e].name);
                 return false;
@@ -1155,7 +1163,7 @@ static bool part_open(ExportFile* f, Part* p, int64_t t0) {
         c.rate      = f->asr;
         c.channels  = 2;
         c.afmt      = f->afmt;
-        for (int k = 0; k < f->nat; k++) c.audio_names[k] = f->at[k]->name;
+        for (int k = 0; k < f->nat && k < RATA_AVI_MAX_AUDIO; k++) c.audio_names[k] = f->at[k]->name;
         p->avi   = rata_avi_open(path, &c);
         p->slot0 = f->vslots;
         p->open  = p->avi != NULL;
@@ -1836,7 +1844,13 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
     if (!g_exp_inited) rata_export_init_all();
     if (msg && cap) msg[0] = '\0';
     if (!rata_export_check(st, export_node, msg, cap)) return false;
-    ExportSession* s = &g_sess[export_node];
+    ExportSession* s = g_sess[export_node];
+    if (!s) {
+        s = g_sess[export_node] = (ExportSession*)calloc(1, sizeof(ExportSession));
+        if (!s) { if (msg) snprintf(msg, cap, "Out of memory"); return false; }
+        g_sess_list[g_n_sess] = s;
+        InterlockedIncrement(&g_n_sess);
+    }
     if (rata_export_is_recording(export_node) || s->running) {
         if (msg) snprintf(msg, cap, "Still finishing the previous files");
         return false;
@@ -1868,7 +1882,7 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
         const RataNode* en = &st->nodes[e];
         const RataExportFile* ef = NULL;
         for (int i = 0; i < RATA_EXPORT_MAX_FILES; i++) if (ex->exp_files[i].enc_node == e) ef = &ex->exp_files[i];
-        ExportFile* f = add_file(s, ex, ef, ef ? ef->name : "", en->name);
+        ExportFile* f = add_file(s, ex, ef, ef ? rata_text_get(ef->name) : "", en->name);
         if (!f) { ok = false; break; }
         if (k < nv) {
             file_set_video(s, f, en, e);
@@ -1942,7 +1956,7 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
 
 void rata_export_pause(int export_node, bool pause) {
     if (!rata_export_is_recording(export_node)) return;
-    ExportSession* s = &g_sess[export_node];
+    ExportSession* s = g_sess[export_node];
     bool is = InterlockedCompareExchange(&s->clock.paused, 0, 0) != 0;
     if (pause == is) return;
     LONGLONG now = qpc_now();
@@ -1972,9 +1986,8 @@ void rata_export_pause(int export_node, bool pause) {
 }
 
 void rata_export_stop(int export_node) {
-    if (!g_exp_inited || export_node < 0 || export_node >= RATA_MAX_NODES) return;
-    ExportSession* s = &g_sess[export_node];
-    if (!s->running || s->stopping) return;
+    ExportSession* s = sess_of(export_node);
+    if (!s || !s->running || s->stopping) return;
     s->stopping = true;
     LONGLONG now = qpc_now();
     InterlockedExchange64(&s->clock.stop_at, now);
@@ -2040,17 +2053,17 @@ static void session_reap(ExportSession* s) {
 }
 
 bool rata_export_is_recording(int export_node) {
-    if (!g_exp_inited || export_node < 0 || export_node >= RATA_MAX_NODES) return false;
-    ExportSession* s = &g_sess[export_node];
+    ExportSession* s = sess_of(export_node);
+    if (!s) return false;
     session_reap(s);
     return s->running && !s->stopping;
 }
 
 bool rata_export_any_active(void) {
     if (!g_exp_inited) return false;
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        session_reap(&g_sess[i]);
-        if (g_sess[i].running) return true;
+    for (int i = 0; i < g_n_sess; i++) {
+        session_reap(g_sess_list[i]);
+        if (g_sess_list[i]->running) return true;
     }
     return false;
 }
@@ -2059,8 +2072,8 @@ void rata_export_get_status(int export_node, RataExportStatus* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->remain_s = UINT32_MAX;
-    if (!g_exp_inited || export_node < 0 || export_node >= RATA_MAX_NODES) return;
-    ExportSession* s = &g_sess[export_node];
+    ExportSession* s = sess_of(export_node);
+    if (!s) return;
     session_reap(s);
     out->recording = s->running && !s->stopping;
     out->finishing = s->running && s->stopping;
@@ -2122,8 +2135,8 @@ void rata_export_get_status(int export_node, RataExportStatus* out) {
 void rata_export_update_live(const RataAppState* st) {
     rata_stream_update_live(st);   /* live Stream nodes follow the same graph changes */
     if (!g_exp_inited || !st) return;
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        ExportSession* s = &g_sess[i];
+    for (int i = 0; i < g_n_sess; i++) {
+        ExportSession* s = g_sess_list[i];
         if (!s->running || s->stopping) continue;
         for (int v = 0; v < s->nvencs; v++) {
             /* A deleted encoder keeps recording its last sources; a node that reuses the slot
@@ -2138,10 +2151,10 @@ void rata_export_update_live(const RataAppState* st) {
    Live audio feeds (Stream nodes): the same ring, resampler and A/V sync as a file track,
    delivering 16-bit packets to a callback instead of a writer
    --------------------------------------------------------------------------------------------- */
-#define FEED_MAX 16
+#define FEED_MAX 256
 struct RataAudioFeed {
     int           slot;
-    uint64_t      members;                    /* one bit per encoder node */
+    bool          member[RATA_MAX_NODES];     /* the encoder nodes it mixes */
     RecClock      clock;
     AudioRing     ring;
     AudioOut      out;
@@ -2151,6 +2164,7 @@ struct RataAudioFeed {
     float         acc[EXP_MAX_STEP * 2u];     /* audio thread: sum of the members in this step */
 };
 static RataAudioFeed* volatile g_feeds[FEED_MAX];
+static volatile LONG           g_feed_top;              /* slots used so far */
 static volatile LONG           g_feed_busy[FEED_MAX];   /* audio thread inside slot i: set before reading it */
 
 static bool feed_sink(void* user, const float* lr, uint32_t n, uint64_t first) {
@@ -2167,17 +2181,20 @@ RataAudioFeed* rata_audio_feed_create(const int* enc_nodes, int n, uint32_t out_
     if (!g_exp_inited) rata_export_init_all();
     RataAudioFeed* f = (RataAudioFeed*)calloc(1, sizeof(RataAudioFeed));
     if (!f) return NULL;
-    for (int i = 0; i < n; i++) if (enc_nodes[i] >= 0 && enc_nodes[i] < RATA_MAX_NODES) f->members |= 1ull << enc_nodes[i];
+    bool any = false;
+    for (int i = 0; i < n; i++) if (enc_nodes[i] >= 0 && enc_nodes[i] < RATA_MAX_NODES) f->member[enc_nodes[i]] = any = true;
     f->ring.buf = (float*)calloc((size_t)EXP_RING_FRAMES * 2u, sizeof(float));
     f->clock.t0 = (LONGLONG)t0_qpc;
     f->cb       = cb;
     f->user     = user;
     audio_init(&f->out, &f->ring, &f->clock, out_sr, offset_ms, feed_sink, f);
     rata_pcm_conv_init(&f->conv, RATA_PCM_S16, (dither >= 0 && dither < RATA_DITHER_COUNT) ? (RataDither)dither : RATA_DITHER_TPDF, 2);
-    if (!f->ring.buf || !f->members) { free(f->ring.buf); free(f); return NULL; }
+    if (!f->ring.buf || !any) { free(f->ring.buf); free(f); return NULL; }
     for (int i = 0; i < FEED_MAX; i++) {
         f->slot = i;
-        if (InterlockedCompareExchangePointer((PVOID volatile*)&g_feeds[i], f, NULL) == NULL) return f;
+        if (InterlockedCompareExchangePointer((PVOID volatile*)&g_feeds[i], f, NULL) != NULL) continue;
+        if (i >= g_feed_top) InterlockedExchange(&g_feed_top, i + 1);
+        return f;
     }
     free(f->ring.buf);
     free(f);
@@ -2200,7 +2217,7 @@ void rata_audio_feed_destroy(RataAudioFeed* f) {
 /* Audio thread: one encoder's block joins the mix of the feeds it belongs to, or (enc_node < 0,
    end of the engine block) the finished mixes go to their rings */
 static void feeds_step(int enc_node, const float* lr, uint32_t frames, uint32_t sr, LONGLONG end) {
-    for (int i = 0; i < FEED_MAX; i++) {
+    for (int i = 0; i < g_feed_top; i++) {
         if (!g_feeds[i]) continue;
         InterlockedExchange(&g_feed_busy[i], 1);
         /* destroy() clears the slot, then waits for busy to drop: a feed read here stays valid */
@@ -2208,7 +2225,7 @@ static void feeds_step(int enc_node, const float* lr, uint32_t frames, uint32_t 
         if (f && enc_node < 0) {
             ring_push(&f->ring, f->acc, frames, sr, false, end - f->clock.t0);
             memset(f->acc, 0, frames * 2u * sizeof(float));
-        } else if (f && (f->members >> enc_node & 1u)) {
+        } else if (f && f->member[enc_node]) {
             for (uint32_t n = 0; n < frames * 2u; n++) f->acc[n] += lr[n];
         }
         InterlockedExchange(&g_feed_busy[i], 0);
@@ -2225,8 +2242,8 @@ void rata_export_push_audio(int enc_node, const float* lr, uint32_t frames, uint
     if (!muted && lr) feeds_step(enc_node, lr, frames, sr, 0);
     if (!g_exp_inited) return;
     LONGLONG end = sound_end(age, sr), len = (LONGLONG)frames * g_qpc_freq / (LONGLONG)sr, t;
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        ExportSession* s = &g_sess[i];
+    for (int i = 0; i < g_n_sess; i++) {
+        ExportSession* s = g_sess_list[i];
         if (!InterlockedCompareExchange(&s->active, 0, 0)) continue;
         InterlockedExchange(&s->audio_busy, 1);
         if (InterlockedCompareExchange(&s->active, 0, 0)) {
@@ -2249,8 +2266,8 @@ void rata_export_audio_step_end(uint32_t frames, uint32_t sr, uint32_t age) {
     InterlockedExchange64(&g_audio_age, (LONGLONG)((double)age / (double)sr * (double)g_qpc_freq));
     feeds_step(-1, NULL, frames, sr, end);
     if (!g_exp_inited) return;
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        ExportSession* s = &g_sess[i];
+    for (int i = 0; i < g_n_sess; i++) {
+        ExportSession* s = g_sess_list[i];
         if (!InterlockedCompareExchange(&s->active, 0, 0)) continue;
         InterlockedExchange(&s->audio_busy, 1);
         if (InterlockedCompareExchange(&s->active, 0, 0) && s->mix_ring) {
@@ -2263,12 +2280,12 @@ void rata_export_audio_step_end(uint32_t frames, uint32_t sr, uint32_t age) {
 
 void rata_export_shutdown_all(void) {
     if (!g_exp_inited) return;
-    for (int i = 0; i < RATA_MAX_NODES; i++) rata_export_stop(i);            /* all together, then wait */
+    for (int i = 0; i < rata_top.nodes; i++) rata_export_stop(i);            /* all together, then wait */
     /* Time for the writers to finish; one that does not leaves a file that plays up to its last
        second or two */
     ULONGLONG end = GetTickCount64() + 15000;
-    for (int i = 0; i < RATA_MAX_NODES; i++) {
-        ExportSession* s = &g_sess[i];
+    for (int i = 0; i < g_n_sess; i++) {
+        ExportSession* s = g_sess_list[i];
         for (int k = 0; s->running && k < s->nfiles; k++) {
             ULONGLONG now = GetTickCount64();
             if (s->files[k].thread) WaitForSingleObject(s->files[k].thread, now < end ? (DWORD)(end - now) : 0);

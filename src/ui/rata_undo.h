@@ -4,7 +4,8 @@
 /* Undo / redo of everything the user builds: nodes and their settings, wires, notes, buses
    and layouts. Not recorded: the view (zoom, pan, theme), devices, selections.
 
-   Each step is a snapshot of that part of the state. Changes are found by comparing, so
+   Each step is a snapshot of that part of the state that shares what did not change with the
+   others. Changes are found by comparing, so
    every edit anywhere is undoable without the edit code knowing: once the state differs
    from the last recorded one and has stayed the same for a moment while nothing is being
    dragged, the old state becomes an undo step. A slider drag or a typed value is one step. */
@@ -13,8 +14,8 @@
 #include <stdbool.h>
 #include "common/rata_types.h"
 
-#define RATA_UNDO_MAX     100
-#define RATA_UNDO_BYTES   (96u * 1024u * 1024u)   /* older steps are dropped past it */
+#define RATA_UNDO_MAX     1000
+#define RATA_UNDO_BYTES   (256u * 1024u * 1024u)  /* older steps are dropped past it */
 #define RATA_UNDO_SETTLE  350u                    /* ms the state must stay unchanged */
 
 typedef struct RataUndoSnap RataUndoSnap;
@@ -27,9 +28,7 @@ typedef struct RataUndo {
     int           n_undo;
     RataUndoSnap* redo[RATA_UNDO_MAX];
     int           n_redo;
-    size_t        bytes;
-    void*         scratch;     /* capture buffer */
-    size_t        scratch_cap;
+    size_t        bytes;       /* of all of them; what several share counts once */
 } RataUndo;
 
 void rata_undo_init(RataUndo* u, const RataAppState* st);

@@ -26,15 +26,24 @@
      delays: no gap. */
 
 #include "rata_fx_family.h"
+#include "rata_lanes.h"
 #include "rata_proc.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* ---- Compressor ---------------------------------------------------------------------------- */
 
+/* Settings as process() uses them, worked out when they change */
+typedef struct CmpSet {
+    float    thr, ratio, knee, range, ka, kr, det, krms, link, t_mk, t_mix, t_lis, adapt, k_busy, up_rg, up_thr, up_rt, ks;
+    uint32_t hold_n, la;
+} CmpSet;
+
 typedef struct Cmp {
     float    sr;
+    CmpSet   k;
     RataBq   hpf, lpf;
     bool     hpf_on, lpf_on;
     const float* sc;         /* external sidechain of this block, or NULL */
@@ -105,6 +114,30 @@ void rata_comp_update(void* p, const RataFxSettings* fx, uint32_t sr)
         if (!c->lpf_on) rata_bq_clear(&c->lpf);
     }
     c->lpf_on = on;
+
+    const float* v = fx->val;
+    CmpSet* k = &c->k;
+    const float s = c->sr;
+    k->thr    = v[RATA_CMP_THRESH];
+    k->ratio  = rata_proc_clampf(v[RATA_CMP_RATIO], 1.0f, 100.0f);
+    k->knee   = rata_proc_clampf(v[RATA_CMP_KNEE], 0.0f, 48.0f);
+    k->range  = rata_proc_clampf(v[RATA_CMP_RANGE], 0.5f, 96.0f);
+    k->ka     = rata_coef_ms(rata_proc_clampf(v[RATA_CMP_ATTACK], 0.01f, 1000.0f), s);
+    k->kr     = rata_coef_ms(rata_proc_clampf(v[RATA_CMP_RELEASE], 1.0f, 10000.0f), s);
+    k->hold_n = (uint32_t)(rata_proc_clampf(v[RATA_CMP_HOLD], 0.0f, 5000.0f) * 0.001f * s);
+    k->det    = rata_proc_clampf(v[RATA_CMP_DETECT] * 0.01f, 0.0f, 1.0f);
+    k->krms   = rata_coef_ms(rata_proc_clampf(v[RATA_CMP_RMS_TIME], 0.5f, 1000.0f), s);
+    k->link   = rata_proc_clampf(v[RATA_CMP_LINK] * 0.01f, 0.0f, 1.0f);
+    k->la     = (uint32_t)(rata_proc_clampf(v[RATA_CMP_LOOKAHEAD], 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS) * 0.001f * s + 0.5f);
+    k->t_mk   = rata_db_to_lin(v[RATA_CMP_MAKEUP] + ((v[RATA_CMP_AUTO_MAKEUP] >= 0.5f) ? rata_comp_auto_makeup(k->thr, k->ratio, k->knee, k->range) : 0.0f));
+    k->t_mix  = rata_proc_clampf(v[RATA_CMP_MIX] * 0.01f, 0.0f, 1.0f);
+    k->t_lis  = v[RATA_CMP_LISTEN] >= 0.5f ? 1.0f : 0.0f;
+    k->adapt  = rata_proc_clampf(v[RATA_CMP_ADAPT] * 0.01f, 0.0f, 1.0f);
+    k->k_busy = rata_coef_ms(300.0f, s);
+    k->up_rg  = rata_proc_clampf(v[RATA_CMP_UP_RANGE], 0.0f, 48.0f);
+    k->up_thr = v[RATA_CMP_UP_THRESH];
+    k->up_rt  = rata_proc_clampf(v[RATA_CMP_UP_RATIO], 1.0f, 100.0f);
+    k->ks     = rata_coef_ms(20.0f, s);
 }
 
 void rata_comp_sidechain(void* p, const float* sc) { if (p) ((Cmp*)p)->sc = sc; }
@@ -122,30 +155,14 @@ void rata_comp_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
 {
     Cmp* c = (Cmp*)p;
     if (!c || !fx) return;
-    const float* v = fx->val;
-    const float sr = c->sr;
-    float thr   = v[RATA_CMP_THRESH];
-    float ratio = rata_proc_clampf(v[RATA_CMP_RATIO], 1.0f, 100.0f);
-    float knee  = rata_proc_clampf(v[RATA_CMP_KNEE], 0.0f, 48.0f);
-    float range = rata_proc_clampf(v[RATA_CMP_RANGE], 0.5f, 96.0f);
-    float ka    = rata_coef_ms(rata_proc_clampf(v[RATA_CMP_ATTACK], 0.01f, 1000.0f), sr);
-    float kr    = rata_coef_ms(rata_proc_clampf(v[RATA_CMP_RELEASE], 1.0f, 10000.0f), sr);
-    uint32_t hold_n = (uint32_t)(rata_proc_clampf(v[RATA_CMP_HOLD], 0.0f, 5000.0f) * 0.001f * sr);
-    float det   = rata_proc_clampf(v[RATA_CMP_DETECT] * 0.01f, 0.0f, 1.0f);
-    float krms  = rata_coef_ms(rata_proc_clampf(v[RATA_CMP_RMS_TIME], 0.5f, 1000.0f), sr);
-    float link  = rata_proc_clampf(v[RATA_CMP_LINK] * 0.01f, 0.0f, 1.0f);
-    uint32_t la = (uint32_t)(rata_proc_clampf(v[RATA_CMP_LOOKAHEAD], 0.0f, RATA_DYN_MAX_LOOKAHEAD_MS) * 0.001f * sr + 0.5f);
-    float mk_db = v[RATA_CMP_MAKEUP] + ((v[RATA_CMP_AUTO_MAKEUP] >= 0.5f) ? rata_comp_auto_makeup(thr, ratio, knee, range) : 0.0f);
-    float t_mk  = rata_db_to_lin(mk_db);
-    float t_mix = rata_proc_clampf(v[RATA_CMP_MIX] * 0.01f, 0.0f, 1.0f);
-    float t_lis = v[RATA_CMP_LISTEN] >= 0.5f ? 1.0f : 0.0f;
-    float adapt = rata_proc_clampf(v[RATA_CMP_ADAPT] * 0.01f, 0.0f, 1.0f), k_busy = rata_coef_ms(300.0f, sr);
-    float up_rg = rata_proc_clampf(v[RATA_CMP_UP_RANGE], 0.0f, 48.0f), up_thr = v[RATA_CMP_UP_THRESH];
-    float up_rt = rata_proc_clampf(v[RATA_CMP_UP_RATIO], 1.0f, 100.0f);
+    const CmpSet* k = &c->k;
+    const float thr = k->thr, ratio = k->ratio, knee = k->knee, range = k->range, ka = k->ka, kr = k->kr, det = k->det, krms = k->krms, link = k->link;
+    const float t_mk = k->t_mk, t_mix = k->t_mix, t_lis = k->t_lis, adapt = k->adapt, k_busy = k->k_busy, up_rg = k->up_rg, up_thr = k->up_thr, up_rt = k->up_rt;
+    const uint32_t hold_n = k->hold_n, la = k->la;
     const float* sc = c->sc;
     c->sc = NULL;
     if (!c->s_init) { c->s_mk = t_mk; c->s_mix = t_mix; c->s_lis = t_lis; c->s_init = true; }
-    const float ks = rata_coef_ms(20.0f, sr);
+    const float ks = k->ks;
     float m_in = -120.0f, m_gr = 0.0f;
 
     for (uint32_t f = 0; f < n; ++f) {
@@ -199,6 +216,143 @@ void rata_comp_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
     c->m_gr = m_gr;
 }
 
+/* ---- several at once ---- */
+
+typedef struct CmpL {
+    RataLane thr, s, r, knee, ik, range, ka, kr, det, krms, link, t_mk, t_mix, t_lis, adapt, k_busy, up_rg, up_thr, up_s, up_r, up_on, ks;
+    RataLaneI hold_n;
+    RataLane  ms[2], gr[2], busy[2], s_mk, s_mix, s_lis, m_in, m_gr;
+    RataLaneI hold[2];
+    RataBqL   f[2];
+    RataLane  x[LB][2], h[LB][2], d[LB][2];      /* the sound, what the detector hears, the sound delayed */
+} CmpL;
+
+/* rata_comp_curve_gr of a lane; s = 1 / r - 1 */
+#define CMP_CURVE(gr_, x_, t_, s_, r_, w_, rg_) do {                                                      \
+        float d_ = (x_) - (t_), e_ = d_ + 0.5f * (w_);                                                     \
+        float yk_ = (x_) + (s_) * e_ * e_ / (2.0f * (w_));                                                 \
+        float yo_ = (t_) + d_ / (r_);                                                                      \
+        float y_ = d_ <= 0.0f ? (x_) : yo_;                                                                \
+        y_ = ((w_) > 0.01f ? 1 : 0) & (2.0f * fabsf(d_) <= (w_) ? 1 : 0) ? yk_ : y_;                       \
+        float g_ = y_ - (x_);                                                                              \
+        g_ = g_ > 0.0f ? 0.0f : g_;                                                                        \
+        (gr_) = g_ < -(rg_) ? -(rg_) : g_;                                                                 \
+    } while (0)
+
+RATA_LANES_BODY comp_lanes_body(CmpL* restrict q, uint32_t n, bool up, bool f0, bool f1)
+{
+    for (uint32_t f = 0; f < n; ++f) {
+        RataLane lvl[2], mx;
+        for (int c = 0; c < 2; ++c) {
+            if (f0) rata_lanes_bq(&q->f[0], c, q->h[f][c]);
+            if (f1) rata_lanes_bq(&q->f[1], c, q->h[f][c]);
+        }
+        EACH q->s_mk[l]  += (q->t_mk[l] - q->s_mk[l]) * q->ks[l];
+        EACH q->s_mix[l] += (q->t_mix[l] - q->s_mix[l]) * q->ks[l];
+        EACH q->s_lis[l] += (q->t_lis[l] - q->s_lis[l]) * q->ks[l];
+        for (int c = 0; c < 2; ++c) EACH {
+            float s = q->h[f][c][l], m = q->ms[c][l] + q->krms[l] * (s * s - q->ms[c][l]);
+            float pk = fabsf(s), rms = sqrtf(2.0f * m);
+            q->ms[c][l] = m;
+            lvl[c][l] = pk + q->det[l] * (rms - pk);
+        }
+        EACH mx[l] = lvl[0][l] > lvl[1][l] ? lvl[0][l] : lvl[1][l];
+        for (int c = 0; c < 2; ++c) {
+            RataLane lv, db, tg, rel, g;
+            EACH lv[l] = lvl[c][l] + q->link[l] * (mx[l] - lvl[c][l]) + 1e-9f;
+            rata_lanes_to_db(db, lv);
+            EACH q->m_in[l] = db[l] > q->m_in[l] ? db[l] : q->m_in[l];
+            EACH CMP_CURVE(tg[l], db[l], q->thr[l], q->s[l], q->r[l], q->knee[l], q->range[l]);
+            if (up) EACH {
+                float u;
+                CMP_CURVE(u, -db[l], -q->up_thr[l], q->up_s[l], q->up_r[l], q->knee[l], q->up_rg[l]);
+                u = -u > 0.0f ? -u : 0.0f;
+                tg[l] += q->up_on[l] > 0.0f ? u : 0.0f;
+            }
+            EACH {
+                float b = q->busy[c][l], gr = q->gr[c][l];
+                float dn = b + q->k_busy[l] * (1.0f - b), ri = b - q->k_busy[l] * 0.33f * b;
+                b = (tg[l] < -0.1f ? 1 : 0) & (tg[l] <= 0.5f * gr ? 1 : 0) ? dn : ri;
+                q->busy[c][l] = b;
+                rel[l] = q->kr[l] / (1.0f + 4.0f * q->adapt[l] * b);
+            }
+            EACH {
+                float gr = q->gr[c][l], dn = gr + q->ka[l] * (tg[l] - gr), ri = gr + rel[l] * (tg[l] - gr);
+                int32_t h = q->hold[c][l];
+                int down = tg[l] < gr;
+                ri = h > 0 ? gr : ri;
+                q->gr[c][l] = down ? dn : ri;
+                h = h > 0 ? h - 1 : h;
+                q->hold[c][l] = down ? q->hold_n[l] : h;
+            }
+            EACH q->m_gr[l] = q->gr[c][l] < q->m_gr[l] ? q->gr[c][l] : q->m_gr[l];
+            rata_lanes_to_lin(g, q->gr[c]);
+            EACH {
+                float xd = q->d[f][c][l], wet = xd * g[l] * q->s_mk[l], y = xd + q->s_mix[l] * (wet - xd);
+                q->x[f][c][l] = y + q->s_lis[l] * (q->h[f][c][l] - y);
+            }
+        }
+    }
+}
+RATA_LANES_MAKE(comp_lanes, (CmpL* restrict q, uint32_t n, bool up, bool f0, bool f1), (q, n, up, f0, f1))
+
+/* What rata_comp_process does with each of them; sidechains are set as for it */
+void rata_comp_many(void* const* p, float* const* lr, int count, uint32_t n)
+{
+    CmpL q;
+    const float* sc[LW];
+    uint32_t la[LW];
+    bool f0 = false, f1 = false;
+    bool up = false;
+    memset(&q, 0, offsetof(CmpL, x));
+    EACH {
+        Cmp* c = (Cmp*)p[l < count ? l : 0];                    /* empty lanes do the work of the first again */
+        const CmpSet* k = &c->k;
+        q.thr[l] = k->thr; q.r[l] = k->ratio; q.s[l] = 1.0f / k->ratio - 1.0f; q.knee[l] = k->knee; q.range[l] = k->range;
+        q.ka[l] = k->ka; q.kr[l] = k->kr; q.hold_n[l] = (int32_t)k->hold_n; q.det[l] = k->det; q.krms[l] = k->krms; q.link[l] = k->link; la[l] = k->la;
+        q.t_mk[l] = k->t_mk; q.t_mix[l] = k->t_mix; q.t_lis[l] = k->t_lis; q.adapt[l] = k->adapt; q.k_busy[l] = k->k_busy; q.ks[l] = k->ks;
+        q.up_rg[l] = k->up_rg; q.up_thr[l] = k->up_thr; q.up_r[l] = k->up_rt; q.up_s[l] = 1.0f / k->up_rt - 1.0f;
+        q.up_on[l] = k->up_rg > 0.0f && k->up_rt > 1.0f ? 1.0f : 0.0f;
+        up = up || q.up_on[l] > 0.0f;
+        if (!c->s_init) { c->s_mk = q.t_mk[l]; c->s_mix = q.t_mix[l]; c->s_lis = q.t_lis[l]; c->s_init = true; }
+        q.s_mk[l] = c->s_mk; q.s_mix[l] = c->s_mix; q.s_lis[l] = c->s_lis;
+        for (int k = 0; k < 2; ++k) { q.ms[k][l] = c->ms[k]; q.gr[k][l] = c->gr[k]; q.busy[k][l] = c->busy[k]; q.hold[k][l] = (int32_t)c->hold[k]; }
+        q.m_in[l] = -120.0f;
+        sc[l] = c->sc;
+        rata_lanes_bq_load(&q.f[0], l, &c->hpf, c->hpf_on);
+        rata_lanes_bq_load(&q.f[1], l, &c->lpf, c->lpf_on);
+        f0 = f0 || c->hpf_on;
+        f1 = f1 || c->lpf_on;
+    }
+    for (int l = 0; l < count; ++l) ((Cmp*)p[l])->sc = NULL;
+    for (uint32_t at = 0; at < n; at += LB) {
+        const uint32_t m = n - at < LB ? n - at : LB;
+        for (int l = 0; l < count; ++l) {
+            Cmp* c = (Cmp*)p[l];
+            const float *x = lr[l] + 2u * at, *s = sc[l] ? sc[l] + 2u * at : x;
+            for (uint32_t f = 0; f < m; ++f) { q.h[f][0][l] = s[f * 2u]; q.h[f][1][l] = s[f * 2u + 1u]; }
+            for (int k = 0; k < 2; ++k) {
+                rata_dl_block(&c->la[k], x, (uint32_t)k, la[l], &q.d[0][k][l], 2u * LW, m);
+            }
+        }
+        for (int l = count; l < LW; ++l) for (uint32_t f = 0; f < m; ++f) for (int k = 0; k < 2; ++k) { q.h[f][k][l] = q.h[f][k][0]; q.d[f][k][l] = q.d[f][k][0]; }
+        comp_lanes(&q, m, up, f0, f1);
+        for (int l = 0; l < count; ++l) for (uint32_t f = 0; f < m; ++f) { lr[l][2u * (at + f)] = q.x[f][0][l]; lr[l][2u * (at + f) + 1u] = q.x[f][1][l]; }
+    }
+    for (int l = 0; l < count; ++l) {
+        Cmp* c = (Cmp*)p[l];
+        for (int k = 0; k < 2; ++k) {
+            c->ms[k] = rata_flush(q.ms[k][l]); c->gr[k] = rata_flush(q.gr[k][l]); c->busy[k] = rata_flush(q.busy[k][l]);
+            c->hold[k] = (uint32_t)q.hold[k][l];
+        }
+        c->s_mk = q.s_mk[l]; c->s_mix = q.s_mix[l]; c->s_lis = rata_flush(q.s_lis[l]);
+        rata_lanes_bq_store(&q.f[0], l, &c->hpf, c->hpf_on);
+        rata_lanes_bq_store(&q.f[1], l, &c->lpf, c->lpf_on);
+        c->m_in = q.m_in[l];
+        c->m_gr = q.m_gr[l];
+    }
+}
+
 void rata_comp_meters(const void* p, float* in_db, float* gr_db)
 {
     const Cmp* c = (const Cmp*)p;
@@ -239,6 +393,7 @@ typedef struct Lim {
     int      near_n;     /* samples left that are close enough to a loud one to need it */
     int      h_pos;
     float    m_in, m_gr;
+    uint32_t calm;       /* samples since one needed less gain, up to all the pipeline holds */
 } Lim;
 
 static float lim_true_level(Lim* l, LimCh* q)
@@ -296,6 +451,7 @@ static void lim_clear(Lim* l)
     l->near_n = 0;
     l->d_fade = 1.0f;
     l->idx = 0u;
+    l->calm = 0u;
     l->primed = false;
     l->m_in = -120.0f;
     l->m_gr = 0.0f;
@@ -390,6 +546,34 @@ void rata_lim_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
     const float act = rata_db_to_lin(ceil - 0.5f * knee - 0.001f);   /* level where the curve starts */
     float in_pk = 0.0f, g_min = 1.0f;
 
+    /* Nothing here or in the pipeline comes near the ceiling and the gain is back: only the delay is left */
+    float top = 0.0f;
+    for (uint32_t i = 0; i < n * 2u; ++i) { float a = fabsf(lr[i]); top = a > top ? a : top; }
+    top *= in_g;
+    if (top <= 0.4f * act && l->calm > 2u * l->cap && l->d_fade >= 1.0f && l->ch[0].g == 1.0f && l->ch[1].g == 1.0f && (!tp || l->near_n == 0) && n < l->cap / 2u) {
+        for (int c = 0; c < 2; ++c) {
+            LimCh* q = &l->ch[c];
+            RataDl* d = &l->la[c];
+            if (in_g != 1.0f) for (uint32_t f = 0; f < n; ++f) lr[f * 2u + (uint32_t)c] *= in_g;
+            for (uint32_t f = tp ? (n > LIM_TP_TAPS ? n - LIM_TP_TAPS : 0u) : n; f < n; ++f) {
+                uint32_t h = ((uint32_t)l->h_pos + f) % LIM_TP_TAPS;
+                q->h[h] = q->h[h + LIM_TP_TAPS] = lr[f * 2u + (uint32_t)c];
+            }
+            rata_dl_block(d, lr, (uint32_t)c, D, lr + c, 2u, n);       /* the gains in the rings are all 1 already; nothing is over the ceiling */
+            q->dq_h = 0u;
+            q->dq_t = 1u;
+            q->dq[0] = l->idx + n - 1u;                 /* the last of equals is all the running minimum keeps */
+            q->sum  = (double)L;
+            q->seg  = 0.0f;
+            q->busy = rata_flush(q->busy * rata_db_to_lin(-8.6858896f * 0.33f * k_busy * (float)n));
+        }
+        if (tp) l->h_pos = (int)(((uint32_t)l->h_pos + n) % LIM_TP_TAPS);
+        l->idx += n;
+        l->m_in = top > 1e-6f ? rata_lin_to_db(top) : -120.0f;
+        l->m_gr = 0.0f;
+        return;
+    }
+
     for (uint32_t f = 0; f < n; ++f) {
         float x[2] = { lr[f * 2u] * in_g, lr[f * 2u + 1u] * in_g };
         float a[2] = { fabsf(x[0]), fabsf(x[1]) };
@@ -415,6 +599,7 @@ void rata_lim_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
                 else { float ldb = rata_lin_to_db(lv); r = rata_db_to_lin(rata_lim_curve(ldb, ceil, knee) - ldb); }
             }
             if (r > 1.0f) r = 1.0f;
+            if (r < 1.0f) l->calm = 0u;
             q->r[i & M] = r;
             /* sliding minimum over r[i - L .. i] */
             while (q->dq_t != q->dq_h && q->r[q->dq[(q->dq_t - 1u) & M] & M] >= r) q->dq_t--;
@@ -435,6 +620,7 @@ void rata_lim_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
             }
             float rel = adaptive_release(kr, adapt, s < 0.99f && 1.0f - s >= 0.5f * (1.0f - q->g), &q->busy, k_busy);
             q->g = (s < q->g) ? s : q->g + rel * (s - q->g);
+            if (q->g > 0.9999999f) q->g = 1.0f;
             if (q->g < g_min) g_min = q->g;
             rata_dl_write(&l->la[c], x[c]);
             float xd = (D > 0u) ? rata_dl_read_int(&l->la[c], D + 1u) : x[c];
@@ -446,6 +632,7 @@ void rata_lim_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
         }
         if (l->d_fade < 1.0f) l->d_fade += fstep;
         l->idx = i + 1u;
+        if (l->calm <= 2u * l->cap) l->calm++;
         /* the running sums are rebuilt now and then so float error never builds up */
         if ((l->idx & 0xFFFFu) == 0u && L > 0u) {
             for (int c = 0; c < 2; ++c) {

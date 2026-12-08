@@ -26,6 +26,16 @@ bool      rata_variant_kind_ok(RataNodeKind k);
 bool      rata_node_slot_free(const RataAppState* st, int i);
 bool      rata_wire_slot_free(const RataAppState* st, int i);
 bool      rata_note_slot_free(const RataAppState* st, int i);
+/* A free slot of each table, -1 when full. rata_top covers it from then on. */
+int       rata_take_node_slot(const RataAppState* st);
+int       rata_take_wire_slot(const RataAppState* st);
+int       rata_take_pwire_slot(const RataAppState* st);
+int       rata_take_note_slot(const RataAppState* st);
+int       rata_take_bus_slot(const RataAppState* st);
+int       rata_take_layout_slot(const RataAppState* st);
+int       rata_take_variant_slot(const RataAppState* st);
+/* A slot the caller chose is about to be used */
+void      rata_top_raise(volatile int* top, int slot);
 RataMedia rata_variant_port_media(int pin);
 /* Label of position k: its name, else its number */
 void      rata_variant_pos_label(const RataVariant* va, int k, char* out, int cap);

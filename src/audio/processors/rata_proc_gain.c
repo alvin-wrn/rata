@@ -88,11 +88,9 @@ static float read_delay(const RataDl* d, float t)
     return rata_dl_read(d, t + 1.0f);
 }
 
-void rata_gain_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
+/* Level of each side: pan and polarity included */
+static void side_levels(const float* v, float t_lv[2])
 {
-    Gai* g = (Gai*)p;
-    if (!g || !fx) return;
-    const float* v = fx->val;
     float lin = v[RATA_GAI_LEVEL] <= -119.9f ? 0.0f : rata_db_to_lin(v[RATA_GAI_LEVEL]);
     float pan = rata_proc_clampf(v[RATA_GAI_PAN] * 0.01f, -1.0f, 1.0f);
     float law = rata_proc_clampf(v[RATA_GAI_PAN_LAW], -6.0f, 0.0f);
@@ -107,9 +105,27 @@ void rata_gain_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
         far_g  = a >= 1.0f ? 0.0f : powf(sinf((1.0f - a) * 0.78539816f), e);
         if (a < 1e-4f) near_g = far_g = ce;
     }
-    float t_lv[2] = { lin * (pan > 0.0f ? far_g : near_g), lin * (pan < 0.0f ? far_g : near_g) };
+    t_lv[0] = lin * (pan > 0.0f ? far_g : near_g);
+    t_lv[1] = lin * (pan < 0.0f ? far_g : near_g);
     if (v[RATA_GAI_INV_L] >= 0.5f) t_lv[0] = -t_lv[0];
     if (v[RATA_GAI_INV_R] >= 0.5f) t_lv[1] = -t_lv[1];
+}
+
+bool rata_gain_levels(const RataFxSettings* fx, float lv[2])
+{
+    const float* v = fx->val;
+    side_levels(v, lv);
+    return lroundf(v[RATA_GAI_CHANNELS]) == 0 && v[RATA_GAI_WIDTH] == 100.0f && v[RATA_GAI_MONO_BELOW] <= 10.5f && v[RATA_GAI_DELAY] <= 0.0f &&
+           v[RATA_GAI_DELAY_LR] == 0.0f && v[RATA_GAI_DC] < 0.5f;
+}
+
+void rata_gain_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
+{
+    Gai* g = (Gai*)p;
+    if (!g || !fx) return;
+    const float* v = fx->val;
+    float t_lv[2];
+    side_levels(v, t_lv);
     static const float kM[7][2][2] = {
         { { 1.0f, 0.0f }, { 0.0f, 1.0f } },   { { 0.0f, 1.0f }, { 1.0f, 0.0f } },   { { 0.5f, 0.5f }, { 0.5f, 0.5f } },
         { { 1.0f, 0.0f }, { 1.0f, 0.0f } },   { { 0.0f, 1.0f }, { 0.0f, 1.0f } },   { { 0.5f, 0.5f }, { 0.5f, 0.5f } },
@@ -135,6 +151,28 @@ void rata_gain_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
     if (g->dx <= 0.0f && (fabsf(want[0] - g->d0[0]) > 1e-3f || fabsf(want[1] - g->d0[1]) > 1e-3f)) {
         g->d1[0] = want[0]; g->d1[1] = want[1];
         g->dx = kx;
+    }
+
+    /* Nothing on its way to a new value and no delay: one matrix for the block */
+    if (g->dx <= 0.0f && g->d0[0] <= 0.0f && g->d0[1] <= 0.0f && !dc && !g->mb_on && g->s_w == t_w && g->s_lv[0] == t_lv[0] && g->s_lv[1] == t_lv[1] &&
+        memcmp(g->s_m, kM[ci], sizeof(g->s_m)) == 0) {
+        const float m00 = g->s_m[0][0], m01 = g->s_m[0][1], m10 = g->s_m[1][0], m11 = g->s_m[1][1], lv0 = t_lv[0], lv1 = t_lv[1];
+        for (uint32_t f = 0; f < n; ) {
+            uint32_t w = g->dl[0].w, k = g->dl[0].mask + 1u - w;
+            if (k > n - f) k = n - f;
+            float *restrict x = lr + 2u * f, *restrict a0 = g->dl[0].buf + w, *restrict a1 = g->dl[1].buf + w;
+            for (uint32_t i = 0; i < k; ++i) {
+                float l = m00 * x[2u * i] + m01 * x[2u * i + 1u], r = m10 * x[2u * i] + m11 * x[2u * i + 1u];
+                if (t_w != 1.0f) { float m = 0.5f * (l + r), s = 0.5f * (l - r) * t_w; l = m + s; r = m - s; }
+                a0[i] = l;
+                a1[i] = r;
+                x[2u * i]      = l * lv0;
+                x[2u * i + 1u] = r * lv1;
+            }
+            g->dl[0].w = g->dl[1].w = (w + k) & g->dl[0].mask;
+            f += k;
+        }
+        return;
     }
 
     for (uint32_t f = 0; f < n; ++f) {

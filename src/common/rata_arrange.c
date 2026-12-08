@@ -4,6 +4,7 @@
 #include "common/rata_room.h"
 #include "common/rata_variant.h"
 
+#include <windows.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,8 +57,13 @@ typedef struct Line {
 
 #define CURVE_N 32
 
+/* The whole map, or one network of it: its nodes and edges numbered from 0 in the same order, so
+   the work on a network doesn't depend on how much there is around it */
 typedef struct Graph {
     const RataAppState* st;
+    int    n;            /* nodes */
+    const RataNode* nd[MAX_N];
+    int    in0[MAX_N + 1], out0[MAX_N + 1], in_e[MAX_E], out_e[MAX_E];   /* a network: the edges that reach and leave a node */
     int    n_lines;
     Line   line[MAX_E];
     double curve[CURVE_N + 1];   /* how far across a wire is, by how far down */
@@ -171,11 +177,11 @@ static void build_graph(Graph* g) {
     const RataAppState* st = g->st;
     Link l[MAX_E];
     int nl = 0;
-    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+    for (int w = 0; w < rata_top.wires; ++w) {
         const RataWire* wr = &st->wires[w];
         if (wr->used && !wr->derived) nl = add_link(g, l, nl, wr->src_node, wr->src_pin, wr->dst_node, wr->dst_pin);
     }
-    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+    for (int i = 0; i < rata_top.pwires; ++i) {
         int sn, sp, dn, dp;
         if (!st->pwires[i].parked && rata_variant_pwire_ends(st, i, &sn, &sp, &dn, &dp)) nl = add_link(g, l, nl, sn, sp, dn, dp);
     }
@@ -212,8 +218,8 @@ static void build_graph(Graph* g) {
     }
 
     /* Networks */
-    for (int i = 0; i < MAX_N; ++i) g->net[i] = -1;
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) g->net[i] = -1;
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (!g->in[i] || g->net[i] >= 0) continue;
         int stack[MAX_N], sp = 0;
         stack[sp++] = i;
@@ -231,7 +237,7 @@ static void build_graph(Graph* g) {
     /* Loops: entered from a source when one leads there, else from a bus (it is what lets them exist) */
     uint8_t seen[MAX_N] = { 0 };
     for (int pass = 0; pass < 3; ++pass) {
-        for (int i = 0; i < MAX_N; ++i) {
+        for (int i = 0; i < rata_top.nodes; ++i) {
             if (!g->in[i] || seen[i]) continue;
             if (pass == 0 && ins[i] > 0) continue;
             if (pass == 1 && st->nodes[i].kind != RATA_NODE_BUS) continue;
@@ -257,8 +263,8 @@ static void build_graph(Graph* g) {
 static int assign_rows(const Graph* g, int net, int* row) {
     int depth[MAX_N], last = 0;
     bool fixed[MAX_N] = { false };
-    for (int i = 0; i < MAX_N; ++i) depth[i] = 0;
-    for (int pass = 0; pass < MAX_N; ++pass) {
+    for (int i = 0; i < g->n; ++i) depth[i] = 0;
+    for (int pass = 0; pass < g->n; ++pass) {
         bool any = false;
         for (int k = 0; k < g->n_edges; ++k) {
             const Edge* e = &g->e[k];
@@ -266,17 +272,17 @@ static int assign_rows(const Graph* g, int net, int* row) {
         }
         if (!any) break;
     }
-    for (int i = 0; i < MAX_N; ++i) if (g->net[i] == net && depth[i] > last) last = depth[i];
+    for (int i = 0; i < g->n; ++i) if (g->net[i] == net && depth[i] > last) last = depth[i];
 
     bool has_up[MAX_N] = { false }, has_dn[MAX_N] = { false };
     for (int k = 0; k < g->n_edges; ++k) { has_dn[g->e[k].up] = true; has_up[g->e[k].dn] = true; }
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < g->n; ++i) {
         row[i] = last;
         if (g->net[i] != net) continue;
-        if (is_source(g->st->nodes[i].kind) && !has_up[i]) fixed[i] = true;
-        if (is_sink(g->st->nodes[i].kind) && !has_dn[i])   fixed[i] = true;
+        if (is_source(g->nd[i]->kind) && !has_up[i]) fixed[i] = true;
+        if (is_sink(g->nd[i]->kind) && !has_dn[i])   fixed[i] = true;
     }
-    for (int pass = 0; pass < MAX_N; ++pass) {
+    for (int pass = 0; pass < g->n; ++pass) {
         bool any = false;
         for (int k = 0; k < g->n_edges; ++k) {
             const Edge* e = &g->e[k];
@@ -284,48 +290,50 @@ static int assign_rows(const Graph* g, int net, int* row) {
         }
         if (!any) break;
     }
-    for (int i = 0; i < MAX_N; ++i) if (fixed[i] && !has_up[i]) row[i] = 0;
+    for (int i = 0; i < g->n; ++i) if (fixed[i] && !has_up[i]) row[i] = 0;
 
     /* A node goes up with the ones right over it, while the wires get shorter in total */
-    for (int pass = 0; pass < 4 * MAX_N; ++pass) {
+    bool in[MAX_N] = { false };
+    int  set[MAX_N];
+    for (int pass = 0; pass < 4 * g->n; ++pass) {
         bool any = false;
-        for (int i = 0; i < MAX_N; ++i) {
+        for (int i = 0; i < g->n; ++i) {
             if (g->net[i] != net || fixed[i]) continue;
-            bool in[MAX_N] = { false };
-            int  stack[MAX_N], sp = 0, gain = 0;
+            int  n_set = 0, gain = 0;
             bool ok = true;
             in[i] = true;
-            stack[sp++] = i;
-            while (sp > 0 && ok) {
-                int n = stack[--sp];
+            set[n_set++] = i;
+            for (int a = 0; a < n_set && ok; ++a) {
+                int n = set[a];
                 if (row[n] == 0 || fixed[n]) { ok = false; break; }
-                for (int k = 0; k < g->n_edges; ++k) {
-                    const Edge* e = &g->e[k];
-                    if (e->dn == n && row[e->up] == row[n] - 1 && !in[e->up]) { in[e->up] = true; stack[sp++] = e->up; }
+                for (int k = g->in0[n]; k < g->in0[n + 1]; ++k) {
+                    int u = g->e[g->in_e[k]].up;
+                    if (row[u] == row[n] - 1 && !in[u]) { in[u] = true; set[n_set++] = u; }
                 }
-            }
-            if (!ok) continue;
-            for (int k = 0; k < g->n_edges; ++k) {
-                const Edge* e = &g->e[k];
-                if (g->net[e->up] != net) continue;
-                if (in[e->dn] && !in[e->up]) gain++;
-                if (in[e->up] && !in[e->dn]) gain--;
             }
             /* as long either way: a processor stays with its source, an encoder with its export */
             bool with_src = true;
-            for (int k = 0; k < MAX_N; ++k) if (in[k] && g->st->nodes[k].kind != RATA_NODE_AUDIO_PROC && g->st->nodes[k].kind != RATA_NODE_VIDEO_PROC) with_src = false;
-            if (gain < 0 || (gain == 0 && !with_src)) continue;
-            for (int k = 0; k < MAX_N; ++k) if (in[k]) row[k]--;
-            any = true;
+            for (int a = 0; a < n_set && ok; ++a) {
+                int n = set[a];
+                for (int k = g->in0[n]; k < g->in0[n + 1]; ++k)   if (!in[g->e[g->in_e[k]].up])  gain++;
+                for (int k = g->out0[n]; k < g->out0[n + 1]; ++k) if (!in[g->e[g->out_e[k]].dn]) gain--;
+                if (g->nd[n]->kind != RATA_NODE_AUDIO_PROC && g->nd[n]->kind != RATA_NODE_VIDEO_PROC) with_src = false;
+            }
+            bool up = ok && gain >= 0 && (gain > 0 || with_src);
+            for (int a = 0; a < n_set; ++a) {
+                if (up) row[set[a]]--;
+                in[set[a]] = false;
+            }
+            any = any || up;
         }
         if (!any) break;
     }
 
     /* Rows nobody is left on */
     int map[MAX_N + 1] = { 0 }, n_rows = 0;
-    for (int i = 0; i < MAX_N; ++i) if (g->net[i] == net) map[row[i]] = 1;
+    for (int i = 0; i < g->n; ++i) if (g->net[i] == net) map[row[i]] = 1;
     for (int r = 0; r <= last; ++r) { int used = map[r]; map[r] = n_rows; n_rows += used; }
-    for (int i = 0; i < MAX_N; ++i) if (g->net[i] == net) row[i] = map[row[i]];
+    for (int i = 0; i < g->n; ++i) if (g->net[i] == net) row[i] = map[row[i]];
     return n_rows;
 }
 
@@ -346,7 +354,7 @@ static Net* net_build(const Graph* g, int net) {
     Net* t = (Net*)calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->n_rows = assign_rows(g, net, row);
-    for (int i = 0; i < MAX_N; ++i) if (g->net[i] == net) t->ne++;
+    for (int i = 0; i < g->n; ++i) if (g->net[i] == net) t->ne++;
     for (int k = 0; k < g->n_edges; ++k) {
         const Edge* e = &g->e[k];
         if (g->net[e->up] != net) continue;
@@ -365,11 +373,11 @@ static Net* net_build(const Graph* g, int net) {
     #undef NEW
 
     int ne_ = 0, ns_ = 0;
-    for (int k = 0; k < MAX_E; ++k) t->first[k] = t->last[k] = -1;
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int k = 0; k < g->n_edges; ++k) t->first[k] = t->last[k] = -1;
+    for (int i = 0; i < g->n; ++i) {
         if (g->net[i] != net) continue;
         id[i] = ne_;
-        t->el[ne_++] = (Elem){ i, row[i], (double)g->st->nodes[i].w };
+        t->el[ne_++] = (Elem){ i, row[i], (double)g->nd[i]->w };
     }
     for (int k = 0; k < g->n_edges; ++k) {
         const Edge* e = &g->e[k];
@@ -614,10 +622,10 @@ static bool order_net(const Graph* g, Net* t) {
     for (int i = 0; i < t->ne; ++i) {
         rank[i] = 0;
         if (t->el[i].node < 0) continue;
-        const RataNode* a = &g->st->nodes[t->el[i].node];
+        const RataNode* a = g->nd[t->el[i].node];
         int j = m++;
         while (j > 0) {
-            const RataNode* b = &g->st->nodes[t->el[idx[j - 1]].node];
+            const RataNode* b = g->nd[t->el[idx[j - 1]].node];
             float ca = a->x + 0.5f * a->w, cb = b->x + 0.5f * b->w;
             if (cb < ca || (cb == ca && b->y <= a->y)) break;
             idx[j] = idx[j - 1];
@@ -954,9 +962,22 @@ typedef struct Pose {
     double bend;
 } Pose;
 
+static void pose_copy(Pose* d, const Pose* s, int n) {
+    memcpy(d->x,     s->x,     (size_t)n * sizeof(d->x[0]));
+    memcpy(d->y,     s->y,     (size_t)n * sizeof(d->y[0]));
+    memcpy(d->grp,   s->grp,   (size_t)n * sizeof(d->grp[0]));
+    memcpy(d->chain, s->chain, (size_t)n * sizeof(d->chain[0]));
+    d->n_grp = s->n_grp;
+    d->over  = s->over;
+    d->cross = s->cross;
+    d->braid = s->braid;
+    d->bend  = s->bend;
+}
+
 typedef struct Hit { int line, node; } Hit;
 
 #define MAX_HITS 48
+#define MAX_PAIRS (1 << 20)
 
 typedef struct Fix {
     const Graph* g;
@@ -1003,7 +1024,7 @@ static void place_rows(const Graph* g, const Net* t, const double* x, double* y)
             int e = t->cell[k], nd = t->el[e].node;
             if (nd < 0) continue;
             y[nd] = top;
-            h = fmax(h, (double)g->st->nodes[nd].h);
+            h = fmax(h, (double)g->nd[nd]->h);
             for (int j = t->dn0[e]; j < t->dn0[e + 1]; ++j) {
                 int k_ = t->sg[t->dn[j]].edge;
                 const Edge* d = &g->e[k_];
@@ -1016,8 +1037,8 @@ static void place_rows(const Graph* g, const Net* t, const double* x, double* y)
 
 /* The stretch of a wire beside a node: how far across it is at both ends. False: not at its height */
 static bool beside_node(const Graph* g, const Pose* p, const Line* l, int n, double* q0, double* q1) {
-    double y0 = p->y[l->s] + g->st->nodes[l->s].h, y1 = p->y[l->d];
-    double a = fmax(y0, p->y[n]), b = fmin(y1, p->y[n] + g->st->nodes[n].h);
+    double y0 = p->y[l->s] + g->nd[l->s]->h, y1 = p->y[l->d];
+    double a = fmax(y0, p->y[n]), b = fmin(y1, p->y[n] + g->nd[n]->h);
     if (b <= a) return false;
     *q0 = across(g, (a - y0) / (y1 - y0));
     *q1 = across(g, (b - y0) / (y1 - y0));
@@ -1027,7 +1048,7 @@ static bool beside_node(const Graph* g, const Pose* p, const Line* l, int n, dou
 /* 2: the wire is behind the node, 1: too near it */
 static int behind(const Graph* g, const Pose* p, const Line* l, int n) {
     double x0 = p->x[l->s] + l->os, x1 = p->x[l->d] + l->od, q0, q1;
-    double near_ = 0.5 * GAP_WIRE, lo = p->x[n], hi = p->x[n] + g->st->nodes[n].w;
+    double near_ = 0.5 * GAP_WIRE, lo = p->x[n], hi = p->x[n] + g->nd[n]->w;
     if (!g->e[l->edge].back) {
         if (fmax(x0, x1) <= lo - near_ || fmin(x0, x1) >= hi + near_ || !beside_node(g, p, l, n, &q0, &q1)) return 0;
         double a = x0 + (x1 - x0) * q0, b = x0 + (x1 - x0) * q1;
@@ -1035,12 +1056,12 @@ static int behind(const Graph* g, const Pose* p, const Line* l, int n) {
         return in > 0.0 ? 2 : in > -near_ ? 1 : 0;
     }
     /* A wire that goes up leaves downwards and comes from above */
-    double y0 = p->y[l->s] + g->st->nodes[l->s].h, y1 = p->y[l->d], dy = fmax(38.0, 0.52 * fabs(y1 - y0));
+    double y0 = p->y[l->s] + g->nd[l->s]->h, y1 = p->y[l->d], dy = fmax(38.0, 0.52 * fabs(y1 - y0));
     for (int i = 1; i < 16; ++i) {
         double t = i / 16.0, m = 1.0 - t;
         double x = x0 + (x1 - x0) * t * t * (3.0 - 2.0 * t);
         double y = m * m * m * y0 + 3.0 * m * m * t * (y0 + dy) + 3.0 * m * t * t * (y1 - dy) + t * t * t * y1;
-        if (x > lo && x < hi && y > p->y[n] && y < p->y[n] + g->st->nodes[n].h) return 2;
+        if (x > lo && x < hi && y > p->y[n] && y < p->y[n] + g->nd[n]->h) return 2;
     }
     return 0;
 }
@@ -1049,8 +1070,7 @@ static bool find_pairs(Fix* f) {
     const Graph* g = f->g;
     int* row = f->row;
     for (int i = 0; i < f->t->ne; ++i) if (f->t->el[i].node >= 0) row[f->t->el[i].node] = f->t->el[i].row;
-    f->pair = (Hit*)malloc(((size_t)g->n_lines * f->n + 1) * sizeof(Hit));
-    if (!f->pair) return false;
+    int cap = 0;
     for (int i = 0; i < g->n_lines; ++i) {
         const Line* l = &g->line[i];
         if (f->t->first[l->edge] < 0) continue;
@@ -1059,7 +1079,14 @@ static bool find_pairs(Fix* f) {
             int n = f->node[k];
             if (n == l->s || n == l->d) continue;
             if (!back && (row[n] < row[l->s] || row[n] >= row[l->d])) continue;
-            if (!back && row[n] == row[l->s] && g->st->nodes[n].h <= g->st->nodes[l->s].h) continue;
+            if (!back && row[n] == row[l->s] && g->nd[n]->h <= g->nd[l->s]->h) continue;
+            if (f->n_pairs == cap) {
+                if (cap >= MAX_PAIRS) return true;    /* the rest is too far to look at */
+                cap = cap ? 2 * cap : 1024;
+                Hit* h = (Hit*)realloc(f->pair, (size_t)cap * sizeof(Hit));
+                if (!h) { free(f->pair); f->pair = NULL; return false; }
+                f->pair = h;
+            }
             f->pair[f->n_pairs++] = (Hit){ i, n };
         }
     }
@@ -1089,7 +1116,7 @@ static void count_cross(Fix* f, Pose* p) {
     for (int i = 0; i < g->n_lines; ++i) {
         const Line* l = &g->line[i];
         if (f->t->first[l->edge] < 0 || g->e[l->edge].back) continue;
-        x0[n] = p->x[l->s] + l->os; y0[n] = p->y[l->s] + g->st->nodes[l->s].h;
+        x0[n] = p->x[l->s] + l->os; y0[n] = p->y[l->s] + g->nd[l->s]->h;
         x1[n] = p->x[l->d] + l->od; y1[n] = p->y[l->d];
         id[n] = i;
         for (int j = 0; j < n; ++j) {
@@ -1178,7 +1205,7 @@ static double need(const Fix* f, const Pose* p, int edge, int n, int m, int side
         double x0 = p->x[l->s] + l->os, x1 = p->x[l->d] + l->od;
         for (int k = 0; k < 2; ++k) {
             double x = x0 + (x1 - x0) * q[k];
-            double d = side > 0 ? p->x[n] + g->st->nodes[n].w + GAP_WIRE - x : x - (p->x[n] - GAP_WIRE);
+            double d = side > 0 ? p->x[n] + g->nd[n]->w + GAP_WIRE - x : x - (p->x[n] - GAP_WIRE);
             double w = m == n ? 1.0 : m == l->d ? q[k] : 1.0 - q[k];
             if (d > 0.0) most = fmax(most, w < 0.05 ? 1e9 : d / w);
         }
@@ -1203,7 +1230,8 @@ static void clear_wires(Fix* f, Pose* p) {
             for (int c = 0; c < 18; ++c) {
                 if (f->ops > CLEAR_OPS) return;
                 int  m = c / 6 == 0 ? n : c / 6 == 1 ? l->d : l->s, side = (c & 1) ? 1 : -1, part = c % 6 / 2;
-                Pose q = *p;
+                Pose q;
+                pose_copy(&q, p, g->n);
                 if (part) {   /* out of its chain: on its own, or with the stretch beside the wire (an end: with what goes on from it) */
                     int in = 0, out = 0;
                     for (int i = 0; i < f->n; ++i) {
@@ -1231,9 +1259,9 @@ static void clear_wires(Fix* f, Pose* p) {
                 count_cross(f, &q);
                 if (!no_worse(&q, p)) continue;
                 best_c = cost;
-                best = q;
+                pose_copy(&best, &q, g->n);
             }
-            if (best_c < CLEAR_MOST) { *p = best; any = true; }
+            if (best_c < CLEAR_MOST) { pose_copy(p, &best, g->n); any = true; }
         }
         if (!any) return;
     }
@@ -1268,7 +1296,8 @@ static void settle(Fix* f, Pose* p) {
             for (int c = 0; c < n_to; ++c) {
                 double by = to[c];
                 if (by == 0.0) continue;
-                Pose q = *p;
+                Pose q;
+                pose_copy(&q, p, g->n);
                 if (!shove(f, &q, f->node[i], by)) continue;
                 q.bend = count_bend(f, &q);
                 if (q.bend > 0.995 * p->bend - 1.0) continue;
@@ -1277,7 +1306,7 @@ static void settle(Fix* f, Pose* p) {
                 if (q.over > p->over) continue;
                 count_cross(f, &q);
                 if (!no_worse(&q, p)) continue;
-                *p = q;
+                pose_copy(p, &q, g->n);
                 any = true;
                 break;
             }
@@ -1311,13 +1340,14 @@ static bool center_hubs(Fix* f, Pose* p) {
         }
         if (!others || (up > 0 && dn > 0) || up + dn < 4) continue;
         double by = floor(P / W + 0.5);
-        Pose   q  = *p;
-        if (fabs(by) < g->st->nodes[n].w) continue;
+        Pose   q;
+        pose_copy(&q, p, g->n);
+        if (fabs(by) < g->nd[n]->w) continue;
         q.grp[n] = q.n_grp++;
         if (!shove(f, &q, n, by)) continue;
         q.bend = count_bend(f, &q);
         if (q.bend > HUB_WORTH * p->bend) continue;
-        *p = q;
+        pose_copy(p, &q, g->n);
         any = true;
     }
     if (any) {
@@ -1336,7 +1366,7 @@ static bool finish_sides(const Graph* g, Net* t, Pose* p) {
     f.row0 = (int*)malloc(((size_t)t->n_rows + 1) * sizeof(int));
     if (!f.spot || !f.row0) { free(f.spot); free(f.row0); return false; }
     int ns = 0;
-    for (int b = 0; b < MAX_N; ++b) p->grp[b] = p->chain[b] = -1;
+    for (int b = 0; b < g->n; ++b) p->grp[b] = p->chain[b] = -1;
     for (int r = 0; r < t->n_rows; ++r) {
         f.row0[r] = ns;
         for (int k = t->row0[r]; k < t->row0[r + 1]; ++k) {
@@ -1357,18 +1387,19 @@ static bool finish_sides(const Graph* g, Net* t, Pose* p) {
     }
     f.row0[t->n_rows] = ns;
     if (!find_pairs(&f)) { free(f.spot); free(f.row0); return false; }
-    p->n_grp = MAX_N;
+    p->n_grp = g->n;
     place_rows(g, t, p->x, p->y);
     p->over  = count_over(&f, p, false);
     count_cross(&f, p);
     p->bend  = count_bend(&f, p);
-    Pose q = *p;
+    Pose q;
+    pose_copy(&q, p, g->n);
     tidy(&f, p);
     if (t->ops + f.ops < SIDE_OPS / 2 && center_hubs(&f, &q)) {
         t->ops += f.ops;
         f.ops = 0;
         tidy(&f, &q);
-        if (no_worse(&q, p) && q.bend < p->bend) *p = q;
+        if (no_worse(&q, p) && q.bend < p->bend) pose_copy(p, &q, g->n);
     }
     t->ops += f.ops;
     free(f.spot);
@@ -1425,7 +1456,7 @@ static bool finish_net(const Graph* g, Net* t, Pose* p) {
         better = false;
         for (int k = 0; k < g->n_edges && ok && !better; ++k) {
             if (t->first[k] < 0 || t->first[k] == t->last[k] || g->e[k].back) continue;
-            for (int b = 0; b < MAX_N && ok && !better && ops + one < SIDE_OPS; ++b) {
+            for (int b = 0; b < g->n && ok && !better && ops + one < SIDE_OPS; ++b) {
                 if (g->net[b] != g->net[g->e[k].up] || p->chain[b] != b || !change_side(t, p->chain, k, b)) continue;
                 t->ops = 0;
                 if (count_crossings(t) <= cur) {
@@ -1433,7 +1464,7 @@ static bool finish_net(const Graph* g, Net* t, Pose* p) {
                     better = ok && no_worse(q, p) && q->over < p->over && q->bend < p->bend + CLEAR_MOST * (p->over - q->over);
                 }
                 ops += t->ops;
-                if (better) *p = *q; else set_order(t, cell);
+                if (better) pose_copy(p, q, g->n); else set_order(t, cell);
             }
         }
     }
@@ -1534,7 +1565,7 @@ static int loose_key(const RataNode* nd) {
 /* Nodes without wires: a column per kind, long ones broken */
 static void place_loose(const RataAppState* st, Plan* p, int b) {
     int idx[MAX_N], n = 0;
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (p->of[i] != b) continue;
         int j = n++;
         while (j > 0 && loose_key(&st->nodes[idx[j - 1]]) > loose_key(&st->nodes[i])) { idx[j] = idx[j - 1]; --j; }
@@ -1563,11 +1594,11 @@ static void place_loose(const RataAppState* st, Plan* p, int b) {
    everything else is at least GAP_NET away from it: the answer is the same the next time. */
 static void attach_notes(const Graph* g, const bool* move, const Box* nets, Plan* p) {
     const RataAppState* st = g->st;
-    for (int k = 0; k < RATA_MAX_NOTES; ++k) {
+    for (int k = 0; k < rata_top.notes; ++k) {
         p->note_of[k] = -1;
         if (!move[k]) continue;
         double best = NOTE_NEAR;
-        for (int i = 0; i < MAX_N; ++i) {
+        for (int i = 0; i < rata_top.nodes; ++i) {
             if (!g->in[i]) continue;
             Box b = kNoBox;
             box_add(&b, st->nodes[i].x, st->nodes[i].y, st->nodes[i].w, st->nodes[i].h);
@@ -1584,11 +1615,11 @@ static void attach_notes(const Graph* g, const bool* move, const Box* nets, Plan
     for (bool any = true; any; ) {
         int add[RATA_MAX_NOTES];
         any = false;
-        for (int k = 0; k < RATA_MAX_NOTES; ++k) {
+        for (int k = 0; k < rata_top.notes; ++k) {
             add[k] = -1;
             if (!move[k] || p->note_of[k] >= 0) continue;
             double best = NOTE_NEAR;
-            for (int o = 0; o < RATA_MAX_NOTES; ++o) {
+            for (int o = 0; o < rata_top.notes; ++o) {
                 if (p->note_of[o] < 0) continue;
                 Box b = kNoBox;
                 box_add(&b, st->notes[o].x, st->notes[o].y, st->notes[o].w, st->notes[o].h);
@@ -1596,7 +1627,7 @@ static void attach_notes(const Graph* g, const bool* move, const Box* nets, Plan
                 if (d < best) { best = d; add[k] = p->note_of[o]; }
             }
         }
-        for (int k = 0; k < RATA_MAX_NOTES; ++k) if (add[k] >= 0) { p->note_of[k] = add[k]; any = true; }
+        for (int k = 0; k < rata_top.notes; ++k) if (add[k] >= 0) { p->note_of[k] = add[k]; any = true; }
     }
 }
 
@@ -1605,12 +1636,12 @@ static void place_notes(const RataAppState* st, Plan* p, int b) {
     Block* bk = &p->b[b];
     int    idx[RATA_MAX_NOTES], n = 0, side[RATA_MAX_NOTES];
     double turn[RATA_MAX_NOTES];   /* order in which they take their place: from the network outwards, from the top down */
-    for (int k = 0; k < RATA_MAX_NOTES; ++k) {
+    for (int k = 0; k < rata_top.notes; ++k) {
         if (p->note_of[k] != b) continue;
         const RataNote* t = &st->notes[k];
         int    near_ = -1;
         double best = 1e30;
-        for (int i = 0; i < MAX_N; ++i) {
+        for (int i = 0; i < rata_top.nodes; ++i) {
             if (p->of[i] != b) continue;
             Box c = kNoBox;
             box_add(&c, st->nodes[i].x, st->nodes[i].y, st->nodes[i].w, st->nodes[i].h);
@@ -1762,10 +1793,50 @@ static void find_free(const Box* ob, int n, double w, double h, double* x, doubl
 
 /* --------------------------------------------------------------------------------------------- */
 
-static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bool* sel_nodes, const bool* sel_notes) {
+/* Network `net` of g on its own. num: where a node of g is kept in it */
+static void take_net(const Graph* g, int net, Graph* s, int* num) {
+    s->st = g->st;
+    s->n = s->n_edges = s->n_lines = 0;
+    s->n_nets = 1;
+    memcpy(s->curve, g->curve, sizeof(s->curve));
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        if (g->net[i] != net) continue;
+        num[i] = s->n;
+        s->nd[s->n]    = &g->st->nodes[i];
+        s->in[s->n]    = true;
+        s->net[s->n++] = 0;
+    }
+    for (int k = 0, l = 0; k < g->n_edges; ++k) {
+        const Edge* e = &g->e[k];
+        bool own = g->net[e->up] == net;
+        for (; l < g->n_lines && g->line[l].edge == k; ++l) {
+            if (!own) continue;
+            Line c = g->line[l];
+            c.edge = s->n_edges;
+            c.s = num[c.s];
+            c.d = num[c.d];
+            s->line[s->n_lines++] = c;
+        }
+        if (!own) continue;
+        Edge c = *e;
+        c.up = num[c.up];
+        c.dn = num[c.dn];
+        s->e[s->n_edges++] = c;
+    }
+    memset(s->in0,  0, (size_t)(s->n + 1) * sizeof(int));
+    memset(s->out0, 0, (size_t)(s->n + 1) * sizeof(int));
+    for (int k = 0; k < s->n_edges; ++k) { s->in0[s->e[k].dn + 1]++; s->out0[s->e[k].up + 1]++; }
+    for (int i = 0; i < s->n; ++i) { s->in0[i + 1] += s->in0[i]; s->out0[i + 1] += s->out0[i]; }
+    for (int k = s->n_edges - 1; k >= 0; --k) { s->in_e[--s->in0[s->e[k].dn + 1]] = k; s->out_e[--s->out0[s->e[k].up + 1]] = k; }
+    /* now [i + 1] is where i starts */
+    for (int i = 0; i < s->n; ++i) { s->in0[i] = s->in0[i + 1]; s->out0[i] = s->out0[i + 1]; }
+    s->in0[s->n] = s->out0[s->n] = s->n_edges;
+}
+
+static bool arrange(Graph* g, Graph* one, Plan* p, RataAppState* st, uint8_t scope, const bool* sel_nodes, const bool* sel_notes) {
     int count = 0;
     g->st = st;
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
         g->in[i] = nd->used && nd->variant == scope && (!sel_nodes || sel_nodes[i]);
         if (g->in[i]) count++;
@@ -1775,7 +1846,7 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
     fill_curve(g);
 
     bool on_map[RATA_MAX_NOTES], move[RATA_MAX_NOTES];
-    for (int k = 0; k < RATA_MAX_NOTES; ++k) {
+    for (int k = 0; k < rata_top.notes; ++k) {
         const RataNote* t = &st->notes[k];
         on_map[k] = t->used && t->kind == RATA_NOTE_MAP && t->variant == scope;
         move[k]   = on_map[k] && (!sel_nodes || (sel_notes && sel_notes[k]));
@@ -1783,7 +1854,7 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
     Box nets[MAX_N];
     int size[MAX_N] = { 0 };
     for (int n = 0; n < g->n_nets; ++n) nets[n] = kNoBox;
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (!g->in[i]) continue;
         size[g->net[i]]++;
         box_add(&nets[g->net[i]], st->nodes[i].x, st->nodes[i].y, st->nodes[i].w, st->nodes[i].h);
@@ -1791,9 +1862,9 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
     attach_notes(g, move, nets, p);
 
     /* Blocks: the networks, the single nodes with a note beside them, the rest of the single nodes */
-    int  blk[MAX_N], loose = -1;
+    int  blk[MAX_N], num[MAX_N], loose = -1;
     bool noted[MAX_N] = { false };
-    for (int k = 0; k < RATA_MAX_NOTES; ++k) if (p->note_of[k] >= 0) noted[p->note_of[k]] = true;
+    for (int k = 0; k < rata_top.notes; ++k) if (p->note_of[k] >= 0) noted[p->note_of[k]] = true;
     for (int n = 0; n < g->n_nets; ++n) {
         if (size[n] > 1 || noted[n]) { blk[n] = p->n; p->b[p->n++].old = nets[n]; }
         else blk[n] = -1;
@@ -1804,18 +1875,19 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
         blk[n] = loose;
         box_add(&p->b[loose].old, nets[n].x0, nets[n].y0, nets[n].x1 - nets[n].x0, nets[n].y1 - nets[n].y0);
     }
-    for (int k = 0; k < RATA_MAX_NOTES; ++k) if (p->note_of[k] >= 0) p->note_of[k] = blk[p->note_of[k]];
-    for (int i = 0; i < MAX_N; ++i) p->of[i] = g->in[i] ? blk[g->net[i]] : -1;
+    for (int k = 0; k < rata_top.notes; ++k) if (p->note_of[k] >= 0) p->note_of[k] = blk[p->note_of[k]];
+    for (int i = 0; i < rata_top.nodes; ++i) p->of[i] = g->in[i] ? blk[g->net[i]] : -1;
 
     for (int n = 0; n < g->n_nets; ++n) {
         if (blk[n] == loose) continue;
-        Net* t = net_build(g, n);
-        if (!t || !layout_net(g, t)) { net_free(t); return false; }
+        take_net(g, n, one, num);
+        Net* t = net_build(one, 0);
+        if (!t || !layout_net(one, t)) { net_free(t); return false; }
         bool audio = false, video = false;
-        for (int i = 0; i < MAX_N; ++i) {
+        for (int i = 0; i < rata_top.nodes; ++i) {
             if (g->net[i] != n) continue;
-            p->x[i] = t->x[i];
-            p->y[i] = t->y[i];
+            p->x[i] = t->x[num[i]];
+            p->y[i] = t->y[num[i]];
             int lg = loose_group(&st->nodes[i]);
             if (lg < 4) audio = true; else if (lg < 8) video = true;
         }
@@ -1823,7 +1895,7 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
         net_free(t);
     }
     if (loose >= 0) place_loose(st, p, loose);
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (p->of[i] < 0) continue;
         Block* b = &p->b[p->of[i]];
         b->w = fmax(b->w, p->x[i] + st->nodes[i].w);
@@ -1835,13 +1907,13 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
 
     /* The whole stays centered where it was, beside what it would cover */
     Box was = kNoBox, now = kNoBox;
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (p->of[i] < 0) continue;
         const RataNode* nd = &st->nodes[i];
         box_add(&was, nd->x, nd->y, nd->w, nd->h);
         box_add(&now, p->b[p->of[i]].x + p->x[i], p->b[p->of[i]].y + p->y[i], nd->w, nd->h);
     }
-    for (int k = 0; k < RATA_MAX_NOTES; ++k) {
+    for (int k = 0; k < rata_top.notes; ++k) {
         if (p->note_of[k] < 0) continue;
         const RataNote* t = &st->notes[k];
         box_add(&was, t->x, t->y, t->w, t->h);
@@ -1850,7 +1922,7 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
     double w = now.x1 - now.x0, h = now.y1 - now.y0;
     double x = floor(0.5 * (was.x0 + was.x1 - w) + 0.5), y = floor(0.5 * (was.y0 + was.y1 - h) + 0.5);
 
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         /* Inside a variant its input stays in place: all the positions share it */
         if (p->of[i] < 0 || st->nodes[i].kind != RATA_NODE_VAR_IN) continue;
         x = floor(st->nodes[i].x - (p->b[p->of[i]].x + p->x[i] - now.x0) + 0.5);
@@ -1859,12 +1931,12 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
 
     Box ob[MAX_N + RATA_MAX_NOTES];
     int no = 0;
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         const RataNode* nd = &st->nodes[i];
         if (!nd->used || nd->variant != scope || p->of[i] >= 0) continue;
         ob[no++] = (Box){ nd->x - GAP_X, nd->y - GAP_Y, nd->x + nd->w + GAP_X, nd->y + nd->h + GAP_Y };
     }
-    for (int k = 0; k < RATA_MAX_NOTES; ++k) {
+    for (int k = 0; k < rata_top.notes; ++k) {
         if (!on_map[k] || p->note_of[k] >= 0) continue;
         const RataNote* t = &st->notes[k];
         double gx = move[k] ? GAP_NET : GAP_X, gy = move[k] ? GAP_NET : GAP_Y;
@@ -1873,14 +1945,14 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
     find_free(ob, no, w, h, &x, &y);
 
     bool moved = false;
-    for (int i = 0; i < MAX_N; ++i) {
+    for (int i = 0; i < rata_top.nodes; ++i) {
         if (p->of[i] < 0) continue;
         float nx = (float)(x - now.x0 + p->b[p->of[i]].x + p->x[i]), ny = (float)(y - now.y0 + p->b[p->of[i]].y + p->y[i]);
         if (st->nodes[i].x != nx || st->nodes[i].y != ny) moved = true;
         st->nodes[i].x = nx;
         st->nodes[i].y = ny;
     }
-    for (int k = 0; k < RATA_MAX_NOTES; ++k) {
+    for (int k = 0; k < rata_top.notes; ++k) {
         if (p->note_of[k] < 0) continue;
         float nx = (float)(x - now.x0 + p->b[p->note_of[k]].x + p->nx[k]), ny = (float)(y - now.y0 + p->b[p->note_of[k]].y + p->ny[k]);
         if (st->notes[k].x != nx || st->notes[k].y != ny) moved = true;
@@ -1890,12 +1962,32 @@ static bool arrange(Graph* g, Plan* p, RataAppState* st, uint8_t scope, const bo
     return moved;
 }
 
+typedef struct Job {
+    RataAppState* st;
+    uint8_t       scope;
+    const bool   *nodes, *notes;
+    bool          moved;
+} Job;
+
+static DWORD WINAPI arrange_thread(LPVOID arg) {
+    Job*   j = (Job*)arg;
+    Graph* g = (Graph*)calloc(1, sizeof(*g));
+    Graph* o = (Graph*)calloc(1, sizeof(*o));
+    Plan*  p = (Plan*)calloc(1, sizeof(*p));
+    j->moved = g && o && p && arrange(g, o, p, j->st, j->scope, j->nodes, j->notes);
+    free(g);
+    free(o);
+    free(p);
+    return 0;
+}
+
+/* On a thread of its own for its stack: the tables are as big as the biggest map */
 bool rata_arrange(RataAppState* st, uint8_t scope, const bool* sel_nodes, const bool* sel_notes) {
     if (!st) return false;
-    Graph* g = (Graph*)calloc(1, sizeof(*g));
-    Plan*  p = (Plan*)calloc(1, sizeof(*p));
-    bool moved = g && p && arrange(g, p, st, scope, sel_nodes, sel_notes);
-    free(g);
-    free(p);
-    return moved;
+    Job    j = { st, scope, sel_nodes, sel_notes, false };
+    HANDLE h = CreateThread(NULL, 64u << 20, arrange_thread, &j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!h) return false;
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+    return j.moved;
 }
