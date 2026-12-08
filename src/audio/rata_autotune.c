@@ -34,7 +34,7 @@
 #define HFFT   1024             /* design of the formant filter */
 #define FIRN   384
 
-static const float kDelayMs[RATA_AUTOTUNE_DELAYS] = { 3.0f, 6.0f, 12.0f };
+static const float kDelayMs[RATA_AUTOTUNE_DELAYS] = { 1.0f, 3.0f, 6.0f, 12.0f };
 static const float kCut[CUTS] = { 1.0f, 0.86f, 0.72f, 0.58f, 0.43f, 0.28f };
 
 struct RataAutotune {
@@ -376,6 +376,20 @@ static bool jump(RataAutotune* a, const RataVoiceInfo* v, bool back, float room,
     return true;
 }
 
+/* Where there is no note any place will do: a consonant goes by with the delay that was asked for, and the
+   next note starts there */
+static void settle(RataAutotune* a, double want)
+{
+    const double d = (double)a->now - a->pos - want;
+    const int    w = (int)(0.003f * a->sr);
+    a->old = a->pos;
+    a->pos += d;
+    const int64_t e = (int64_t)floor(d > 0.0 ? a->pos : a->old);
+    const float   r = alike(a, e, (int)(fabs(d) + 0.5), w);
+    a->rho  = r < 0.0f ? 0.0f : r;
+    a->fade = a->fade_n = (int)(0.004f * a->sr);
+}
+
 static inline void read_at(const RataAutotune* a, double pos, float* l, float* r)
 {
     const int64_t i = (int64_t)floor(pos);
@@ -563,7 +577,8 @@ void rata_autotune_process(RataAutotune* a, const RataAutotuneParams* q, float* 
             float room = (float)(2.0 * (want - least));                         /* how far a jump may go and stay around the middle */
             const float half = 0.5f * (v.voiced ? whole(a, &v, room) : room);
             const double low = want - half > least ? want - half : least;
-            if (r1 > 1.0f) {
+            if (v.sure_noise && !v.voiced && fabsf(r1 - 1.0f) < 0.003f && fabs(d - want) > 0.0007 * (double)a->sr) settle(a, want + (double)m);
+            else if (r1 > 1.0f) {
                 const double hard = least + run + (double)(up - 1.0f) * fmaxf(v.voiced ? v.period : 0.0f, 0.008f * a->sr) * 0.5 + 1.0;
                 if (d < (low > hard ? low : hard)) jump(a, &v, true, room, d < hard + 2.0 * run || v.voiced);
             } else if (r1 < 1.0f) {

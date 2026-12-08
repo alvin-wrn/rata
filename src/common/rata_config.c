@@ -230,6 +230,10 @@ static bool load_fx_key(RataNode* nd, const char* k, const char* v) {
         rata_fx_set_value(&nd->fx, def, RATA_PTX_DELAY, (float)(atoi(v) + 2));   /* 5, 11 and 21 ms, before 1 and 3 existed */
         return true;
     }
+    if (def->proc_type == RATA_APROC_AUTOTUNE && nd->kind == RATA_NODE_AUDIO_PROC && strcmp(k, "fx_delay") == 0) {
+        rata_fx_set_value(&nd->fx, def, RATA_ATN_DELAY, (float)(atoi(v) + 1));   /* 3, 6 and 12 ms, before 1 existed */
+        return true;
+    }
     for (int i = 0; i < def->n_params; ++i) {
         if (strcmp(k + 3, def->params[i].key) != 0) continue;
         const RataFxParamDesc* d = &def->params[i];

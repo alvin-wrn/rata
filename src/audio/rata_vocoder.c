@@ -27,7 +27,7 @@
 #define NB      RATA_VOCODER_BANDS
 #define STEP    16              /* samples between measurements of the bands, at 44.1 / 48 kHz */
 #define MSTEP   (STEP * 4)
-#define RING    64              /* measurements kept: 21 ms */
+#define RING    128             /* measurements kept: 42 ms */
 #define SLOTS   12              /* notes at once */
 #define STRINGS 7
 #define TAB     4096
@@ -36,6 +36,15 @@
 #define F_HI    14000.0f
 #define WARP    600.0f
 #define PINK    5.3f            /* ln(F_HI / F_LO) */
+
+/* What each delay does to be in time */
+typedef struct Speed {
+    float left;                 /* ms: lateness of the measurement that is not made up for */
+    float noise;                /* ms: window where there is no note */
+    float width;                /* Hz: narrowest band that listens to the voice */
+    float less;                 /* ms: taken from Release */
+} Speed;
+static const Speed kSpeed[RATA_VOCODER_DELAYS] = { { -1.0f, 1.0f, 220.0f, 5.0f }, { 1.5f, 3.0f, 150.0f, 3.6f }, { 6.0f, 5.0f, 0.0f, 0.0f } };
 
 typedef struct Bank { float g1[NB], a1[NB], b1[NB], c1[NB], g2[NB], a2[NB], b2[NB], c2[NB]; } Bank;
 typedef struct BankState { float s[4][NB]; } BankState;
@@ -54,7 +63,9 @@ struct RataVocoder {
     float     *saw, *square;    /* LEVELS x (TAB + 4) */
 
     int        nb, want;        /* bands in use */
-    Bank       bank;
+    Bank       bank, ear;       /* for the instrument, and for the voice */
+    int        delay;
+    float      wide[NB], late[NB];     /* of what is heard, the part of the band; and ms the filter takes */
     float      f[NB], width[NB], edge[NB + 1], sign[NB];
     BankState  sv, sl, sr_, sn;
 
@@ -96,6 +107,41 @@ static void section(float w, float k, float scale, float* g, float* a, float* b,
     *g = k * scale;
 }
 
+/* Fourth order between two frequencies, bent: the same strength in the middle whatever the width */
+static void band(Bank* b, int i, double lo, double hi, float sr)
+{
+    lo = tan(3.141592653589793 * lo / sr); hi = tan(3.141592653589793 * hi / sr);
+    const double bw = (hi - lo) * 0.92, w2 = lo * hi;
+    /* Butterworth of second order taken to a band: roots of s2 - p bw s + w2 for p = (-1 + j) / sqrt 2 */
+    const double pr = -0.70710678118654752 * bw, pi = 0.70710678118654752 * bw;
+    const double dr = pr * pr - pi * pi - 4.0 * w2, di = 2.0 * pr * pi, m = sqrt(sqrt(dr * dr + di * di)), an = 0.5 * atan2(di, dr);
+    const double qr = m * cos(an), qi = m * sin(an);
+    const double r1 = 0.5 * (pr + qr), i1 = 0.5 * (pi + qi), r2 = 0.5 * (pr - qr), i2 = 0.5 * (pi - qi);
+    const double wa = sqrt(r1 * r1 + i1 * i1), wb = sqrt(r2 * r2 + i2 * i2), ka = -2.0 * r1 / wa, kb = -2.0 * r2 / wb;
+    section((float)wa, (float)ka, 1.0f, &b->g1[i], &b->a1[i], &b->b1[i], &b->c1[i]);
+    section((float)wb, (float)kb, (float)(bw * bw / (ka * wa * kb * wb)), &b->g2[i], &b->a2[i], &b->b2[i], &b->c2[i]);
+}
+
+/* The bands that listen to the voice. A narrow filter is a slow one: with a short delay none is narrower
+   than it can be. The instrument keeps its own, and loses nothing. */
+static void ears_set(RataVocoder* v, int delay)
+{
+    v->delay = delay;
+    memset(&v->ear, 0, sizeof(v->ear));
+    for (int i = 0; i < v->nb; ++i) {
+        float lo = v->edge[i], hi = v->edge[i + 1];
+        const float more = kSpeed[delay].width - (hi - lo);
+        if (more > 0.0f) {                                  /* same middle, in the scale of the filter: lo x hi */
+            const float w = kSpeed[delay].width, f2 = lo * hi;
+            lo = sqrtf(0.25f * w * w + f2) - 0.5f * w;
+            hi = lo + w;
+        }
+        v->wide[i] = (v->edge[i + 1] - v->edge[i]) / (hi - lo);
+        v->late[i] = 450.0f / (hi - lo);
+        band(&v->ear, i, lo, hi, v->sr);
+    }
+}
+
 static void bands_set(RataVocoder* v, int nb)
 {
     const float top = F_HI < 0.43f * v->sr ? F_HI : 0.43f * v->sr;
@@ -104,21 +150,12 @@ static void bands_set(RataVocoder* v, int nb)
     v->nb = nb;
     for (int i = 0; i <= nb; ++i) v->edge[i] = fz((float)(z0 + (z1 - z0) * i / nb));
     for (int i = 0; i < nb; ++i) {
-        const double lo = tan(3.141592653589793 * v->edge[i] / v->sr), hi = tan(3.141592653589793 * v->edge[i + 1] / v->sr);
-        const double bw = (hi - lo) * 0.92, w2 = lo * hi;
-        /* Butterworth of second order taken to a band: roots of s2 - p bw s + w2 for p = (-1 + j) / sqrt 2 */
-        const double pr = -0.70710678118654752 * bw, pi = 0.70710678118654752 * bw;
-        const double dr = pr * pr - pi * pi - 4.0 * w2, di = 2.0 * pr * pi, m = sqrt(sqrt(dr * dr + di * di)), an = 0.5 * atan2(di, dr);
-        const double qr = m * cos(an), qi = m * sin(an);
-        const double r1 = 0.5 * (pr + qr), i1 = 0.5 * (pi + qi), r2 = 0.5 * (pr - qr), i2 = 0.5 * (pi - qi);
-        const double wa = sqrt(r1 * r1 + i1 * i1), wb = sqrt(r2 * r2 + i2 * i2), ka = -2.0 * r1 / wa, kb = -2.0 * r2 / wb;
-        const double gain = bw * bw / (ka * wa * kb * wb);
-        section((float)wa, (float)ka, 1.0f, &v->bank.g1[i], &v->bank.a1[i], &v->bank.b1[i], &v->bank.c1[i]);
-        section((float)wb, (float)kb, (float)gain, &v->bank.g2[i], &v->bank.a2[i], &v->bank.b2[i], &v->bank.c2[i]);
+        band(&v->bank, i, v->edge[i], v->edge[i + 1], v->sr);
         v->f[i]     = sqrtf(v->edge[i] * v->edge[i + 1]);
         v->width[i] = (v->edge[i + 1] - v->edge[i]) * 1.02f;
         v->sign[i]  = i & 1 ? -1.0f : 1.0f;                 /* neighbours meet in opposite phase */
     }
+    ears_set(v, v->delay);
     memset(&v->sv, 0, sizeof(v->sv)); memset(&v->sl, 0, sizeof(v->sl)); memset(&v->sr_, 0, sizeof(v->sr_)); memset(&v->sn, 0, sizeof(v->sn));
     memset(v->ring, 0, sizeof(v->ring)); memset(v->env, 0, sizeof(v->env)); memset(v->slow, 0, sizeof(v->slow)); memset(v->cd, 0, sizeof(v->cd));
     memset(v->gt, 0, sizeof(v->gt)); memset(v->gn, 0, sizeof(v->gn));
@@ -362,6 +399,18 @@ static void instrument(RataVocoder* v, const RataVocoderParams* q, int n)
 
 /* ---- The bands ---- */
 
+/* Sum of the measurements from `from` to `from + len` blocks ago, parts of a block included */
+static void ring_sum(const RataVocoder* v, float from, float len, float* e)
+{
+    memset(e, 0, sizeof(float) * NB);
+    const float to = from + len;
+    for (int j = (int)from; (float)j < to && j < RING; ++j) {
+        const float a = from > (float)j ? from - (float)j : 0.0f, b = to < (float)(j + 1) ? to - (float)j : 1.0f, k = b - a;
+        const float* r = v->ring[(v->rpos - 1 - j) & (RING - 1)];
+        for (int i = 0; i < NB; ++i) e[i] += k * r[i];
+    }
+}
+
 /* Energy per Hz, averaged over at least span Hz around each band */
 static void density(const RataVocoder* v, const float* e, float span, float* d)
 {
@@ -393,18 +442,31 @@ static void gains(RataVocoder* v, const RataVocoderParams* q, int n, float* gt, 
     rata_voice_info(v->voice, &in);
 
     /* Over whole periods of the voice, or some milliseconds when there is none */
-    float w = in.voiced ? in.period : 0.005f * v->sr;
-    if (in.voiced) while (w < 0.0028f * v->sr) w += in.period;
-    w /= (float)n;
-    if (w > RING - 1) w = RING - 1;
-    const int whole = (int)w;
-    memset(e, 0, sizeof(e));
-    for (int j = 0; j <= whole; ++j) {
-        const float* r = v->ring[(v->rpos - 1 - j) & (RING - 1)];
-        const float  k = j < whole ? 1.0f : w - (float)whole;
-        for (int i = 0; i < NB; ++i) e[i] += k * r[i];
-    }
+    const float ms = 0.001f * v->sr / (float)n;
+    const Speed* sp = &kSpeed[v->delay];
+    float w = in.voiced ? in.period / (float)n : sp->noise * ms;
+    if (in.voiced) { const float p = w; while (w < 2.8f * ms) w += p; }
+    if (w > RING / 2 - 1) w = RING / 2 - 1;
+    ring_sum(v, 0.0f, w, e);
     for (int i = 0; i < NB; ++i) e[i] /= w;
+
+    /* What was measured is half a window old, and older by what the filter takes. The delay asked for is less:
+       the energy goes on as it has been going since the same point of the period before. A held sound is the
+       same as there, so it is as even as without this. */
+    if (in.voiced) {
+        float s0[NB], s1[NB];
+        const float m = 0.5f * w;
+        ring_sum(v, 0.0f, m, s0);
+        ring_sum(v, w, m, s1);
+        for (int i = 0; i < nb; ++i) {
+            const float late = (0.5f * w + 1.0f) / ms + v->late[i];
+            float x = (late - sp->left) * ms / w;
+            if (x <= 0.0f) continue;
+            if (x > 2.0f) x = 2.0f;
+            const float f = 0.06f * e[i] * m + 1e-20f;                          /* from silence it does not leap */
+            e[i] *= powf((s0[i] + f) / (s1[i] + f), x);
+        }
+    }
 
     /* What is always there: the least of the last two to four seconds. A held note is not noise, time stops for it. */
     const float ks = 1.0f - expf(-secs / 0.060f);
@@ -434,7 +496,8 @@ static void gains(RataVocoder* v, const RataVocoderParams* q, int n, float* gt, 
     density(v, e, in.voiced ? v->sr / in.period : 0.0f, d);
 
     /* Strength, with its own times up and down */
-    const float ku = q->attack_ms < 0.2f ? 1.0f : 1.0f - expf(-secs * 1000.0f / q->attack_ms), kd = q->release_ms < 0.2f ? 1.0f : 1.0f - expf(-secs * 1000.0f / q->release_ms);
+    const float ku = q->attack_ms < 0.2f ? 1.0f : 1.0f - expf(-secs * 1000.0f / q->attack_ms), rel = q->release_ms - sp->less;
+    const float kd = rel < 0.2f ? 1.0f : 1.0f - expf(-secs * 1000.0f / rel);
     for (int i = 0; i < nb; ++i) {
         const float a = sqrtf(d[i]);
         v->env[i] += (a > v->env[i] ? ku : kd) * (a - v->env[i]);
@@ -492,14 +555,14 @@ static void block(RataVocoder* v, const RataVocoderParams* q)
         v->seed ^= v->seed << 13; v->seed ^= v->seed >> 17; v->seed ^= v->seed << 5;
         v->nz[i] = (float)(int32_t)v->seed * (1.0f / 2147483648.0f);
     }
-    bank_run(&v->bank, &v->sv, nb, v->in, n, v->yv);
+    bank_run(&v->ear, &v->sv, nb, v->in, n, v->yv);
     float* r = v->ring[v->rpos & (RING - 1)];
     memset(r, 0, sizeof(float) * NB);
     for (int j = 0; j < n; ++j) {
         const float* y = v->yv + j * NB;
         for (int i = 0; i < NB; ++i) r[i] += y[i] * y[i];
     }
-    for (int i = 0; i < NB; ++i) r[i] *= 1.0f / (float)n;
+    for (int i = 0; i < NB; ++i) r[i] *= v->wide[i] / (float)n;
     v->rpos = (v->rpos + 1) & (RING - 1);
 
     if (q->carrier <= RATA_VOC_STRINGS) instrument(v, q, n);
@@ -528,6 +591,8 @@ void rata_vocoder_process(RataVocoder* v, const RataVocoderParams* q, float* lr,
     if (!v || !q || !lr) return;
     int want = q->bands < 8 ? 8 : q->bands > NB ? NB : q->bands;
     if (want != v->want) { v->want = want; memset(v->acc, 0, sizeof(v->acc)); bands_set(v, want); }
+    const int delay = q->delay < 0 ? 0 : q->delay >= RATA_VOCODER_DELAYS ? RATA_VOCODER_DELAYS - 1 : q->delay;
+    if (delay != v->delay) ears_set(v, delay);
     rata_voice_range(v->voice, q->lo_hz, q->hi_hz);
     while (frames > 0u) {
         uint32_t m = rata_voice_left(v->voice);

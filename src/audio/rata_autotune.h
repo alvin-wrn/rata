@@ -8,7 +8,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define RATA_AUTOTUNE_DELAYS 3      /* 3, 6 and 12 ms */
+#define RATA_AUTOTUNE_DELAYS 4      /* 1, 3, 6 and 12 ms. The shift itself moves the delay by up to half
+                                       a period around that (more at 1 ms with low notes: a whole one ahead is needed) */
 
 typedef enum RataAtListen { RATA_AT_LISTEN_AUTO = 0, RATA_AT_LISTEN_VOICE, RATA_AT_LISTEN_CHORDS } RataAtListen;
 

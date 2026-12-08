@@ -387,7 +387,7 @@ typedef char kChkPtx[(NCH(kPtxParams) == RATA_PTX_COUNT) ? 1 : -1];
 
 /* ---- Auto-Tune ------------------------------------------------------------------------------ */
 static const char* const kAtnListen[] = { "Auto", "Voice", "Chords" };
-static const char* const kAtnDelay[]  = { "3 ms", "6 ms", "12 ms" };
+static const char* const kAtnDelay[]  = { "1 ms", "3 ms", "6 ms", "12 ms" };
 static const RataFxParamDesc kAtnParams[] = {
     TOG("played", "Played", 0, -2, 0, NULL),
     NUM("tune", "Tune", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Correction"),
@@ -401,12 +401,13 @@ static const RataFxParamDesc kAtnParams[] = {
     NUMW(RATA_FXW_RANGE, "voice_low", "Lowest Note", "Hz", 0, 1, 65.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, RATA_ATN_LISTEN, 3u, NULL),
     NUMW(RATA_FXW_RANGE_HI, "voice_high", "Highest Note", "Hz", 0, 1, 1100.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, RATA_ATN_LISTEN, 3u, NULL),
     NUM("reference", "Reference A4", "Hz", 1, 0, 440.0f, 415.0f, 466.0f, 390.0f, 494.0f, -1, 0, NULL),
-    CHO("delay", "Delay", kAtnDelay, 1, -1, 0, "Output"),
+    CHO("latency", "Delay", kAtnDelay, 2, -1, 0, "Output"),    /* "delay" in files: without 1 ms (load_fx_key) */
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
 
 /* ---- Vocoder -------------------------------------------------------------------------------- */
 static const char* const kVocCarrier[] = { "Saw", "Square", "Strings", "Noise", "Sidechain" };
+static const char* const kVocDelay[]   = { "1 ms", "3 ms", "6 ms" };
 static const char* const kVocHarmony[] = { "One Note", "Octave", "Fifth", "Triad", "Seventh" };
 #define VNOTES 7u       /* carriers with notes */
 static const RataFxParamDesc kVocParams[] = {
@@ -427,7 +428,8 @@ static const RataFxParamDesc kVocParams[] = {
     NUMW(RATA_FXW_RANGE, "voice_low", "Lowest Note", "Hz", 0, 1, 65.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, -1, 0, "Listening"),
     NUMW(RATA_FXW_RANGE_HI, "voice_high", "Highest Note", "Hz", 0, 1, 1100.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, -1, 0, NULL),
     NUM("reference", "Reference A4", "Hz", 1, 0, 440.0f, 415.0f, 466.0f, 390.0f, 494.0f, RATA_VOC_P_CARRIER, VNOTES, NULL),
-    NUM("level", "Level", "dB", 1, 0, 0.0f, -24.0f, 24.0f, -60.0f, 48.0f, -1, 0, "Output"),
+    CHO("latency", "Delay", kVocDelay, 1, -1, 0, "Output"),
+    NUM("level", "Level", "dB", 1, 0, 0.0f, -24.0f, 24.0f, -60.0f, 48.0f, -1, 0, NULL),
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
 typedef char kChkAtn[(NCH(kAtnParams) == RATA_ATN_COUNT && NCH(kVocParams) == RATA_VOC_P_COUNT) ? 1 : -1];

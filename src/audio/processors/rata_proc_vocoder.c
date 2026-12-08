@@ -66,6 +66,7 @@ void rata_voc_process(void* p, const RataNode* nd, float* lr, uint32_t n, const 
     q.ref        = v[RATA_VOC_P_REF];
     q.lo_hz      = v[RATA_VOC_P_LO];
     q.hi_hz      = v[RATA_VOC_P_HI];
+    q.delay      = (int)(v[RATA_VOC_P_DELAY] + 0.5f);
     q.gain       = powf(10.0f, v[RATA_VOC_P_LEVEL] / 20.0f);
     const float mix = rata_proc_clampf(v[RATA_VOC_P_MIX] * 0.01f, 0.0f, 1.0f), ks = rata_coef_ms(15.0f, (float)d->sr);
     if (!d->s_init) { d->s_mix = mix; d->s_init = true; }

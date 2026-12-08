@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #define RATA_VOCODER_BANDS 48       /* at most */
+#define RATA_VOCODER_DELAYS 3       /* 1, 3 and 6 ms */
 
 typedef enum RataVocCarrier { RATA_VOC_SAW = 0, RATA_VOC_SQUARE, RATA_VOC_STRINGS, RATA_VOC_NOISE, RATA_VOC_SIDECHAIN } RataVocCarrier;
 typedef enum RataVocHarmony { RATA_VOC_ONE = 0, RATA_VOC_OCTAVE, RATA_VOC_FIFTH, RATA_VOC_TRIAD, RATA_VOC_SEVENTH } RataVocHarmony;
@@ -31,6 +32,7 @@ typedef struct RataVocoderParams {
     float    ref;           /* A4, Hz */
     float    lo_hz, hi_hz;  /* where the voice is looked for */
     float    gain;          /* linear */
+    int      delay;         /* 0 .. RATA_VOCODER_DELAYS - 1: how long the mouth of the instrument may take to follow the voice */
 } RataVocoderParams;
 
 typedef struct RataVocoderStatus {
