@@ -9,7 +9,7 @@ static void init_scalars(RataProcState* d)
 {
     d->last_midi      = -1;
     d->tuner_midi     = -1;
-    d->at_status_midi = -1;
+    d->notes.note     = -1;
     d->inited         = true;
 }
 
@@ -18,7 +18,7 @@ void rata_proc_state_reset(RataProcState* d)
     memset(d, 0, sizeof(*d));
     d->last_midi      = -1;
     d->tuner_midi     = -1;
-    d->at_status_midi = -1;
+    d->notes.note     = -1;
     d->inited         = true;
 }
 
@@ -66,6 +66,8 @@ static void fx_idle(RataProcState* d)
     rata_fx_dsp_bypass(d->fx);
     d->comp_gr_db = d->lim_gr_db = 0.0f;
     d->dyn_in_db = -120.0f;
+    memset(&d->notes, 0, sizeof(d->notes));
+    d->notes.note = -1;
 }
 
 void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx)
@@ -99,7 +101,6 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     bool  on = !nd->bypass, ready = true, fx = false;
     float mix = 1.0f;
     switch (type) {
-    case RATA_APROC_AUTOTUNE: on = on && nd->at_on;    ready = d->autotune != NULL;    mix = nd->at_mix;    break;
     case RATA_APROC_VIBRATO:  on = on && nd->vib_on;   ready = d->vib_pitch_l != NULL; mix = nd->vib_mix;   break;
     default:
         if (!rata_fx_is_fx(type)) return;
@@ -114,7 +115,6 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     if (!ready) d->on_fade = 0.0f;
     if (!ready || !fade_step(d, on, step, ctx->sr, &from, &to)) {
         switch (type) {
-        case RATA_APROC_AUTOTUNE: rata_proc_autotune_bypass(d); break;
         case RATA_APROC_VIBRATO:  rata_proc_vibrato_bypass(d);  break;
         default:                  if (fx) fx_idle(d);           break;
         }
@@ -125,11 +125,11 @@ void rata_proc_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t
     bool keep = ctx->dry_tmp && (mix < 0.9999f || from < 0.9999f || to < 0.9999f);
     if (keep) memcpy(ctx->dry_tmp, lr, step * 2u * sizeof(float));
     switch (type) {
-    case RATA_APROC_AUTOTUNE: rata_proc_autotune_process(d, nd, lr, step, ctx);    break;
     case RATA_APROC_VIBRATO:  rata_proc_vibrato_process(d, nd, lr, step, ctx->sr); break;
     default: {
         float in_db, gr_db;
-        rata_fx_dsp_process(d->fx, nd, lr, step, ctx->sc);
+        rata_fx_dsp_process(d->fx, nd, lr, step, ctx);
+        rata_fx_dsp_notes(d->fx, &d->notes);
         if (rata_fx_dsp_meters(d->fx, &in_db, &gr_db)) {
             d->dyn_in_db = in_db;
             if (type == RATA_APROC_COMPRESSOR) d->comp_gr_db = gr_db;

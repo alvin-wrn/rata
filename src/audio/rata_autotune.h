@@ -1,30 +1,46 @@
 #ifndef RATA_AUTOTUNE_H
 #define RATA_AUTOTUNE_H
 
-#include "../common/rata_types.h"
-#include "rata_midi.h"
-#include <stdint.h>
+/* Auto-Tune: puts what is sung or played on the notes it is given. The sound is never taken apart
+   into a spectrum and rebuilt: it is played back a little faster or slower, and whole periods are
+   skipped or repeated to keep in time. */
+
 #include <stdbool.h>
+#include <stdint.h>
+
+#define RATA_AUTOTUNE_DELAYS 3      /* 3, 6 and 12 ms */
+
+typedef enum RataAtListen { RATA_AT_LISTEN_AUTO = 0, RATA_AT_LISTEN_VOICE, RATA_AT_LISTEN_CHORDS } RataAtListen;
+
+typedef struct RataAutotuneParams {
+    uint32_t notes[4];      /* where the pitch may go: 128 bits, by MIDI note. None: nothing moves. */
+    float    tune;          /* 0..1: how far each note is brought to its place */
+    float    steady;        /* 0..1: how much of the movement within a note goes (vibrato, drift) */
+    float    speed_ms;      /* time to get there */
+    float    hold;          /* 0..1: how hard it is to leave a note for the next */
+    float    ref;           /* A4, Hz */
+    float    lo_hz, hi_hz;  /* where the voice is looked for */
+    bool     keep;          /* formants stay */
+    float    formant;       /* and move by these semitones */
+    int      listen;        /* RataAtListen */
+    int      delay;         /* 0 .. RATA_AUTOTUNE_DELAYS - 1 */
+} RataAutotuneParams;
+
+typedef struct RataAutotuneStatus {
+    float in;               /* MIDI note of what comes in, 0 = none */
+    float out;              /* and of what goes out */
+    int   note;             /* note it is taken to, -1 = none */
+    float shift;            /* semitones, also for chords */
+    bool  chord;
+} RataAutotuneStatus;
 
 typedef struct RataAutotune RataAutotune;
 
 RataAutotune* rata_autotune_create(uint32_t sample_rate);
 void          rata_autotune_destroy(RataAutotune* at);
 void          rata_autotune_reset(RataAutotune* at);
-void          rata_autotune_set_params(RataAutotune* at, RataAtMode mode, int key,
-                                       RataAtScale scale, float strictness, uint16_t note_mask);
-void          rata_autotune_set_midi_cfg(RataAutotune* at, float trig_db, float wait_s);
-void          rata_autotune_set_midi_seq(RataAutotune* at, const RataMidiSeq* seq);
-void          rata_autotune_set_midi_ch(RataAutotune* at, int ch);   /* MIDI file: 1 .. 16, 0 = all but the drums */
-void          rata_autotune_process_stereo_ext(RataAutotune* at, float* lr, uint32_t frames, const uint32_t ext_notes[4]);
-void          rata_autotune_process_stereo(RataAutotune* at, float* lr, uint32_t frames);
-void          rata_autotune_get_status(const RataAutotune* at, bool* out_playing, int* out_target_midi, bool* out_has_file);
-
-/* Utility helpers exposed for tests and UI */
-uint16_t       rata_autotune_scale_mask(RataAtScale scale);
-float          rata_autotune_quantize_midi(float midi, RataAtMode mode, int key, RataAtScale scale, uint16_t note_mask);
-const wchar_t* rata_autotune_mode_name(RataAtMode mode);
-const wchar_t* rata_autotune_key_name(int key);
-const wchar_t* rata_autotune_scale_name(RataAtScale scale);
+void          rata_autotune_process(RataAutotune* at, const RataAutotuneParams* q, float* lr, uint32_t frames);
+uint32_t      rata_autotune_latency(int delay, uint32_t sr);
+void          rata_autotune_status(const RataAutotune* at, RataAutotuneStatus* o);
 
 #endif /* RATA_AUTOTUNE_H */

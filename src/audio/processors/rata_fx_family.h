@@ -7,6 +7,9 @@
 
 #include "rata_fxdsp.h"
 #include "../../common/rata_fx.h"
+#include "../rata_notesrc.h"
+
+struct RataProcCtx;
 
 void* rata_drive_create(int proc_type, uint32_t sr);
 void  rata_drive_destroy(void* p);
@@ -108,6 +111,19 @@ void  rata_ptx_destroy(void* p);
 void  rata_ptx_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
 void  rata_ptx_reset(void* p);
 uint32_t rata_ptx_latency(const RataFxSettings* fx, uint32_t sr);
+
+void* rata_atn_create(uint32_t sr);
+void  rata_atn_destroy(void* p);
+void  rata_atn_process(void* p, const RataNode* nd, float* lr, uint32_t step, const struct RataProcCtx* ctx);
+void  rata_atn_reset(void* p);
+uint32_t rata_atn_latency(const RataFxSettings* fx, uint32_t sr);
+void  rata_atn_status(const void* p, RataNoteStatus* o);
+
+void* rata_voc_create(uint32_t sr);
+void  rata_voc_destroy(void* p);
+void  rata_voc_process(void* p, const RataNode* nd, float* lr, uint32_t step, const struct RataProcCtx* ctx);
+void  rata_voc_reset(void* p);
+void  rata_voc_status(const void* p, RataNoteStatus* o);
 
 void* rata_dns_create(uint32_t sr);
 void  rata_dns_destroy(void* p);

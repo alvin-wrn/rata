@@ -250,6 +250,23 @@ enum { RATA_DNS_C_WEIGHT = 0, RATA_DNS_C_COUNT };
 /* Pitch: moves the partials of the spectrum; formants can stay or move on their own */
 enum { RATA_PTX_SHIFT = 0, RATA_PTX_KEEP, RATA_PTX_FORMANT, RATA_PTX_DELAY, RATA_PTX_MIX, RATA_PTX_COUNT };
 
+/* Auto-Tune and Vocoder. Their notes come from the at_* settings of the node; PLAYED follows at_mode
+   (1: a MIDI file, a device or the keyboard plays them) and is not shown. */
+enum {
+    RATA_ATN_PLAYED = 0, RATA_ATN_TUNE, RATA_ATN_STEADY, RATA_ATN_SPEED, RATA_ATN_HOLD, RATA_ATN_OCTAVE,
+    RATA_ATN_KEEP, RATA_ATN_FORMANT,
+    RATA_ATN_LISTEN, RATA_ATN_LO, RATA_ATN_HI, RATA_ATN_REF,
+    RATA_ATN_DELAY, RATA_ATN_MIX, RATA_ATN_COUNT
+};
+enum {
+    RATA_VOC_P_PLAYED = 0, RATA_VOC_P_CARRIER, RATA_VOC_P_SPREAD, RATA_VOC_P_EVEN, RATA_VOC_P_HARMONY, RATA_VOC_P_OCTAVE,
+    RATA_VOC_P_FOLLOW, RATA_VOC_P_GLIDE,
+    RATA_VOC_P_BANDS, RATA_VOC_P_FORMANT, RATA_VOC_P_CONSONANTS, RATA_VOC_P_CLEAN, RATA_VOC_P_ATTACK, RATA_VOC_P_RELEASE,
+    RATA_VOC_P_LO, RATA_VOC_P_HI, RATA_VOC_P_REF,
+    RATA_VOC_P_LEVEL, RATA_VOC_P_MIX, RATA_VOC_P_COUNT
+};
+typedef char RataChkPlayed[(int)RATA_ATN_PLAYED == (int)RATA_VOC_P_PLAYED ? 1 : -1];
+
 /* Gate: downward expander (threshold, ratio, knee, range) with a hysteresis that keeps it open,
    attack / hold / release, filtered detector, lookahead. A high ratio is a gate, a low one a
    gentle expander. */

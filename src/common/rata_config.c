@@ -329,6 +329,24 @@ static bool load_old_pitch_key(RataNode* nd, const char* k, const char* v) {
     return true;
 }
 
+/* The keys of the first Auto-Tune. Strictness was one control for how far, how fast and how steady,
+   and it went to the octave that was played. */
+static bool load_old_autotune_key(RataNode* nd, const char* k, const char* v) {
+    bool on = strcmp(k, "at_on") == 0, strict = strcmp(k, "at_strictness") == 0;
+    if (!on && !strict && strcmp(k, "at_mix") != 0) return false;
+    if (nd->kind != RATA_NODE_AUDIO_PROC || nd->proc_type != RATA_APROC_AUTOTUNE) return true;
+    const RataFxDef* def = rata_node_fx_def(nd);
+    if (on) nd->fx.on = parse_bool(v);
+    else if (strict) {
+        float s = parse_clamped(v, 0.0f, 1.0f, 0.8f);
+        rata_fx_set_value(&nd->fx, def, RATA_ATN_TUNE,   fminf(s * 125.0f, 100.0f));
+        rata_fx_set_value(&nd->fx, def, RATA_ATN_STEADY, fmaxf((s - 0.6f) * 250.0f, 0.0f));
+        rata_fx_set_value(&nd->fx, def, RATA_ATN_SPEED,  (1.0f - s) * 200.0f);
+        rata_fx_set_value(&nd->fx, def, RATA_ATN_OCTAVE, 0.0f);
+    } else rata_fx_set_value(&nd->fx, def, RATA_ATN_MIX, parse_mix_val(v) * 100.0f);
+    return true;
+}
+
 static void load_node_key_inner(RataNode* nd, const char* k, const char* v);
 
 static void load_node_key(RataNode* nd, const char* k, const char* v) {
@@ -368,14 +386,11 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     /* Tuner */
     else if (strcmp(k, "tuner_on") == 0)       nd->tuner_on = parse_bool(v);
     else if (strcmp(k, "tuner_ref") == 0)      nd->tuner_ref = parse_clamped(v, 390.0f, 494.0f, 440.0f);
-    /* Auto-Tune */
-    else if (strcmp(k, "at_on") == 0)          nd->at_on = parse_bool(v);
-    else if (strcmp(k, "at_mode") == 0)        { int am = atoi(v); nd->at_mode = (am >= 0 && am < RATA_AT_MODE_COUNT) ? (RataAtMode)am : RATA_AT_CHROMATIC; }
+    /* Auto-Tune and Vocoder: their notes */
+    else if (strcmp(k, "at_mode") == 0)        { int am = atoi(v); rata_node_set_at_mode(nd, (am >= 0 && am < RATA_AT_MODE_COUNT) ? (RataAtMode)am : RATA_AT_CHROMATIC); }
     else if (strcmp(k, "at_key") == 0)         { int ak = atoi(v) % 12; if (ak < 0) ak += 12; nd->at_key = ak; }
     else if (strcmp(k, "at_scale") == 0)       { int sc = atoi(v); if (sc >= 0 && sc < RATA_SCALE_COUNT) nd->at_scale = (RataAtScale)sc; }
-    else if (strcmp(k, "at_strictness") == 0)  nd->at_strictness = parse_clamped(v, 0.0f, 1.0f, 0.8f);
     else if (strcmp(k, "at_mask") == 0)        { uint32_t m = (uint32_t)atoi(v) & 0x0FFFu; nd->at_note_mask = (m != 0u) ? (uint16_t)m : 0x0FFFu; }
-    else if (strcmp(k, "at_mix") == 0)         nd->at_mix = parse_mix_val(v);
     else if (strcmp(k, "at_midi_path") == 0)   utf8_to_wide(v, nd->at_midi_path, 260);
     else if (strcmp(k, "at_midi_trig") == 0)   nd->at_midi_trig_db = parse_clamped(v, -60.0f, 0.0f, -40.0f);
     else if (strcmp(k, "at_midi_wait") == 0)   nd->at_midi_wait_s = parse_clamped(v, 0.05f, 5.0f, 1.0f);
@@ -394,8 +409,9 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "vib_trig") == 0)       nd->vib_trig_db = parse_clamped(v, -60.0f, 0.0f, -40.0f);
     else if (strcmp(k, "vib_wait") == 0)       nd->vib_wait_s = parse_clamped(v, 0.05f, 5.0f, 1.0f);
     else if (strcmp(k, "vib_mix") == 0)        nd->vib_mix = parse_mix_val(v);
-    /* Pitch */
+    /* Pitch, Auto-Tune */
     else if (load_old_pitch_key(nd, k, v)) {}
+    else if (load_old_autotune_key(nd, k, v)) {}
     /* EQ */
     else if (parse_curve_key(&nd->eq, "eq_", k, v, false)) {}
     else if (load_fx_key(nd, k, v)) {}
@@ -1082,9 +1098,9 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
             fprintf(f, "tuner_on=%d\ntuner_ref=%.2f\n", nd->tuner_on ? 1 : 0, nd->tuner_ref);
             break;
         case RATA_APROC_AUTOTUNE:
-            fprintf(f, "at_on=%d\nat_mode=%d\nat_key=%d\nat_scale=%d\nat_strictness=%.3f\nat_mask=%u\nat_mix=%.3f\n",
-                    nd->at_on ? 1 : 0, (int)nd->at_mode, nd->at_key, (int)nd->at_scale, nd->at_strictness,
-                    (unsigned)nd->at_note_mask, nd->at_mix);
+        case RATA_APROC_VOCODER:
+            save_fx(f, nd);
+            fprintf(f, "at_mode=%d\nat_key=%d\nat_scale=%d\nat_mask=%u\n", (int)nd->at_mode, nd->at_key, (int)nd->at_scale, (unsigned)nd->at_note_mask);
             wide_to_utf8(nd->at_midi_path, u8, sizeof(u8));
             fprintf(f, "at_midi_path=%s\nat_midi_trig=%.2f\nat_midi_wait=%.2f\nat_midi_in=%s\nat_kbd_oct=%d\n",
                     u8, nd->at_midi_trig_db, nd->at_midi_wait_s, nd->at_midi_in_name, nd->at_kbd_oct);
@@ -1531,17 +1547,11 @@ bool rata_preset_path_for(const char* name, wchar_t* out, size_t cap) {
     return true;
 }
 
-bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool* sel_notes, const wchar_t* path) {
-    if (!st || !path) return false;
-    int remap[RATA_MAX_NODES];
-    int n_nodes = 0;
-    float ox = 1e30f, oy = 1e30f;
-    /* A selected Variant node brings its whole variant: every position, Variant In and Out.
-       Other selected nodes come alone (taken out of the variant whose inside is open). */
-    bool var_in[RATA_MAX_VARIANTS];
-    bool strip[RATA_MAX_NODES];
-    memset(var_in, 0, sizeof(var_in));
-    memset(strip, 0, sizeof(strip));
+/* A selected Variant node brings its whole variant: every position, Variant In and Out.
+   Other selected nodes come alone (taken out of the variant whose inside is open). */
+int rata_preset_numbers(const RataAppState* st, const bool* sel_nodes, int* num, bool* var_in) {
+    int n = 0;
+    memset(var_in, 0, RATA_MAX_VARIANTS * sizeof(bool));
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
         const RataNode* nd = &st->nodes[i];
         int v = (int)nd->var_ref - 1;
@@ -1549,19 +1559,35 @@ bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool*
             v >= 0 && v < RATA_MAX_VARIANTS && st->variants[v].used) var_in[v] = true;
     }
     for (int i = 0; i < RATA_MAX_NODES; ++i) {
-        remap[i] = -1;
+        num[i] = -1;
         const RataNode* nd = &st->nodes[i];
         if (!nd->used && !nd->parked) continue;
         int v = (int)nd->variant - 1, r = (int)nd->var_ref - 1;
         bool whole = (v >= 0 && v < RATA_MAX_VARIANTS && var_in[v]) || (r >= 0 && r < RATA_MAX_VARIANTS && var_in[r]);
         bool alone = !whole && nd->used && sel_nodes && sel_nodes[i] && !rata_variant_is_special(nd->kind);
-        if (!whole && !alone) continue;
-        remap[i] = n_nodes++;
-        strip[i] = alone && nd->variant != 0;
+        if (whole || alone) num[i] = n++;
+    }
+    return n;
+}
+
+bool rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool* sel_notes, const wchar_t* path) {
+    if (!st || !path) return false;
+    int remap[RATA_MAX_NODES];
+    int n_nodes = 0;
+    float ox = 1e30f, oy = 1e30f;
+    bool var_in[RATA_MAX_VARIANTS];
+    bool strip[RATA_MAX_NODES];
+    memset(strip, 0, sizeof(strip));
+    n_nodes = rata_preset_numbers(st, sel_nodes, remap, var_in);
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        const RataNode* nd = &st->nodes[i];
+        if (remap[i] < 0) continue;
+        strip[i] = nd->variant != 0 && !var_in[nd->variant - 1];
         if (nd->variant != 0 && !strip[i]) continue;   /* inside a variant: moves with it, not the corner */
         if (nd->x < ox) ox = nd->x;
         if (nd->y < oy) oy = nd->y;
-    }    int n_map = 0;
+    }
+    int n_map = 0;
     for (int i = 0; i < RATA_MAX_NOTES; ++i) {
         const RataNote* n = &st->notes[i];
         if (!n->used || n->kind != RATA_NOTE_MAP || !sel_notes || !sel_notes[i]) continue;

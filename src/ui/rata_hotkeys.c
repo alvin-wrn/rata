@@ -1,8 +1,10 @@
 #include "ui/rata_hotkeys.h"
+#include "common/rata_node.h"
 #include "common/rata_variant.h"
 
 #include <stdio.h>
 #include <string.h>
+
 void rata_hotkey_name(uint16_t hk, wchar_t* out, int cap) {
     unsigned vk = hk & 0xFFu, mods = hk >> 8;
     wchar_t key[48] = L"";
@@ -159,11 +161,11 @@ bool rata_hotkey_owner(const RataAppState* st, uint16_t hk, const RataHotkeyOwne
         if (out) { out->kind = RATA_HKO_VIEW; out->a = i; out->b = 1; }
         return true;
     }
-    /* The QWERTY piano of an Auto-Tune node in Keyboard mode */
+    /* The QWERTY piano of an Auto-Tune or Vocoder in Keyboard mode */
     if (piano_takes(hk)) {
         for (int i = 0; i < RATA_MAX_NODES; ++i) {
             const RataNode* nd = &st->nodes[i];
-            if (!nd->used || !nd->at_on || nd->at_mode != RATA_AT_KEYBOARD) continue;
+            if (!rata_node_plays_keyboard(nd)) continue;
             snprintf(desc, (size_t)cap, "the keyboard piano of %s", nd->name);
             if (out) { out->kind = RATA_HKO_PIANO; out->a = i; out->b = -1; }
             return true;

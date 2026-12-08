@@ -2,7 +2,7 @@
 #define RATA_HOTKEYS_H
 
 /* Keys RATA listens to: Layout view keys (vid_hotkey of a wire or port wire into a Layout),
-   variant position keys and the QWERTY piano of Auto-Tune nodes in Keyboard mode. One key,
+   variant position keys and the QWERTY piano of Auto-Tune and Vocoder nodes in Keyboard mode. One key,
    one job: before a key is given to something, rata_hotkey_owner says who holds it already.
    Key format: low byte virtual key, high byte MOD_ALT / MOD_CONTROL / MOD_SHIFT. */
 
@@ -23,7 +23,7 @@ typedef enum RataHotkeyOwnerKind {
     RATA_HKO_NONE = 0,
     RATA_HKO_VIEW,       /* a = wire (b = 0) or port wire (b = 1) */
     RATA_HKO_POSITION,   /* a = variant slot, b = position */
-    RATA_HKO_PIANO       /* a = Auto-Tune node */
+    RATA_HKO_PIANO       /* a = Auto-Tune or Vocoder node */
 } RataHotkeyOwnerKind;
 
 typedef struct RataHotkeyOwner {

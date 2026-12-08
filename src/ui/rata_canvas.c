@@ -727,7 +727,8 @@ static void draw_pin_tip(RataSurface* s, RECT vp, const RataAppState* st, const 
     if (!rata_canvas_get_pin_pos(st, vp, ov->hov_pin_node, true, 2, &px, &py)) return;
     const int      pt  = st->nodes[ov->hov_pin_node].proc_type;
     const wchar_t* tip = pt == RATA_APROC_DIAGNOSIS ? L"Reference: the sound before the path that is measured"
-                         : pt == RATA_APROC_MATCH ? L"The second sound: the target, or the base" : L"Sidechain: this sound controls the gain";
+                         : pt == RATA_APROC_MATCH ? L"The second sound: the target, or the base"
+                         : pt == RATA_APROC_VOCODER ? L"The instrument, when it is set to Sidechain" : L"Sidechain: this sound controls the gain";
     SIZE sz = { 0, 0 };
     HGDIOBJ of = SelectObject(s->hdc, f_sm);
     GetTextExtentPoint32W(s->hdc, tip, (int)wcslen(tip), &sz);

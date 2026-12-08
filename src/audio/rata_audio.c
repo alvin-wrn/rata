@@ -97,7 +97,6 @@ typedef struct NodeDsp {             /* heavy instances of one Audio Processor n
     int           refs;
     uint32_t      uid, sr;
     int           type;
-    RataAutotune* at;
     RataPitch    *vib_l, *vib_r;
     RataFxDsp*    fx;
     float*        tuner;
@@ -425,7 +424,6 @@ static void midi_put(RataAudioEngine* eng, MidiDev* m)
 static void dsp_put(NodeDsp* d)
 {
     if (!d || --d->refs > 0) return;
-    if (d->at)      rata_autotune_destroy(d->at);
     if (d->vib_l)   rata_pitch_destroy(d->vib_l);
     if (d->vib_r)   rata_pitch_destroy(d->vib_r);
     if (d->fx)      rata_fx_dsp_destroy(d->fx);
@@ -491,7 +489,6 @@ static NodeDsp* dsp_make(const RataNode* nd, uint32_t uid, uint32_t sr)
     d->sr   = sr;
     d->type = nd->proc_type;
     switch (nd->proc_type) {
-    case RATA_APROC_AUTOTUNE: d->at = rata_autotune_create(sr); break;
     case RATA_APROC_VIBRATO:  d->vib_l = rata_pitch_create(sr); d->vib_r = rata_pitch_create(sr); break;
     case RATA_APROC_TUNER:    d->tuner = (float*)calloc(RATA_PROC_TUNER_RING, sizeof(float)); break;
     default:
@@ -874,8 +871,8 @@ static Graph* graph_build(RataAudioEngine* eng, Snap* snap, uint32_t sr)
             key.ch_pair = nd->kind == RATA_NODE_APP ? 0u : nd->ch_pair;
             wcsncpy(key.dev_id, nd->dev_id, 255);
         }
-        const bool at   = nd->kind == RATA_NODE_AUDIO_PROC && nd->proc_type == RATA_APROC_AUTOTUNE;
-        const bool midi = at && nd->at_on && nd->at_mode == RATA_AT_MIDI_IN;
+        const bool at   = rata_node_has_notes(nd);
+        const bool midi = at && nd->fx.on && nd->at_mode == RATA_AT_MIDI_IN;
         gn->so = io_request(eng, gn->slot, dev ? &key : NULL, midi ? nd->at_midi_in_name : NULL, &gn->md);
 
         if (nd->kind == RATA_NODE_AUDIO_PROC) {
@@ -1347,7 +1344,6 @@ static DWORD WINAPI io_thread_proc(LPVOID param)
 
 static void clear_instances(RataProcState* d)
 {
-    d->autotune = NULL;
     d->vib_pitch_l = d->vib_pitch_r = NULL;
     d->fx         = NULL;
     d->tuner_ring = NULL;
@@ -1363,7 +1359,7 @@ static void reset_state(RataProcState* d)
     d->loud.armed = false;
     d->last_midi  = -1;
     InterlockedExchange(&d->tuner_midi, -1);
-    InterlockedExchange(&d->at_status_midi, -1);
+    d->notes.note = -1;
 }
 
 static void adopt_graph(RataAudioEngine* eng, Graph* g)
@@ -1402,16 +1398,11 @@ static void adopt_graph(RataAudioEngine* eng, Graph* g)
             eng->gain[i]  = 0.0f;
             clear_instances(d);
             if (n->dsp) {
-                d->autotune    = n->dsp->at;
                 d->vib_pitch_l = n->dsp->vib_l;
                 d->vib_pitch_r = n->dsp->vib_r;
                 d->fx          = n->dsp->fx;
                 d->tuner_ring  = n->dsp->tuner;
             }
-        }
-        if (d->autotune) {
-            rata_autotune_set_midi_seq(d->autotune, n->seq ? n->seq->seq : NULL);
-            rata_autotune_set_midi_ch(d->autotune, n->nd->at_midi_ch);
         }
     }
     eng->cur = g;
@@ -1522,7 +1513,8 @@ static void process_proc(RataAudioEngine* eng, const Graph* g, const GNode* n, c
     ctx.sr      = g->sr;
     ctx.dry_tmp = eng->dry_tmp;
     ctx.sc      = sc;
-    if (nd->proc_type == RATA_APROC_AUTOTUNE) {
+    if (rata_node_has_notes(nd)) {
+        ctx.seq = n->seq ? n->seq->seq : NULL;
         for (int w = 0; w < 4; ++w) {
             if (nd->at_mode == RATA_AT_KEYBOARD) {
                 ctx.ext_notes[w] = (uint32_t)lget(&eng->kbd_notes[i][w]);
@@ -1982,15 +1974,11 @@ bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi
     return (m >= 0);
 }
 
-bool rata_audio_get_node_autotune_status(RataAudioEngine* eng, int node_idx, bool* out_playing, int* out_target_midi, bool* out_has_file)
+void rata_audio_get_node_notes(RataAudioEngine* eng, int node_idx, RataNoteStatus* out)
 {
-    const RataProcState* d = slot_ok(eng, node_idx) ? &eng->dsp[node_idx] : NULL;
-    bool pl = d && lget(&d->at_status_playing) != 0;
-    int  tm = d ? (int)lget(&d->at_status_midi) : -1;
-    if (out_playing)     *out_playing = pl;
-    if (out_target_midi) *out_target_midi = tm;
-    if (out_has_file)    *out_has_file = d && lget(&d->at_status_has_file) != 0;
-    return (tm >= 0 || pl);
+    memset(out, 0, sizeof(*out));
+    out->note = -1;
+    if (slot_ok(eng, node_idx)) *out = eng->dsp[node_idx].notes;
 }
 
 void rata_audio_set_kbd_note(RataAudioEngine* eng, int node_idx, int midi_note, bool down)

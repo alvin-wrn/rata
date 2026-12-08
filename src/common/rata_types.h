@@ -127,7 +127,8 @@ typedef enum RataAudioProcType {
     RATA_APROC_PITCH      = 25, /* Spectral shifter, formants */
     RATA_APROC_DIAGNOSIS  = 26, /* Analyzer: what is wrong with the sound, and the chain that repairs it */
     RATA_APROC_MATCH      = 27, /* Analyzer: the chain that gives one sound the tone of another */
-    RATA_APROC_COUNT      = 28
+    RATA_APROC_VOCODER    = 28, /* An instrument with the mouth of a voice */
+    RATA_APROC_COUNT      = 29
 } RataAudioProcType;
 
 typedef enum RataVideoProcType {
@@ -379,13 +380,11 @@ typedef struct RataNode {
        its *_on flag is the processor's bypass switch (true = active). */
     bool         tuner_on;
     float        tuner_ref;       /* A4 in Hz, 390..494 (default 440) */
-    bool         at_on;
-    RataAtMode   at_mode;
+    /* Auto-Tune and Vocoder: where their notes come from (the rest is in fx) */
+    RataAtMode   at_mode;       /* set with rata_node_set_at_mode */
     int          at_key;        /* 0..11 (C..B) */
     RataAtScale  at_scale;      /* 0..RATA_SCALE_COUNT-1 */
-    float        at_strictness; /* 0.0f..1.0f */
     uint16_t     at_note_mask;  /* 12-bit mask of enabled pitch classes C..B (default 0x0FFFu) */
-    float        at_mix;        /* 0.0f..1.0f */
     wchar_t      at_midi_path[260];
     float        at_midi_trig_db; /* -60.0f..0.0f (default -40.0f) */
     float        at_midi_wait_s;  /* 0.05f..5.0f (default 1.0f) */
@@ -522,7 +521,7 @@ typedef struct RataNode {
     /* Input, Loopback and Output: device channels used as L and R. 0 = Auto (the first two; a
        loopback of a surround device folds all of them into stereo), n = channels 2n-1 and 2n */
     uint8_t             ch_pair;
-    /* Auto-Tune, MIDI file and MIDI input: channel listened to, 0 = all (a file's drums left out) */
+    /* Auto-Tune and Vocoder, MIDI file and MIDI input: channel listened to, 0 = all (a file's drums left out) */
     uint8_t             at_midi_ch;
 } RataNode;
 

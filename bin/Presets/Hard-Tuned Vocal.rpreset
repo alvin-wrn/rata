@@ -31,7 +31,9 @@ y=208.0
 at_mode=1
 at_key=0
 at_scale=5
-at_strictness=1
+fx_tune=100.0000,0.0000,100.0000
+fx_steady=100.0000,0.0000,100.0000
+fx_speed=0.0000,0.0000,400.0000
 [node 3]
 kind=7
 proc_type=5
@@ -188,4 +190,4 @@ y=0
 w=270
 h=183
 title=Hard-Tuned Vocal
-text=Set Auto-Tune › Key and Scale to your song (it starts in C minor). Less Strictness sounds natural.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.
+text=Set Auto-Tune › Key and Scale to your song (it starts in C minor). More Speed and less Steady sound natural.\n\nThe output starts muted so the speakers don't howl: put headphones on, then right-click it › Unmute.

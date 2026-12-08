@@ -79,6 +79,9 @@ bool  rata_preset_save(const RataAppState* st, const bool* sel_nodes, const bool
 
 /* Heap copy (free() it), NULL when the file cannot be read or is not a preset */
 RataPreset* rata_preset_load(const wchar_t* path);
+/* The number rata_preset_save gives each node of st (-1: left out) and the variants that come
+   whole (RATA_MAX_VARIANTS entries). Returns how many nodes. */
+int   rata_preset_numbers(const RataAppState* st, const bool* sel_nodes, int* num, bool* var_in);
 bool  rata_preset_set_category(const wchar_t* path, int cat);            /* -1: none */
 
 /* Copies the presets that come with RATA and were never copied before */

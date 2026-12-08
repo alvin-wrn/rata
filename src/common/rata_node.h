@@ -44,10 +44,24 @@ static inline bool rata_node_can_bypass(const RataNode* nd) {
 }
 
 /* Nodes with a Sidechain input (audio pin 2): what arrives there only steers them. In a Diagnosis it is
-   the reference the sound is compared with, in a Match the second sound. */
+   the reference the sound is compared with, in a Match the second sound, in a Vocoder the instrument. */
 static inline bool rata_node_has_sidechain(const RataNode* nd) {
     return nd->kind == RATA_NODE_AUDIO_PROC &&
-           (nd->proc_type == RATA_APROC_COMPRESSOR || nd->proc_type == RATA_APROC_GATE || rata_aproc_is_adviser(nd->proc_type));
+           (nd->proc_type == RATA_APROC_COMPRESSOR || nd->proc_type == RATA_APROC_GATE || nd->proc_type == RATA_APROC_VOCODER ||
+            rata_aproc_is_adviser(nd->proc_type));
+}
+
+/* Nodes that take notes (at_*): all, a scale, a MIDI file or device, the keyboard */
+static inline bool rata_node_has_notes(const RataNode* nd) {
+    return nd->kind == RATA_NODE_AUDIO_PROC && (nd->proc_type == RATA_APROC_AUTOTUNE || nd->proc_type == RATA_APROC_VOCODER);
+}
+static inline void rata_node_set_at_mode(RataNode* nd, RataAtMode m) {
+    nd->at_mode = m;
+    if (rata_node_has_notes(nd)) nd->fx.val[RATA_ATN_PLAYED] = m >= RATA_AT_MIDI_FILE ? 1.0f : 0.0f;
+}
+/* Its notes come from the computer's keyboard now */
+static inline bool rata_node_plays_keyboard(const RataNode* nd) {
+    return nd->used && rata_node_has_notes(nd) && nd->fx.on && nd->at_mode == RATA_AT_KEYBOARD;
 }
 
 /* File and Stream exports: the destinations encoders feed */
@@ -75,7 +89,7 @@ static inline const char* rata_audio_proc_name(int t) {
         "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain",
         "Overdrive", "Distortion", "Fuzz", "Delay", "Reverb", "Mic Placement", "Transient Shaper",
         "Waveform", "Spectrum", "Stereo", "Loudness", "Tonality",
-        "Gate", "Modulation", "Filter", "Noise Reduction", "Pitch", "Diagnosis", "Match"
+        "Gate", "Modulation", "Filter", "Noise Reduction", "Pitch", "Diagnosis", "Match", "Vocoder"
     };
     return (t >= 0 && t < RATA_APROC_COUNT) ? names[t] : "Processor";
 }
@@ -176,13 +190,10 @@ static inline void rata_node_init_defaults(RataNode* nd) {
 
     nd->tuner_on        = proc && pt == RATA_APROC_TUNER;
     nd->tuner_ref       = 440.0f;
-    nd->at_on           = proc && pt == RATA_APROC_AUTOTUNE;
     nd->at_mode         = RATA_AT_CHROMATIC;
     nd->at_key          = 0;
     nd->at_scale        = RATA_SCALE_IONIAN;
-    nd->at_strictness   = 0.80f;
     nd->at_note_mask    = 0x0FFFu;
-    nd->at_mix          = 1.0f;
     nd->at_midi_path[0] = L'\0';
     nd->at_midi_trig_db = -40.0f;
     nd->at_midi_wait_s  = 1.0f;

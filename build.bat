@@ -41,7 +41,10 @@ echo [RATA] Building bin\rata.exe...
     src\audio\rata_devices.c ^
     src\audio\rata_pitch.c ^
     src\audio\rata_pitchx.c ^
+    src\audio\rata_voice.c ^
+    src\audio\rata_notesrc.c ^
     src\audio\rata_autotune.c ^
+    src\audio\rata_vocoder.c ^
     src\audio\rata_tonality.c ^
     src\audio\rata_saturation.c ^
     src\audio\rata_repair.c ^
@@ -51,6 +54,7 @@ echo [RATA] Building bin\rata.exe...
     src\audio\processors\rata_proc_tuner.c ^
     src\audio\processors\rata_proc_loudness.c ^
     src\audio\processors\rata_proc_autotune.c ^
+    src\audio\processors\rata_proc_vocoder.c ^
     src\audio\processors\rata_proc_vibrato.c ^
     src\audio\processors\rata_proc_pitchx.c ^
     src\audio\processors\rata_proc_eq.c ^

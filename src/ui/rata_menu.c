@@ -1,7 +1,7 @@
 #include "ui/rata_catalog.h"
 #include "ui/rata_menu.h"
 #include "ui/rata_svg_icons.h"
-#include "audio/rata_autotune.h"
+#include "audio/rata_notesrc.h"
 #include "audio/rata_midi.h"
 #include "common/rata_node.h"
 #include "common/rata_graph.h"
@@ -596,6 +596,10 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_item(out, out_cnt, L"Copy (Ctrl+C)",      0, false, -1, RATA_ACT_SEL_COPY, 0);
             add_item(out, out_cnt, L"Cut (Ctrl+X)",       0, false, -1, RATA_ACT_SEL_CUT, 0);
             add_item(out, out_cnt, L"Duplicate (Ctrl+D)", 0, false, -1, RATA_ACT_SEL_DUPLICATE, 0);
+            if (m && m->sel_parallel) {   /* the copy joined to the same nodes */
+                *out_w = 258;
+                add_item(out, out_cnt, L"Duplicate in Parallel (Ctrl+Shift+D)", 0, false, -1, RATA_ACT_SEL_PARALLEL, 0);
+            }
             add_item(out, out_cnt, L"Rename... (F2)",     0, false, -1, RATA_ACT_SEL_RENAME, 0);
             if (!m || m->sel_node_cnt != 1) out[*out_cnt - 1].disabled = true;
             add_sep(out, out_cnt);
@@ -717,16 +721,6 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
         }
 
-        case RATA_GRP_AT_MODE:
-            *out_w = 148;
-            add_item(out, out_cnt, L"Chromatic",  0, false, -1, RATA_ACT_AT_MODE_CHROMATIC, 0);
-            add_item(out, out_cnt, L"Scale",      0, false, -1, RATA_ACT_AT_MODE_SCALE,     1);
-            add_sep(out, out_cnt);
-            add_item(out, out_cnt, L"MIDI File",  0, false, -1, RATA_ACT_AT_MODE_MIDI_FILE, 2);
-            add_item(out, out_cnt, L"MIDI Input", 0, false, -1, RATA_ACT_AT_MODE_MIDI_IN,   3);
-            add_item(out, out_cnt, L"Keyboard",   0, false, -1, RATA_ACT_AT_MODE_KEYBOARD,  4);
-            break;
-
         case RATA_GRP_AT_MIDI_IN: {
             *out_w = 240;
             add_item(out, out_cnt, L"Auto (First Available)", 0, false, -1, RATA_ACT_AT_MIDI_IN_DEV, -1);
@@ -760,14 +754,14 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_AT_KEY:
             *out_w = 96;
             for (int k = 0; k < 12; ++k) {
-                add_item(out, out_cnt, rata_autotune_key_name(k), 0, false, -1, RATA_ACT_AT_KEY, k);
+                add_item(out, out_cnt, rata_notesrc_key_name(k), 0, false, -1, RATA_ACT_AT_KEY, k);
             }
             break;
 
         case RATA_GRP_AT_SCALE:
             *out_w = 176;
             for (int sc = 0; sc < RATA_SCALE_COUNT; ++sc) {
-                add_item(out, out_cnt, rata_autotune_scale_name((RataAtScale)sc), 0, false, -1, RATA_ACT_AT_SCALE, sc);
+                add_item(out, out_cnt, rata_notesrc_scale_name((RataAtScale)sc), 0, false, -1, RATA_ACT_AT_SCALE, sc);
             }
             break;
 
@@ -1444,11 +1438,6 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
     }
     if (m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES && st->nodes[m->target_idx].used) {
         const RataNode* nd = &st->nodes[m->target_idx];
-        if (it->action == RATA_ACT_AT_MODE_CHROMATIC) return nd->at_mode == RATA_AT_CHROMATIC;
-        if (it->action == RATA_ACT_AT_MODE_SCALE)     return nd->at_mode == RATA_AT_SCALE;
-        if (it->action == RATA_ACT_AT_MODE_MIDI_FILE) return nd->at_mode == RATA_AT_MIDI_FILE;
-        if (it->action == RATA_ACT_AT_MODE_MIDI_IN)   return nd->at_mode == RATA_AT_MIDI_IN;
-        if (it->action == RATA_ACT_AT_MODE_KEYBOARD)  return nd->at_mode == RATA_AT_KEYBOARD;
         if (it->action == RATA_ACT_AT_MIDI_IN_DEV) {
             if (it->param < 0) return nd->at_midi_in_name[0] == '\0';
             char u8[80] = "";

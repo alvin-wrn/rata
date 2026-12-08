@@ -1,5 +1,5 @@
 /* Dispatcher of the table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic,
-   Transient Shaper, dynamics, Modulation, Filter, EQ, Gain, Normalize, Noise Reduction). One heap instance per node, created outside the audio thread for the
+   Transient Shaper, dynamics, Modulation, Filter, EQ, Gain, Normalize, Noise Reduction, Pitch, Auto-Tune, Vocoder). One heap instance per node, created outside the audio thread for the
    engine's sample rate; in the audio thread a change of the node's settings is detected with
    one memcmp per block and only then are coefficients recomputed. */
 
@@ -60,6 +60,8 @@ static void impl_reset(RataFxDsp* f)
     case RATA_APROC_NORMALIZE:  rata_norm_reset(f->impl);    break;
     case RATA_APROC_DENOISE:    rata_dns_reset(f->impl);     break;
     case RATA_APROC_PITCH:      rata_ptx_reset(f->impl);     break;
+    case RATA_APROC_AUTOTUNE:   rata_atn_reset(f->impl);     break;
+    case RATA_APROC_VOCODER:    rata_voc_reset(f->impl);     break;
     default: break;
     }
 }
@@ -91,6 +93,8 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
     case RATA_APROC_NORMALIZE:  f->impl = rata_norm_create(sr);            break;
     case RATA_APROC_DENOISE:    f->impl = rata_dns_create(sr);             break;
     case RATA_APROC_PITCH:      f->impl = rata_ptx_create(sr);             break;
+    case RATA_APROC_AUTOTUNE:   f->impl = rata_atn_create(sr);             break;
+    case RATA_APROC_VOCODER:    f->impl = rata_voc_create(sr);             break;
     default: break;
     }
     if (!f->impl) { free(f); return NULL; }
@@ -128,6 +132,8 @@ void rata_fx_dsp_destroy(RataFxDsp* f)
     case RATA_APROC_NORMALIZE:  rata_norm_destroy(f->impl);    break;
     case RATA_APROC_DENOISE:    rata_dns_destroy(f->impl);     break;
     case RATA_APROC_PITCH:      rata_ptx_destroy(f->impl);     break;
+    case RATA_APROC_AUTOTUNE:   rata_atn_destroy(f->impl);     break;
+    case RATA_APROC_VOCODER:    rata_voc_destroy(f->impl);     break;
     default: break;
     }
     free(f);
@@ -136,10 +142,11 @@ void rata_fx_dsp_destroy(RataFxDsp* f)
 int      rata_fx_dsp_type(const RataFxDsp* f) { return f ? f->type : -1; }
 uint32_t rata_fx_dsp_sr(const RataFxDsp* f)   { return f ? f->sr : 0u; }
 
-void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step, const float* sidechain)
+void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx)
 {
     if (!f || !nd || !lr || step == 0u) return;
     const RataFxSettings* fx = &nd->fx;
+    const float* sidechain = ctx ? ctx->sc : NULL;
     if (!f->have_last || memcmp(fx, &f->last, sizeof(RataFxSettings)) != 0) {
         impl_update(f, fx);
         f->last = *fx;
@@ -163,6 +170,8 @@ void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t s
     case RATA_APROC_NORMALIZE:  rata_norm_process(f->impl, fx, lr, step);     break;
     case RATA_APROC_DENOISE:    rata_dns_process(f->impl, fx, lr, step);      break;
     case RATA_APROC_PITCH:      rata_ptx_process(f->impl, fx, lr, step);      break;
+    case RATA_APROC_AUTOTUNE:   rata_atn_process(f->impl, nd, lr, step, ctx); break;
+    case RATA_APROC_VOCODER:    rata_voc_process(f->impl, nd, lr, step, ctx); break;
     default: break;
     }
     f->cleared = false;
@@ -179,6 +188,13 @@ bool rata_fx_dsp_meters(const RataFxDsp* f, float* in_db, float* gr_db)
     return false;
 }
 
+bool rata_fx_dsp_notes(const RataFxDsp* f, RataNoteStatus* o)
+{
+    if (f && f->type == RATA_APROC_AUTOTUNE) { rata_atn_status(f->impl, o); return true; }
+    if (f && f->type == RATA_APROC_VOCODER)  { rata_voc_status(f->impl, o); return true; }
+    return false;
+}
+
 uint32_t rata_fx_dsp_latency(const RataFxDsp* f, const RataFxSettings* fx, uint32_t sr)
 {
     if (!f || !fx) return 0u;
@@ -190,6 +206,7 @@ uint32_t rata_fx_dsp_latency(const RataFxDsp* f, const RataFxSettings* fx, uint3
     case RATA_APROC_TRANSIENT:  ms = fx->val[RATA_TRS_LOOKAHEAD]; break;
     case RATA_APROC_DENOISE:    ms = fx->val[RATA_DNS_LOOKAHEAD]; break;
     case RATA_APROC_PITCH:      return rata_ptx_latency(fx, sr);
+    case RATA_APROC_AUTOTUNE:   return rata_atn_latency(fx, sr);
     case RATA_APROC_OVERDRIVE:
     case RATA_APROC_DISTORTION:
     case RATA_APROC_FUZZ:       return rata_drive_latency(f->impl);

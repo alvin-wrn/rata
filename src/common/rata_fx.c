@@ -385,6 +385,53 @@ static const RataFxParamDesc kPtxParams[] = {
 };
 typedef char kChkPtx[(NCH(kPtxParams) == RATA_PTX_COUNT) ? 1 : -1];
 
+/* ---- Auto-Tune ------------------------------------------------------------------------------ */
+static const char* const kAtnListen[] = { "Auto", "Voice", "Chords" };
+static const char* const kAtnDelay[]  = { "3 ms", "6 ms", "12 ms" };
+static const RataFxParamDesc kAtnParams[] = {
+    TOG("played", "Played", 0, -2, 0, NULL),
+    NUM("tune", "Tune", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, "Correction"),
+    NUM("steady", "Steady (Less Vibrato)", "%", 0, 0, 35.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("speed", "Speed", "ms", 0, 1, 40.0f, 0.0f, 400.0f, 0.0f, 2000.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_DIAL, "hold", "Note Hold", "%", 0, 0, 60.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    TOG("my_octave", "Stay in the Octave That Is Sung", 1, RATA_ATN_PLAYED, 1u << 1, NULL),
+    TOG("keep_formants", "Keep Formants", 1, -1, 0, "Voice"),
+    NUM("formant", "Formant Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -24.0f, 24.0f, RATA_ATN_KEEP, 1u << 1, NULL),
+    CHO("listen", "Listen For", kAtnListen, 0, -1, 0, "Listening"),
+    NUMW(RATA_FXW_RANGE, "voice_low", "Lowest Note", "Hz", 0, 1, 65.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, RATA_ATN_LISTEN, 3u, NULL),
+    NUMW(RATA_FXW_RANGE_HI, "voice_high", "Highest Note", "Hz", 0, 1, 1100.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, RATA_ATN_LISTEN, 3u, NULL),
+    NUM("reference", "Reference A4", "Hz", 1, 0, 440.0f, 415.0f, 466.0f, 390.0f, 494.0f, -1, 0, NULL),
+    CHO("delay", "Delay", kAtnDelay, 1, -1, 0, "Output"),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+};
+
+/* ---- Vocoder -------------------------------------------------------------------------------- */
+static const char* const kVocCarrier[] = { "Saw", "Square", "Strings", "Noise", "Sidechain" };
+static const char* const kVocHarmony[] = { "One Note", "Octave", "Fifth", "Triad", "Seventh" };
+#define VNOTES 7u       /* carriers with notes */
+static const RataFxParamDesc kVocParams[] = {
+    TOG("played", "Played", 0, -2, 0, NULL),
+    CHO("carrier", "Instrument", kVocCarrier, 0, -1, 0, "Instrument"),
+    NUMW(RATA_FXW_DIAL, "spread", "Spread", "%", 0, 0, 50.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VOC_P_CARRIER, 1u << 2, NULL),
+    NUM("even", "Even Out Its Tone", "%", 0, 0, 80.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VOC_P_CARRIER, 1u << 4, NULL),
+    CHO("harmony", "Harmony", kVocHarmony, 0, RATA_VOC_P_CARRIER, VNOTES, NULL),
+    NUMW(RATA_FXW_STEPS, "octave", "Octave", "", 0, 0, 0.0f, -3.0f, 3.0f, -3.0f, 3.0f, RATA_VOC_P_CARRIER, VNOTES, NULL),
+    NUM("follow", "Follow the Voice", "%", 0, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VOC_P_CARRIER, VNOTES, NULL),
+    NUM("glide", "Glide", "ms", 0, 1, 20.0f, 0.0f, 500.0f, 0.0f, 3000.0f, RATA_VOC_P_CARRIER, VNOTES, NULL),
+    NUMW(RATA_FXW_STEPS, "bands", "Bands", "", 0, 0, 32.0f, 8.0f, 48.0f, 8.0f, 48.0f, -1, 0, "Voice"),
+    NUM("formant", "Formant Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -24.0f, 24.0f, -1, 0, NULL),
+    NUM("consonants", "Consonants", "%", 0, 0, 70.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("clean", "Remove Background", "%", 0, 0, 50.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("attack", "Attack", "ms", 1, 1, 0.0f, 0.0f, 100.0f, 0.0f, 1000.0f, -1, 0, NULL),
+    NUM("release", "Release", "ms", 0, 1, 5.0f, 0.0f, 500.0f, 0.0f, 5000.0f, -1, 0, NULL),
+    NUMW(RATA_FXW_RANGE, "voice_low", "Lowest Note", "Hz", 0, 1, 65.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, -1, 0, "Listening"),
+    NUMW(RATA_FXW_RANGE_HI, "voice_high", "Highest Note", "Hz", 0, 1, 1100.0f, 40.0f, 2000.0f, 40.0f, 2000.0f, -1, 0, NULL),
+    NUM("reference", "Reference A4", "Hz", 1, 0, 440.0f, 415.0f, 466.0f, 390.0f, 494.0f, RATA_VOC_P_CARRIER, VNOTES, NULL),
+    NUM("level", "Level", "dB", 1, 0, 0.0f, -24.0f, 24.0f, -60.0f, 48.0f, -1, 0, "Output"),
+    NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+};
+typedef char kChkAtn[(NCH(kAtnParams) == RATA_ATN_COUNT && NCH(kVocParams) == RATA_VOC_P_COUNT) ? 1 : -1];
+
 typedef char kChk9[(NCH(kEqParams) == RATA_EQ_COUNT && RATA_EQ_COUNT <= RATA_FX_MAX_PARAMS && NCH(kEqCurves) == RATA_EQ_C_COUNT &&
                     NCH(kEqEdit) == RATA_EQ_NB && NCH(kEqType) == RATA_EQT_COUNT && NCH(kGaiParams) == RATA_GAI_COUNT &&
                     NCH(kNrmParams) == RATA_NRM_COUNT && NCH(kDnsParams) == RATA_DNS_COUNT && NCH(kDnsCurves) == RATA_DNS_C_COUNT) ? 1 : -1];
@@ -645,6 +692,8 @@ static const RataFxDef kDefs[] = {
     { RATA_APROC_NORMALIZE,  RATA_NRM_COUNT, kNrmParams,  0, NULL },
     { RATA_APROC_DENOISE,    RATA_DNS_COUNT, kDnsParams,  RATA_DNS_C_COUNT, kDnsCurves },
     { RATA_APROC_PITCH,      RATA_PTX_COUNT, kPtxParams,  0, NULL },
+    { RATA_APROC_AUTOTUNE,   RATA_ATN_COUNT, kAtnParams,  0, NULL },
+    { RATA_APROC_VOCODER,    RATA_VOC_P_COUNT, kVocParams, 0, NULL },
 };
 
 /* ---- Video: Color -------------------------------------------------------------------------
@@ -1233,6 +1282,7 @@ bool rata_fx_param_visible(const RataFxSettings* fx, const RataFxDef* def, int i
         if (p > RATA_EQB_DYN)    return rata_eqt_has_gain(t) && fx->val[RATA_EQ_BAND(b, RATA_EQB_DYN)] >= 0.5f;
         return true;
     }
+    if (def->params == kVocParams && (i == RATA_VOC_P_HARMONY || i == RATA_VOC_P_FOLLOW) && fx->val[RATA_VOC_P_PLAYED] >= 0.5f) return false;   /* what is played is what sounds */
     return vis_test(fx, def, def->params[i].vis_p, def->params[i].vis_m);
 }
 

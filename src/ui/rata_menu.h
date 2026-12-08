@@ -53,11 +53,6 @@ typedef enum RataMenuAction {
     RATA_ACT_SEL_ORG_BOTTOM,
     RATA_ACT_SEL_MUTE,
     RATA_ACT_SEL_DELETE,
-    RATA_ACT_AT_MODE_CHROMATIC,
-    RATA_ACT_AT_MODE_SCALE,
-    RATA_ACT_AT_MODE_MIDI_FILE,
-    RATA_ACT_AT_MODE_MIDI_IN,
-    RATA_ACT_AT_MODE_KEYBOARD,
     RATA_ACT_AT_KEY,
     RATA_ACT_AT_SCALE,
     RATA_ACT_AT_MIDI_IN_DEV,
@@ -152,6 +147,7 @@ typedef enum RataMenuAction {
     RATA_ACT_SEL_COPY,
     RATA_ACT_SEL_CUT,
     RATA_ACT_SEL_DUPLICATE,
+    RATA_ACT_SEL_PARALLEL,
     RATA_ACT_SEL_RENAME,        /* the one selected node */
     RATA_ACT_SEL_COPY_SET,      /* settings of the one selected node */
     RATA_ACT_SEL_PASTE_SET,     /* onto the selected nodes of the same type */
@@ -196,7 +192,6 @@ typedef enum RataMenuGroup {
     RATA_GRP_WIRE_CTX,
     RATA_GRP_SEL_CTX,
     RATA_GRP_SEL_ORG,
-    RATA_GRP_AT_MODE,
     RATA_GRP_AT_KEY,
     RATA_GRP_AT_SCALE,
     RATA_GRP_AT_MIDI_IN,
@@ -300,6 +295,7 @@ typedef struct RataMenuState {
     bool replace_mixed; /* the selected nodes are of kinds no single node replaces */
     bool sel_swap;      /* exactly two selected nodes of the same type: offer Swap */
     int  sel_variant;   /* the selection is one Variant node: its variant (target_idx too), -1 = no */
+    bool sel_parallel;  /* something selected can work beside itself: Duplicate in Parallel */
     bool sel_special;   /* a Variant node, Variant Input or Output is selected: no variant around it */
     bool sel_fixed_only;/* only Variant Input / Output are selected: nothing to delete or save */
     int  fx_param;      /* RATA_GRP_FX_CHOICE: parameter whose choices are listed */

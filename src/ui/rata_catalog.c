@@ -7,7 +7,7 @@ static const int kAudioProc[] = {
     RATA_APROC_EQ, RATA_APROC_FILTER, RATA_APROC_MIC,
     RATA_APROC_OVERDRIVE, RATA_APROC_DISTORTION, RATA_APROC_FUZZ,
     RATA_APROC_MODULATION, RATA_APROC_DELAY, RATA_APROC_REVERB,
-    RATA_APROC_AUTOTUNE, RATA_APROC_PITCH, RATA_APROC_VIBRATO
+    RATA_APROC_AUTOTUNE, RATA_APROC_PITCH, RATA_APROC_VOCODER, RATA_APROC_VIBRATO
 };
 static const int kAudioAna[] = {
     RATA_APROC_DIAGNOSIS, RATA_APROC_MATCH, RATA_APROC_WAVEFORM, RATA_APROC_SPECTRUM, RATA_APROC_STEREO, RATA_APROC_LOUDNESS, RATA_APROC_TONALITY, RATA_APROC_TUNER
@@ -46,7 +46,8 @@ int rata_catalog_family_id(RataNodeKind kind, int t) {
         case RATA_APROC_EQ:         case RATA_APROC_FILTER: case RATA_APROC_MIC:        return 3;
         case RATA_APROC_OVERDRIVE:  case RATA_APROC_DISTORTION: case RATA_APROC_FUZZ:   return 4;
         case RATA_APROC_MODULATION: case RATA_APROC_DELAY: case RATA_APROC_REVERB:      return 5;
-        case RATA_APROC_AUTOTUNE:   case RATA_APROC_PITCH: case RATA_APROC_VIBRATO:     return 6;
+        case RATA_APROC_AUTOTUNE:   case RATA_APROC_PITCH:
+        case RATA_APROC_VOCODER:    case RATA_APROC_VIBRATO:                            return 6;
         case RATA_APROC_TUNER:                                                          return 11;
         default:                                                                        return 10;   /* scopes and meters */
         }

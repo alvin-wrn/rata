@@ -2,6 +2,7 @@
 #define RATA_AUDIO_H
 
 #include "../common/rata_types.h"
+#include "rata_notesrc.h"
 
 typedef struct RataAudioEngine RataAudioEngine;
 
@@ -98,10 +99,10 @@ void     rata_audio_loudness_reset(RataAudioEngine* eng, int node_idx);
 /* Reads the latest detected pitch for node_idx when its tuner is ON. Returns true if a pitch is locked. */
 bool rata_audio_get_node_tuner(RataAudioEngine* eng, int node_idx, int* out_midi, float* out_cents, float* out_hz);
 
-/* Reads live Auto-Tune status (playing MIDI File, active target MIDI note -1..127, MIDI file loaded). */
-bool rata_audio_get_node_autotune_status(RataAudioEngine* eng, int node_idx, bool* out_playing, int* out_target_midi, bool* out_has_file);
+/* What an Auto-Tune or Vocoder hears and plays now */
+void rata_audio_get_node_notes(RataAudioEngine* eng, int node_idx, RataNoteStatus* out);
 
-/* Updates live QWERTY Keyboard Auto-Tune note state (lock-free, 0..127). */
+/* Updates live QWERTY Keyboard note state (Auto-Tune, Vocoder) (lock-free, 0..127). */
 void rata_audio_set_kbd_note(RataAudioEngine* eng, int node_idx, int midi_note, bool down);
 void rata_audio_clear_kbd_notes(RataAudioEngine* eng);
 

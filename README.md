@@ -176,7 +176,40 @@ It started because I wanted to play my guitar as if it were a bass without sacri
 - The delay can be chosen: 1, 3, 5 (default), 11, or 21 ms. A shorter delay responds faster; a longer one is cleaner, above all with low notes and sustained chords.
 - The dry signal of its Mix control waits as long as the shifted one, so both are heard together.
 
-The original pitch-shifting engine, developed for LAD, still drives Auto-Tune and Vibrato.
+The original pitch-shifting engine, developed for LAD, still drives Vibrato.
+
+### Auto-Tune
+
+**Auto-Tune** puts what is sung or played on the notes it is given. It does not rebuild the sound from its frequencies. It plays the original waveform slightly faster or slower and joins it at whole periods, so the result stays close to the original instead of sounding like a vocoder.
+
+- **Tune**, **Steady**, and **Speed** are separate: how far the note is corrected, how much vibrato and drift is removed, and how quickly the correction arrives. Low Speed gives the hard, stepped effect.
+- **Note Hold** keeps a note from flickering between two neighbors.
+- **Keep Formants** and **Formant Shift** control the character of the voice separately from its note.
+- **Listen For** chooses between a single voice and full chords, or decides on its own. The notes of a chord move together.
+- The delay can be chosen: 3, 6 (default), or 12 ms.
+- The inspector shows the note it hears and the note it plays.
+
+### Vocoder
+
+**Vocoder** makes an instrument speak with the voice that enters it.
+
+- The instrument can be one of its own (Saw, Square, Strings, or Noise) or any signal connected to its Sidechain input.
+- 8 to 48 bands.
+- Consonants are made apart, so words stay understandable.
+- Background noise can be removed before it reaches the instrument.
+- Harmony, Glide, Formant Shift, Attack, and Release.
+
+### Where their notes come from
+
+Auto-Tune and Vocoder share the same sources of notes:
+
+| Source | Notes |
+|---|---|
+| All | The nearest of the twelve notes, or of the ones you leave on. |
+| Scale | A key and a scale. |
+| MIDI File | The notes of a file, which starts when you start singing. |
+| MIDI Input | The notes held on a MIDI device. |
+| Keyboard | The notes held on the computer keyboard. |
 
 ### Musical transformations
 
@@ -522,6 +555,7 @@ RATA provides several tools to make larger configurations easier to manage:
 - Reusable presets containing groups of nodes and their connections.
 - Undo and Redo.
 - Node insertion and replacement.
+- Duplicate in Parallel (Ctrl+Shift+D): the selected processors, encoders, or variants are copied beside the originals, connected to the same nodes before and after them.
 - Node alignment tools.
 - Searchable node library.
 - Independent connection muting.

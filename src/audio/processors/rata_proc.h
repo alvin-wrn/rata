@@ -8,8 +8,7 @@
 #include <windows.h>
 #include "../../common/rata_types.h"
 #include "../rata_pitch.h"
-#include "../rata_autotune.h"
-#include "../rata_midi.h"
+#include "../rata_notesrc.h"
 
 #define RATA_PROC_MAX_STEP   1024u
 #define RATA_PROC_TUNER_RING 49152u    /* floats of working memory the engine allocates (zeroed) for a Tuner */
@@ -70,7 +69,7 @@ typedef struct RataLoudMeter {
     float         max_mom, max_sht;    /* LUFS, -200: none yet */
 } RataLoudMeter;
 
-/* Runtime state of one Audio Processor node. Heavy instances (pitch shifters, auto-tune,
+/* Runtime state of one Audio Processor node. Heavy instances (pitch shifters, effects,
    tuner ring) are created outside the audio thread and handed over by the engine. */
 typedef struct RataProcState {
     bool          inited;
@@ -89,11 +88,8 @@ typedef struct RataProcState {
     bool          vib_active;
     uint64_t      vib_silence_frames;
 
-    /* Auto-Tune */
-    RataAutotune* autotune;
-    volatile LONG at_status_playing;
-    volatile LONG at_status_midi;
-    volatile LONG at_status_has_file;
+    /* Auto-Tune / Vocoder: what they hear and play now, for the inspector */
+    RataNoteStatus notes;
 
     /* Overdrive / Distortion / Fuzz / Delay / Reverb / Mic */
     struct RataFxDsp* fx;
@@ -116,8 +112,9 @@ typedef struct RataProcState {
 /* Per-block context supplied by the engine */
 typedef struct RataProcCtx {
     uint32_t sr;                 /* Engine sample rate */
-    uint32_t ext_notes[4];       /* Auto-Tune MIDI In / Keyboard held notes (128-bit mask) */
-    const float* sc;             /* Compressor / Gate: what the Sidechain pin (dst_pin 2) receives, stereo; NULL = not wired */
+    uint32_t ext_notes[4];       /* Auto-Tune / Vocoder: held notes of the MIDI input or the keyboard (128-bit mask) */
+    const RataMidiSeq* seq;      /* and their MIDI file, NULL = none */
+    const float* sc;             /* Compressor / Gate / Vocoder: what the Sidechain pin (dst_pin 2) receives, stereo; NULL = not wired */
     float*   dry_tmp;            /* Scratch of RATA_PROC_MAX_STEP * 2 floats for Dry/Wet */
 } RataProcCtx;
 
@@ -138,9 +135,6 @@ float rata_proc_loudness_integrated(const uint32_t* ig);
 float rata_proc_loudness_range(const uint32_t* st_ig);
 void  rata_proc_tuner_process(RataProcState* d, const float* lr, uint32_t step, uint32_t sr, float ref);   /* ref: A4 in Hz */
 void  rata_proc_tuner_bypass(RataProcState* d);
-
-void  rata_proc_autotune_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx);
-void  rata_proc_autotune_bypass(RataProcState* d);
 
 void  rata_proc_vibrato_process(RataProcState* d, const RataNode* nd, float* lr, uint32_t step, uint32_t sr);
 void  rata_proc_vibrato_bypass(RataProcState* d);
@@ -169,9 +163,11 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
 void       rata_fx_dsp_destroy(RataFxDsp* f);
 int        rata_fx_dsp_type(const RataFxDsp* f);
 uint32_t   rata_fx_dsp_sr(const RataFxDsp* f);
-void       rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step, const float* sidechain);
+void       rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t step, const RataProcCtx* ctx);   /* ctx NULL: nothing but the sound */
 uint32_t   rata_fx_dsp_latency(const RataFxDsp* f, const RataFxSettings* fx, uint32_t sr);
 void       rata_fx_dsp_bypass(RataFxDsp* f);   /* Clears tails once, cheap to call every block */
+/* What an Auto-Tune or Vocoder hears and plays; false for other types */
+bool       rata_fx_dsp_notes(const RataFxDsp* f, RataNoteStatus* o);
 /* Compressor / Limiter meters of the last block; false for other types */
 bool       rata_fx_dsp_meters(const RataFxDsp* f, float* in_db, float* gr_db);
 /* Gain of each band of an EQ now, dynamics included; false for other types */
