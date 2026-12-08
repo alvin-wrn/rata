@@ -578,6 +578,10 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (m && m->sel_swap) {
                 add_item(out, out_cnt, L"Swap", RATA_ICON_SWAP, true, -1, RATA_ACT_SEL_SWAP, 0);
             }
+            if (m && m->sel_chain) {
+                *out_w = 212;
+                add_item(out, out_cnt, L"Simplify Chain (Ctrl+M)", RATA_ICON_SLIDERS, true, -1, RATA_ACT_SEL_SIMPLIFY, 0);
+            }
             if (*out_cnt > 0) add_sep(out, out_cnt);
             if (has_nodes || (m && m->sel_note_cnt > 0)) {
                 add_item(out, out_cnt, L"Edit", RATA_ICON_EDIT, true, RATA_GRP_SEL_EDIT, RATA_ACT_NONE, 0);

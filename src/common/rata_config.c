@@ -446,6 +446,7 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "at_midi_trig") == 0)   nd->at_midi_trig_db = parse_clamped(v, -60.0f, 0.0f, -40.0f);
     else if (strcmp(k, "at_midi_wait") == 0)   nd->at_midi_wait_s = parse_clamped(v, 0.05f, 5.0f, 1.0f);
     else if (strcmp(k, "at_midi_in") == 0)     snprintf(nd->at_midi_in_name, sizeof(nd->at_midi_in_name), "%s", v);
+    else if (strcmp(k, "enh_off") == 0)     nd->enh_off = atoi(v) != 0;
     else if (strcmp(k, "ch_pair") == 0)     { int cp = atoi(v); nd->ch_pair = (uint8_t)(cp >= 0 && cp <= 64 ? cp : 0); }
     else if (strcmp(k, "at_midi_ch") == 0)  { int mc = atoi(v); nd->at_midi_ch = (uint8_t)(mc >= 0 && mc <= 16 ? mc : 0); }
     else if (strcmp(k, "at_kbd_oct") == 0)     { int oc = atoi(v); if (oc < -2) oc = -2; if (oc > 2) oc = 2; nd->at_kbd_oct = oc; }
@@ -1155,6 +1156,7 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
         fprintf(f, "audio_mode=%d\nbuf_samples=%u\nsample_rate=%u\n",
                 (int)nd->audio_mode, (unsigned)(nd->buf_samples ? nd->buf_samples : 64u), (unsigned)nd->sample_rate);
         if (nd->ch_pair) fprintf(f, "ch_pair=%u\n", (unsigned)nd->ch_pair);
+        if (nd->enh_off) fprintf(f, "enh_off=1\n");
         break;
 
     case RATA_NODE_AUDIO_PROC:

@@ -5,8 +5,10 @@
 #include "common/rata_config.h"
 #include "common/rata_asio_reg.h"
 #include "audio/rata_devices.h"
+#include "audio/rata_enhance.h"
 #include "audio/rata_audio.h"
 #include "audio/rata_eq.h"
+#include "audio/rata_simplify.h"
 #include "audio/processors/rata_proc.h"
 #include "audio/processors/rata_fxdsp.h"
 #include "common/rata_fx.h"
@@ -203,6 +205,7 @@ typedef struct RataInspHits {
     RECT               r_insp_scr_fps_lock;
     RECT               r_insp_scr_bitrate;
     RECT               r_insp_scr_cursor;
+    RECT               r_insp_enh;              /* the audio enhancements of Windows */
     RECT               r_insp_scr_rot_dial;     /* Screen orientation: rotation dial */
     RECT               r_insp_scr_rot_pre[4];   /* -90 / 0 / 90 / 180 presets */
     RECT               r_insp_scr_flip_h;
@@ -469,6 +472,10 @@ typedef struct RataWinState {
     wchar_t            note_title[RATA_NOTE_TITLE];
     RataTextEdit       note_title_te;
     RataUndo           undo;
+    /* Simplify Chain: what is being worked out, and what it started from */
+    RataSimplify*      simplify;
+    RataSimplifyChain* sim_was;
+    int                sim_was_n;
     DWORD              undo_poll_ms;
     bool               undo_was_busy;
     int                note_focus;         /* 0 text, 1 title */
@@ -928,7 +935,7 @@ static void delete_node_and_wires(RataWinState* ws, int node_idx) {
     if (ws->notes_ui.open_param_node == node_idx) ws->notes_ui.open_param_node = -1;
 }
 
-/* Before a node with inputs and outputs is deleted, what came into its input pin k goes on to
+/* Right before a node with inputs and outputs is deleted (its wires go here), what came into its input pin k goes on to
    where its output pin k went: A -> B -> C becomes A -> C. Port wires of variants count as
    ends too (a port -> B -> C becomes port -> C). Joins the rules refuse are left out. */
 static int add_wire_copy(RataAppState* st, const RataWire* w);
@@ -969,7 +976,11 @@ static void bridge_node(RataAppState* st, int b) {
         if (dn == b && sn != b && is_sidechain_pin(st, b, dp)) continue;
         if (dn == b && sn != b) { BridgeEnd e = { sn, sp, dp, pr->muted, *pr }; ins[ni++] = e; }
         else if (sn == b && dn != b) { BridgeEnd e = { dn, dp, sp, pr->muted, *pr }; outs[no++] = e; }
+        else continue;
+        st->pwires[i].used = false;
     }
+    /* Its own wires go first: an input that takes a single one (pictures) has to be free for the new one */
+    for (int w = 0; w < rata_top.wires; ++w) if (st->wires[w].used && (st->wires[w].src_node == b || st->wires[w].dst_node == b)) st->wires[w].used = false;
     for (int i = 0; i < ni; ++i) {
         int k = ins[i].bpin % nout;
         for (int o = 0; o < no; ++o) {
@@ -1921,9 +1932,10 @@ static void insert_processors(RataWinState* ws, bool audio, int ptype, bool one)
 }
 
 static void map_fit(HWND hwnd, RataWinState* ws, bool sel);
+static bool undo_busy(HWND hwnd, const RataWinState* ws);
 
-/* A repair or a match that was accepted: its processors go between node and everything it feeds, in a
-   column under it; what comes after moves down. What an earlier proposal of the analyzer left there is
+/* A repair or a match that was accepted: its processors take the place of the analyzer, which is done
+   and goes, in a column; what comes after moves down if they need more room. What an earlier proposal of the analyzer left there is
    replaced; when it was the same processors they only take the new settings. */
 static void apply_chain(HWND hwnd, RataWinState* ws, int node, const RataRepairStep* step, int n)
 {
@@ -1935,7 +1947,7 @@ static void apply_chain(HWND hwnd, RataWinState* ws, int node, const RataRepairS
     for (int i = 0; i < n && same; ++i) same = st->nodes[c[i]].proc_type == step[i].type;
     if (same) {
         for (int i = 0; i < n; ++i) { st->nodes[c[i]].fx = step[i].fx; st->nodes[c[i]].bypass = false; }
-        swprintf(msg, 96, L"New settings for the %d processor%ls that follow", n, n == 1 ? L"" : L"s");
+        swprintf(msg, 96, L"New settings for the %d processor%ls that followed", n, n == 1 ? L"" : L"s");
     } else {
         int used = 0;
         for (int i = 0; i < rata_top.nodes; ++i) used += st->nodes[i].used;
@@ -1990,7 +2002,7 @@ static void apply_chain(HWND hwnd, RataWinState* ws, int node, const RataRepairS
             }
         }
         const float gap = 40.0f;
-        float y = at.y + at.h + gap, push = 0.0f;
+        float y = at.y, push = 0.0f;
         for (int i = 0; i < made; ++i) {
             RataNode* p = &st->nodes[c[i]];
             p->x = at.x + 0.5f * (at.w - p->w); p->y = y;
@@ -2005,18 +2017,221 @@ static void apply_chain(HWND hwnd, RataWinState* ws, int node, const RataRepairS
             RataNode* q = &st->nodes[i];
             if (q->used && after[i] && q->variant == at.variant && q->vpos == at.vpos) q->y += push;
         }
-        clear_selection(ws);
-        ws->sel_nodes[node] = true;
-        ws->insp_node_idx = node;                   /* the analyzer stays in the inspector */
-        map_fit(hwnd, ws, false);
-        swprintf(msg, 96, L"%d processor%ls %ls after the analyzer", made, made == 1 ? L"" : L"s", m ? L"now" : L"added");
+        n = made;
+        swprintf(msg, 96, L"%d processor%ls in the place of the analyzer", made, made == 1 ? L"" : L"s");
     }
-    st->nodes[node].bypass = true;                  /* its work is done: it rests until it is woken */
+    bridge_node(st, node);
+    delete_node_and_wires(ws, node);
+    clear_selection(ws);
+    for (int i = 0; i < n; ++i) ws->sel_nodes[c[i]] = true;
+    ws->insp_node_idx = c[0];
+    map_fit(hwnd, ws, false);
     rata_variant_rebuild(st);
     rata_audio_sync(ws->audio);
     rata_export_update_live(st);
     rata_config_save(st);
     set_toast(ws, msg, 2600);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* ---- Simplify Chain ---- */
+
+static bool is_processor(const RataNode* nd) { return nd->used && (nd->kind == RATA_NODE_AUDIO_PROC || nd->kind == RATA_NODE_VIDEO_PROC); }
+
+static bool sel_is_chain(const RataWinState* ws)
+{
+    int n = 0;
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        if (!ws->app->nodes[i].used || !ws->sel_nodes[i]) continue;
+        if (!is_processor(&ws->app->nodes[i])) return false;
+        n++;
+    }
+    return n >= 2;
+}
+
+/* The processor all of what i gives goes to, when it gets nothing else (but its Sidechain); -1: no */
+static int chain_next(const RataAppState* st, int i)
+{
+    const int  need = st->nodes[i].kind == RATA_NODE_AUDIO_PROC ? 2 : 1;
+    const bool sound = need == 2;
+    int to = -1, n = 0;
+    uint32_t pins = 0u;
+    for (int w = 0; w < rata_top.wires; ++w) {
+        const RataWire* q = &st->wires[w];
+        if (!q->used || q->src_node != i) continue;
+        if (q->derived || q->muted || q->src_pin != q->dst_pin || q->src_pin >= need || (to >= 0 && q->dst_node != to)) return -1;
+        to = q->dst_node; pins |= 1u << q->src_pin; n++;
+    }
+    if (n != need || pins != (1u << need) - 1u || to == i) return -1;
+    const RataNode *a = &st->nodes[i], *b = &st->nodes[to];
+    if (!is_processor(b) || b->kind != a->kind || a->variant != b->variant || a->vpos != b->vpos || a->muted || b->muted) return -1;
+    for (int w = 0; w < rata_top.wires; ++w) {
+        const RataWire* q = &st->wires[w];
+        if (q->used && q->dst_node == to && q->src_node != i && !(sound && is_sidechain_pin(st, to, q->dst_pin))) return -1;
+    }
+    for (int w = 0; w < rata_top.pwires; ++w) {
+        int sn, sp, dn, dp;
+        if (!st->pwires[w].used || !rata_variant_pwire_ends(st, w, &sn, &sp, &dn, &dp)) continue;
+        if (sn == i || (dn == to && !(sound && is_sidechain_pin(st, to, dp)))) return -1;
+    }
+    return to;
+}
+
+static bool sidechain_fed(const RataAppState* st, int i)
+{
+    if (!is_sidechain_pin(st, i, 2)) return false;
+    for (int w = 0; w < rata_top.wires; ++w) if (st->wires[w].used && st->wires[w].dst_node == i && st->wires[w].dst_pin == 2) return true;
+    for (int w = 0; w < rata_top.pwires; ++w) {
+        int sn, sp, dn, dp;
+        if (st->pwires[w].used && rata_variant_pwire_ends(st, w, &sn, &sp, &dn, &dp) && dn == i && dp == 2) return true;
+    }
+    return false;
+}
+
+static void chains_free(RataSimplifyChain* c, int n)
+{
+    for (int i = 0; c && i < n; ++i) free(c[i].step);
+    free(c);
+}
+
+static void simplify_stop(RataWinState* ws)
+{
+    rata_simplify_free(ws->simplify);
+    chains_free(ws->sim_was, ws->sim_was_n);
+    ws->simplify = NULL; ws->sim_was = NULL; ws->sim_was_n = 0;
+}
+
+static void simplify_start(HWND hwnd, RataWinState* ws)
+{
+    const RataAppState* st = ws->app;
+    static int  nx[RATA_MAX_NODES];
+    static bool follows[RATA_MAX_NODES];
+    if (ws->simplify) { set_toast(ws, L"A chain is being simplified already", 1800); InvalidateRect(hwnd, NULL, FALSE); return; }
+    if (!sel_is_chain(ws)) { set_toast(ws, L"Select the processors of a chain, and only processors, to simplify it", 2600); InvalidateRect(hwnd, NULL, FALSE); return; }
+    memset(follows, 0, sizeof(follows));
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        nx[i] = ws->sel_nodes[i] && is_processor(&st->nodes[i]) ? chain_next(st, i) : -1;
+        if (nx[i] >= 0 && !ws->sel_nodes[nx[i]]) nx[i] = -1;
+        if (nx[i] >= 0) follows[nx[i]] = true;
+    }
+    RataSimplifyChain *c = (RataSimplifyChain*)calloc(RATA_MAX_NODES, sizeof(*c)), *was = (RataSimplifyChain*)calloc(RATA_MAX_NODES, sizeof(*c));
+    int  nc = 0, np = 0;
+    bool ok = c && was;
+    for (int i = 0; i < rata_top.nodes && ok; ++i) {
+        if (nx[i] < 0 || follows[i]) continue;                /* the first of a chain */
+        int n = 1;
+        for (int k = i; nx[k] >= 0; k = nx[k]) n++;
+        c[nc].step   = (RataSimplifyStep*)calloc((size_t)n, sizeof(RataSimplifyStep));
+        was[nc].step = (RataSimplifyStep*)calloc((size_t)n, sizeof(RataSimplifyStep));
+        ok = c[nc].step && was[nc].step;
+        for (int k = i, m = 0; ok && m < n; k = nx[k], ++m) {
+            c[nc].step[m].nd = st->nodes[k]; c[nc].step[m].from = k; c[nc].step[m].side = sidechain_fed(st, k);
+            was[nc].step[m] = c[nc].step[m];
+        }
+        c[nc].n = was[nc].n = n;
+        np += n; nc++;
+    }
+    if (!ok || !nc) {
+        chains_free(c, nc + (ok ? 0 : 1)); chains_free(was, nc + (ok ? 0 : 1));
+        if (ok) set_toast(ws, L"These processors are not one after another: each has to go only to the next one", 3200);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
+    ws->sim_was = was; ws->sim_was_n = nc;
+    ws->simplify = rata_simplify_start(c, nc, rata_audio_get_sr(ws->audio));
+    if (!ws->simplify) { simplify_stop(ws); return; }
+    wchar_t msg[96];
+    swprintf(msg, 96, L"Looking for fewer processors that do the same as these %d…", np);
+    set_toast(ws, msg, 600000);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* Whether the chain is still the one the result is for */
+static bool chain_same(const RataAppState* st, const RataSimplifyChain* c)
+{
+    for (int i = 0; i < c->n; ++i) {
+        const RataNode *a = &c->step[i].nd, *b = &st->nodes[c->step[i].from];
+        if (!is_processor(b) || a->kind != b->kind || a->proc_type != b->proc_type || a->bypass != b->bypass || a->variant != b->variant || a->vpos != b->vpos ||
+            memcmp(&a->fx, &b->fx, sizeof(a->fx)) || memcmp(&a->vp_curve, &b->vp_curve, sizeof(a->vp_curve)) || a->vp_hsl_on != b->vp_hsl_on || a->vp_hue != b->vp_hue ||
+            a->vp_sat != b->vp_sat || a->vp_light != b->vp_light || wcscmp(a->vc_lut_path, b->vc_lut_path) || a->vib_on != b->vib_on || a->at_mode != b->at_mode ||
+            a->vib_min_st != b->vib_min_st || a->vib_max_st != b->vib_max_st || a->vib_mix != b->vib_mix || a->vib_rate_ms != b->vib_rate_ms ||
+            c->step[i].side != sidechain_fed(st, c->step[i].from)) return false;
+        if (i + 1 < c->n && chain_next(st, c->step[i].from) != c->step[i + 1].from) return false;
+    }
+    return true;
+}
+
+/* A shorter chain is there: what is left of it takes its new settings and the first places, the rest goes
+   and the wires are joined across it */
+static void simplify_poll(HWND hwnd, RataWinState* ws)
+{
+    RataAppState* st = ws->app;
+    const RataSimplifyResult* r = rata_simplify_result(ws->simplify);
+    if (!r || undo_busy(hwnd, ws)) return;
+    int   was = 0, now = 0, changed = 0;
+    float diff = 0.0f;
+    bool  video = false, done = false;
+    for (int q = 0; q < r->n; ++q) {
+        const RataSimplifyChain *c = &r->chain[q], *o = &ws->sim_was[q];
+        if (c->n >= o->n) { was += o->n; now += o->n; continue; }
+        if (!chain_same(st, o)) { changed++; continue; }
+        static bool keep[RATA_MAX_NODES];
+        memset(keep, 0, sizeof(keep));
+        for (int i = 0; i < c->n; ++i) keep[c->step[i].from] = true;
+        if (!done) { rata_undo_poll(&ws->undo, st, false, GetTickCount(), true); clear_selection(ws); done = true; }
+        const bool insp_gone = ws->insp_node_idx >= 0 && ws->insp_node_idx < RATA_MAX_NODES && !keep[ws->insp_node_idx];
+        for (int i = 0, k = 0; i < o->n; ++i) {
+            const int at = o->step[i].from;
+            if (!keep[at]) continue;
+            const RataNode *s = &c->step[k].nd, place = st->nodes[o->step[k].from];
+            RataNode* nd = &st->nodes[at];
+            RataNode  t  = *s;                             /* everything but what the node is */
+            memcpy(t.name, nd->name, sizeof(t.name));
+            memcpy(t.dev_id, nd->dev_id, sizeof(t.dev_id));
+            t.used = true; t.muted = nd->muted; t.bypass = false; t.advised = false;
+            t.variant = nd->variant; t.vpos = nd->vpos; t.parked = nd->parked; t.var_ref = nd->var_ref;
+            t.x = o->step[k].from == at ? nd->x : place.x; t.y = o->step[k].from == at ? nd->y : place.y;
+            t.w = nd->w; t.h = nd->h;
+            if (t.proc_type != nd->proc_type) {
+                const bool  aud = nd->kind == RATA_NODE_AUDIO_PROC;
+                const char* own = aud ? rata_audio_proc_name(nd->proc_type) : rata_video_proc_name(nd->proc_type);
+                if (is_sidechain_pin(st, at, 2) && !rata_node_has_sidechain(&t)) drop_sidechain(ws, at);
+                if (strncmp(nd->name, own, strlen(own)) == 0) {
+                    nd->name[0] = t.name[0] = '\0';
+                    unique_node_name(st, aud ? rata_audio_proc_name(t.proc_type) : rata_video_proc_name(t.proc_type), t.name, sizeof(t.name));
+                }
+            }
+            *nd = t;
+            ws->sel_nodes[at] = true;
+            if (insp_gone && k == 0) ws->insp_node_idx = at;
+            k++;
+        }
+        for (int i = 0; i < o->n; ++i) {
+            const int at = o->step[i].from;
+            if (keep[at]) continue;
+            bridge_node(st, at);
+            delete_node_and_wires(ws, at);
+        }
+        if (st->nodes[o->step[0].from].kind == RATA_NODE_VIDEO_PROC) video = true;
+        for (int i = 0; i < c->n && video; ++i) refresh_video_node(st, c->step[i].from);
+        was += o->n; now += c->n;
+        if (c->diff > diff) diff = c->diff;
+    }
+    simplify_stop(ws);
+    wchar_t msg[128];
+    if (done) {
+        rata_variant_rebuild(st);
+        rata_audio_sync(ws->audio);
+        rata_export_update_live(st);
+        rata_config_save(st);
+        if (diff < 0.05f || video) swprintf(msg, 128, L"%d processors are now %d and nothing else changes (Ctrl+Z: as before)", was, now);
+        else                       swprintf(msg, 128, L"%d processors are now %d, at most %.1f dB apart (Ctrl+Z: as before)", was, now, (double)diff);
+        set_toast(ws, msg, 4500);
+    } else if (changed) {
+        set_toast(ws, L"The chain changed meanwhile, so it was left as it is", 2800);
+    } else {
+        set_toast(ws, L"It can't be done with fewer processors", 2600);
+    }
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -4976,6 +5191,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_PROJECT_SAVE:   project_dialog(hwnd, ws, true);  break;
         case RATA_ACT_LOCATE_FIT:     map_fit(hwnd, ws, false); break;
         case RATA_ACT_LOCATE_FIT_SEL: map_fit(hwnd, ws, true);  break;
+        case RATA_ACT_SEL_SIMPLIFY:   simplify_start(hwnd, ws); break;
         case RATA_ACT_SEL_COPY:       sel_copy(hwnd, ws); break;
         case RATA_ACT_SEL_CUT:
             if (sel_copy(hwnd, ws) && release_cameras(hwnd, ws, -1)) {
@@ -10664,6 +10880,16 @@ static int insp_stream(RataWinState* ws, const RataTheme* th, int idx, const Rat
         insp_hint(ws, th, px, pw, y, in.raw ? L"Without effects of Windows or the driver" : L"The device does not let its effects be skipped", th->text_muted);
         y += 18;
     }
+    /* A stream of RATA that skips them already has nothing to win here */
+    if (nd->enh_off || nd->kind == RATA_NODE_LOOPBACK || nd->kind == RATA_NODE_APP || (!in.raw && !in.exclusive)) {
+        ws->ih.r_insp_enh = (RECT){ px + 12, y + 2, px + pw - 14, y + 24 };
+        draw_insp_box(ws, th, ws->ih.r_insp_enh, nd->enh_off ? L"\u2713 Windows enhancements off while RATA is open" : L"Turn off Windows enhancements while RATA is open", nd->enh_off, mpt);
+        y += 30;
+        if (nd->enh_off && rata_enhance_refused()) {
+            insp_hint(ws, th, px, pw, y, L"Windows did not let them be turned off", amber);
+            y += 18;
+        }
+    }
     if (in.underruns + in.overruns > 0u) {
         swprintf(l, 128, L"Dropouts: %u \u00B7 a larger Buf helps", in.underruns + in.overruns);
         insp_hint(ws, th, px, pw, y, l, amber);
@@ -12467,6 +12693,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ws->f_note_link  = CreateFontW(14, 0, 0, 0, FW_NORMAL, TRUE, TRUE,  FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
             ws->watcher = rata_devices_watch_start(hwnd, RATA_MSG_DEV_CHANGE);
             rata_screen_init_all();
+            rata_enhance_start(ws->app);
             ws->audio   = rata_audio_start(ws->app);
             start_async_dev_enum(hwnd, ws, RATA_ENUM_ALL);
             if (ws->app->cfg.bg_image_path[0]) {
@@ -12624,6 +12851,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
             if (ws && wp == RATA_TIMER_ANIM) {
+                if (ws->simplify) simplify_poll(hwnd, ws);
                 if (!undo_busy(hwnd, ws)) variant_poll(hwnd, ws);   /* before the undo poll: one step */
                 hotkeys_sync(hwnd, ws);
                 vhotkeys_sync(hwnd, ws);
@@ -12685,6 +12913,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 static DWORD last_rec_ui_ms = 0;
                 if ((uint32_t)(now_ms - last_rec_ui_ms) >= 200u) {
                     last_rec_ui_ms = now_ms;
+                    rata_enhance_sync(ws->app);
                     int act = recording_or_live(ws);
                     keep_awake(ws, act);
                     if (tell_failures(ws) || act) redraw = true;
@@ -14130,6 +14359,13 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
                     }
+                    if (PtInRect(&ws->ih.r_insp_enh, pt)) {
+                        nd->enh_off = !nd->enh_off;
+                        rata_enhance_sync(ws->app);
+                        rata_config_save(ws->app);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
                     for (int i = 0; i < 17; ++i) {
                         if (!PtInRect(&ws->ih.r_insp_ch_pair[i], pt)) continue;
                         nd->ch_pair = (uint8_t)i;
@@ -15182,6 +15418,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     ws->menu.sel_node_cnt = sel_n_cnt;
                     ws->menu.sel_note_cnt = sel_m_cnt;
+                    ws->menu.sel_chain    = sel_is_chain(ws);
                     ws->menu.ins_media    = ins_media;
                     ws->menu.ins_several  = ins_media == RATA_MEDIA_AUDIO && insert_several(ws);   /* video: one input, one wire */
                     ws->menu.ins_loops    = ws->menu.ins_several && insert_one_loops(ws);
@@ -15433,6 +15670,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         }
                         return 0;
                     }
+                    if (wp == 'M') {
+                        if (!edit) return 0;
+                        if (ws->menu.open) rata_menu_close(&ws->menu);
+                        simplify_start(hwnd, ws);
+                        return 0;
+                    }
                     if (wp == 'L') {
                         if (!edit) return 0;
                         if (ws->menu.open) rata_menu_close(&ws->menu);
@@ -15558,6 +15801,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 rata_config_flush(ws->app, true);
                 rata_stream_shutdown_all();
                 rata_export_shutdown_all();
+                rata_enhance_stop();
             }
             ShutdownBlockReasonDestroy(hwnd);
             return 0;
@@ -15578,6 +15822,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 rata_export_shutdown_all();
                 rata_screen_shutdown_all();
                 if (ws->audio)   { rata_audio_stop(ws->audio);         ws->audio   = NULL; }
+                rata_enhance_stop();
                 if (ws->watcher) { rata_devices_watch_stop(ws->watcher); ws->watcher = NULL; }
                 rata_config_save(ws->app);
                 free_bg_images(ws);
@@ -15592,6 +15837,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (ws->f_note)       DeleteObject(ws->f_note);
                 if (ws->f_note_title) DeleteObject(ws->f_note_title);
                 if (ws->f_note_link)  DeleteObject(ws->f_note_link);
+                simplify_stop(ws);
                 rata_undo_free(&ws->undo);
                 free(ws);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

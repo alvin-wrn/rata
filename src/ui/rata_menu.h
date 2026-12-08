@@ -162,6 +162,7 @@ typedef enum RataMenuAction {
     RATA_ACT_PERF_CORES,        /* param: 0 auto, else the most for the sound */
     RATA_ACT_PERF_DETAIL,       /* param: RataMapDetail */
     RATA_ACT_PERF_FPS,          /* param: 0 auto, else pictures per second */
+    RATA_ACT_SEL_SIMPLIFY,      /* the selected chains of processors with as few as can be */
     RATA_ACT_SCREENSHOT         /* param: RataShotFormat, + RATA_SHOT_FORMATS for the whole window */
 } RataMenuAction;
 
@@ -297,6 +298,7 @@ typedef struct RataMenuState {
     int  ins_media;     /* RataMedia of the selected wires a processor can be inserted on, 0 = none/mixed */
     int  replace_node;  /* first selected node, offered for Replace (all selected nodes become one), -1 = none */
     bool replace_mixed; /* the selected nodes are of kinds no single node replaces */
+    bool sel_chain;     /* only processors are selected, and several: offer Simplify Chain */
     bool sel_swap;      /* exactly two selected nodes of the same type: offer Swap */
     int  sel_variant;   /* the selection is one Variant node: its variant (target_idx too), -1 = no */
     bool ins_several;   /* those wires are audio and leave from several nodes: one processor for all or one for each */

@@ -29,7 +29,7 @@ typedef struct MatchState {
     int          base;              /* which of them is the base */
     unsigned     parts;
     RataMatch*   m;
-    bool         off, applied, accepted, wake;
+    bool         off, accepted, wake;
     RECT         b_main, b_drop, b_again[2];
 } MatchState;
 
@@ -76,7 +76,7 @@ int rata_match_view_woken(void)
 
 static void forget(int side) { M.side[side].n = M.side[side].quiet = 0; }
 
-static void drop_result(void) { rata_match_free(M.m); M.m = NULL; M.applied = false; }
+static void drop_result(void) { rata_match_free(M.m); M.m = NULL; }
 
 static void remember(Side* s, const float* lr, uint32_t n)
 {
@@ -144,7 +144,6 @@ static void start(void)
         if (p[i]) memcpy(p[i], M.side[i].lr, (size_t)M.side[i].n * 2u * sizeof(float));
     }
     const int b = M.base, t = 1 - M.base;
-    M.applied = false;
     M.m = rata_match_start(p[b], M.side[b].n, p[t], M.side[t].n, M.sr, M.parts);
 }
 
@@ -270,8 +269,7 @@ void rata_match_view_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFO
     y += 38;
 
     if (nd->bypass) {
-        y = para(s, x0, x1, y, o && M.applied ? L"The chain is after this node; Undo takes it back. To compare again, with other sounds or settings, let it listen."
-                                              : L"It does nothing to the sound and does not listen. Let it listen to compare the two inputs again.", th->text_soft, f_sm) + 8;
+        y = para(s, x0, x1, y, L"It does nothing to the sound and does not listen. Let it listen to compare the two inputs again.", th->text_soft, f_sm) + 8;
         M.b_main = (RECT){ x0, by, x1, by + 26 };
         button(s, th, f_sm, M.b_main, L"Listen again", true, mpt);
         if (!o) return;
@@ -338,6 +336,6 @@ bool rata_match_view_click(int node, POINT pt)
     if (PtInRect(&M.b_drop, pt)) { drop_result(); forget(0); forget(1); return true; }
     if (M.off) M.wake = true;
     else if (!M.m) start();
-    else if (rata_match_result(M.m)) M.accepted = M.applied = true;
+    else if (rata_match_result(M.m)) M.accepted = true;
     return true;
 }

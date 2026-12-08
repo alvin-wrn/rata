@@ -377,7 +377,7 @@ typedef struct RataNode {
     uint32_t     layout_id;     /* Used when kind == RATA_NODE_LAYOUT */
     bool         muted;
     bool         bypass;        /* Processors: the signal passes through unprocessed, settings kept */
-    bool         advised;       /* Put there by the analyzer before it: its next proposal takes its place */
+    bool         advised;       /* Put there by an analyzer: the proposal of another one right before it takes its place */
     float        x;
     float        y;
     float        w;
@@ -541,6 +541,8 @@ typedef struct RataNode {
     /* Input, Loopback and Output: device channels used as L and R. 0 = Auto (the first two; a
        loopback of a surround device folds all of them into stereo), n = channels 2n-1 and 2n */
     uint8_t             ch_pair;
+    /* Input, Loopback, App and Output: the audio enhancements of Windows are off on their device while RATA is open */
+    bool                enh_off;
     /* Auto-Tune and Vocoder, MIDI file and MIDI input: channel listened to, 0 = all (a file's drums left out) */
     uint8_t             at_midi_ch;
 } RataNode;

@@ -168,7 +168,7 @@ RATA's ASIO driver allows compatible applications to exchange audio with the rou
 Windows and the drivers often change the sound on their own: loudness, equalizers, noise suppression. RATA opens inputs and outputs in raw mode, so in shared mode the sound arrives and leaves without those effects and the other programs keep playing. The inspector says when a device does not allow it.
 
 - What a device needs waiting in its buffer is measured while it runs instead of being a fixed margin. It comes down when the device is regular and goes up when it is not.
-- The sound of an app is captured after the effects its own output device has on. To capture it untouched, turn off the audio enhancements of that device in Windows.
+- The sound of an app is captured after the effects its own output device has on. To capture it untouched, use *Turn off Windows enhancements while RATA is open* in the inspector of the App or Loopback node (inputs and outputs have it too when Windows does not let them skip those effects). It is off by default. It applies to the whole device, and programs playing on it reopen their sound at that moment. When RATA closes, the device goes back to how it was. If RATA could not close normally, that happens the next time it starts.
 
 On the laptop it is developed on, the copy of an app sent back to the same headphones in shared mode went from 80 to 60 ms after the original, with blocks of 64 samples. Most of what is left is Windows capturing the app and mixing it.
 
@@ -525,7 +525,7 @@ Where applicable, Diagnosis can construct a chain using RATA's existing processo
 
 The intention is not to hide the correction behind a mysterious button.
 
-The resulting processors remain part of the workspace, where they can be inspected, adjusted, replaced, or removed.
+The resulting processors take the place of the analyzer, whose work is done, and remain part of the workspace, where they can be inspected, adjusted, replaced, or removed. Ctrl+Z brings the analyzer back.
 
 ![Diagnosis analyzer in the map, with two problems found and a proposed repair](assets/diagnosis.webp)
 
@@ -552,6 +552,18 @@ This is not an exact reconstruction of the equipment or processing chain used to
 Different processing configurations can produce similar results, and some differences between signals cannot be reproduced using the available processors.
 
 The goal is to find a useful approximation.
+
+As with Diagnosis, an accepted chain takes the place of the Match node.
+
+### Simplify Chain
+
+Chains grow while you experiment. Select several processors and only processors, and *Simplify Chain* (Ctrl+M, or the context menu) looks for a shorter chain that does the same. It replaces the old one directly. Ctrl+Z brings it back.
+
+- Processors that change nothing are removed, levels move into the processor next to them, and equalizers, filters, compressors, color corrections, transforms, and others of the same kind become one where that is possible.
+- Nothing is taken on faith. Every proposal runs through the real processors and is compared with the original chain: sound from very quiet to far too loud, with masking taken into account, or a test picture with every color, edges, texture, and transparency.
+- A proposal is only used when the difference stays below what can be told apart, and when it does not add latency.
+- A chain that can't be shortened without a difference stays exactly as it is. That is usually the case when something distorts between two equalizers, for example.
+- Analyzers, the Vocoder, a played Auto-Tune, and noise reduction with a learned profile are left alone.
 
 ### Assistance without removing control
 

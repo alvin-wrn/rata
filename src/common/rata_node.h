@@ -19,7 +19,7 @@ static inline bool rata_node_is_encoder(RataNodeKind k) {
     return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC;
 }
 
-/* Analyzers that propose a chain: once it is accepted they rest (bypass), and start again when they are woken */
+/* Analyzers that propose a chain: once it is accepted it takes their place */
 static inline bool rata_aproc_is_adviser(int t) { return t == RATA_APROC_DIAGNOSIS || t == RATA_APROC_MATCH; }
 
 /* Analyzers: processors that only look at the signal (it passes unchanged) */

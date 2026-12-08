@@ -40,6 +40,8 @@ echo [RATA] Building bin\rata.exe...
     src\common\rata_room.c ^
     src\common\rata_asio_reg.c ^
     src\audio\rata_devices.c ^
+    src\audio\rata_enhance.c ^
+    src\audio\rata_simplify.c ^
     src\audio\rata_pitchx.c ^
     src\audio\rata_voice.c ^
     src\audio\rata_notesrc.c ^
@@ -81,6 +83,7 @@ echo [RATA] Building bin\rata.exe...
     src\video\rata_gpu.c ^
     src\video\rata_wgc.c ^
     src\video\rata_vfx.c ^
+    src\video\rata_simplify_v.c ^
     src\media\rata_mfile.c ^
     src\media\rata_wav.c ^
     src\media\rata_flac.c ^

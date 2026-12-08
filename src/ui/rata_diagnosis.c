@@ -28,7 +28,7 @@ typedef struct DiagState {
     RataSat*     sat;
     RataHeard*   ear;
     RataRepair*  rep;
-    bool         applied, accepted, off, wake;
+    bool         accepted, off, wake;
     RataGoal     goal;
     RataFeat     feat;
     ULONGLONG    feat_ms;
@@ -470,18 +470,11 @@ void rata_diagnosis_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     int       y  = box.top, yr = box.top + 4;
     SetRectEmpty(&D.b_main); SetRectEmpty(&D.b_drop);
     if (nd->bypass) {
-        /* It rests; the repair that was accepted stays in view */
         D.off = true;
-        const RataRepairResult* o = D.applied ? rata_repair_result(D.rep) : NULL;
         text(s, (RECT){ x0, y, x1, y + 34 }, L"Resting", th->text_muted, f_big, DT_LEFT | DT_VCENTER);
-        y = para(s, x0, x1, y + 38, o ? L"The repair is after this node; Undo takes it back. Let it listen to judge the sound that arrives here again."
-                                      : L"It does not listen. Let it listen to judge the sound that arrives here.", th->text_soft, f_sm) + 8;
+        para(s, x0, x1, y + 38, L"It does not listen. Let it listen to judge the sound that arrives here.", th->text_soft, f_sm);
         D.b_main = (RECT){ x0, by, x1, by + 26 };
         button(s, th, f_sm, D.b_main, L"Listen again", true, mpt);
-        if (!o) return;
-        rata_advice_steps(s, th, f_sm, o->step, o->n, x0, x1, y, by - 8);
-        yr = draw_balance(s, th, f_sm, &o->before, &o->after, r0, r1, yr);
-        draw_change(s, th, f_sm, o, r0, r1, yr);
         return;
     }
     if (D.off) start_over(g_cur);                       /* turned on again: from the beginning */
@@ -563,7 +556,7 @@ bool rata_diagnosis_click(int node, POINT pt)
     g_cur = g_d[node];
     if (PtInRect(&D.b_drop, pt)) {
         rata_repair_free(D.rep);
-        D.rep = NULL; D.applied = false;
+        D.rep = NULL;
         return true;
     }
     if (D.off) { D.wake = true; return true; }
@@ -571,9 +564,8 @@ bool rata_diagnosis_click(int node, POINT pt)
         uint32_t n = 0;
         float* lr = rata_heard_copy(D.ear, 12.0f, &n);
         if (lr) D.rep = rata_repair_start(lr, n, D.sr, &D.goal);
-        D.applied = false;
     } else if (rata_repair_result(D.rep)) {
-        D.accepted = D.applied = true;
+        D.accepted = true;
     }
     return true;
 }
