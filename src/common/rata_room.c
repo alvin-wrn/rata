@@ -1,6 +1,7 @@
 #include "rata_room.h"
 #include "rata_fx.h"
 #include "rata_node.h"
+#include "rata_graph.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -13,10 +14,11 @@
 
 static bool on(const RataNode* nd, int p) { return nd->fx.val[p] >= 0.5f; }
 
-void rata_node_room(const RataNode* nd, float* w, float* h) {
+void rata_node_room(const RataAppState* st, const RataNode* nd, float* w, float* h) {
     const float* v = nd->fx.val;
     int body = 0;
     *w = nd->w; *h = nd->h;
+    if (nd->kind == RATA_NODE_BUS) { *w = rata_graph_bus_w(st, nd->bus_id); return; }
     if (nd->kind != RATA_NODE_AUDIO_PROC && nd->kind != RATA_NODE_VIDEO_PROC) return;
     *w = RATA_CARD_W; *h = RATA_CARD_H;
     if (!rata_node_is_analyzer(nd)) return;
@@ -104,7 +106,7 @@ bool rata_make_room(RataAppState* st) {
         RataNode* a = &st->nodes[s];
         float w, h;
         if (!a->used && !a->parked) continue;
-        rata_node_room(a, &w, &h);
+        rata_node_room(st, a, &w, &h);
         if (w == a->w && h == a->h) continue;
         /* all of the map or of the position this one is in, at once */
         int  n = 0;
@@ -112,7 +114,7 @@ bool rata_make_room(RataAppState* st) {
         for (int i = 0; i < rata_top.nodes; ++i) {
             RataNode* nd = &st->nodes[i];
             if ((!nd->used && !nd->parked) || nd->variant != a->variant || (a->variant && nd->vpos != a->vpos && !nd->var_ref)) continue;
-            rata_node_room(nd, &w, &h);
+            rata_node_room(st, nd, &w, &h);
             it[n++] = (Item){ &nd->x, &nd->y, nd->x, nd->y, nd->w, nd->h, nd->x + 0.5f * (nd->w - w), nd->y, w, h, i };
             grows |= w > nd->w || h > nd->h;
             nd->w = w; nd->h = h;

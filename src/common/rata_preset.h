@@ -57,7 +57,7 @@ typedef struct RataPreset {
     int      n_nodes;                              /* nodes[0 .. n_nodes) (unused slots possible) */
     RataNode nodes[RATA_MAX_NODES];                /* x / y relative to the group's top-left corner */
     char     ref_name[RATA_MAX_NODES][48];         /* Bus / Layout nodes: the bus or layout name */
-    bool     ref_mono[RATA_MAX_NODES];             /* Bus nodes: mono routing */
+    RataBus  ref_bus[RATA_MAX_NODES];              /* Bus nodes: its settings */
     char     dev_name[RATA_MAX_NODES][RATA_MAX_STR]; /* Device nodes: the device name when saved */
     int      n_wires;
     RataWire wires[RATA_MAX_WIRES];                /* node indices into nodes[] */

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <wchar.h>
 
 #define RATA_APP_NAME       "RATA"
@@ -64,11 +65,6 @@ typedef enum RataAtScale {
     RATA_SCALE_MIN_PENT   = 10,
     RATA_SCALE_COUNT      = 11
 } RataAtScale;
-
-typedef enum RataBusRouting {
-    RATA_ROUTING_STEREO = 0,
-    RATA_ROUTING_MONO   = 1
-} RataBusRouting;
 
 typedef enum RataLocateTarget {
     RATA_LOCATE_CENTER = 0,
@@ -307,9 +303,23 @@ typedef struct RataBus {
     bool           used;
     uint32_t       id;          /* >= 1, in creation order (0 = the old "RATA Default" of older configs) */
     char           name[48];
-    RataBusRouting routing;     /* Stereo (default) or Mono */
+    uint16_t       ch_to;       /* channels RATA sends to the program, the pins on top: 1 .. RATA_BUS_CH */
+    uint16_t       ch_from;     /* and takes from it, the pins below */
+    uint16_t       buffer;      /* the only block its programs may use, 0 = any */
+    uint8_t        format;      /* 0 Int32, 1 Float32, 2 Int24 */
+    bool           exclusive;   /* one program at a time */
+    bool           rate_lock;   /* only RATA's sample rate, nothing is converted */
+    bool           names;       /* the program sees what is wired to each channel */
     bool           registered;  /* Live Windows ASIO registry state */
 } RataBus;
+
+#define RATA_BUS_CH 128
+
+static inline void rata_bus_init(RataBus* b) {
+    memset(b, 0, sizeof(*b));
+    b->used  = true;
+    b->ch_to = b->ch_from = 2;
+}
 
 typedef struct RataLayout {
     bool     used;

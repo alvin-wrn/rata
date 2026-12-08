@@ -163,6 +163,23 @@ Signals can be distributed across multiple processing paths, monitored independe
 
 RATA's ASIO driver allows compatible applications to exchange audio with the routing environment.
 
+### ASIO buses
+
+Every bus is an ASIO driver of its own, created from the map and registered in Windows with one click.
+
+- 1 to 128 channels to the program and 1 to 128 from it, each number on its own. The node grows with its channels.
+- Up to 16 programs at once on one bus: they all hear what RATA sends, and what they play is mixed. A bus can also be kept for one program at a time.
+- 32-bit, 32-bit float, or 24-bit samples.
+- Any buffer from 32 to 2048 samples in each program, or a fixed one.
+- Each program at its own sample rate, converted by RATA, or only RATA's rate with nothing converted.
+- Channel names can be plain numbers or what is wired to each channel on the map, so the program shows "Vocals L" instead of "In 3".
+- A meter for each channel, and the list of programs on the bus with their rate, buffer, and dropouts.
+- Changes apply while programs are open: they are asked to open the driver again, as with a hardware interface.
+- The channels of a registered bus are remembered, so a program can be opened before RATA. The sound starts when RATA does.
+- The control panel button of the program opens the bus in RATA.
+
+Holding Shift while a wire is dropped connects the rest of the channels in order, also from the other selected nodes. With Ctrl+Shift, each selected node gives only that channel.
+
 ### Pitch processing
 
 Pitch shifting remains an important part of RATA's identity.

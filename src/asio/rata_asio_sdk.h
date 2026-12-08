@@ -27,7 +27,9 @@ typedef int32_t  ASIOError;
 #define ASE_NoMemory        -994
 
 typedef int32_t ASIOSampleType;
+#define ASIOSTInt24LSB   17
 #define ASIOSTInt32LSB   18
+#define ASIOSTFloat32LSB 19
 
 #define kAsioSelectorSupported     1
 #define kAsioEngineVersion         2

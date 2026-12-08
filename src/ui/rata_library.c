@@ -197,7 +197,11 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
         if (!bs->used) continue;
         it = new_item(lib, G_BUSES, RATA_ACT_ADD_BUS, b, RATA_NODE_BUS, RATA_ICON_BUS, kind_col(RATA_NODE_BUS, dark, th), bs->name);
         if (!it) break;
-        swprintf(it->meta, 40, L"%ls%ls", bs->registered ? L"ASIO · " : L"", bs->routing == RATA_ROUTING_MONO ? L"Mono" : L"Stereo");
+        wchar_t ch[24];
+        if (bs->ch_to != bs->ch_from) swprintf(ch, 24, L"%u in, %u out", (unsigned)bs->ch_to, (unsigned)bs->ch_from);
+        else if (bs->ch_to > 2)       swprintf(ch, 24, L"%u channels", (unsigned)bs->ch_to);
+        else                          swprintf(ch, 24, L"%ls", bs->ch_to == 1 ? L"Mono" : L"Stereo");
+        swprintf(it->meta, 40, L"%ls%ls", bs->registered ? L"ASIO · " : L"", ch);
         it->on_map  = count_nodes(st, RATA_NODE_BUS, NULL, false, -1, bs->id);
         it->ctx     = RATA_LIB_CTX_BUS;
         it->ctx_idx = (int16_t)b;

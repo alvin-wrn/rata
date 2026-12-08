@@ -230,17 +230,7 @@ bool rata_canvas_get_pin_pos(const RataAppState* st, RECT vp, int node_idx, bool
     if (cnt <= 0 || pin_idx < 0 || pin_idx >= cnt) return false;
 
     const RataNode* nd = &st->nodes[node_idx];
-    float frac = 0.50f;
-    if (cnt == 3 && ((is_in && rata_node_is_export(nd->kind)) || rata_variant_is_special(nd->kind))) {
-        if (pin_idx == 0)      frac = 0.16f; /* Video pin on left */
-        else if (pin_idx == 1) frac = 0.68f; /* Audio L on right */
-        else                   frac = 0.86f; /* Audio R on right */
-    } else if (is_in && pin_idx == 2 && rata_node_has_sidechain(nd)) {
-        frac = 0.90f;                        /* Sidechain: apart from L and R, which stay where they are */
-    } else if (cnt > 1) {
-        frac = (pin_idx == 0) ? 0.34f : 0.66f;
-    }
-    float wx = nd->x + rata_pin_offset(nd, frac);
+    float wx = nd->x + rata_graph_pin_x(st, node_idx, is_in, pin_idx);
     float wy = is_in ? nd->y : (nd->y + nd->h);
     rata_canvas_world_to_screen(&st->cfg, vp, wx, wy, out_sx, out_sy);
     return true;
@@ -737,13 +727,6 @@ static void render_wires(RataSurface* s, RECT vp, const RataAppState* st, const 
     }
 }
 
-static const RataBus* find_bus_by_id(const RataAppState* st, uint32_t bus_id) {
-    for (int i = 0; i < rata_top.buses; ++i) {
-        if (st->buses[i].used && st->buses[i].id == bus_id) return &st->buses[i];
-    }
-    return NULL;
-}
-
 /* A Sidechain pin is a ring: its sound steers the processor, it is not heard */
 static void draw_sidechain_pin(RataSurface* s, float cx, float cy, float r, bool highlight, const RataTheme* th, bool is_dark) {
     COLORREF col = is_dark ? RGB(251, 191, 36) : RGB(180, 83, 9);
@@ -756,14 +739,24 @@ static void draw_sidechain_pin(RataSurface* s, float cx, float cy, float r, bool
 /* What the pin under the mouse is for, when its look alone does not say it */
 static void draw_pin_tip(RataSurface* s, RECT vp, const RataAppState* st, const RataTheme* th,
                          const RataCanvasOverlay* ov, HFONT f_sm) {
-    if (!ov || ov->hov_pin_node < 0 || ov->hov_pin_node >= RATA_MAX_NODES || !ov->hov_pin_in || ov->hov_pin_idx != 2) return;
-    if (!rata_canvas_node_shown(st, ov->hov_pin_node) || !rata_node_has_sidechain(&st->nodes[ov->hov_pin_node])) return;
+    if (!ov || ov->hov_pin_node < 0 || ov->hov_pin_node >= RATA_MAX_NODES || !rata_canvas_node_shown(st, ov->hov_pin_node)) return;
+    const RataNode* nd = &st->nodes[ov->hov_pin_node];
     float px, py;
-    if (!rata_canvas_get_pin_pos(st, vp, ov->hov_pin_node, true, 2, &px, &py)) return;
-    const int      pt  = st->nodes[ov->hov_pin_node].proc_type;
-    const wchar_t* tip = pt == RATA_APROC_DIAGNOSIS ? L"Reference: the sound before the path that is measured"
-                         : pt == RATA_APROC_MATCH ? L"The second sound: the target, or the base"
-                         : pt == RATA_APROC_VOCODER ? L"The instrument, when it is set to Sidechain" : L"Sidechain: this sound controls the gain";
+    if (!rata_canvas_get_pin_pos(st, vp, ov->hov_pin_node, ov->hov_pin_in, ov->hov_pin_idx, &px, &py)) return;
+    wchar_t bus[96];
+    const wchar_t* tip = NULL;
+    if (nd->kind == RATA_NODE_BUS) {
+        int nin, nout;
+        rata_canvas_node_pin_counts(st, ov->hov_pin_node, &nin, &nout);
+        if (nin <= 2 && nout <= 2) return;
+        swprintf(bus, 96, L"%ls %d \u00B7 Shift: connect the rest in order", ov->hov_pin_in ? L"To the program, channel" : L"From the program, channel", ov->hov_pin_idx + 1);
+        tip = bus;
+    } else if (ov->hov_pin_in && ov->hov_pin_idx == 2 && rata_node_has_sidechain(nd)) {
+        tip = nd->proc_type == RATA_APROC_DIAGNOSIS ? L"Reference: the sound before the path that is measured"
+            : nd->proc_type == RATA_APROC_MATCH ? L"The second sound: the target, or the base"
+            : nd->proc_type == RATA_APROC_VOCODER ? L"The instrument, when it is set to Sidechain" : L"Sidechain: this sound controls the gain";
+    }
+    if (!tip) return;
     SIZE sz = { 0, 0 };
     HGDIOBJ of = SelectObject(s->hdc, f_sm);
     GetTextExtentPoint32W(s->hdc, tip, (int)wcslen(tip), &sz);
@@ -977,6 +970,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         RataIconId ic = RATA_ICON_MIC;
         COLORREF kind_col = is_dark ? RGB(74, 222, 128) : RGB(22, 163, 74);
         const char* kind_lbl = "INPUT";
+        char        bus_lbl[40];
 
         if (nd->kind == RATA_NODE_LOOPBACK) {
             ic = RATA_ICON_LOOPBACK;
@@ -989,8 +983,11 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         } else if (nd->kind == RATA_NODE_BUS) {
             ic = RATA_ICON_BUS;
             kind_col = th->accent_hi;
-            const RataBus* b = find_bus_by_id(st, nd->bus_id);
-            kind_lbl = (b && b->routing == RATA_ROUTING_MONO) ? "APP BUS · MONO" : "APP BUS · STEREO";
+            const RataBus* b = rata_graph_bus(st, nd->bus_id);
+            if (b && b->ch_to != b->ch_from) snprintf(bus_lbl, sizeof(bus_lbl), "BUS · %u IN %u OUT", (unsigned)b->ch_to, (unsigned)b->ch_from);
+            else if (b && b->ch_to > 2)      snprintf(bus_lbl, sizeof(bus_lbl), "APP BUS · %u CH", (unsigned)b->ch_to);
+            else                             snprintf(bus_lbl, sizeof(bus_lbl), "APP BUS · %s", b && b->ch_to == 1 ? "MONO" : "STEREO");
+            kind_lbl = bus_lbl;
         } else if (nd->kind == RATA_NODE_OUTPUT) {
             ic = RATA_ICON_SPEAKER;
             kind_col = is_dark ? RGB(251, 146, 60) : RGB(234, 88, 12);
@@ -1158,6 +1155,7 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
         if (pin_r < 2.8f) pin_r = 2.8f;
         if (pin_r > 5.8f) pin_r = 5.8f;
         if (pins < 1.0f && !(ov && ov->hov_pin_node == i)) pin_r *= pins;
+        if (nd->kind == RATA_NODE_BUS && (nin > 2 || nout > 2) && pin_r > 5.4f * z) pin_r = 5.4f * z;   /* side by side */
 
         COLORREF vid_pin_col = is_dark ? RGB(244, 63, 94) : RGB(225, 29, 72);
         for (int p = 0; p < nin; ++p) {

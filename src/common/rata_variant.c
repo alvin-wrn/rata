@@ -534,7 +534,7 @@ uint32_t rata_variant_signature(const RataAppState* st) {
         if (!plain) continue;
         MIX(wr->src_node | (wr->src_pin << 16)); MIX(wr->dst_node | (wr->dst_pin << 16));
     }
-    for (int b = 0; b < rata_top.buses; ++b) MIX(st->buses[b].used | (st->buses[b].routing << 1));
+    for (int b = 0; b < rata_top.buses; ++b) MIX(st->buses[b].used | (st->buses[b].ch_to << 1) | (st->buses[b].ch_from << 10));
 #undef MIX
     return h;
 }

@@ -1,5 +1,7 @@
 #include "common/rata_graph.h"
 #include "common/rata_node.h"
+#include "common/rata_room.h"
+#include "common/rata_variant.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -8,13 +10,47 @@
    Pins
    --------------------------------------------------------------------------------------------- */
 
-static int bus_channels(const RataAppState* st, uint32_t bus_id) {
+const RataBus* rata_graph_bus(const RataAppState* st, uint32_t bus_id) {
     for (int i = 0; i < rata_top.buses; ++i) {
-        if (st->buses[i].used && st->buses[i].id == bus_id) {
-            return (st->buses[i].routing == RATA_ROUTING_MONO) ? 1 : 2;
-        }
+        if (st->buses[i].used && st->buses[i].id == bus_id) return &st->buses[i];
     }
-    return 2;
+    return NULL;
+}
+
+static int bus_pairs(const RataBus* b) {
+    int ch = b->ch_to > b->ch_from ? b->ch_to : b->ch_from;
+    return (ch + 1) / 2;
+}
+
+/* From this many pairs on they need more than the width of a card */
+#define BUS_PITCH 34.0f          /* from one pair of channels to the next */
+#define BUS_SIDE  7.0f           /* a channel from the middle of its pair */
+
+float rata_graph_bus_w(const RataAppState* st, uint32_t bus_id) {
+    const RataBus* b = rata_graph_bus(st, bus_id);
+    float w = b ? (float)bus_pairs(b) * BUS_PITCH + 20.0f : 0.0f;
+    return w > RATA_CARD_W ? w : RATA_CARD_W;
+}
+
+float rata_graph_pin_x(const RataAppState* st, int node, bool is_in, int pin) {
+    const RataNode* nd = &st->nodes[node];
+    int nin = 0, nout = 0;
+    rata_graph_pin_counts(st, node, &nin, &nout);
+    const int cnt = is_in ? nin : nout;
+    if (nd->kind == RATA_NODE_BUS && (nin > 2 || nout > 2)) {    /* a channel is at the same place above and below */
+        const RataBus* b = rata_graph_bus(st, nd->bus_id);
+        const float mid = 0.5f * (float)((b ? bus_pairs(b) : 1) - 1);
+        return 0.5f * nd->w + ((float)(pin / 2) - mid) * BUS_PITCH + (pin & 1 ? BUS_SIDE : -BUS_SIDE);
+    }
+    float frac = 0.50f;
+    if (cnt == 3 && ((is_in && rata_node_is_export(nd->kind)) || rata_variant_is_special(nd->kind))) {
+        frac = pin == 0 ? 0.16f : pin == 1 ? 0.68f : 0.86f;      /* video on the left, audio L and R on the right */
+    } else if (is_in && pin == 2 && rata_node_has_sidechain(nd)) {
+        frac = 0.90f;                                            /* apart from L and R, which stay where they are */
+    } else if (cnt > 1) {
+        frac = pin == 0 ? 0.34f : 0.66f;
+    }
+    return rata_pin_offset(nd, frac);
 }
 
 static bool node_ok(const RataAppState* st, int n) {
@@ -29,7 +65,12 @@ void rata_graph_pin_counts(const RataAppState* st, int node, int* out_in, int* o
         case RATA_NODE_LOOPBACK:
         case RATA_NODE_APP:        nout = 2; break;
         case RATA_NODE_OUTPUT:     nin = 2; break;
-        case RATA_NODE_BUS:        nin = nout = bus_channels(st, st->nodes[node].bus_id); break;
+        case RATA_NODE_BUS: {
+            const RataBus* b = rata_graph_bus(st, st->nodes[node].bus_id);
+            nin  = b ? b->ch_to : 2;
+            nout = b ? b->ch_from : 2;
+            break;
+        }
         case RATA_NODE_SCREEN:     nout = 1; break;
         case RATA_NODE_LAYOUT:
         case RATA_NODE_VIDEO_PROC:

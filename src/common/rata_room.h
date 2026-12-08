@@ -15,7 +15,7 @@
 #define RATA_PICTURE_H    200     /* the picture of a Monitor or an Attention goes in this height, whatever its shape */
 
 /* The size of a node, in map units */
-void rata_node_room(const RataNode* nd, float* w, float* h);
+void rata_node_room(const RataAppState* st, const RataNode* nd, float* w, float* h);
 
 /* A pin at the fraction f of a card's edge, from the left side of the node: wider nodes keep their pins as close
    together as a card's, in the middle, so what comes from a card goes straight down */

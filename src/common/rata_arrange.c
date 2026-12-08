@@ -126,23 +126,6 @@ static bool is_sink(RataNodeKind k) {
     return k == RATA_NODE_OUTPUT || rata_node_is_export(k) || k == RATA_NODE_VAR_OUT;
 }
 
-/* Where a pin is along the node's edge: the same as rata_canvas_get_pin_pos */
-static double pin_x(const RataAppState* st, int node, bool is_in, int pin) {
-    const RataNode* nd = &st->nodes[node];
-    int nin = 0, nout = 0;
-    rata_graph_pin_counts(st, node, &nin, &nout);
-    int cnt = is_in ? nin : nout;
-    double f = 0.50;
-    if (cnt == 3 && ((is_in && rata_node_is_export(nd->kind)) || rata_variant_is_special(nd->kind))) {
-        f = pin == 0 ? 0.16 : pin == 1 ? 0.68 : 0.86;
-    } else if (is_in && pin == 2 && rata_node_has_sidechain(nd)) {
-        f = 0.90;
-    } else if (cnt > 1) {
-        f = pin == 0 ? 0.34 : 0.66;
-    }
-    return (double)rata_pin_offset(nd, (float)f);
-}
-
 typedef struct Link { int sn, sp, dn, dp; } Link;
 
 static int cmp_link(const void* pa, const void* pb) {
@@ -196,7 +179,7 @@ static void build_graph(Graph* g) {
         double best = 1e9, wu = 0.5 * st->nodes[e->up].w, wd = 0.5 * st->nodes[e->dn].w, u0 = 1e9, u1 = -1e9, d0 = 1e9, d1 = -1e9;
         bool side = rata_node_has_sidechain(&st->nodes[e->dn]);
         for (; i < nl && l[i].sn == e->up && l[i].dn == e->dn; ++i) {
-            double u = pin_x(st, e->up, false, l[i].sp), d = pin_x(st, e->dn, true, l[i].dp);
+            double u = (double)rata_graph_pin_x(st, e->up, false, l[i].sp), d = (double)rata_graph_pin_x(st, e->dn, true, l[i].dp);
             double miss = fabs((u - wu) - (d - wd));
             if (miss < best - 0.01) { best = miss; e->off_up = u; e->off_dn = d; }
             g->line[g->n_lines++] = (Line){ g->n_edges - 1, e->up, e->dn, u, d };

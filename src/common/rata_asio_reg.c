@@ -1,4 +1,5 @@
 #include "common/rata_asio_reg.h"
+#include "common/rata_asio_ipc.h"
 
 #include <shellapi.h>
 #include <stdio.h>
@@ -252,13 +253,17 @@ bool rata_asio_register_bus(HWND parent_hwnd, const RataBus* bus) {
 
 bool rata_asio_unregister_bus(HWND parent_hwnd, const RataBus* bus) {
     if (!bus || !bus->used) return false;
-    if (rata_asio_unreg_direct(bus->id, bus->name)) return true;
-
+    if (rata_asio_unreg_direct(bus->id, bus->name)) {
+        rata_shm_card_drop(bus->id);
+        return true;
+    }
     wchar_t wname[96], params[256];
     utf8_to_wide(bus->name, wname, 96);
     swprintf(params, 256, L"--unreg-bus %u \"%ls\"", (unsigned)bus->id, wname);
     rata_run_elevated_self(parent_hwnd, params);
-    return !rata_asio_is_bus_registered(bus);
+    if (rata_asio_is_bus_registered(bus)) return false;
+    rata_shm_card_drop(bus->id);
+    return true;
 }
 
 bool rata_asio_rename_bus(HWND parent_hwnd, uint32_t bus_id, const char* old_name, const char* new_name) {

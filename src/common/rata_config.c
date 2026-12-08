@@ -373,6 +373,28 @@ static bool load_old_autotune_key(RataNode* nd, const char* k, const char* v) {
 
 static void load_node_key_inner(RataNode* nd, const char* k, const char* v);
 
+/* A bus, with its name and id apart. In a preset the nodes of the bus carry it. */
+static void save_bus_keys(FILE* f, const RataBus* b, const char* pre) {
+    fprintf(f, "%sch_to=%u\n%sch_from=%u\n", pre, (unsigned)b->ch_to, pre, (unsigned)b->ch_from);
+    if (b->exclusive) fprintf(f, "%sexclusive=1\n", pre);
+    if (b->format)    fprintf(f, "%sformat=%u\n", pre, (unsigned)b->format);
+    if (b->buffer)    fprintf(f, "%sbuffer=%u\n", pre, (unsigned)b->buffer);
+    if (b->rate_lock) fprintf(f, "%srate_lock=1\n", pre);
+    if (b->names)     fprintf(f, "%snames=1\n", pre);
+}
+
+static void load_bus_key(RataBus* b, const char* k, const char* v) {
+    int n = atoi(v), ch = n < 1 ? 1 : n > RATA_BUS_CH ? RATA_BUS_CH : n;
+    if      (strcmp(k, "ch_to") == 0)     b->ch_to = (uint16_t)ch;
+    else if (strcmp(k, "ch_from") == 0)   b->ch_from = (uint16_t)ch;
+    else if (strcmp(k, "routing") == 0 || strcmp(k, "mono") == 0) b->ch_to = b->ch_from = n == 1 ? 1 : 2;      /* older versions */
+    else if (strcmp(k, "exclusive") == 0) b->exclusive = n != 0;
+    else if (strcmp(k, "format") == 0)    b->format = (uint8_t)(n >= 0 && n <= 2 ? n : 0);
+    else if (strcmp(k, "buffer") == 0)    b->buffer = (uint16_t)(n >= 32 && n <= 2048 ? n & ~31 : 0);
+    else if (strcmp(k, "rate_lock") == 0) b->rate_lock = n != 0;
+    else if (strcmp(k, "names") == 0)     b->names = n != 0;
+}
+
 static void load_node_key(RataNode* nd, const char* k, const char* v) {
     load_node_key_inner(nd, k, v);
     if (strncmp(k, "comp_", 5) == 0 || strncmp(k, "lim_", 4) == 0 || strncmp(k, "eq_", 3) == 0 ||
@@ -827,9 +849,7 @@ static bool read_config(RataAppState* st, const wchar_t* path, int* out_version,
                 if (i >= 0 && i < RATA_MAX_BUSES) {
                     cur_bus = i;
                     rata_top_raise(&rata_top.buses, i);
-                    memset(&st->buses[i], 0, sizeof(RataBus));
-                    st->buses[i].used    = true;
-                    st->buses[i].routing = RATA_ROUTING_STEREO;
+                    rata_bus_init(&st->buses[i]);
                     if (i == 0) snprintf(st->buses[0].name, sizeof(st->buses[0].name), "RATA Default");
                 }
             } else if (strncmp(line, "[layout ", 8) == 0) {
@@ -894,7 +914,7 @@ static bool read_config(RataAppState* st, const wchar_t* path, int* out_version,
             RataBus* b = &st->buses[cur_bus];
             if (strcmp(k, "id") == 0)           b->id = (uint32_t)atoi(v);
             else if (strcmp(k, "name") == 0)    snprintf(b->name, sizeof(b->name), "%s", v);
-            else if (strcmp(k, "routing") == 0) b->routing = (atoi(v) == 1) ? RATA_ROUTING_MONO : RATA_ROUTING_STEREO;
+            else load_bus_key(b, k, v);
             if (b->id >= st->next_bus_id) st->next_bus_id = b->id + 1u;
         } else if (cur_layout >= 0) {
             RataLayout* l = &st->layouts[cur_layout];
@@ -1103,7 +1123,9 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
         if (nd->kind == RATA_NODE_BUS) {
             for (int b = 0; b < rata_top.buses; ++b) {
                 const RataBus* bs = &cx->st->buses[b];
-                if (bs->used && bs->id == nd->bus_id) fprintf(f, "ref_name=%s\nref_mono=%d\n", bs->name, bs->routing == RATA_ROUTING_MONO ? 1 : 0);
+                if (!bs->used || bs->id != nd->bus_id) continue;
+                fprintf(f, "ref_name=%s\n", bs->name);
+                save_bus_keys(f, bs, "ref_");
             }
         } else if (nd->kind == RATA_NODE_LAYOUT) {
             for (int l = 0; l < rata_top.layouts; ++l) {
@@ -1272,7 +1294,8 @@ static bool write_config(const RataAppState* st, const wchar_t* path) {
     for (int i = 0; i < rata_top.buses; ++i) {
         const RataBus* b = &st->buses[i];
         if (!b->used) continue;
-        fprintf(f, "[bus %d]\nid=%u\nname=%s\nrouting=%d\n", i, (unsigned)b->id, b->name, (int)b->routing);
+        fprintf(f, "[bus %d]\nid=%u\nname=%s\n", i, (unsigned)b->id, b->name);
+        save_bus_keys(f, b, "");
     }
     for (int i = 0; i < rata_top.layouts; ++i) {
         const RataLayout* l = &st->layouts[i];
@@ -1775,7 +1798,7 @@ RataPreset* rata_preset_load(const wchar_t* path) {
         const char* v = eq + 1;
         if (cur_node >= 0) {
             if (strcmp(k, "ref_name") == 0)      snprintf(p->ref_name[cur_node], sizeof(p->ref_name[0]), "%s", v);
-            else if (strcmp(k, "ref_mono") == 0) p->ref_mono[cur_node] = parse_bool(v);
+            else if (strncmp(k, "ref_", 4) == 0) load_bus_key(&p->ref_bus[cur_node], k + 4, v);
             else if (strcmp(k, "dev_name") == 0) snprintf(p->dev_name[cur_node], sizeof(p->dev_name[0]), "%s", v);
             else                                 load_node_key(&p->nodes[cur_node], k, v);
         } else if (cur_wire >= 0) {

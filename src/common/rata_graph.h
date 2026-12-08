@@ -14,6 +14,9 @@ typedef enum RataMedia {
 
 #define RATA_GRAPH_MAX_CHAIN 256
 
+const RataBus* rata_graph_bus(const RataAppState* st, uint32_t bus_id);    /* NULL: there is none with that id */
+float     rata_graph_bus_w(const RataAppState* st, uint32_t bus_id);       /* width of its nodes: that of a card, more when its channels need it */
+float     rata_graph_pin_x(const RataAppState* st, int node, bool is_in, int pin);   /* of a pin, from the left edge of the node */
 void      rata_graph_pin_counts(const RataAppState* st, int node, int* out_in, int* out_out);
 RataMedia rata_graph_pin_media(const RataAppState* st, int node, bool is_in, int pin);
 

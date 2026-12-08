@@ -36,6 +36,9 @@ void rata_audio_sync(RataAudioEngine* eng);
    true = what it receives. False when the node plays no part in the engine. */
 bool rata_audio_node_level(RataAudioEngine* eng, int node_idx, bool to_app, float out_peak[2], uint32_t* out_clips);
 
+/* The same for each channel of a Bus */
+void rata_audio_bus_levels(RataAudioEngine* eng, int node_idx, bool to_app, float* out_peak, int channels);
+
 typedef enum RataStreamState {
     RATA_STREAM_NONE      = 0,   /* the node has no device stream */
     RATA_STREAM_OPENING   = 1,
@@ -61,11 +64,18 @@ typedef struct RataAudioStreamInfo {
 } RataAudioStreamInfo;
 void rata_audio_node_stream(RataAudioEngine* eng, int node_idx, RataAudioStreamInfo* out);
 
+/* A program that runs the ASIO driver of a bus */
+typedef struct RataAudioBusApp {
+    char     prog[68];           /* its file */
+    uint32_t sr, block;
+    uint32_t channels;           /* it sends */
+    uint32_t dropouts;           /* gaps in what it sends, since it started */
+    uint32_t late;               /* blocks it took too long for */
+} RataAudioBusApp;
+
 typedef struct RataAudioBusInfo {
-    bool     app_active;         /* an ASIO program is running on this bus */
-    uint32_t app_sr;             /* its rate */
-    uint32_t app_block;          /* its buffer */
-    uint32_t dropouts;           /* gaps in what it sends, since the engine started */
+    int             n_apps;
+    RataAudioBusApp app[16];
 } RataAudioBusInfo;
 void rata_audio_bus_info(RataAudioEngine* eng, uint32_t bus_id, RataAudioBusInfo* out);
 

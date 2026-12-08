@@ -31,7 +31,7 @@ typedef struct MenuItem {
     int            zoom_pct;
     uint32_t       buf_val;
     int            mode_val;
-    int            routing_val; /* -1 none, 0 stereo, 1 mono */
+    int            routing_val; /* -1 none; channels of a bus, both ways */
     int            op_pct;
 } MenuItem;
 
@@ -510,7 +510,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                    ? m->target_idx : -1;
             bool is_reg = (bi >= 0 && st->buses[bi].registered);
 
-            add_item(out, out_cnt, L"Routing", RATA_ICON_LOOPBACK, true, RATA_GRP_BUS_ROUTING, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"Channels", RATA_ICON_LOOPBACK, true, RATA_GRP_BUS_CHANNELS, RATA_ACT_NONE, 0);
             if (is_reg) {
                 add_item(out, out_cnt, L"Unregister", RATA_ICON_CLOSE, true, -1, RATA_ACT_BUS_UNREGISTER, 0);
             } else {
@@ -522,13 +522,18 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             break;
         }
 
-        case RATA_GRP_BUS_ROUTING:
+        case RATA_GRP_BUS_CHANNELS: {
+            static const int kCh[9] = { 1, 2, 4, 8, 16, 24, 32, 64, 128 };
             *out_w = 132;
-            add_item(out, out_cnt, L"Stereo", 0, false, -1, RATA_ACT_BUS_ROUTING_STEREO, 0);
-            out[*out_cnt - 1].routing_val = RATA_ROUTING_STEREO;
-            add_item(out, out_cnt, L"Mono",   0, false, -1, RATA_ACT_BUS_ROUTING_MONO,   1);
-            out[*out_cnt - 1].routing_val = RATA_ROUTING_MONO;
+            for (int k = 0; k < 9; ++k) {
+                wchar_t l[24];
+                if (kCh[k] <= 2) swprintf(l, 24, L"%ls", kCh[k] == 1 ? L"Mono" : L"Stereo");
+                else             swprintf(l, 24, L"%d channels", kCh[k]);
+                add_item(out, out_cnt, l, 0, false, -1, RATA_ACT_BUS_CHANNELS, kCh[k]);
+                out[*out_cnt - 1].routing_val = kCh[k];
+            }
             break;
+        }
 
         case RATA_GRP_NODE_CTX:
             *out_w = 146;
@@ -1552,7 +1557,7 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
         return (cfg->sample_rate == (uint32_t)it->param);
     }
     if (it->routing_val >= 0 && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_BUSES && st->buses[m->target_idx].used) {
-        return ((int)st->buses[m->target_idx].routing == it->routing_val);
+        return st->buses[m->target_idx].ch_to == it->routing_val && st->buses[m->target_idx].ch_from == it->routing_val;
     }
     if ((it->action == RATA_ACT_LAYER_ASPECT || it->action == RATA_ACT_LAYER_FIT ||
          it->action == RATA_ACT_LAYER_FILTER || it->action == RATA_ACT_LAYER_BLEND) &&

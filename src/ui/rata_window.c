@@ -41,6 +41,7 @@
 #include "ui/rata_match_view.h"
 #include "ui/rata_shot.h"
 #include "common/rata_preset.h"
+#include "common/rata_asio_ipc.h"
 
 #include <windowsx.h>
 #include <commdlg.h>
@@ -186,6 +187,8 @@ typedef struct RataInspHits {
     RECT               r_insp_nd_mode;
     RECT               r_insp_nd_buf;
     RECT               r_insp_ch_pair[17];      /* Auto, then channels 1-2, 3-4 ... */
+    struct { RECT r; int what, val; } bus_ui[48];
+    int                bus_ui_cnt;
     RECT               r_insp_level[2];         /* [to app] a click forgets the clipping */
     RECT               r_insp_sr;
     RECT               r_insp_scr_rec;
@@ -1117,17 +1120,26 @@ static bool pick_folder_dialog(HWND owner, wchar_t* out, size_t cap) {
     return ok;
 }
 
-static void prune_bus_wires_on_mono(RataAppState* st, uint32_t bus_id) {
+/* Wires of channels the bus has no more. Returns how many went. */
+static int prune_bus_wires(RataAppState* st, const RataBus* b) {
+    int n = 0;
     for (int w = 0; w < rata_top.wires; ++w) {
         RataWire* wr = &st->wires[w];
         if (!wr->used) continue;
-        if ((st->nodes[wr->src_node].used && st->nodes[wr->src_node].kind == RATA_NODE_BUS &&
-             st->nodes[wr->src_node].bus_id == bus_id && wr->src_pin > 0) ||
-            (st->nodes[wr->dst_node].used && st->nodes[wr->dst_node].kind == RATA_NODE_BUS &&
-             st->nodes[wr->dst_node].bus_id == bus_id && wr->dst_pin > 0)) {
+        const RataNode *sn = &st->nodes[wr->src_node], *dn = &st->nodes[wr->dst_node];
+        if ((sn->kind == RATA_NODE_BUS && sn->bus_id == b->id && wr->src_pin >= b->ch_from) ||
+            (dn->kind == RATA_NODE_BUS && dn->bus_id == b->id && wr->dst_pin >= b->ch_to)) {
             wr->used = false;
+            n++;
         }
     }
+    for (int i = 0; i < rata_top.pwires; ++i) {
+        RataPortWire* p = &st->pwires[i];
+        if (!p->used || p->node < 0 || p->node >= RATA_MAX_NODES || st->nodes[p->node].kind != RATA_NODE_BUS || st->nodes[p->node].bus_id != b->id) continue;
+        bool node_in = p->inner ? (p->side == 0) : (p->side == 1);
+        if (p->node_pin >= (node_in ? b->ch_to : b->ch_from)) { p->used = false; n++; }
+    }
+    return n;
 }
 
 static float get_screen_crop_norm_ar(const RataNode* nd) {
@@ -1626,6 +1638,58 @@ static bool connect_any(RataAppState* st, int sn, int sp, int dn, int dp) {
         return rata_variant_connect_pins(st, sn, sp, dn, dp, &err);
     }
     return rata_canvas_add_wire(st, sn, sp, dn, dp);
+}
+
+typedef struct WireEnd { int node, pin; float x, y; } WireEnd;
+
+static int cmp_wire_end(const void* a, const void* b) {
+    const WireEnd *p = (const WireEnd*)a, *q = (const WireEnd*)b;
+    if (fabsf(p->y - q->y) > 34.0f) return p->y < q->y ? -1 : 1;
+    if (p->x != q->x) return p->x < q->x ? -1 : 1;
+    return p->node - q->node;
+}
+
+/* The audio pins that follow (node, pin) on that side: of the node, and when it is selected with others, of the ones
+   after it, as they are read on the map. single: only that pin of each node. */
+static int pins_after(const RataWinState* ws, int node, int pin, bool is_in, bool single, WireEnd* out, int cap) {
+    const RataAppState* st = ws->app;
+    static WireEnd nodes[RATA_MAX_NODES];
+    int n = 0, first = 0, cnt = 0;
+    for (int i = 0; i < rata_top.nodes; ++i) {
+        if (i != node && !(ws->sel_nodes[node] && ws->sel_nodes[i] && rata_canvas_node_shown(st, i))) continue;
+        nodes[n++] = (WireEnd){ i, 0, st->nodes[i].x, st->nodes[i].y };
+    }
+    qsort(nodes, (size_t)n, sizeof(nodes[0]), cmp_wire_end);
+    while (nodes[first].node != node) first++;
+    for (int k = first; k < n; ++k) {
+        int i = nodes[k].node, nin, nout;
+        rata_graph_pin_counts(st, i, &nin, &nout);
+        for (int p = k == first || single ? pin : 0; p < (is_in ? nin : nout) && cnt < cap; ++p) {
+            if (rata_graph_pin_media(st, i, is_in, p) != RATA_MEDIA_AUDIO || (is_in && is_sidechain_pin(st, i, p) && !(k == first && p == pin))) continue;
+            out[cnt++] = (WireEnd){ i, p, 0.0f, 0.0f };
+            if (single && st->nodes[i].kind != RATA_NODE_BUS) break;     /* the channels of a bus are what they go to, one for each */
+        }
+    }
+    return cnt;
+}
+
+/* Shift: from these two pins on, one wire after another until one side ends. False: not sound, or nothing to do. */
+static bool wire_rest(RataWinState* ws, int sn, int sp, int dn, int dp, bool single) {
+    RataAppState* st = ws->app;
+    static WireEnd s[RATA_MAX_NODES], d[RATA_MAX_NODES];
+    if (rata_graph_pin_media(st, sn, false, sp) != RATA_MEDIA_AUDIO || rata_graph_pin_media(st, dn, true, dp) != RATA_MEDIA_AUDIO) return false;
+    int ns = pins_after(ws, sn, sp, false, single, s, RATA_MAX_NODES), nd = pins_after(ws, dn, dp, true, single, d, RATA_MAX_NODES), made = 0;
+    for (int i = 0; i < ns && i < nd; ++i) if (connect_any(st, s[i].node, s[i].pin, d[i].node, d[i].pin)) made++;
+    if (!made) return false;
+    rata_variant_rebuild(st);
+    for (int i = 0; i < nd && i < ns; ++i) if (st->nodes[d[i].node].kind == RATA_NODE_EXPORT) rata_export_sync_sections(st, d[i].node);
+    rata_export_update_live(st);
+    rata_audio_sync(ws->audio);
+    rata_config_save(st);
+    wchar_t msg[48];
+    swprintf(msg, 48, L"%d wire%ls connected in order", made, made == 1 ? L"" : L"s");
+    set_toast(ws, msg, 1800);
+    return true;
 }
 
 /* What is selected to insert on: wires and port wires as one list */
@@ -2349,11 +2413,8 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                 set_toast(ws, L"Maximum number of buses reached", 2200);
             } else {
                 RataBus* b = &st->buses[slot];
-                memset(b, 0, sizeof(*b));
-                b->used       = true;
-                b->id         = st->next_bus_id++;
-                b->routing    = RATA_ROUTING_STEREO;
-                b->registered = false;
+                rata_bus_init(b);
+                b->id = st->next_bus_id++;
                 snprintf(b->name, sizeof(b->name), "%s", name);
                 add_node_at_screen(ws, RATA_NODE_BUS, b->name, NULL, b->id, ws->ctx_menu_x, ws->ctx_menu_y);
                 set_toast(ws, L"Bus created \u2014 right-click in Buses panel to register", 2400);
@@ -3793,10 +3854,10 @@ static bool preset_insert(HWND hwnd, RataWinState* ws, RataPreset* p, const wcha
                 b = rata_take_bus_slot(st);
                 if (b < 0) { dropped++; continue; }
                 RataBus* bs = &st->buses[b];
-                memset(bs, 0, sizeof(*bs));
-                bs->used    = true;
-                bs->id      = st->next_bus_id++;
-                bs->routing = p->ref_mono[i] ? RATA_ROUTING_MONO : RATA_ROUTING_STEREO;
+                rata_bus_init(bs);
+                if (p->ref_bus[i].ch_to) { *bs = p->ref_bus[i]; bs->used = true; }
+                if (!bs->ch_from) bs->ch_from = bs->ch_to;
+                bs->id = st->next_bus_id++;
                 snprintf(bs->name, sizeof(bs->name), "%s", bn);
             }
             nd->bus_id = st->buses[b].id;
@@ -4459,6 +4520,47 @@ static void preset_default_name(const RataWinState* ws, char* out, size_t cap) {
     (void)ws;
 }
 
+static void bus_changed(RataWinState* ws, const RataBus* b) {
+    RataAppState* st = ws->app;
+    int lost = prune_bus_wires(st, b);
+    if (lost > 0) {
+        wchar_t msg[80];
+        rata_variant_rebuild(st);
+        swprintf(msg, 80, L"%d wire%ls of channels it has no more %ls removed", lost, lost == 1 ? L"" : L"s", lost == 1 ? L"was" : L"were");
+        set_toast(ws, msg, 2600);
+    }
+    rata_audio_sync(ws->audio);
+    rata_config_save(st);
+}
+
+/* Settings of a bus in the inspector: every box there says what it sets */
+enum { BUS_SET_TO = 1, BUS_SET_FROM, BUS_SET_EXCLUSIVE, BUS_SET_FORMAT, BUS_SET_BUFFER, BUS_SET_RATE, BUS_SET_NAMES, BUS_SET_REGISTER };
+
+static void bus_set(HWND hwnd, RataWinState* ws, const RataNode* nd, int what, int val) {
+    RataAppState* st = ws->app;
+    int bi = -1;
+    for (int b = 0; b < rata_top.buses && bi < 0; ++b) if (st->buses[b].used && st->buses[b].id == nd->bus_id) bi = b;
+    if (bi < 0) return;
+    RataBus* b  = &st->buses[bi];
+    int      ch = val < 1 ? 1 : val > RATA_BUS_CH ? RATA_BUS_CH : val;
+    switch (what) {
+    case BUS_SET_TO:        b->ch_to     = (uint16_t)ch;  break;
+    case BUS_SET_FROM:      b->ch_from   = (uint16_t)ch;  break;
+    case BUS_SET_EXCLUSIVE: b->exclusive = val != 0;      break;
+    case BUS_SET_FORMAT:    b->format    = (uint8_t)val;  break;
+    case BUS_SET_BUFFER:    b->buffer    = (uint16_t)val; break;
+    case BUS_SET_RATE:      b->rate_lock = val != 0;      break;
+    case BUS_SET_NAMES:     b->names     = val != 0;      break;
+    case BUS_SET_REGISTER: {
+        RataMenuResult r = { val ? RATA_ACT_BUS_REGISTER : RATA_ACT_BUS_UNREGISTER, 0 };
+        apply_menu_action(hwnd, ws, r, bi);
+        return;
+    }
+    default: return;
+    }
+    bus_changed(ws, b);
+}
+
 static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, int target_idx) {
     RataAppState* st = ws->app;
     RataViewConfig* cfg = &st->cfg;
@@ -4631,16 +4733,10 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 rata_config_save(st);
             }
             break;
-        case RATA_ACT_BUS_ROUTING_STEREO:
-        case RATA_ACT_BUS_ROUTING_MONO:
+        case RATA_ACT_BUS_CHANNELS:
             if (target_idx >= 0 && target_idx < RATA_MAX_BUSES && st->buses[target_idx].used) {
-                st->buses[target_idx].routing = (res.action == RATA_ACT_BUS_ROUTING_MONO) ? RATA_ROUTING_MONO : RATA_ROUTING_STEREO;
-                if (st->buses[target_idx].routing == RATA_ROUTING_MONO) {
-                    prune_bus_wires_on_mono(st, st->buses[target_idx].id);
-                }
-                set_toast(ws, st->buses[target_idx].routing == RATA_ROUTING_MONO ? L"Bus routing: Mono" : L"Bus routing: Stereo", 1500);
-                rata_audio_sync(ws->audio);
-                rata_config_save(st);
+                st->buses[target_idx].ch_to = st->buses[target_idx].ch_from = (uint16_t)res.param;
+                bus_changed(ws, &st->buses[target_idx]);
             }
             break;
         case RATA_ACT_BUS_REGISTER:
@@ -10527,20 +10623,113 @@ static int insp_stream(RataWinState* ws, const RataTheme* th, int idx, const Rat
     return y + 4;
 }
 
-/* Bus: the ASIO program on the other side and the engine */
-static int insp_bus(RataWinState* ws, const RataTheme* th, const RataNode* nd, int px, int pw, int y) {
+/* A row of boxes of which one is on */
+static int bus_boxes(RataWinState* ws, const RataTheme* th, const wchar_t* lbl, int what, const wchar_t* const* names, const int* vals, int n, int now,
+                     int px, int pw, int y, POINT mpt) {
+    const int x0 = px + 92, x1 = px + pw - 14, gap = 4;
+    GdiFlush();
+    rata_draw_text(ws->surf.hdc, (RECT){ px + 12, y, x0 - 4, y + 22 }, lbl, th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    for (int i = 0; i < n && ws->ih.bus_ui_cnt < 48; ++i) {
+        RECT r = { x0 + (x1 - x0 + gap) * i / n, y, x0 + (x1 - x0 + gap) * (i + 1) / n - gap, y + 22 };
+        draw_insp_box(ws, th, r, names[i], vals[i] == now, mpt);
+        int k = ws->ih.bus_ui_cnt++;
+        ws->ih.bus_ui[k].r = r; ws->ih.bus_ui[k].what = what; ws->ih.bus_ui[k].val = vals[i];
+    }
+    return y + 27;
+}
+
+/* Channels one way: one less, how many, one more, and the usual counts. Below, the level of each. */
+static int bus_channels(RataWinState* ws, const RataTheme* th, int idx, const RataBus* b, bool to_app, int px, int pw, int y, POINT mpt) {
+    static const int kCh[7] = { 2, 4, 8, 16, 32, 64, 128 };
+    static const wchar_t* const kChName[7] = { L"2", L"4", L"8", L"16", L"32", L"64", L"128" };
+    RataSurface* s = &ws->surf;
+    const int what = to_app ? BUS_SET_TO : BUS_SET_FROM, ch = to_app ? b->ch_to : b->ch_from;
+    wchar_t l[24];
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 120, y + 22 }, to_app ? L"Channels to the program" : L"Channels from the program", th->text, ws->f_sm, DT_LEFT | DT_VCENTER);
+    for (int i = 0; i < 2; ++i) {
+        RECT r = { px + pw - (i ? 36 : 112), y, px + pw - (i ? 14 : 90), y + 22 };
+        draw_insp_box(ws, th, r, i ? L"+" : L"\u2212", false, mpt);
+        int k = ws->ih.bus_ui_cnt++;
+        ws->ih.bus_ui[k].r = r; ws->ih.bus_ui[k].what = what; ws->ih.bus_ui[k].val = ch + (i ? 1 : -1);
+    }
+    swprintf(l, 24, L"%d", ch);
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + pw - 88, y, px + pw - 38, y + 22 }, l, th->accent_hi, ws->f_bold, DT_CENTER | DT_VCENTER);
+    y += 27;
+    const int x0 = px + 12, x1 = px + pw - 14;
+    for (int i = 0; i < 7; ++i) {
+        RECT r = { x0 + (x1 - x0 + 4) * i / 7, y, x0 + (x1 - x0 + 4) * (i + 1) / 7 - 4, y + 20 };
+        draw_insp_box(ws, th, r, kChName[i], kCh[i] == ch, mpt);
+        int k = ws->ih.bus_ui_cnt++;
+        ws->ih.bus_ui[k].r = r; ws->ih.bus_ui[k].what = what; ws->ih.bus_ui[k].val = kCh[i];
+    }
+    y += 26;
+    if (ch <= 2) return insp_level(ws, th, idx, to_app, L"Level", px, pw, y) + 6;
+
+    float    pk[RATA_BUS_CH];
+    uint32_t clips = 0u;
+    rata_audio_bus_levels(ws->audio, idx, to_app, pk, ch);
+    rata_audio_node_level(ws->audio, idx, to_app, NULL, &clips);
+    const RECT box = { x0, y, x1, y + 46 };
+    ws->ih.r_insp_level[to_app ? 1 : 0] = box;
+    rata_fill_rect(s, box, th->bg_chrome, 1.0f);
+    for (int db = 12; db < 60; db += 12) rata_fill_rect(s, (RECT){ x0, y + 46 * db / 60, x1, y + 46 * db / 60 + 1 }, th->border, 0.5f);
+    for (int c = 0; c < ch; ++c) {
+        int   a = x0 + (x1 - x0) * c / ch, e = x0 + (x1 - x0) * (c + 1) / ch - (ch <= 64 ? 1 : 0);
+        float t = pk[c] > 0.001f ? (20.0f * log10f(pk[c]) + 60.0f) / 60.0f : 0.0f;
+        t = t > 1.0f ? 1.0f : t;
+        if (t > 0.0f) rata_fill_rect(s, (RECT){ a, y + 46 - (int)(t * 46.0f), e > a ? e : a + 1, y + 46 }, pk[c] >= 0.9999f ? th->danger : c & 1 ? th->accent_hi : th->accent, 1.0f);
+    }
+    int hov = PtInRect(&box, mpt) ? (mpt.x - x0) * ch / (x1 - x0) : -1;
+    wchar_t info[96];
+    if (hov >= 0 && hov < ch) {
+        if (pk[hov] > 0.001f) swprintf(info, 96, L"Channel %d \u00B7 %.1f dB", hov + 1, 20.0f * log10f(pk[hov]));
+        else                  swprintf(info, 96, L"Channel %d", hov + 1);
+    } else if (clips > s_clip_seen[idx][to_app ? 1 : 0]) swprintf(info, 96, L"A channel reached 0 dB \u00B7 click the levels to clear it");
+    else swprintf(info, 96, L"1 to %d, \u221260 to 0 dB", ch);
+    insp_hint(ws, th, px, pw, y + 47, info, hov < 0 && clips > s_clip_seen[idx][to_app ? 1 : 0] ? th->danger : th->text_muted);
+    return y + 72;
+}
+
+/* Bus: its channels, how programs may use it, which ones do, and the engine */
+static int insp_bus(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd, int px, int pw, int y, POINT mpt) {
+    static const wchar_t* const kUse[2]  = { L"Several programs", L"One at a time" };
+    static const wchar_t* const kFmt[3]  = { L"32-bit", L"32 float", L"24-bit" };
+    static const wchar_t* const kRate[2] = { L"Any, converted", L"Only RATA's" };
+    static const wchar_t* const kName[2] = { L"Numbers", L"From the map" };
+    static const wchar_t* const kBuf[8]  = { L"Any", L"32", L"64", L"128", L"256", L"512", L"1k", L"2k" };
+    static const int kN[3] = { 0, 1, 2 }, kBufN[8] = { 0, 32, 64, 128, 256, 512, 1024, 2048 };
     RataAudioBusInfo    b;
     RataAudioEngineInfo e;
-    wchar_t l[128];
+    wchar_t l[160];
+    const RataBus* bus = rata_graph_bus(ws->app, nd->bus_id);
+    if (!bus) return y;
+    y = bus_channels(ws, th, idx, bus, true,  px, pw, y, mpt);
+    y = bus_channels(ws, th, idx, bus, false, px, pw, y, mpt);
+    draw_insp_sep(&ws->surf, th, px, pw, y - 2);
+    y += 8;
+    y = bus_boxes(ws, th, L"Use",         BUS_SET_EXCLUSIVE, kUse,  kN, 2, bus->exclusive ? 1 : 0, px, pw, y, mpt);
+    y = bus_boxes(ws, th, L"Samples",     BUS_SET_FORMAT,    kFmt,  kN, 3, bus->format,            px, pw, y, mpt);
+    y = bus_boxes(ws, th, L"Buffer",      BUS_SET_BUFFER,    kBuf,  kBufN, 8, bus->buffer,         px, pw, y, mpt);
+    y = bus_boxes(ws, th, L"Sample rate", BUS_SET_RATE,      kRate, kN, 2, bus->rate_lock ? 1 : 0, px, pw, y, mpt);
+    y = bus_boxes(ws, th, L"Names",       BUS_SET_NAMES,     kName, kN, 2, bus->names ? 1 : 0,     px, pw, y, mpt);
+    RECT rr = { px + 12, y, px + pw - 14, y + 22 };
+    draw_insp_box(ws, th, rr, bus->registered ? L"ASIO driver in Windows \u00B7 Unregister" : L"Register as an ASIO driver", false, mpt);
+    int k = ws->ih.bus_ui_cnt++;
+    ws->ih.bus_ui[k].r = rr; ws->ih.bus_ui[k].what = BUS_SET_REGISTER; ws->ih.bus_ui[k].val = bus->registered ? 0 : 1;
+    y += 30;
+
     rata_audio_bus_info(ws->audio, nd->bus_id, &b);
     rata_audio_engine_info(ws->audio, &e);
-    if (b.app_active) swprintf(l, 128, L"ASIO app: %.1f kHz \u00B7 %u samples", (double)b.app_sr * 0.001, b.app_block);
-    else              swprintf(l, 128, L"No ASIO app is using this bus");
-    insp_hint(ws, th, px, pw, y, l, b.app_active ? th->text_soft : th->text_muted);
-    y += 18;
-    if (b.dropouts > 0u) {
-        swprintf(l, 128, L"Dropouts from the app: %u", b.dropouts);
-        insp_hint(ws, th, px, pw, y, l, RGB(217, 119, 6));
+    if (b.n_apps == 0) { insp_hint(ws, th, px, pw, y, L"No ASIO program is using this bus", th->text_muted); y += 18; }
+    for (int i = 0; i < b.n_apps; ++i) {
+        const RataAudioBusApp* a = &b.app[i];
+        wchar_t name[72], bad[64] = L"";
+        if (MultiByteToWideChar(CP_UTF8, 0, a->prog, -1, name, 72) <= 0) name[0] = L'\0';
+        if (a->dropouts || a->late) swprintf(bad, 64, L" \u00B7 %u dropouts, %u late", a->dropouts, a->late);
+        swprintf(l, 160, L"%ls \u00B7 %.1f kHz \u00B7 %u samples%ls", name[0] ? name : L"ASIO program", (double)a->sr * 0.001, a->block, bad);
+        insp_hint(ws, th, px, pw, y, l, bad[0] ? RGB(217, 119, 6) : th->text_soft);
         y += 18;
     }
     swprintf(l, 128, L"Engine load %.0f%% \u00B7 peak %.0f%%", (double)e.load * 100.0, (double)e.load_peak * 100.0);
@@ -10659,9 +10848,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
         ws->ih.r_insp_sr = (RECT){ px + 12, y, px + pw - 14, y + 22 };
         draw_insp_box(ws, th, ws->ih.r_insp_sr, sr_lbl, false, mpt);
         y += 30;
-        y = insp_level(ws, th, idx, true,  L"To app",   px, pw, y);
-        y = insp_level(ws, th, idx, false, L"From app", px, pw, y);
-        y = insp_bus(ws, th, nd, px, pw, y + 2);
+        y = insp_bus(ws, th, idx, nd, px, pw, y, mpt);
         break;
     }
     default: {
@@ -12154,8 +12341,37 @@ static void keep_awake(RataWinState* ws, int act) {
     SetThreadExecutionState(ES_CONTINUOUS | (act >= 1 ? ES_SYSTEM_REQUIRED : 0u) | (act >= 2 ? ES_DISPLAY_REQUIRED : 0u));
 }
 
+/* The control panel of the ASIO driver of a bus: that bus, with its settings */
+static void show_bus(HWND hwnd, RataWinState* ws, uint32_t bus_id) {
+    RataAppState* st = ws->app;
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hwnd);
+    if (ws->modal_mode != MODAL_NONE || GetCapture() == hwnd) return;
+    if (ws->menu.open) rata_menu_close(&ws->menu);
+    int n = -1;
+    for (int i = 0; i < rata_top.nodes && n < 0; ++i) {
+        if (st->nodes[i].kind == RATA_NODE_BUS && st->nodes[i].bus_id == bus_id && rata_canvas_node_shown(st, i)) n = i;
+    }
+    if (n < 0) {
+        set_toast(ws, L"The bus of that program is not on this map: add it from Buses", 3000);
+    } else {
+        clear_selection(ws);
+        ws->sel_nodes[n]  = true;
+        ws->insp_node_idx = n;
+        ws->insp_scroll   = 0;
+        map_fit(hwnd, ws, true);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     RataWinState* ws = (RataWinState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    static UINT s_panel;
+    if (!s_panel) s_panel = RegisterWindowMessageW(RATA_SHM_PANEL_MSG);
+    if (ws && s_panel && msg == s_panel) {
+        show_bus(hwnd, ws, (uint32_t)wp);
+        return 0;
+    }
 
     /* Any message other than the animation tick and the paint it triggers is a real change, so it
        cancels the animation-only repaint: the next WM_PAINT redraws the whole window. */
@@ -13553,6 +13769,12 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
+                for (int i = 0; nd->kind == RATA_NODE_BUS && i < ws->ih.bus_ui_cnt; ++i) {
+                    if (!PtInRect(&ws->ih.bus_ui[i].r, pt)) continue;
+                    bus_set(hwnd, ws, nd, ws->ih.bus_ui[i].what, ws->ih.bus_ui[i].val);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 if (nd->kind == RATA_NODE_AUDIO_PROC && PtInRect(&ws->ih.r_insp_proc_type, pt)) {
                     rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_APROC_TYPE, sni, ws->ih.r_insp_proc_type, ws->w, ws->h, ws->app);
                     InvalidateRect(hwnd, NULL, FALSE); return 0;
@@ -14509,7 +14731,9 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     int spin  = (!ws->wire_src_is_in && pin_in) ? ws->wire_src_pin  : pi;
                     int dnode = (!ws->wire_src_is_in && pin_in) ? pn                : ws->wire_src_node;
                     int dpin  = (!ws->wire_src_is_in && pin_in) ? pi                : ws->wire_src_pin;
-                    if (rata_variant_is_special(ws->app->nodes[snode].kind) || rata_variant_is_special(ws->app->nodes[dnode].kind)) {
+                    if ((GetKeyState(VK_SHIFT) & 0x8000) && wire_rest(ws, snode, spin, dnode, dpin, (GetKeyState(VK_CONTROL) & 0x8000) != 0)) {
+                        /* done */
+                    } else if (rata_variant_is_special(ws->app->nodes[snode].kind) || rata_variant_is_special(ws->app->nodes[dnode].kind)) {
                         /* A variant's pins: the wire becomes a port wire of that variant */
                         const char* err = NULL;
                         if (rata_variant_connect_pins(ws->app, snode, spin, dnode, dpin, &err)) variant_resync(hwnd, ws, NULL);

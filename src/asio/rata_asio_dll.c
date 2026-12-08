@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <avrt.h>
+#include <shellapi.h>
 #include <olectl.h>
 #include <math.h>
 #include <stdio.h>
@@ -22,7 +23,8 @@
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
-#define RATA_ASIO_MAX_CH 2
+#define RATA_ASIO_MAX_CH RATA_SHM_CH
+#define RATA_ASIO_PAIRS  (RATA_SHM_CH / 2u)
 
 static HMODULE g_hModule = NULL;
 static volatile LONG g_obj_count = 0;
@@ -57,21 +59,23 @@ static bool match_rata_clsid(const GUID* g, uint32_t* out_bus_id)
 typedef struct AsioBufs {
     volatile LONG refs;
     int32_t       size;
-    int32_t*      in[RATA_ASIO_MAX_CH][2];
-    int32_t*      out[RATA_ASIO_MAX_CH][2];
+    int32_t       format;                   /* RATA_SHM_INT32 ... */
+    void*         in[RATA_ASIO_MAX_CH][2];
+    void*         out[RATA_ASIO_MAX_CH][2];
+    uint8_t       in_pair[RATA_ASIO_PAIRS], out_pair[RATA_ASIO_PAIRS];  /* the host uses a channel of it */
+    int32_t       n_in, n_out;              /* the last channel it uses, + 1 */
 } AsioBufs;
 
 typedef struct AsioShm {
     volatile LONG   refs;
-    RataAsioBusShm* p;
-    HANDLE          h;
+    RataShm         m;
 } AsioShm;
 
 /* Converters between the host's rate and RATA's, built by the service thread */
 typedef struct AsioConv {
     uint32_t shm_sr;
-    RataRs*  to;
-    RataRs*  fr;
+    RataRs*  to[RATA_ASIO_PAIRS];           /* of the pairs the host uses */
+    RataRs*  fr[RATA_ASIO_PAIRS];
 } AsioConv;
 
 /* Everything one start() .. stop() uses. Its threads keep it alive by themselves, so a stop that
@@ -89,8 +93,11 @@ typedef struct AsioRun {
     bool          time_info;
     double        sr;
     uint32_t      block;
-    int32_t       channels;
-    LONG          token;                    /* in RataAsioBusShm.owner while this run has the bus */
+    RataShm       mine;                     /* the same memory once more, with the rings of this program */
+    int           no;                       /* its place among the programs of the bus */
+    LONG          token;                    /* in RataShmClient.token while this run has that place */
+    HANDLE        ready_ev;                 /* the host has filled its block */
+    volatile LONG ready_n, uses_ready;
 
     volatile LONG pos_seq;                  /* odd while pos / ns are being written */
     uint64_t      pos, ns;                  /* of the last buffer switch */
@@ -99,6 +106,7 @@ typedef struct AsioRun {
     AsioConv*     volatile conv_next;       /* service -> clock */
     AsioConv*     volatile conv_old;        /* clock -> service */
     volatile LONG lat_in, lat_out;          /* what the host was told */
+    int           unready;                  /* blocks in a row it did not say so */
     float         host_lr[RATA_ASIO_MAX_BLOCK * 2u];
     float         shm_lr[RATA_ASIO_TMP * 2u];
 } AsioRun;
@@ -112,7 +120,8 @@ typedef struct RataAsioDriver {
     AsioShm*         shm;
     ASIOSampleRate   sr;
     int32_t          buf_size;
-    int32_t          channels;
+    int32_t          ch_in, ch_out;          /* as the host sees them */
+    int32_t          format;
     ASIOCallbacks    callbacks;
     bool             use_time_info;
     AsioBufs*        bufs;
@@ -125,7 +134,7 @@ static PFN_timeGetTime g_time_get;           /* the clock ASIO time stamps are c
 static void bufs_release(AsioBufs* b)
 {
     if (!b || InterlockedDecrement(&b->refs) > 0) return;
-    for (int ch = 0; ch < RATA_ASIO_MAX_CH; ++ch) {
+    for (uint32_t ch = 0; ch < RATA_ASIO_MAX_CH; ++ch) {
         for (int k = 0; k < 2; ++k) { free(b->in[ch][k]); free(b->out[ch][k]); }
     }
     free(b);
@@ -134,15 +143,17 @@ static void bufs_release(AsioBufs* b)
 static void shm_release(AsioShm* s)
 {
     if (!s || InterlockedDecrement(&s->refs) > 0) return;
-    rata_shm_close(s->p, s->h);
+    rata_shm_close(&s->m);
     free(s);
 }
 
 static void conv_free(AsioConv* c)
 {
     if (!c) return;
-    rata_rs_destroy(c->to);
-    rata_rs_destroy(c->fr);
+    for (uint32_t q = 0; q < RATA_ASIO_PAIRS; ++q) {
+        if (c->to[q]) rata_rs_destroy(c->to[q]);
+        if (c->fr[q]) rata_rs_destroy(c->fr[q]);
+    }
     free(c);
 }
 
@@ -151,8 +162,10 @@ static void run_release(AsioRun* r)
     if (!r || InterlockedDecrement(&r->refs) > 0) return;
     conv_free(r->conv_next);
     conv_free(r->conv_old);
+    rata_shm_close(&r->mine);
     bufs_release(r->bufs);
     shm_release(r->shm);
+    if (r->ready_ev) CloseHandle(r->ready_ev);
     if (r->clock)   CloseHandle(r->clock);
     if (r->service) CloseHandle(r->service);
     if (r->stop_ev) CloseHandle(r->stop_ev);
@@ -172,45 +185,90 @@ static uint32_t shm_block(RataAsioBusShm* p)
     return (b >= 32 && b <= (LONG)RATA_ASIO_MAX_BLOCK) ? (uint32_t)b : 64u;
 }
 
-/* ---- one program per bus --------------------------------------------------------------------- */
+static int32_t format_of(RataAsioBusShm* p)
+{
+    LONG f = rata_shm_get(&p->format);
+    return f > 0 && f < RATA_SHM_FORMATS ? (int32_t)f : RATA_SHM_INT32;
+}
+
+/* ---- the programs of a bus ------------------------------------------------------------------- */
 
 /* Process ids are multiples of 4: the two low bits tell apart drivers of the same program */
-static bool owner_gone(RataAsioBusShm* p, LONG owner)
+static bool client_gone(RataShmClient* c, LONG token)
 {
-    if (rata_shm_age(&p->app_hb_tick) > RATA_SHM_OWNER_MS) return true;
-    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)owner & ~3u);
+    if (rata_shm_age(&c->hb_tick) > RATA_SHM_OWNER_MS) return true;
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)token & ~3u);
     if (!h) return GetLastError() == ERROR_INVALID_PARAMETER;    /* no such process */
     bool dead = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
     CloseHandle(h);
     return dead;
 }
 
+static RataShmClient* client_of(AsioRun* r) { return &r->shm->m.p->client[r->no]; }
+
 static void bus_sign(AsioRun* r)
 {
-    RataAsioBusShm* p = r->shm->p;
-    InterlockedExchange(&p->app_hb_tick, (LONG)GetTickCount());
-    InterlockedExchange(&p->host_block, (LONG)r->block);
-    InterlockedExchange(&p->host_sample_rate, (LONG)(r->sr + 0.5));
+    RataShmClient* c = client_of(r);
+    InterlockedExchange(&c->hb_tick, (LONG)GetTickCount());
+    InterlockedExchange(&c->block, (LONG)r->block);
+    InterlockedExchange(&c->ch, (LONG)r->bufs->n_out);
+    InterlockedExchange(&c->late, rata_shm_get(&r->late));
+    InterlockedExchange(&c->rate, (LONG)(r->sr + 0.5));
 }
 
-static bool bus_claim(AsioRun* r)
+static bool place_take(AsioRun* r, int no)
 {
-    RataAsioBusShm* p = r->shm->p;
-    LONG cur = rata_shm_get(&p->owner);
-    if (cur == r->token) return true;
-    if (cur != 0 && !owner_gone(p, cur)) return false;
-    InterlockedExchange(&p->app_hb_tick, (LONG)GetTickCount());
-    if (InterlockedCompareExchange(&p->owner, r->token, cur) != cur) return false;
-    bus_sign(r);
+    RataShmClient* c = &r->shm->m.p->client[no];
+    LONG cur = rata_shm_get(&c->token);
+    if (cur != 0 && !client_gone(c, cur)) return false;
+    InterlockedExchange(&c->hb_tick, (LONG)GetTickCount());
+    if (InterlockedCompareExchange(&c->token, r->token, cur) != cur) return false;
+    InterlockedExchange(&c->rate, 0);
+    r->no = no;
     return true;
 }
 
 static void bus_leave(AsioRun* r)
 {
-    RataAsioBusShm* p = r->shm->p;
-    if (rata_shm_get(&p->owner) != r->token) return;
-    InterlockedExchange(&p->host_sample_rate, 0);
-    InterlockedCompareExchange(&p->owner, 0, r->token);
+    RataShmClient* c = client_of(r);
+    if (rata_shm_get(&c->token) != r->token) return;
+    InterlockedExchange(&c->rate, 0);
+    InterlockedExchange(&c->ch, 0);
+    InterlockedCompareExchange(&c->token, 0, r->token);
+}
+
+/* NULL, or why this run has no place on the bus */
+static const char* bus_claim(AsioRun* r)
+{
+    RataAsioBusShm* p = r->shm->m.p;
+    bool took = false;
+    if (rata_shm_get(&p->exclusive)) {
+        for (uint32_t i = 0; i < RATA_SHM_CLIENTS; ++i) {
+            LONG t = rata_shm_get(&p->client[i].token);
+            if (t != 0 && !client_gone(&p->client[i], t)) return "This RATA bus is in use by another program";
+        }
+        took = place_take(r, 0);                                /* two at once: one of them gets it */
+        if (!took) return "This RATA bus is in use by another program";
+    }
+    for (uint32_t i = 0; i < RATA_SHM_CLIENTS && !took; ++i) took = place_take(r, (int)i);
+    if (!took) return "Too many programs are using this RATA bus";
+
+    const uint32_t n = (uint32_t)r->bufs->n_out;
+    if (!rata_shm_open(p->bus_id, false, &r->mine) || !rata_shm_open_client(&r->mine, (uint32_t)r->no) || !rata_shm_commit(r->mine.fr, n) ||
+        !rata_shm_commit(r->mine.to, (uint32_t)r->bufs->n_in)) {
+        bus_leave(r);
+        return "Not enough memory for the channels of this RATA bus";
+    }
+    memset(r->mine.fr, 0, (size_t)n * RATA_SHM_LINE);           /* what the program before it left */
+    RataShmClient* c = client_of(r);
+    wchar_t path[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, path, MAX_PATH - 1);
+    const wchar_t* file = wcsrchr(path, L'\\');
+    char name[sizeof(c->prog)] = "";
+    if (WideCharToMultiByte(CP_UTF8, 0, file ? file + 1 : path, -1, name, (int)sizeof(name), NULL, NULL) <= 0) name[0] = '\0';
+    memcpy(c->prog, name, sizeof(name));
+    bus_sign(r);
+    return NULL;
 }
 
 /* ---- latency --------------------------------------------------------------------------------- */
@@ -244,8 +302,8 @@ static void host_tell(AsioRun* r, int32_t selector)
 
 static void service_loop(AsioRun* r)
 {
-    RataAsioBusShm* p = r->shm->p;
-    LONG     cfg_block = rata_shm_get(&p->buffer_samples), cfg_ch = rata_shm_get(&p->channels);
+    RataAsioBusShm* p = r->shm->m.p;
+    LONG     rev = rata_shm_get(&p->rev);
     uint32_t made_sr = (uint32_t)(r->sr + 0.5);                 /* equal rates need no converter */
     LONG     told_late = 0;
     int32_t  prev_in = 0, prev_out = 0;
@@ -259,20 +317,22 @@ static void service_loop(AsioRun* r)
             if (fabs((double)sr - r->sr) > 0.5) {
                 c = (AsioConv*)calloc(1, sizeof(*c));
                 if (c) {
+                    bool ok = true;
                     c->shm_sr = sr;
-                    c->to = rata_rs_create((double)sr, r->sr, RATA_ASIO_TMP);
-                    c->fr = rata_rs_create(r->sr, (double)sr, RATA_ASIO_MAX_BLOCK);
-                    if (!c->to || !c->fr) { conv_free(c); c = NULL; }
+                    for (uint32_t q = 0; q < RATA_ASIO_PAIRS; ++q) {
+                        if (r->bufs->in_pair[q])  ok = (c->to[q] = rata_rs_create((double)sr, r->sr, RATA_ASIO_TMP)) != NULL && ok;
+                        if (r->bufs->out_pair[q]) ok = (c->fr[q] = rata_rs_create(r->sr, (double)sr, RATA_ASIO_MAX_BLOCK)) != NULL && ok;
+                    }
+                    if (!ok) { conv_free(c); c = NULL; }
                 }
             }
             if (c) conv_free((AsioConv*)InterlockedExchangePointer((PVOID volatile*)&r->conv_next, c));
             made_sr = sr;
         }
         if (++tick % 20 == 0) {                                 /* once a second */
-            LONG b = rata_shm_get(&p->buffer_samples), ch = rata_shm_get(&p->channels);
-            if (b != cfg_block || ch != cfg_ch) {               /* another Buf or Mono / Stereo in RATA */
-                cfg_block = b;
-                cfg_ch    = ch;
+            LONG now = rata_shm_get(&p->rev);
+            if (now != rev) {                                   /* other channels, block or format in RATA */
+                rev = now;
                 host_tell(r, kAsioResetRequest);
             }
             int32_t in, out;
@@ -307,9 +367,56 @@ static DWORD WINAPI service_proc(LPVOID param)
 
 /* ---- clock thread ---------------------------------------------------------------------------- */
 
-static void process_block(AsioRun* r, AsioConv** conv, uint32_t idx, bool* was_owner)
+/* One channel of the host's block, every second sample of lr */
+static void host_put(void* buf, int32_t format, const float* lr, uint32_t n)
 {
-    RataAsioBusShm* p = r->shm->p;
+    if (format == RATA_SHM_FLOAT32) {
+        float* d = (float*)buf;
+        for (uint32_t i = 0; i < n; ++i) d[i] = lr[i * 2u];
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        double v = lr[i * 2u];
+        if (v >  1.0) v =  1.0;
+        if (v < -1.0) v = -1.0;
+        if (format == RATA_SHM_INT24) {
+            int32_t  x = (int32_t)lrint(v * 8388607.0);
+            uint8_t* d = (uint8_t*)buf + i * 3u;
+            d[0] = (uint8_t)x; d[1] = (uint8_t)(x >> 8); d[2] = (uint8_t)(x >> 16);
+        } else {
+            ((int32_t*)buf)[i] = (int32_t)(v * 2147483647.0);
+        }
+    }
+}
+
+static void host_get(const void* buf, int32_t format, float* lr, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; ++i) {
+        float v = 0.0f;
+        if (!buf) v = 0.0f;
+        else if (format == RATA_SHM_FLOAT32) v = ((const float*)buf)[i];
+        else if (format == RATA_SHM_INT24) {
+            const uint8_t* d = (const uint8_t*)buf + i * 3u;
+            v = (float)((double)(int32_t)((uint32_t)d[0] << 8 | (uint32_t)d[1] << 16 | (uint32_t)d[2] << 24) / 2147483648.0);
+        } else v = (float)((double)((const int32_t*)buf)[i] / 2147483648.0);
+        lr[i * 2u] = v;
+    }
+}
+
+/* until: seconds it may take. Hosts that fill the block in a thread of their own say when it is ready. */
+static void host_wait(AsioRun* r, LONG was, double until)
+{
+    if (!rata_shm_get(&r->uses_ready) || rata_shm_get(&r->ready_n) != was) { r->unready = 0; return; }
+    WaitForSingleObject(r->ready_ev, (DWORD)(until * 1000.0) + 1u);
+    if (rata_shm_get(&r->ready_n) != was) { r->unready = 0; return; }
+    if (++r->unready >= 20) { r->unready = 0; InterlockedExchange(&r->uses_ready, 0); }      /* it only asked once */
+}
+
+static void process_block(AsioRun* r, AsioConv** conv, uint32_t idx, bool* was_in)
+{
+    RataAsioBusShm* p  = r->shm->m.p;
+    RataShmClient*  me = client_of(r);
+    const AsioBufs* bf = r->bufs;
     AsioConv* nc = (AsioConv*)InterlockedExchangePointer((PVOID volatile*)&r->conv_next, NULL);
     if (nc) {
         InterlockedExchangePointer((PVOID volatile*)&r->conv_old, *conv);   /* empty: one is built at a time */
@@ -319,42 +426,44 @@ static void process_block(AsioRun* r, AsioConv** conv, uint32_t idx, bool* was_o
     AsioConv* c = (sr != ssr && *conv && (*conv)->shm_sr == ssr) ? *conv : NULL;
     const bool ready = sr == ssr || c != NULL;
 
-    /* Another program may have taken the bus while this one slept: silence until it is free */
-    bool owner = rata_shm_get(&p->owner) == r->token;
-    if (!owner && rata_shm_get(&p->owner) == 0) owner = bus_claim(r);
-    if (owner) bus_sign(r);
-    if (owner && !*was_owner) r->rd.armed = r->rd.primed = r->rd.gap = false;
-    *was_owner = owner;
+    /* Another program may have taken its place while this one slept: silence until it is free */
+    bool in = rata_shm_get(&me->token) == r->token;
+    if (!in && rata_shm_get(&me->token) == 0) in = place_take(r, r->no);
+    if (in) bus_sign(r);
+    if (in && !*was_in) rata_shm_restart(&r->rd);
+    *was_in = in;
 
-    bool live = owner && ready && rata_shm_age(&p->rata_hb_tick) < RATA_SHM_HB_MS;
-    if (live && !c) {
-        rata_shm_read(&r->rd, &p->to_wp, p->to_ring, r->host_lr, n, shm_block(p), ssr);
-    } else if (live) {
-        double   step = (double)ssr / r->sr;
-        uint32_t need = rata_rs_need(c->to, n, step);
-        if (need > RATA_ASIO_TMP) need = RATA_ASIO_TMP;
-        if (need > 0u) {
-            rata_shm_read(&r->rd, &p->to_wp, p->to_ring, r->shm_lr, need, shm_block(p), ssr);
-            rata_rs_feed(c->to, r->shm_lr, need);
-        }
-        uint32_t got = rata_rs_run(c->to, r->host_lr, n, step);
-        if (got < n) memset(r->host_lr + got * 2u, 0, (n - got) * 2u * sizeof(float));
+    const bool     live = in && ready && rata_shm_age(&p->rata_hb_tick) < RATA_SHM_HB_MS;
+    const double   step = (double)ssr / r->sr;
+    uint32_t       need = n;
+    RataShmPlan    plan;
+    if (!live) {
+        rata_shm_restart(&r->rd);
     } else {
-        memset(r->host_lr, 0, n * 2u * sizeof(float));
-        r->rd.armed = r->rd.primed = r->rd.gap = false;
+        for (uint32_t q = 0; c && q < RATA_ASIO_PAIRS; ++q) if (c->to[q]) { need = rata_rs_need(c->to[q], n, step); break; }   /* all of them the same */
+        if (need > RATA_ASIO_TMP) need = RATA_ASIO_TMP;
+        if (need > 0u) plan = rata_shm_plan(&r->rd, &p->to_wp, need, shm_block(p), ssr);
     }
-
-    for (int ch = 0; ch < RATA_ASIO_MAX_CH; ++ch) {
-        int32_t* dst = r->bufs->in[ch][idx];
-        if (!dst) continue;
-        for (uint32_t i = 0; i < n; ++i) {
-            float v = r->host_lr[i * 2u + (uint32_t)ch];
-            if (v >  1.0f) v =  1.0f;
-            if (v < -1.0f) v = -1.0f;
-            dst[i] = (int32_t)(v * 2147483647.0);
+    for (uint32_t q = 0; q < RATA_ASIO_PAIRS; ++q) {
+        if (!bf->in_pair[q]) continue;
+        float* lr = c ? r->shm_lr : r->host_lr;
+        for (uint32_t k = 0; k < 2u && live && need > 0u; ++k) {
+            const uint32_t ch = 2u * q + k;
+            if (ch < (uint32_t)bf->n_in) rata_shm_take(&r->rd, &plan, ch, r->mine.to + (size_t)ch * RATA_SHM_RING, lr + k, 2u, false);
+            else for (uint32_t i = 0; i < need; ++i) lr[i * 2u + k] = 0.0f;
         }
+        if (!live) {
+            memset(r->host_lr, 0, n * 2u * sizeof(float));
+        } else if (c) {
+            if (need > 0u) rata_rs_feed(c->to[q], r->shm_lr, need);
+            uint32_t got = rata_rs_run(c->to[q], r->host_lr, n, step);
+            if (got < n) memset(r->host_lr + got * 2u, 0, (n - got) * 2u * sizeof(float));
+        }
+        for (uint32_t k = 0; k < 2u; ++k) if (bf->in[2u * q + k][idx]) host_put(bf->in[2u * q + k][idx], bf->format, r->host_lr + k, n);
     }
 
+    const LONG was = rata_shm_get(&r->ready_n);
+    ResetEvent(r->ready_ev);
     if (r->time_info && r->cb.bufferSwitchTimeInfo) {
         ASIOTime tm;
         memset(&tm, 0, sizeof(tm));
@@ -369,23 +478,24 @@ static void process_block(AsioRun* r, AsioConv** conv, uint32_t idx, bool* was_o
     } else if (r->cb.bufferSwitch) {
         r->cb.bufferSwitch((int32_t)idx, ASIOTrue);
     }
+    if (bf->n_out == 0 || rata_shm_get(&r->stop)) return;
+    host_wait(r, was, 0.8 * (double)n / r->sr);
 
-    if (!ready || rata_shm_get(&p->owner) != r->token) return;      /* also after a stop during the host's turn */
-    const int32_t* ol = r->bufs->out[0][idx];
-    const int32_t* or = r->channels > 1 ? r->bufs->out[1][idx] : NULL;
-    for (uint32_t i = 0; i < n; ++i) {
-        float a = ol ? (float)((double)ol[i] / 2147483648.0) : 0.0f;
-        float b = or ? (float)((double)or[i] / 2147483648.0) : a;
-        r->host_lr[i * 2u]      = a;
-        r->host_lr[i * 2u + 1u] = b;
+    if (!ready || rata_shm_get(&me->token) != r->token) return;      /* also after a stop during the host's turn */
+    const uint32_t w = (uint32_t)rata_shm_get(&me->wp);
+    uint32_t       m = n;
+    for (uint32_t q = 0; q < RATA_ASIO_PAIRS; ++q) {
+        if (!bf->out_pair[q]) continue;
+        const float* lr = r->host_lr;
+        for (uint32_t k = 0; k < 2u; ++k) host_get(bf->out[2u * q + k][idx], bf->format, r->host_lr + k, n);
+        if (c) {
+            rata_rs_feed(c->fr[q], r->host_lr, n);
+            m  = rata_rs_run(c->fr[q], r->shm_lr, RATA_ASIO_TMP, r->sr / (double)ssr);
+            lr = r->shm_lr;
+        }
+        for (uint32_t k = 0; k < 2u; ++k) if (bf->out[2u * q + k][idx]) rata_shm_put(r->mine.fr + (size_t)(2u * q + k) * RATA_SHM_RING, w, lr + k, 2u, m);
     }
-    if (!c) {
-        rata_shm_write(&p->fr_wp, p->fr_ring, r->host_lr, n);
-    } else {
-        rata_rs_feed(c->fr, r->host_lr, n);
-        uint32_t m = rata_rs_run(c->fr, r->shm_lr, RATA_ASIO_TMP, r->sr / (double)ssr);
-        if (m > 0u) rata_shm_write(&p->fr_wp, p->fr_ring, r->shm_lr, m);
-    }
+    InterlockedExchange(&me->wp, (LONG)(w + m));
 }
 
 static void clock_loop(AsioRun* r)
@@ -402,7 +512,7 @@ static void clock_loop(AsioRun* r)
     const int64_t q0 = q.QuadPart;
     double   t0 = 0.0, off = 0.0;                               /* start of block 0; system time minus ours, s */
     uint64_t blocks = 0;
-    bool     have_off = false, was_owner = true;
+    bool     have_off = false, was_in = true;
     AsioConv* conv = NULL;
 
     while (!rata_shm_get(&r->stop)) {
@@ -434,7 +544,7 @@ static void clock_loop(AsioRun* r)
         r->ns  = (uint64_t)((due + off) * 1e9);
         InterlockedIncrement(&r->pos_seq);
 
-        process_block(r, &conv, (uint32_t)(blocks & 1u), &was_owner);
+        process_block(r, &conv, (uint32_t)(blocks & 1u), &was_in);
         blocks++;
         QueryPerformanceCounter(&q);
         if ((double)(q.QuadPart - q0) / hz - now > dur) InterlockedIncrement(&r->late);
@@ -504,6 +614,22 @@ static ULONG STDMETHODCALLTYPE drv_Release(void* This)
     return n;
 }
 
+/* What the host is told about the bus: stays while it has buffers */
+static void look_at_bus(RataAsioDriver* d)
+{
+    if (!d->shm || d->bufs) return;
+    d->ch_in  = (int32_t)rata_shm_channels(&d->shm->m.p->ch_to);
+    d->ch_out = (int32_t)rata_shm_channels(&d->shm->m.p->ch_from);
+    d->format = format_of(d->shm->m.p);
+}
+
+/* The block to propose, and the only one when the bus has its own */
+static int32_t host_block(RataAsioBusShm* p)
+{
+    LONG b = rata_shm_get(&p->buffer);
+    return b >= 32 && b <= (LONG)RATA_ASIO_MAX_BLOCK ? (int32_t)b : (int32_t)shm_block(p);
+}
+
 static ASIOBool ASIO_METHOD drv_init(void* This, void* sysHandle)
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
@@ -516,17 +642,17 @@ static ASIOBool ASIO_METHOD drv_init(void* This, void* sysHandle)
     AsioShm* s = (AsioShm*)calloc(1, sizeof(*s));
     if (s) {
         s->refs = 1;
-        s->p = rata_shm_open_or_create(d->bus_id, &s->h);
+        rata_shm_open(d->bus_id, false, &s->m);
     }
-    if (!s || !s->p) {
+    if (!s || !s->m.p) {
         free(s);
         snprintf(d->err_msg, sizeof(d->err_msg), "The RATA bus could not be opened");
         return ASIOFalse;
     }
     d->shm      = s;
-    d->channels = (rata_shm_get(&s->p->channels) == 1) ? 1 : 2;
-    d->sr       = (double)shm_rate(s->p);
-    d->buf_size = (int32_t)shm_block(s->p);
+    look_at_bus(d);
+    d->sr       = (double)shm_rate(s->m.p);
+    d->buf_size = host_block(s->m.p);
     return ASIOTrue;
 }
 
@@ -534,8 +660,8 @@ static void ASIO_METHOD drv_getDriverName(void* This, char* name)
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
     if (!name) return;
-    if (d->shm && d->shm->p->bus_name[0]) {
-        snprintf(name, 32, "%.31s", d->shm->p->bus_name);
+    if (d->shm && d->shm->m.p->bus_name[0]) {
+        snprintf(name, 32, "%.31s", d->shm->m.p->bus_name);
     } else if (d->bus_id == 0u) {
         snprintf(name, 32, "RATA Default");
     } else {
@@ -546,7 +672,7 @@ static void ASIO_METHOD drv_getDriverName(void* This, char* name)
 static int32_t ASIO_METHOD drv_getDriverVersion(void* This)
 {
     (void)This;
-    return 3;
+    return 4;
 }
 
 static void ASIO_METHOD drv_getErrorMessage(void* This, char* str)
@@ -558,9 +684,9 @@ static void ASIO_METHOD drv_getErrorMessage(void* This, char* str)
 static ASIOError ASIO_METHOD drv_getChannels(void* This, int32_t* numIn, int32_t* numOut)
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
-    if (d->shm && !d->run) d->channels = (rata_shm_get(&d->shm->p->channels) == 1) ? 1 : 2;
-    if (numIn)  *numIn  = d->channels;
-    if (numOut) *numOut = d->channels;
+    look_at_bus(d);
+    if (numIn)  *numIn  = d->ch_in;
+    if (numOut) *numOut = d->ch_out;
     return ASE_OK;
 }
 
@@ -568,7 +694,7 @@ static ASIOError ASIO_METHOD drv_getLatencies(void* This, int32_t* inLat, int32_
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
     int32_t in, out;
-    calc_latency(d->shm ? d->shm->p : NULL, d->run, d->sr, (uint32_t)d->buf_size, &in, &out);
+    calc_latency(d->shm ? d->shm->m.p : NULL, d->run, d->sr, (uint32_t)d->buf_size, &in, &out);
     if (d->run) {
         InterlockedExchange(&d->run->lat_in, in);
         InterlockedExchange(&d->run->lat_out, out);
@@ -581,16 +707,19 @@ static ASIOError ASIO_METHOD drv_getLatencies(void* This, int32_t* inLat, int32_
 static ASIOError ASIO_METHOD drv_getBufferSize(void* This, int32_t* minSz, int32_t* maxSz, int32_t* prefSz, int32_t* gran)
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
-    if (minSz)  *minSz  = 32;
-    if (maxSz)  *maxSz  = 1024;
-    if (prefSz) *prefSz = d->shm ? (int32_t)shm_block(d->shm->p) : d->buf_size;
-    if (gran)   *gran   = 32;
+    const int32_t pref = d->shm ? host_block(d->shm->m.p) : d->buf_size;
+    const bool    only = d->shm && rata_shm_get(&d->shm->m.p->buffer) >= 32;
+    if (minSz)  *minSz  = only ? pref : 32;
+    if (maxSz)  *maxSz  = only ? pref : (int32_t)RATA_ASIO_MAX_BLOCK;
+    if (prefSz) *prefSz = pref;
+    if (gran)   *gran   = only ? 0 : 32;
     return ASE_OK;
 }
 
 static ASIOError ASIO_METHOD drv_canSampleRate(void* This, ASIOSampleRate sr)
 {
-    (void)This;
+    RataAsioDriver* d = (RataAsioDriver*)This;
+    if (d->shm && rata_shm_get(&d->shm->m.p->rate_lock)) return fabs(sr - (double)shm_rate(d->shm->m.p)) < 1.0 ? ASE_OK : ASE_NoClock;
     static const double kRates[6] = { 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 };
     for (int i = 0; i < 6; ++i) {
         if (fabs(sr - kRates[i]) < 1.0) return ASE_OK;
@@ -601,6 +730,7 @@ static ASIOError ASIO_METHOD drv_canSampleRate(void* This, ASIOSampleRate sr)
 static ASIOError ASIO_METHOD drv_getSampleRate(void* This, ASIOSampleRate* sr)
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
+    if (d->shm && !d->run && rata_shm_get(&d->shm->m.p->rate_lock)) d->sr = (double)shm_rate(d->shm->m.p);
     if (sr) *sr = d->sr;
     return ASE_OK;
 }
@@ -668,15 +798,20 @@ static ASIOError ASIO_METHOD drv_getSamplePosition(void* This, ASIOSamples* sPos
 static ASIOError ASIO_METHOD drv_getChannelInfo(void* This, ASIOChannelInfo* info)
 {
     RataAsioDriver* d = (RataAsioDriver*)This;
-    if (!info || info->channel < 0 || info->channel >= d->channels) return ASE_InvalidParameter;
+    look_at_bus(d);
+    if (!info) return ASE_InvalidParameter;
+    const int32_t n = info->isInput ? d->ch_in : d->ch_out, c = info->channel;
+    if (c < 0 || c >= n) return ASE_InvalidParameter;
+    static const int32_t kType[RATA_SHM_FORMATS] = { ASIOSTInt32LSB, ASIOSTFloat32LSB, ASIOSTInt24LSB };
+    const char* io  = info->isInput ? "In" : "Out";
+    const char* own = d->shm && rata_shm_get(&d->shm->m.p->names) ? d->shm->m.p->ch_name[info->isInput ? 0 : 1][c] : "";
     info->channelGroup = 0;
-    info->type = ASIOSTInt32LSB;
-    const char* cn = (info->channel == 0) ? "L" : "R";
-    const char* io = info->isInput ? "In" : "Out";
-    int32_t* buf = !d->bufs ? NULL : info->isInput ? d->bufs->in[info->channel][0] : d->bufs->out[info->channel][0];
-    info->isActive = buf ? ASIOTrue : ASIOFalse;
-    if (d->channels == 1) snprintf(info->name, 32, "RATA %s Mono", io);
-    else                  snprintf(info->name, 32, "RATA %s %s", io, cn);
+    info->type     = kType[d->format];
+    info->isActive = d->bufs && (info->isInput ? d->bufs->in[c][0] : d->bufs->out[c][0]) ? ASIOTrue : ASIOFalse;
+    if (own[0])      snprintf(info->name, 32, "%.31s", own);
+    else if (n == 1) snprintf(info->name, 32, "RATA %s Mono", io);
+    else if (n == 2) snprintf(info->name, 32, "RATA %s %s", io, c == 0 ? "L" : "R");
+    else             snprintf(info->name, 32, "RATA %s %d", io, (int)c + 1);
     return ASE_OK;
 }
 
@@ -696,19 +831,26 @@ static ASIOError ASIO_METHOD drv_createBuffers(void* This, ASIOBufferInfo* infos
     RataAsioDriver* d = (RataAsioDriver*)This;
     if (!d->shm) return ASE_NotPresent;
     if (!infos || !callbacks || numChannels < 1 || bufferSize < 32 || bufferSize > (int32_t)RATA_ASIO_MAX_BLOCK) return ASE_InvalidParameter;
+    LONG only = rata_shm_get(&d->shm->m.p->buffer);
+    if (only >= 32 && bufferSize != (int32_t)only) return ASE_InvalidMode;
     for (int32_t i = 0; i < numChannels; ++i) {
-        if (infos[i].channelNum < 0 || infos[i].channelNum >= d->channels) return ASE_InvalidParameter;
+        if (infos[i].channelNum < 0 || infos[i].channelNum >= (infos[i].isInput ? d->ch_in : d->ch_out)) return ASE_InvalidParameter;
     }
     if (d->bufs) drv_disposeBuffers(This);
 
     AsioBufs* b = (AsioBufs*)calloc(1, sizeof(*b));
     if (!b) return ASE_NoMemory;
     b->refs = 1;
-    b->size = bufferSize;
+    b->size   = bufferSize;
+    b->format = d->format;
     for (int32_t i = 0; i < numChannels; ++i) {
-        int32_t** dst = infos[i].isInput ? b->in[infos[i].channelNum] : b->out[infos[i].channelNum];
+        const int32_t ch  = infos[i].channelNum;
+        void**        dst = infos[i].isInput ? b->in[ch] : b->out[ch];
+        int32_t*      top = infos[i].isInput ? &b->n_in : &b->n_out;
+        (infos[i].isInput ? b->in_pair : b->out_pair)[ch / 2] = 1u;
+        if (ch >= *top) *top = ch + 1;
         for (int k = 0; k < 2; ++k) {
-            if (!dst[k]) dst[k] = (int32_t*)calloc((size_t)bufferSize, sizeof(int32_t));
+            if (!dst[k]) dst[k] = calloc((size_t)bufferSize, sizeof(int32_t));
             if (!dst[k]) { bufs_release(b); return ASE_NoMemory; }
             infos[i].buffers[k] = dst[k];
         }
@@ -732,6 +874,7 @@ static ASIOError ASIO_METHOD drv_start(void* This)
     InterlockedIncrement(&g_obj_count);
     r->refs      = 1;
     r->stop_ev   = CreateEventW(NULL, TRUE, FALSE, NULL);
+    r->ready_ev  = CreateEventW(NULL, TRUE, FALSE, NULL);
     r->shm       = d->shm;
     r->bufs      = d->bufs;
     InterlockedIncrement(&r->shm->refs);
@@ -740,19 +883,19 @@ static ASIOError ASIO_METHOD drv_start(void* This)
     r->time_info = d->use_time_info;
     r->sr        = floor(d->sr + 0.5);
     r->block     = (uint32_t)d->bufs->size;
-    r->channels  = d->channels;
     r->token     = (LONG)((GetCurrentProcessId() & ~3u) | ((DWORD)InterlockedIncrement(&s_count) & 3u));
     int32_t in, out;
-    calc_latency(r->shm->p, NULL, r->sr, r->block, &in, &out);
+    calc_latency(r->shm->m.p, NULL, r->sr, r->block, &in, &out);
     r->lat_in    = in;
     r->lat_out   = out;
 
-    if (!bus_claim(r)) {
-        snprintf(d->err_msg, sizeof(d->err_msg), "This RATA bus is in use by another program");
+    const char* why = bus_claim(r);
+    if (why) {
+        snprintf(d->err_msg, sizeof(d->err_msg), "%s", why);
         run_release(r);
         return ASE_HWMalfunction;
     }
-    if (r->stop_ev) r->clock = run_thread(r, clock_proc, &r->clock_id);
+    if (r->stop_ev && r->ready_ev) r->clock = run_thread(r, clock_proc, &r->clock_id);
     if (!r->clock) {
         bus_leave(r);
         run_release(r);
@@ -772,6 +915,7 @@ static ASIOError ASIO_METHOD drv_stop(void* This)
     d->run = NULL;
     InterlockedExchange(&r->stop, 1);
     SetEvent(r->stop_ev);
+    SetEvent(r->ready_ev);
     DWORD me = GetCurrentThreadId();
     /* Called from the host's own buffer switch or message: that thread leaves when it returns */
     if (me != r->clock_id) {
@@ -783,15 +927,24 @@ static ASIOError ASIO_METHOD drv_stop(void* This)
     return ASE_OK;
 }
 
+/* RATA is the control panel: it shows this bus */
 static ASIOError ASIO_METHOD drv_controlPanel(void* This)
 {
-    (void)This;
+    RataAsioDriver* d = (RataAsioDriver*)This;
     HWND w = FindWindowW(L"RataMainWndClass", NULL);
     if (w) {
-        ShowWindow(w, SW_SHOW);
-        SetForegroundWindow(w);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        AllowSetForegroundWindow(pid);
+        PostMessageW(w, RegisterWindowMessageW(RATA_SHM_PANEL_MSG), (WPARAM)d->bus_id, 0);
+        return ASE_OK;
     }
-    return ASE_OK;
+    wchar_t path[MAX_PATH] = L"";
+    DWORD   len   = GetModuleFileNameW(g_hModule, path, MAX_PATH);
+    wchar_t* file = len > 0 && len < MAX_PATH ? wcsrchr(path, L'\\') : NULL;
+    if (!file || (size_t)(file + 1 - path) + 9u > MAX_PATH) return ASE_NotPresent;
+    wcscpy(file + 1, L"rata.exe");
+    return (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL) > 32 ? ASE_OK : ASE_NotPresent;
 }
 
 static ASIOError ASIO_METHOD drv_future(void* This, int32_t selector, void* opt)
@@ -803,8 +956,13 @@ static ASIOError ASIO_METHOD drv_future(void* This, int32_t selector, void* opt)
 
 static ASIOError ASIO_METHOD drv_outputReady(void* This)
 {
-    (void)This;
-    return ASE_NotPresent;
+    AsioRun* r = ((RataAsioDriver*)This)->run;
+    if (r) {
+        InterlockedIncrement(&r->ready_n);
+        InterlockedExchange(&r->uses_ready, 1);
+        SetEvent(r->ready_ev);
+    }
+    return ASE_OK;
 }
 
 static const IASIOVtbl kRataAsioVtbl = {
@@ -883,7 +1041,8 @@ static HRESULT STDMETHODCALLTYPE cf_CreateInstance(IClassFactory* This, IUnknown
     d->bus_id     = f->bus_id;
     d->sr         = 48000.0;
     d->buf_size   = 64;
-    d->channels   = 2;
+    d->ch_in      = 2;
+    d->ch_out     = 2;
     InterlockedIncrement(&g_obj_count);
     HRESULT hr = d->lpVtbl->QueryInterface(d, riid, ppv);
     d->lpVtbl->Release(d);
