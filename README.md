@@ -186,7 +186,7 @@ The original pitch-shifting engine, developed for LAD, still drives Vibrato.
 - **Note Hold** keeps a note from flickering between two neighbors.
 - **Keep Formants** and **Formant Shift** control the character of the voice separately from its note.
 - **Listen For** chooses between a single voice and full chords, or decides on its own. The notes of a chord move together.
-- The delay can be chosen: 3, 6 (default), or 12 ms.
+- The delay can be chosen: 1, 3, 6 (default), or 12 ms. At 1 ms, low voices average a few milliseconds more, because their periods are longer than the delay.
 - The inspector shows the note it hears and the note it plays.
 
 ### Vocoder
@@ -198,6 +198,7 @@ The original pitch-shifting engine, developed for LAD, still drives Vibrato.
 - Consonants are made apart, so words stay understandable.
 - Background noise can be removed before it reaches the instrument.
 - Harmony, Glide, Formant Shift, Attack, and Release.
+- The sound is never held back, and how fast the instrument follows the voice can be chosen: 1, 3 (default), or 6 ms. These are targets. Measured on speech, they average about 2.5, 4, and 6.5 ms.
 
 ### Where their notes come from
 
@@ -554,7 +555,7 @@ RATA provides several tools to make larger configurations easier to manage:
 
 - Reusable presets containing groups of nodes and their connections.
 - Undo and Redo.
-- Node insertion and replacement.
+- Node insertion and replacement. On wires from several nodes, Insert adds one processor for all of them or one per source.
 - Two ways to delete a node: joining what it connected (Del) or with its wires (Shift+Del).
 - Duplicate in Parallel (Ctrl+Shift+D): the selected processors, encoders, or variants are copied beside the originals, connected to the same nodes before and after them.
 - Node alignment tools.

@@ -1626,11 +1626,6 @@ static void add_node_at_screen(RataWinState* ws, RataNodeKind kind, const char* 
     add_node_at_screen_ex(ws, kind, 0, name, dev_id, bus_id, sx, sy);
 }
 
-/* Insert: one processor per source node of the selected wires. The processor's inputs
-   take the source pins the selected wires leave from, and its outputs take over those
-   wires exactly as they were (same destinations and pins, mute and Layout placement).
-   When the wires leave from a single pin, that pin feeds every input and every output
-   goes to each destination, so all pins are always connected. */
 static void clear_selection(RataWinState* ws);
 static void mute_selection(HWND hwnd, RataWinState* ws);
 
@@ -1643,186 +1638,217 @@ static bool connect_any(RataAppState* st, int sn, int sp, int dn, int dp) {
     return rata_canvas_add_wire(st, sn, sp, dn, dp);
 }
 
-/* Insert on selected port wires, as on wires: the port wires leaving one node share one
-   processor, placed between that node and where they go, on the map they are drawn on (main
-   map or the open variant's inside). One source pin feeds every processor input; several map
-   in pin order (L to the first input, R to the second). */
-static void insert_on_pwires(RataWinState* ws, const int* pws, int n, bool audio, int ptype,
-                             int* created, int* ncreated, int* lost) {
-    RataAppState* st = ws->app;
-    typedef struct { int sn, sp, dn, dp; bool done; } End;
-    static End e[RATA_MAX_PORT_WIRES];
-    int ne = 0;
-    for (int i = 0; i < n; ++i) {
-        End* x = &e[ne];
-        if (rata_variant_pwire_ends(st, pws[i], &x->sn, &x->sp, &x->dn, &x->dp)) { x->done = false; ne++; }
-    }
-    for (int i = 0; i < n; ++i) rata_variant_remove_pwire(st, pws[i]);   /* their ends are kept above */
+/* What is selected to insert on: wires and port wires as one list */
+typedef struct InsWire {
+    int      sn, sp, dn, dp;
+    int      wire, pwire;      /* the one it was, -1 the other */
+    int      group;            /* processor it goes through */
+    uint32_t outs;             /* outputs of the processor that take its place */
+    RataWire props;            /* mute and Layout placement */
+} InsWire;
 
-    for (int g = 0; g < ne; ++g) {
-        if (e[g].done) continue;
-        int S = e[g].sn;
-        /* The group: every selected port wire out of S; distinct source pins in order */
-        int pins[RATA_VPORT_PINS + 8], np = 0;
-        float dcx = 0.0f, dcy = 0.0f;
-        int nd = 0;
-        for (int j = g; j < ne; ++j) {
-            if (e[j].done || e[j].sn != S) continue;
-            const RataNode* dn = &st->nodes[e[j].dn];
-            dcx += dn->x + 0.5f * dn->w;
-            dcy += dn->y + 0.5f * dn->h;
-            nd++;
-            bool have = false;
-            for (int k = 0; k < np; ++k) have = have || pins[k] == e[j].sp;
-            if (!have && np < (int)(sizeof(pins) / sizeof(pins[0]))) {
-                int k = np++;
-                while (k > 0 && pins[k - 1] > e[j].sp) { pins[k] = pins[k - 1]; k--; }
-                pins[k] = e[j].sp;
-            }
-        }
-        const RataNode* sn = &st->nodes[S];
-        float wx = 0.5f * (sn->x + 0.5f * sn->w + dcx / (float)nd);
-        float wy = 0.5f * (sn->y + 0.5f * sn->h + dcy / (float)nd);
-        RECT vp = get_canvas_vp(ws);
-        float sx = 0.0f, sy = 0.0f;
-        rata_canvas_world_to_screen(&st->cfg, vp, wx, wy, &sx, &sy);
-        char nm[64];
-        unique_node_name(st, audio ? rata_audio_proc_name(ptype) : rata_video_proc_name(ptype), nm, sizeof(nm));
-        int P = add_node_at_screen_ex(ws, audio ? RATA_NODE_AUDIO_PROC : RATA_NODE_VIDEO_PROC, ptype, nm, NULL, 0,
-                                      (int)lroundf(sx), (int)lroundf(sy));
-        if (P < 0) { for (int j = g; j < ne; ++j) if (e[j].sn == S) { e[j].done = true; (*lost)++; } continue; }
-        st->nodes[P].x = wx - 0.5f * st->nodes[P].w;
-        st->nodes[P].y = wy - 0.5f * st->nodes[P].h;
-        int nin = 0, nout = 0;
-        rata_graph_pin_counts(st, P, &nin, &nout);
-        if (rata_node_has_sidechain(&st->nodes[P])) nin = 2;   /* the sound goes through L and R */
-        if (nin <= 0 || nout <= 0) continue;
-        if (np == 1) {
-            for (int k = 0; k < nin; ++k) if (!connect_any(st, S, pins[0], P, k)) (*lost)++;
-        } else {
-            for (int r = 0; r < np; ++r) if (!connect_any(st, S, pins[r], P, r % nin)) (*lost)++;
-        }
-        for (int j = g; j < ne; ++j) {
-            if (e[j].done || e[j].sn != S) continue;
-            e[j].done = true;
-            int r = 0;
-            while (r < np && pins[r] != e[j].sp) r++;
-            if (np == 1) {
-                for (int k = 0; k < nout; ++k) if (!connect_any(st, P, k, e[j].dn, e[j].dp)) (*lost)++;
-            } else if (!connect_any(st, P, r % nout, e[j].dn, e[j].dp)) {
-                (*lost)++;
-            }
-        }
-        created[(*ncreated)++] = P;
-    }
-    rata_variant_rebuild(st);
-}
-static void insert_processors(RataWinState* ws, bool audio, int ptype) {
-    RataAppState* st   = ws->app;
-    RataMedia     want = audio ? RATA_MEDIA_AUDIO : RATA_MEDIA_VIDEO;
-    RataNodeKind  pk   = audio ? RATA_NODE_AUDIO_PROC : RATA_NODE_VIDEO_PROC;
-
-    static RataWire sel[RATA_MAX_WIRES];
-    static int      sel_idx[RATA_MAX_WIRES];
-    int nsel = 0;
-    static int sel_pw[RATA_MAX_PORT_WIRES];
-    int npw = 0;
+static int selected_wires(const RataWinState* ws, InsWire* e) {
+    const RataAppState* st = ws->app;
+    int n = 0;
     for (int w = 0; w < RATA_MAX_WIRES; ++w) {
-        if (!st->wires[w].used || !ws->sel_wires[w]) continue;
-        if (wire_insert_media(st, w) != want) {
-            set_toast(ws, L"A processor can only be inserted on wires of one media", 2200);
-            return;
-        }
-        sel_idx[nsel] = w;
-        sel[nsel++]   = st->wires[w];
+        const RataWire* wr = &st->wires[w];
+        if (!wr->used || wr->derived || !ws->sel_wires[w]) continue;
+        InsWire x = { wr->src_node, wr->src_pin, wr->dst_node, wr->dst_pin, w, -1, 0, 0u, *wr };
+        e[n++] = x;
     }
     for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
-        if (!ws->sel_pwires[i] || !st->pwires[i].used) continue;
-        if (pwire_insert_media(st, i) != want) {
-            set_toast(ws, L"A processor can only be inserted on wires of one media", 2200);
-            return;
-        }
-        sel_pw[npw++] = i;
+        InsWire x = { 0, 0, 0, 0, -1, i, 0, 0u, st->pwires[i].props };
+        if (!ws->sel_pwires[i] || !st->pwires[i].used || !rata_variant_pwire_ends(st, i, &x.sn, &x.sp, &x.dn, &x.dp)) continue;
+        e[n++] = x;
     }
-    if (nsel == 0 && npw == 0) return;
+    return n;
+}
 
-    RECT vp = get_canvas_vp(ws);
-    bool done_src[RATA_MAX_NODES];
-    int  created[RATA_MAX_NODES];
-    int  ncreated = 0, lost = 0;
-    memset(done_src, 0, sizeof(done_src));
-    ws->replace_node = -1;
+/* The selected wires leave from several nodes: one processor for all of them, or one per node */
+static bool insert_several(const RataWinState* ws) {
+    static InsWire e[RATA_MAX_WIRES + RATA_MAX_PORT_WIRES];
+    int n = selected_wires(ws, e);
+    for (int i = 1; i < n; ++i) if (e[i].sn != e[0].sn) return true;
+    return false;
+}
 
-    for (int i = 0; i < nsel; ++i) {
-        int S = sel[i].src_node;
-        if (done_src[S]) continue;
-        done_src[S] = true;
-
-        uint32_t pins = 0;
-        float dcx = 0.0f, dcy = 0.0f;
-        int nd = 0;
-        for (int j = 0; j < nsel; ++j) {
-            if (sel[j].src_node != S) continue;
-            if (sel[j].src_pin >= 0 && sel[j].src_pin < 32) pins |= 1u << sel[j].src_pin;
-            const RataNode* dn = &st->nodes[sel[j].dst_node];
-            dcx += dn->x + 0.5f * dn->w;
-            dcy += dn->y + 0.5f * dn->h;
-            nd++;
+/* One processor for all would feed itself: one of the wires goes on to where another begins */
+static bool insert_one_loops(const RataWinState* ws) {
+    const RataAppState* st = ws->app;
+    static InsWire e[RATA_MAX_WIRES + RATA_MAX_PORT_WIRES];
+    static bool on[RATA_MAX_NODES];
+    int n = selected_wires(ws, e);
+    memset(on, 0, sizeof(on));
+    for (int i = 0; i < n; ++i) if (st->nodes[e[i].dn].kind != RATA_NODE_BUS) on[e[i].dn] = true;   /* a Bus may feed back */
+    for (bool more = true; more; ) {
+        more = false;
+        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+            const RataWire* wr = &st->wires[w];
+            if (!wr->used || wr->derived || !on[wr->src_node] || on[wr->dst_node] || st->nodes[wr->dst_node].kind == RATA_NODE_BUS) continue;
+            on[wr->dst_node] = more = true;
         }
-        const RataNode* sn = &st->nodes[S];
-        float wx = 0.5f * (sn->x + 0.5f * sn->w + dcx / (float)nd);
-        float wy = 0.5f * (sn->y + 0.5f * sn->h + dcy / (float)nd);
-        float sx = 0.0f, sy = 0.0f;
-        rata_canvas_world_to_screen(&st->cfg, vp, wx, wy, &sx, &sy);
+        for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+            int sn, sp, dn, dp;
+            if (st->pwires[i].parked || !rata_variant_pwire_ends(st, i, &sn, &sp, &dn, &dp)) continue;
+            if (!on[sn] || on[dn] || st->nodes[dn].kind == RATA_NODE_BUS) continue;
+            on[dn] = more = true;
+        }
+    }
+    for (int i = 0; i < n; ++i) if (on[e[i].sn]) return true;
+    return false;
+}
 
+/* A wire or port wire with the settings of another (NULL: new ones) */
+static bool connect_like(RataAppState* st, int sn, int sp, int dn, int dp, const RataWire* props, bool muted) {
+    if (props && !rata_variant_is_special(st->nodes[sn].kind) && !rata_variant_is_special(st->nodes[dn].kind)) {
+        RataWire c = *props;
+        c.src_node = sn; c.src_pin = sp; c.dst_node = dn; c.dst_pin = dp; c.muted = muted;
+        return add_wire_copy(st, &c) != 0;
+    }
+    if (!connect_any(st, sn, sp, dn, dp)) return false;
+    for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+        RataWire* wr = &st->wires[w];
+        if (wr->used && !wr->derived && wr->src_node == sn && wr->src_pin == sp && wr->dst_node == dn && wr->dst_pin == dp) wr->muted = muted;
+    }
+    for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
+        int a, ap, b, bp;
+        if (st->pwires[i].parked || !rata_variant_pwire_ends(st, i, &a, &ap, &b, &bp) || a != sn || ap != sp || b != dn || bp != dp) continue;
+        if (props) {
+            const RataWire was = st->pwires[i].props;
+            RataWire* p = &st->pwires[i].props;
+            *p = *props;
+            p->used = was.used; p->derived = was.derived; p->parked = was.parked; p->pw_owner = was.pw_owner;
+            p->variant = was.variant; p->vpos = was.vpos;
+            p->src_node = was.src_node; p->src_pin = was.src_pin; p->dst_node = was.dst_node; p->dst_pin = was.dst_pin;
+        }
+        st->pwires[i].props.muted = muted;
+    }
+    return true;
+}
+
+/* Which of the pins in the set it is */
+static int pin_rank(uint32_t set, int pin) {
+    int r = 0;
+    for (int k = 0; k < pin && k < 32; ++k) if (set & (1u << k)) r++;
+    return r;
+}
+
+/* Insert: a processor takes the place of the selected wires, one per source node or (one) a
+   single one for all of them. Its inputs take the source pins in order (L to the first, R to the
+   second) and its outputs go where the wires went, with their mute and Layout placement. A source
+   with a single pin feeds every input whose output is used, so no pin is left without wire.
+   With several sources, a muted wire stays muted on its own side. */
+static void insert_processors(RataWinState* ws, bool audio, int ptype, bool one) {
+    RataAppState* st = ws->app;
+    static InsWire e[RATA_MAX_WIRES + RATA_MAX_PORT_WIRES];
+    if (sel_insert_media(ws) != (int)(audio ? RATA_MEDIA_AUDIO : RATA_MEDIA_VIDEO)) {
+        set_toast(ws, L"A processor can only be inserted on wires of one media", 2200);
+        return;
+    }
+    const int n = selected_wires(ws, e);
+    if (n == 0) return;
+    if (one && insert_one_loops(ws)) { set_toast(ws, L"One processor for all these wires would feed itself", 2400); return; }
+
+    /* The processors, before any wire is touched */
+    int created[RATA_MAX_NODES], ncreated = 0, lost = 0;
+    const RECT vp = get_canvas_vp(ws);
+    ws->replace_node = -1;
+    for (int i = 0; i < n; ++i) e[i].group = -1;
+    for (int i = 0; i < n; ++i) {
+        if (e[i].group >= 0) continue;
+        float x = 0.0f, y = 0.0f, sx = 0.0f, sy = 0.0f;
+        int   m = 0;
+        for (int j = i; j < n; ++j) {
+            if (!one && e[j].sn != e[i].sn) continue;
+            const RataNode *a = &st->nodes[e[j].sn], *b = &st->nodes[e[j].dn];
+            x += 0.5f * (a->x + 0.5f * a->w + b->x + 0.5f * b->w);
+            y += 0.5f * (a->y + 0.5f * a->h + b->y + 0.5f * b->h);
+            m++;
+        }
+        x /= (float)m; y /= (float)m;
+        rata_canvas_world_to_screen(&st->cfg, vp, x, y, &sx, &sy);
         char nm[64];
         unique_node_name(st, audio ? rata_audio_proc_name(ptype) : rata_video_proc_name(ptype), nm, sizeof(nm));
-        int P = add_node_at_screen_ex(ws, pk, ptype, nm, NULL, 0, (int)lroundf(sx), (int)lroundf(sy));
-        if (P < 0) break;
-        st->nodes[P].x = wx - 0.5f * st->nodes[P].w;
-        st->nodes[P].y = wy - 0.5f * st->nodes[P].h;
-        st->nodes[P].variant = sn->variant;   /* inserted inside a variant: it joins that position */
-        st->nodes[P].vpos    = sn->vpos;
-
-        for (int j = 0; j < nsel; ++j) {
-            if (sel[j].src_node == S) st->wires[sel_idx[j]].used = false;
+        int P = add_node_at_screen_ex(ws, audio ? RATA_NODE_AUDIO_PROC : RATA_NODE_VIDEO_PROC, ptype, nm, NULL, 0, (int)lroundf(sx), (int)lroundf(sy));
+        if (P < 0) break;                                   /* no room: the wires left stay as they are */
+        RataNode* nd = &st->nodes[P];
+        nd->x = x - 0.5f * nd->w;
+        nd->y = y - 0.5f * nd->h;
+        float side = 0.0f;
+        for (int k = 0; k < ncreated; ++k) {                /* beside the others, not over them */
+            const RataNode* o = &st->nodes[created[k]];
+            if (nd->x < o->x + o->w + 16.0f && o->x < nd->x + nd->w + 16.0f && nd->y < o->y + o->h + 16.0f && o->y < nd->y + nd->h + 16.0f) {
+                if (side == 0.0f) side = nd->x < o->x ? -1.0f : 1.0f;
+                nd->x = side < 0.0f ? o->x - nd->w - 32.0f : o->x + o->w + 32.0f;
+                k = -1;
+            }
         }
+        if (!rata_variant_is_special(st->nodes[e[i].sn].kind)) {
+            nd->variant = st->nodes[e[i].sn].variant;       /* inserted inside a variant: it joins that position */
+            nd->vpos    = st->nodes[e[i].sn].vpos;
+        }
+        for (int j = i; j < n; ++j) if (one || e[j].sn == e[i].sn) e[j].group = ncreated;
+        created[ncreated++] = P;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (e[i].group < 0) continue;
+        if (e[i].wire >= 0) st->wires[e[i].wire].used = false;
+        else                st->pwires[e[i].pwire].used = false;
+    }
+    rata_variant_rebuild(st);
 
+    for (int g = 0; g < ncreated; ++g) {
+        const int P = created[g];
         int nin = 0, nout = 0;
         rata_graph_pin_counts(st, P, &nin, &nout);
         if (rata_node_has_sidechain(&st->nodes[P])) nin = 2;   /* the sound goes through L and R */
         if (nin <= 0 || nout <= 0) continue;
-        bool one_pin = (pins & (pins - 1u)) == 0u;
-        if (one_pin) {
-            int a = 0;
-            while (a < 31 && !(pins & (1u << a))) a++;
+        const uint32_t all = (1u << nout) - 1u;
+        for (int i = 0; i < n; ++i) {
+            if (e[i].group != g) continue;
+            uint32_t from = 0u, to = 0u;                       /* pins of its source, and of where it goes */
+            for (int j = 0; j < n; ++j) {
+                if (e[j].group != g) continue;
+                if (e[j].sn == e[i].sn) from |= 1u << (e[j].sp & 31);
+                if (e[j].dn == e[i].dn) to   |= 1u << (e[j].dp & 31);
+            }
+            if (from & (from - 1u))  e[i].outs = 1u << (pin_rank(from, e[i].sp) % nout);
+            else if (to & (to - 1u)) e[i].outs = 1u << (pin_rank(to, e[i].dp) % nout);
+            else                     e[i].outs = all;
+        }
+        for (int i = 0; i < n; ++i) {                          /* in: each source pin once */
+            if (e[i].group != g) continue;
+            uint32_t from = 0u, outs = 0u;
+            bool first = true, muted = true;
+            for (int j = 0; j < n; ++j) {
+                if (e[j].group != g || e[j].sn != e[i].sn) continue;
+                from |= 1u << (e[j].sp & 31);
+                if (e[j].sp != e[i].sp) continue;
+                if (j < i) first = false;
+                outs  |= e[j].outs;
+                muted  = muted && e[j].props.muted;
+            }
+            if (!first) continue;
+            const bool pins = (from & (from - 1u)) != 0u;
             for (int k = 0; k < nin; ++k) {
-                if (!rata_canvas_add_wire(st, S, a, P, k)) lost++;
-            }
-        } else {
-            for (int a = 0; a < 32; ++a) {
-                if ((pins & (1u << a)) && !rata_canvas_add_wire(st, S, a, P, a % nin)) lost++;
+                if (pins ? k != pin_rank(from, e[i].sp) % nin : !(outs & (1u << (k % nout)))) continue;
+                if (!connect_like(st, e[i].sn, e[i].sp, P, k, NULL, one && muted)) lost++;
             }
         }
-        for (int j = 0; j < nsel; ++j) {
-            if (sel[j].src_node != S) continue;
-            RataWire c = sel[j];
-            c.src_node = P;
-            if (one_pin) {
-                for (int k = 0; k < nout; ++k) {
-                    c.src_pin = k;
-                    if (add_wire_copy(st, &c) == 0) lost++;
+        for (int i = 0; i < n; ++i) {                          /* out: wires that meet become one */
+            for (int k = 0; e[i].group == g && k < nout; ++k) {
+                if (!(e[i].outs & (1u << k))) continue;
+                bool first = true, muted = true;
+                for (int j = 0; j < n; ++j) {
+                    if (e[j].group != g || e[j].dn != e[i].dn || e[j].dp != e[i].dp || !(e[j].outs & (1u << k))) continue;
+                    if (j < i) first = false;
+                    muted = muted && e[j].props.muted;
                 }
-            } else {
-                c.src_pin = sel[j].src_pin % nout;
-                if (add_wire_copy(st, &c) == 0) lost++;
+                if (first && !connect_like(st, P, k, e[i].dn, e[i].dp, &e[i].props, muted)) lost++;
             }
         }
-        created[ncreated++] = P;
     }
-
-    if (npw > 0) insert_on_pwires(ws, sel_pw, npw, audio, ptype, created, &ncreated, &lost);
-
+    rata_variant_rebuild(st);
 
     clear_selection(ws);
     for (int i = 0; i < ncreated; ++i) ws->sel_nodes[created[i]] = true;
@@ -1873,7 +1899,7 @@ static void apply_chain(HWND hwnd, RataWinState* ws, int node, const RataRepairS
             }
             int P = -1;
             if (outs) {
-                insert_processors(ws, true, step[i].type);
+                insert_processors(ws, true, step[i].type, false);
                 for (int k = 0; k < RATA_MAX_NODES && P < 0; ++k) if (ws->sel_nodes[k]) P = k;
             } else {
                 char nm[64];
@@ -4785,11 +4811,12 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_SCREENSHOT:  take_screenshot(hwnd, ws, res.param >= RATA_SHOT_FORMATS, (RataShotFormat)(res.param % RATA_SHOT_FORMATS)); break;
         case RATA_ACT_SEL_ARRANGE: map_arrange(hwnd, ws, true);  break;
         case RATA_ACT_INSERT_AUDIO_PROC:
+        case RATA_ACT_INSERT_AUDIO_ONE:
         case RATA_ACT_INSERT_VIDEO_PROC: {
-            bool aud = (res.action == RATA_ACT_INSERT_AUDIO_PROC);
+            bool aud = (res.action != RATA_ACT_INSERT_VIDEO_PROC);
             int pt = (int)res.param;
             if (pt >= 0 && pt < (aud ? RATA_APROC_COUNT : RATA_VPROC_COUNT)) {
-                insert_processors(ws, aud, pt);
+                insert_processors(ws, aud, pt, res.action == RATA_ACT_INSERT_AUDIO_ONE);
                 variant_resync(hwnd, ws, NULL);
             }
             break;
@@ -14846,6 +14873,8 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     ws->menu.sel_node_cnt = sel_n_cnt;
                     ws->menu.sel_note_cnt = sel_m_cnt;
                     ws->menu.ins_media    = ins_media;
+                    ws->menu.ins_several  = ins_media == RATA_MEDIA_AUDIO && insert_several(ws);   /* video: one input, one wire */
+                    ws->menu.ins_loops    = ws->menu.ins_several && insert_one_loops(ws);
                     {
                         /* Variant nodes in the selection */
                         int n_fixed = 0;

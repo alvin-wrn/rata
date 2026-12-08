@@ -108,7 +108,11 @@ int rata_menu_replace_group(const RataAppState* st, int node) {
 static void add_insert_item(MenuItem* out, int* cnt, const RataMenuState* m) {
     int media = m ? m->ins_media : 0;
     int sub   = (media == RATA_MEDIA_AUDIO) ? RATA_GRP_INSERT_AUDIO : (media == RATA_MEDIA_VIDEO) ? RATA_GRP_INSERT_VIDEO : -1;
-    add_item(out, cnt, L"Insert", RATA_ICON_SLIDERS, true, sub, RATA_ACT_NONE, 0);
+    if (sub >= 0 && m->ins_several) {
+        add_item(out, cnt, L"Insert One for All", RATA_ICON_SLIDERS, true, m->ins_loops ? -1 : RATA_GRP_INSERT_ONE, RATA_ACT_NONE, 0);
+        out[*cnt - 1].disabled = m->ins_loops;
+    }
+    add_item(out, cnt, sub >= 0 && m->ins_several ? L"Insert One per Source" : L"Insert", RATA_ICON_SLIDERS, true, sub, RATA_ACT_NONE, 0);
     if (sub < 0) out[*cnt - 1].disabled = true;
 }
 
@@ -555,6 +559,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_sep(out, out_cnt);
             }
             if (m && m->ins_media != 0 && m->sel_node_cnt == 0) {
+                if (m->ins_several) *out_w = 196;
                 add_insert_item(out, out_cnt, m);   /* only wires selected */
             }
             if (m && m->replace_node >= 0) {
@@ -928,6 +933,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_INSERT_AUDIO:
         case RATA_GRP_ADD_AUDIO_ANA:
         case RATA_GRP_INSERT_AUDIO_ANA:
+        case RATA_GRP_INSERT_ONE:
+        case RATA_GRP_INSERT_ONE_ANA:
         case RATA_GRP_ADD_VIDEO_PROC:
         case RATA_GRP_VPROC_TYPE:
         case RATA_GRP_INSERT_VIDEO:
@@ -935,15 +942,16 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_INSERT_VIDEO_ANA: {
             bool video = grp == RATA_GRP_ADD_VIDEO_PROC || grp == RATA_GRP_VPROC_TYPE || grp == RATA_GRP_INSERT_VIDEO ||
                          grp == RATA_GRP_ADD_VIDEO_ANA || grp == RATA_GRP_INSERT_VIDEO_ANA;
-            bool insert = grp == RATA_GRP_INSERT_AUDIO || grp == RATA_GRP_INSERT_VIDEO ||
+            bool one = grp == RATA_GRP_INSERT_ONE || grp == RATA_GRP_INSERT_ONE_ANA;
+            bool insert = one || grp == RATA_GRP_INSERT_AUDIO || grp == RATA_GRP_INSERT_VIDEO ||
                           grp == RATA_GRP_INSERT_AUDIO_ANA || grp == RATA_GRP_INSERT_VIDEO_ANA;
             bool type_dd = grp == RATA_GRP_APROC_TYPE || grp == RATA_GRP_VPROC_TYPE;
-            bool ana = grp == RATA_GRP_ADD_AUDIO_ANA || grp == RATA_GRP_INSERT_AUDIO_ANA ||
+            bool ana = grp == RATA_GRP_INSERT_ONE_ANA || grp == RATA_GRP_ADD_AUDIO_ANA || grp == RATA_GRP_INSERT_AUDIO_ANA ||
                        grp == RATA_GRP_ADD_VIDEO_ANA || grp == RATA_GRP_INSERT_VIDEO_ANA;
             if (type_dd && m && st && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES)
                 ana = rata_node_is_analyzer(&st->nodes[m->target_idx]);
             RataNodeKind k = video ? RATA_NODE_VIDEO_PROC : RATA_NODE_AUDIO_PROC;
-            RataMenuAction act = insert ? (video ? RATA_ACT_INSERT_VIDEO_PROC : RATA_ACT_INSERT_AUDIO_PROC)
+            RataMenuAction act = one ? RATA_ACT_INSERT_AUDIO_ONE : insert ? (video ? RATA_ACT_INSERT_VIDEO_PROC : RATA_ACT_INSERT_AUDIO_PROC)
                                : type_dd ? (video ? RATA_ACT_VPROC_TYPE : RATA_ACT_APROC_TYPE)
                                          : (video ? RATA_ACT_ADD_VIDEO_PROC : RATA_ACT_ADD_AUDIO_PROC);
             *out_w = video ? 176 : 166;
@@ -961,7 +969,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             if (insert && !ana) {
                 add_sep(out, out_cnt);
                 add_item(out, out_cnt, L"Analyzer", video ? RATA_ICON_AN_SCOPE : RATA_ICON_AN_SPECTRUM, true,
-                         video ? RATA_GRP_INSERT_VIDEO_ANA : RATA_GRP_INSERT_AUDIO_ANA, RATA_ACT_NONE, 0);
+                         one ? RATA_GRP_INSERT_ONE_ANA : video ? RATA_GRP_INSERT_VIDEO_ANA : RATA_GRP_INSERT_AUDIO_ANA, RATA_ACT_NONE, 0);
             }
             break;
         }

@@ -110,6 +110,7 @@ typedef enum RataMenuAction {
     RATA_ACT_VENC_JPEG_SUB,     /* param: MJPEG chroma subsampling 0..2 */
     RATA_ACT_EXP_MODE,
     RATA_ACT_INSERT_AUDIO_PROC, /* param: RataAudioProcType, inserted on the selected wires */
+    RATA_ACT_INSERT_AUDIO_ONE,  /* the same, a single one for wires of several sources */
     RATA_ACT_INSERT_VIDEO_PROC, /* param: RataVideoProcType */
     RATA_ACT_SEL_ALIGN_H,       /* selected nodes on one row */
     RATA_ACT_SEL_ALIGN_V,       /* selected nodes in one column */
@@ -255,6 +256,8 @@ typedef enum RataMenuGroup {
     RATA_GRP_ADD_VIDEO_ANA,   /* Add > Video > Analyzer */
     RATA_GRP_INSERT_AUDIO_ANA,/* Insert > Analyzer (audio) */
     RATA_GRP_INSERT_VIDEO_ANA,/* Insert > Analyzer (video) */
+    RATA_GRP_INSERT_ONE,      /* Insert One for All > audio processor types */
+    RATA_GRP_INSERT_ONE_ANA,  /* Insert One for All > Analyzer */
     RATA_GRP_SEL_EDIT,        /* Edit: copy, duplicate, rename, settings */
     RATA_GRP_VENC_PROFILE,
     RATA_GRP_VENC_BFRAMES,
@@ -296,6 +299,8 @@ typedef struct RataMenuState {
     bool replace_mixed; /* the selected nodes are of kinds no single node replaces */
     bool sel_swap;      /* exactly two selected nodes of the same type: offer Swap */
     int  sel_variant;   /* the selection is one Variant node: its variant (target_idx too), -1 = no */
+    bool ins_several;   /* those wires are audio and leave from several nodes: one processor for all or one for each */
+    bool ins_loops;     /* one for all would feed itself */
     bool sel_joins;     /* deleting the selection joins wires across it: Delete with Wires is offered too */
     bool sel_parallel;  /* something selected can work beside itself: Duplicate in Parallel */
     bool sel_special;   /* a Variant node, Variant Input or Output is selected: no variant around it */
