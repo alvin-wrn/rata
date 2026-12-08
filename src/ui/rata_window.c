@@ -1013,10 +1013,33 @@ static void drop_sidechain(RataWinState* ws, int node) {
     if (n) set_toast(ws, L"This processor has no Sidechain input: its wires there were removed", 2600);
 }
 
-/* Deletes the selected nodes (their wires joined across, see bridge_node), the selected wires
+/* Something goes into a selected node and out of it again: deleting it can join what it leaves apart */
+static bool selection_joins(const RataWinState* ws) {
+    const RataAppState* st = ws->app;
+    for (int i = 0; i < RATA_MAX_NODES; ++i) {
+        if (!st->nodes[i].used || !ws->sel_nodes[i] || rata_variant_is_special(st->nodes[i].kind)) continue;
+        bool in = false, out = false;
+        for (int w = 0; w < RATA_MAX_WIRES; ++w) {
+            const RataWire* wr = &st->wires[w];   /* the ones made from port wires count too */
+            if (!wr->used) continue;
+            if (wr->dst_node == i && !is_sidechain_pin(st, i, wr->dst_pin)) in = true;
+            if (wr->src_node == i) out = true;
+        }
+        for (int k = 0; k < RATA_MAX_PORT_WIRES; ++k) {
+            int sn, sp, dn, dp;
+            if (!st->pwires[k].used || st->pwires[k].parked || !rata_variant_pwire_ends(st, k, &sn, &sp, &dn, &dp)) continue;
+            if (dn == i && !is_sidechain_pin(st, i, dp)) in = true;
+            if (sn == i) out = true;
+        }
+        if (in && out) return true;
+    }
+    return false;
+}
+
+/* Deletes the selected nodes (join: their wires joined across, see bridge_node), the selected wires
    that touch none of them and the selected map notes. A selected Variant node dissolves its
    variant; Variant In / Out stay (they belong to the variant). */
-static void delete_selection(RataWinState* ws) {
+static void delete_selection(RataWinState* ws, bool join) {
     RataAppState* st = ws->app;
     for (int i = 0; i < RATA_MAX_PORT_WIRES; ++i) {
         if (ws->sel_pwires[i] && st->pwires[i].used) st->pwires[i].used = false;
@@ -1037,7 +1060,7 @@ static void delete_selection(RataWinState* ws) {
         RataNodeKind k = st->nodes[i].kind;
         if (k == RATA_NODE_VARIANT) { rata_variant_dissolve(st, (int)st->nodes[i].var_ref - 1); continue; }
         if (k == RATA_NODE_VAR_IN || k == RATA_NODE_VAR_OUT) continue;
-        bridge_node(st, i);
+        if (join) bridge_node(st, i);
         delete_node_and_wires(ws, i);
     }
     for (int n = 0; n < RATA_MAX_NOTES; ++n) {
@@ -4819,9 +4842,10 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_SEL_MUTE:
             mute_selection(hwnd, ws);
             break;
-        case RATA_ACT_SEL_DELETE: {
+        case RATA_ACT_SEL_DELETE:
+        case RATA_ACT_SEL_DELETE_WIRES: {
             if (!release_cameras(hwnd, ws, -1)) break;
-            delete_selection(ws);
+            delete_selection(ws, res.action == RATA_ACT_SEL_DELETE);
             variant_resync(hwnd, ws, NULL);
             break;
         }
@@ -4832,7 +4856,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         case RATA_ACT_SEL_COPY:       sel_copy(hwnd, ws); break;
         case RATA_ACT_SEL_CUT:
             if (sel_copy(hwnd, ws) && release_cameras(hwnd, ws, -1)) {
-                delete_selection(ws);
+                delete_selection(ws, true);
                 variant_resync(hwnd, ws, NULL);
             }
             break;
@@ -14858,6 +14882,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         ws->menu.sel_cam = (ns == 0 || !rata_stream_vcam_supported(NULL, 0)) ? -1 : (reg == ns ? 1 : 0);
                     }
                     ws->menu.sel_parallel  = parallel_any(ws);
+                    ws->menu.sel_joins     = selection_joins(ws);
                     ws->menu.can_copy_set  = sel_n_cnt == 1 && single_n >= 0 && settings_kind(&ws->app->nodes[single_n]);
                     for (int i = 0; i < RATA_MAX_NODES && !ws->menu.can_paste_set; ++i) ws->menu.can_paste_set = ws->sel_nodes[i] && settings_fit(ws, i);
                     ws->menu.replace_node  = single_n;
@@ -15104,7 +15129,7 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     for (int n = 0; n < RATA_MAX_NOTES && !changed; ++n) changed = ws->app->notes[n].used && ws->sel_notes[n];
                     if (changed) {
                         if (fixed_only_selected(ws)) set_toast(ws, L"Variant Input and Output stay as long as their variant", 2200);
-                        delete_selection(ws);
+                        delete_selection(ws, (GetKeyState(VK_SHIFT) & 0x8000) == 0);   /* Shift: its wires go too */
                         variant_resync(hwnd, ws, NULL);
                     }
                     return 0;

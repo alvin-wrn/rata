@@ -53,6 +53,7 @@ typedef enum RataMenuAction {
     RATA_ACT_SEL_ORG_BOTTOM,
     RATA_ACT_SEL_MUTE,
     RATA_ACT_SEL_DELETE,
+    RATA_ACT_SEL_DELETE_WIRES,
     RATA_ACT_AT_KEY,
     RATA_ACT_AT_SCALE,
     RATA_ACT_AT_MIDI_IN_DEV,
@@ -295,6 +296,7 @@ typedef struct RataMenuState {
     bool replace_mixed; /* the selected nodes are of kinds no single node replaces */
     bool sel_swap;      /* exactly two selected nodes of the same type: offer Swap */
     int  sel_variant;   /* the selection is one Variant node: its variant (target_idx too), -1 = no */
+    bool sel_joins;     /* deleting the selection joins wires across it: Delete with Wires is offered too */
     bool sel_parallel;  /* something selected can work beside itself: Duplicate in Parallel */
     bool sel_special;   /* a Variant node, Variant Input or Output is selected: no variant around it */
     bool sel_fixed_only;/* only Variant Input / Output are selected: nothing to delete or save */

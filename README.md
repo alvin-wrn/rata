@@ -555,6 +555,7 @@ RATA provides several tools to make larger configurations easier to manage:
 - Reusable presets containing groups of nodes and their connections.
 - Undo and Redo.
 - Node insertion and replacement.
+- Two ways to delete a node: joining what it connected (Del) or with its wires (Shift+Del).
 - Duplicate in Parallel (Ctrl+Shift+D): the selected processors, encoders, or variants are copied beside the originals, connected to the same nodes before and after them.
 - Node alignment tools.
 - Searchable node library.

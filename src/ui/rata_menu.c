@@ -586,8 +586,13 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                          m->sel_cam ? RATA_ICON_CLOSE : RATA_ICON_STREAM, true, -1, RATA_ACT_SEL_CAM_REG, 0);
             }
             add_sep(out, out_cnt);
-            add_item(out, out_cnt, (m && m->sel_variant >= 0) ? L"Delete Variant" : L"Delete", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
+            add_item(out, out_cnt, (m && m->sel_variant >= 0) ? L"Delete Variant" : (m && m->sel_joins) ? L"Delete, Keep Wiring (Del)" : L"Delete (Del)",
+                     RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE, 0);
             if (m && m->sel_fixed_only) out[*out_cnt - 1].disabled = true;   /* they come and go with the variant */
+            if (m && m->sel_joins) {
+                *out_w = 236;
+                add_item(out, out_cnt, L"Delete with Wires (Shift+Del)", RATA_ICON_TRASH, true, -1, RATA_ACT_SEL_DELETE_WIRES, 0);
+            }
             break;
         }
 
