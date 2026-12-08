@@ -379,7 +379,7 @@ static const char* const kPtxDelay[] = { "1 ms", "3 ms", "5 ms", "11 ms", "21 ms
 static const RataFxParamDesc kPtxParams[] = {
     NUM("shift", "Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -48.0f, 48.0f, -1, 0, NULL),
     TOG("keep_formants", "Keep Formants", 0, -1, 0, "Voice"),
-    NUM("formant", "Formant Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -24.0f, 24.0f, RATA_PTX_KEEP, 0, NULL),
+    NUM("formant", "Formant Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -24.0f, 24.0f, RATA_PTX_KEEP, 1u << 1, NULL),
     CHO("latency", "Delay", kPtxDelay, 2, -1, 0, "Output"),    /* "delay" in files: the three it had before (load_fx_key) */
     NUM("mix", "Mix", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
 };
@@ -807,14 +807,14 @@ static const RataFxParamDesc kVkyParams[] = {
     NUMW(RATA_FXW_RANGE, "clip_black", "Matte Black Clip", "%", 1, 0, 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
     NUMW(RATA_FXW_RANGE_HI, "clip_white", "Matte White Clip", "%", 1, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
     TOG("shape", "Shape Mask", 0, -1, 0, "Shape"),
-    NUMW(RATA_FXW_PAD, "shape_x", "Shape X", "%", 2, 0, 0.0f, -50.0f, 50.0f, -200.0f, 200.0f, RATA_VKY_SHAPE, 0, NULL),
-    NUMW(RATA_FXW_PAD_Y, "shape_y", "Shape Y", "%", 2, 0, 0.0f, -50.0f, 50.0f, -200.0f, 200.0f, RATA_VKY_SHAPE, 0, NULL),
-    NUM("shape_w", "Width (of Height)", "%", 1, 0, 100.0f, 1.0f, 200.0f, 0.1f, 400.0f, RATA_VKY_SHAPE, 0, NULL),
-    NUM("shape_h", "Height", "%", 1, 0, 100.0f, 1.0f, 100.0f, 0.1f, 400.0f, RATA_VKY_SHAPE, 0, NULL),
-    NUMW(RATA_FXW_DIAL, "shape_rotate", "Shape Rotation", "\xC2\xB0", 2, 0, 0.0f, -180.0f, 180.0f, -180.0f, 180.0f, RATA_VKY_SHAPE, 0, NULL),
-    NUM("shape_round", "Roundness", "%", 1, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VKY_SHAPE, 0, NULL),
-    NUM("shape_feather", "Shape Feather", "px", 1, 0, 2.0f, 0.0f, 100.0f, 0.0f, 400.0f, RATA_VKY_SHAPE, 0, NULL),
-    TOG("shape_invert", "Invert Shape", 0, RATA_VKY_SHAPE, 0, NULL),
+    NUMW(RATA_FXW_PAD, "shape_x", "Shape X", "%", 2, 0, 0.0f, -50.0f, 50.0f, -200.0f, 200.0f, RATA_VKY_SHAPE, 1u << 1, NULL),
+    NUMW(RATA_FXW_PAD_Y, "shape_y", "Shape Y", "%", 2, 0, 0.0f, -50.0f, 50.0f, -200.0f, 200.0f, RATA_VKY_SHAPE, 1u << 1, NULL),
+    NUM("shape_w", "Width (of Height)", "%", 1, 0, 100.0f, 1.0f, 200.0f, 0.1f, 400.0f, RATA_VKY_SHAPE, 1u << 1, NULL),
+    NUM("shape_h", "Height", "%", 1, 0, 100.0f, 1.0f, 100.0f, 0.1f, 400.0f, RATA_VKY_SHAPE, 1u << 1, NULL),
+    NUMW(RATA_FXW_DIAL, "shape_rotate", "Shape Rotation", "\xC2\xB0", 2, 0, 0.0f, -180.0f, 180.0f, -180.0f, 180.0f, RATA_VKY_SHAPE, 1u << 1, NULL),
+    NUM("shape_round", "Roundness", "%", 1, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, RATA_VKY_SHAPE, 1u << 1, NULL),
+    NUM("shape_feather", "Shape Feather", "px", 1, 0, 2.0f, 0.0f, 100.0f, 0.0f, 400.0f, RATA_VKY_SHAPE, 1u << 1, NULL),
+    TOG("shape_invert", "Invert Shape", 0, RATA_VKY_SHAPE, 1u << 1, NULL),
 };
 
 /* ---- Video: Stylize ------------------------------------------------------------------------ */
