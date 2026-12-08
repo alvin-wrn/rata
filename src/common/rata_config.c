@@ -526,6 +526,10 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "aenc_flac") == 0)      { int c = atoi(v); if (c >= 0 && c <= 8) nd->aenc_flac_level = (uint8_t)c; }
     else if (strcmp(k, "venc_jpeg_q") == 0)    { int c = atoi(v); if (c >= 1 && c <= 100) nd->venc_jpeg_q = (uint8_t)c; }
     else if (strcmp(k, "venc_jpeg_sub") == 0)  { int c = atoi(v); if (c >= 0 && c < 3) nd->venc_jpeg_sub = (uint8_t)c; }
+    else if (strcmp(k, "venc_gif_q") == 0)     { int c = atoi(v); if (c >= 1 && c <= 100) nd->venc_gif_q = (uint8_t)c; }
+    else if (strcmp(k, "venc_gif_colors") == 0) { int c = atoi(v); if (c >= 2 && c <= 256) nd->venc_gif_colors = (uint16_t)c; }
+    else if (strcmp(k, "venc_gif_dither") == 0) { int c = atoi(v); if (c >= 0 && c < 3) nd->venc_gif_dither = (uint8_t)c; }
+    else if (strcmp(k, "venc_gif_once") == 0)  nd->venc_gif_once = atoi(v) != 0;
     else if (strcmp(k, "venc_rc") == 0)        { int c = atoi(v); if (c >= 0 && c < RATA_VENC_RC_COUNT) nd->venc_rc = (uint8_t)c; }
     else if (strcmp(k, "venc_quality") == 0)   { int c = atoi(v); if (c >= 1 && c <= 100) nd->venc_quality = (uint8_t)c; }
     else if (strcmp(k, "venc_max_kbps") == 0)  { uint32_t c = (uint32_t)atoi(v); if (c <= 800000u) nd->venc_max_kbps = c; }
@@ -1208,6 +1212,8 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
                 (int)nd->scr_fit, (unsigned)nd->scr_fps, nd->scr_fps_lock ? 1 : 0, (unsigned)nd->scr_bitrate_kbps);
         fprintf(f, "scr_filter=%u\n", (unsigned)nd->scr_filter);   /* always, like vid_filter */
         fprintf(f, "venc_jpeg_q=%u\nvenc_jpeg_sub=%u\n", (unsigned)nd->venc_jpeg_q, (unsigned)nd->venc_jpeg_sub);
+        fprintf(f, "venc_gif_q=%u\nvenc_gif_colors=%u\nvenc_gif_dither=%u\nvenc_gif_once=%d\n",
+                (unsigned)nd->venc_gif_q, (unsigned)nd->venc_gif_colors, (unsigned)nd->venc_gif_dither, nd->venc_gif_once ? 1 : 0);
         fprintf(f, "scr_fps_den=%d\nvenc_rc=%u\nvenc_quality=%u\nvenc_max_kbps=%u\nvenc_keyint=%u\nvenc_bframes=%u\nvenc_profile=%u\nvenc_speed=%u\nvenc_engine=%s\n",
                 nd->scr_fps_den == 1001 ? 1001 : 1, (unsigned)nd->venc_rc, (unsigned)nd->venc_quality, (unsigned)nd->venc_max_kbps,
                 (unsigned)nd->venc_keyint_ds, (unsigned)nd->venc_bframes, (unsigned)nd->venc_profile, (unsigned)nd->venc_speed,

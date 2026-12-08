@@ -160,7 +160,8 @@ typedef enum RataVideoCodec {
     RATA_VCODEC_HEVC  = 1,
     RATA_VCODEC_MJPEG = 2, /* Motion JPEG in AVI (own encoder): every frame a key frame, edit-friendly */
     RATA_VCODEC_RAW   = 3, /* Uncompressed RGB in AVI: lossless, very large */
-    RATA_VCODEC_COUNT = 4
+    RATA_VCODEC_GIF   = 4, /* Animated GIF (own encoder), without sound */
+    RATA_VCODEC_COUNT = 5
 } RataVideoCodec;
 
 /* Rate control of H.264 / HEVC files */
@@ -483,6 +484,10 @@ typedef struct RataNode {
     RataVideoCodec      venc_codec;
     uint8_t             venc_jpeg_q;       /* MJPEG quality 1..100 */
     uint8_t             venc_jpeg_sub;     /* MJPEG chroma: 0 = 4:2:0, 1 = 4:2:2, 2 = 4:4:4 */
+    uint8_t             venc_gif_q;        /* GIF: 1..100, 100 = nothing is left out */
+    uint8_t             venc_gif_dither;   /* RataGifDither */
+    uint16_t            venc_gif_colors;   /* 2..256 in each picture */
+    bool                venc_gif_once;     /* played once instead of forever */
     /* H.264 / HEVC (what the encoder accepted is read back and shown) */
     uint8_t             venc_rc;           /* RataVencRc; servers always get a constant bitrate */
     uint8_t             venc_quality;      /* Constant quality: 1..100 */

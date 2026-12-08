@@ -973,8 +973,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
         case RATA_GRP_SCR_FPS: {
             *out_w = 134;
             /* from 1000 on: thousandths of the whole rate, over 1001 (59.94) */
-            static const int kFps[11] = { 15, 24000, 24, 25, 30000, 30, 48, 50, 60000, 60, 120 };
-            for (int i = 0; i < 11; ++i) {
+            static const int kFps[12] = { 10, 15, 24000, 24, 25, 30000, 30, 48, 50, 60000, 60, 120 };
+            for (int i = 0; i < 12; ++i) {
                 wchar_t lbl[24];
                 if (kFps[i] >= 1000) swprintf(lbl, 24, kFps[i] == 24000 ? L"%.3f fps" : L"%.2f fps", kFps[i] / 1001.0);
                 else                 swprintf(lbl, 24, L"%d fps", kFps[i]);
@@ -1067,6 +1067,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Motion JPEG (.avi)",  0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_MJPEG);
             add_item(out, out_cnt, L"Uncompressed (.avi)", 0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_RAW);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"Animated GIF (.gif)", 0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_GIF);
             break;
 
         case RATA_GRP_VENC_JPEG_SUB:

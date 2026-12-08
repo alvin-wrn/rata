@@ -129,6 +129,7 @@ typedef enum RataDspParamId {
     DSP_PARAM_VENC_MAX,
     DSP_PARAM_VENC_KEYINT,
     DSP_PARAM_VENC_SPEED,
+    DSP_PARAM_GIF_COLORS,
     DSP_PARAM_AENC_OFFSET,
     DSP_PARAM_EXP_SPLIT_MIN,
     DSP_PARAM_EXP_SPLIT_MB,
@@ -2750,13 +2751,13 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     break;
                 case DSP_PARAM_VENC_QUALITY: {
                     uint8_t q = (uint8_t)lroundf(clampf_ui(val, 1.0f, 100.0f));
-                    if (nd->venc_codec == RATA_VCODEC_MJPEG) nd->venc_jpeg_q = q;
-                    else                                     nd->venc_quality = q;
+                    *rata_venc_quality(nd) = q;
                     break;
                 }
                 case DSP_PARAM_VENC_MAX:      nd->venc_max_kbps  = val <= 0.0f ? 0u : (uint32_t)lroundf(clampf_ui(val, 0.5f, 300.0f) * 1000.0f); break;
                 case DSP_PARAM_VENC_KEYINT:   nd->venc_keyint_ds = val <= 0.0f ? 0u : (uint16_t)lroundf(clampf_ui(val, 0.1f, 20.0f) * 10.0f); break;
                 case DSP_PARAM_VENC_SPEED:    nd->venc_speed     = (uint8_t)lroundf(clampf_ui(val, 0.0f, 100.0f)); break;
+                case DSP_PARAM_GIF_COLORS:    nd->venc_gif_colors = (uint16_t)lroundf(clampf_ui(val, 2.0f, 256.0f)); break;
                 case DSP_PARAM_AENC_OFFSET:   nd->aenc_offset_ms = (int16_t)lroundf(clampf_ui(val, -1000.0f, 1000.0f)); break;
                 case DSP_PARAM_EXP_SPLIT_MIN: nd->exp_split_min  = (uint16_t)lroundf(clampf_ui(val, 0.0f, 1440.0f)); break;
                 case DSP_PARAM_EXP_SPLIT_MB:  nd->exp_split_mb   = val <= 0.0f ? 0u : (uint32_t)lroundf(clampf_ui(val, 0.05f, 4000.0f) * 1000.0f); break;
@@ -5481,15 +5482,15 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-/* Sliders of the encoder inspectors (insp_drag_slider): 27 quality, 40 effort, 41 sync offset */
+/* Sliders of the encoder inspectors (insp_drag_slider): 27 quality, 40 effort or colors, 41 sync offset */
 static void enc_slider_set(RataNode* nd, int id, float t, bool fine) {
     t = clampf_ui(t, 0.0f, 1.0f);
     if (id == 27) {
         uint8_t q = (uint8_t)(1 + lroundf(t * 99.0f));
-        if (nd->venc_codec == RATA_VCODEC_MJPEG) nd->venc_jpeg_q = q;
-        else                                     nd->venc_quality = q;
+        *rata_venc_quality(nd) = q;
     } else if (id == 40) {
-        nd->venc_speed = (uint8_t)lroundf(t * 100.0f);
+        if (nd->venc_codec == RATA_VCODEC_GIF) nd->venc_gif_colors = (uint16_t)lroundf(powf(2.0f, 1.0f + 7.0f * t));
+        else                                   nd->venc_speed = (uint8_t)lroundf(t * 100.0f);
     } else if (id == 41) {
         int ms = (int)lroundf(-1000.0f + t * 2000.0f);
         nd->aenc_offset_ms = (int16_t)((!fine && abs(ms) < 12) ? 0 : ms);
@@ -5506,11 +5507,12 @@ static bool handle_encoder_click(HWND hwnd, RataWinState* ws, int idx, POINT pt)
         { &ws->ih.r_insp_venc_prof, RATA_GRP_VENC_PROFILE }, { &ws->ih.r_insp_venc_bf, RATA_GRP_VENC_BFRAMES },
         { &ws->ih.r_insp_venc_engine, RATA_GRP_VENC_ENGINE }
     };
-    bool mjpeg = nd->venc_codec == RATA_VCODEC_MJPEG;
+    const bool gif = nd->venc_codec == RATA_VCODEC_GIF;
     struct { const RECT* r; int id; const char* title; float v; int dec; } num[5] = {
-        { &ws->ih.r_insp_venc_q_val, DSP_PARAM_VENC_QUALITY, "Quality (1..100)", (float)(mjpeg ? nd->venc_jpeg_q : nd->venc_quality), 0 },
+        { &ws->ih.r_insp_venc_q_val, DSP_PARAM_VENC_QUALITY, "Quality (1..100)", (float)*rata_venc_quality(nd), 0 },
         { &ws->ih.r_insp_venc_max, DSP_PARAM_VENC_MAX, "Peak bitrate (0 = auto, Mbps)", (float)nd->venc_max_kbps * 0.001f, 1 },
-        { &ws->ih.r_insp_venc_speed_val, DSP_PARAM_VENC_SPEED, "Effort: 100 = best picture (0..100)", (float)nd->venc_speed, 0 },
+        { &ws->ih.r_insp_venc_speed_val, gif ? DSP_PARAM_GIF_COLORS : DSP_PARAM_VENC_SPEED, gif ? "Colors in each picture (2..256)" : "Effort: 100 = best picture (0..100)",
+          gif ? (float)nd->venc_gif_colors : (float)nd->venc_speed, 0 },
         { &ws->ih.r_insp_venc_key, DSP_PARAM_VENC_KEYINT, "Keyframe every (0 = auto, s)", (float)nd->venc_keyint_ds * 0.1f, 1 },
         { &ws->ih.r_insp_aenc_off_val, DSP_PARAM_AENC_OFFSET, "Sync offset (-1000..1000 ms)", (float)nd->aenc_offset_ms, 0 }
     };
@@ -5540,7 +5542,8 @@ static bool handle_encoder_click(HWND hwnd, RataWinState* ws, int idx, POINT pt)
     } else if (number >= 0) {
         open_dsp_modal(ws, idx, num[number].id, num[number].title, num[number].v, num[number].dec);
     } else {
-        nd->venc_rc = (uint8_t)rc;
+        if (gif) nd->venc_gif_dither = (uint8_t)rc;
+        else     nd->venc_rc = (uint8_t)rc;
         rata_config_save(ws->app);
     }
     InvalidateRect(hwnd, NULL, FALSE);
@@ -7062,7 +7065,8 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
     draw_insp_box(ws, th, ws->ih.r_insp_scr_filter, sf_lbl, false, mpt);
     y += 28;
 
-    bool mp4 = !rata_video_codec_is_avi(nd->venc_codec);
+    const bool gif = nd->venc_codec == RATA_VCODEC_GIF;
+    bool mp4 = !gif && !rata_video_codec_is_avi(nd->venc_codec);
     ws->ih.r_insp_scr_fps      = (RECT){ px + 12,  y, px + 112, y + 22 };
     ws->ih.r_insp_scr_fps_lock = (RECT){ px + 116, y, px + 176, y + 22 };
     /* also with constant quality: servers get a bitrate whatever the files do */
@@ -7143,10 +7147,31 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
         draw_insp_box(ws, th, ws->ih.r_insp_venc_sub, s_lbl, false, mpt);
         y += 30;
     }
+    if (gif) {
+        wchar_t lbl[40];
+        swprintf(lbl, 40, L"Quality %u", (unsigned)nd->venc_gif_q);
+        insp_value_slider(ws, th, px + 12, px + pw - 14, y, lbl, 76, (float)nd->venc_gif_q, 1.0f, 100.0f, &ws->ih.r_insp_venc_q_val, &ws->ih.r_insp_venc_q, mpt);
+        y += 28;
+        swprintf(lbl, 40, L"Colors %u", (unsigned)nd->venc_gif_colors);
+        insp_value_slider(ws, th, px + 12, px + pw - 14, y, lbl, 76, log2f((float)nd->venc_gif_colors), 1.0f, 8.0f,
+                          &ws->ih.r_insp_venc_speed_val, &ws->ih.r_insp_venc_speed, mpt);
+        y += 28;
+        const int third = (pw - 26 - 8) / 3;
+        for (int k = 0; k < 3; ++k) {
+            const int x = px + 12 + k * (third + 4);
+            ws->ih.r_insp_venc_rc[k] = (RECT){ x, y, k == 2 ? px + pw - 14 : x + third, y + 22 };
+            draw_insp_box(ws, th, ws->ih.r_insp_venc_rc[k], wtxt(rata_gif_dither_name(k)), nd->venc_gif_dither == k, mpt);
+        }
+        y += 28;
+        ws->ih.r_insp_venc_sub = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+        draw_insp_box(ws, th, ws->ih.r_insp_venc_sub, nd->venc_gif_once ? L"Plays once" : L"Plays in a loop", !nd->venc_gif_once, mpt);
+        y += 30;
+    }
     const wchar_t* hint = L"Wire the output into an Export node to record";
     if (rec) hint = L"Recording \u00B7 format settings are locked";
     else if (nd->venc_codec == RATA_VCODEC_MJPEG) hint = L"AVI \u00B7 every frame a key frame, ideal for editing";
     else if (nd->venc_codec == RATA_VCODEC_RAW) hint = L"AVI \u00B7 lossless RGB, about 6 MB per 1080p frame";
+    else if (gif) hint = nd->scr_fps > 50u ? L"GIF \u00B7 no sound \u00B7 viewers play at most 50 fps, the rest is left out" : L"GIF \u00B7 no sound \u00B7 small sizes and 10 to 25 fps keep it light";
     insp_hint(ws, th, px, pw, y, hint, rec ? RGB(244, 63, 94) : th->text_muted);
     wchar_t applied[160];
     venc_applied_text(ws, idx, applied, 160);
@@ -7359,6 +7384,11 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         y += 28;
     }
 
+    bool one_gif = false;
+    for (int i = 0; i < RATA_EXPORT_MAX_FILES; ++i) {
+        const int e = nd->exp_files[i].enc_node;
+        if (e >= 0 && e < RATA_MAX_NODES && ws->app->nodes[e].used && ws->app->nodes[e].kind == RATA_NODE_VIDEO_ENC) one_gif |= ws->app->nodes[e].venc_codec == RATA_VCODEC_GIF;
+    }
     int nsec = 0;
     for (int i = 0; i < RATA_EXPORT_MAX_FILES; ++i) {
         const RataExportFile* ef = &nd->exp_files[i];
@@ -7378,6 +7408,7 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         y += 22;
         if (!split) {
             insp_hint(ws, th, px, pw, y, is_v ? L"Picture of the single file" :
+                      one_gif ? L"Left out: a GIF has no sound" :
                       nd->exp_tracks == RATA_TRACKS_MIXED ? L"Mixed into the single file" :
                       nd->exp_tracks == RATA_TRACKS_SEPARATE ? L"A track of the single file" : L"In the mix, and a track of its own", th->text_muted);
             y += 22;
@@ -13814,6 +13845,10 @@ static LRESULT CALLBACK rata_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
                     }                    if (nd->kind == RATA_NODE_VIDEO_ENC && PtInRect(&ws->ih.r_insp_venc_sub, pt)) {
                         if (locked) set_toast(ws, L"Stop recording before changing the codec", 1800);
+                        else if (nd->venc_codec == RATA_VCODEC_GIF) {
+                            nd->venc_gif_once = !nd->venc_gif_once;
+                            rata_config_save(ws->app);
+                        }
                         else rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_VENC_JPEG_SUB, sni, ws->ih.r_insp_venc_sub, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
                     }

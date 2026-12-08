@@ -14,6 +14,7 @@
 #include "common/rata_text.h"
 #include "media/rata_avi.h"
 #include "media/rata_flac.h"
+#include "media/rata_gif.h"
 #include "media/rata_jpeg.h"
 #include "media/rata_mp4.h"
 #include "media/rata_wav.h"
@@ -633,6 +634,7 @@ typedef struct Part {
     uint64_t        slot0;        /* AVI: first frame slot */
     RataMp4Writer*  mp4;
     RataAviWriter*  avi;
+    RataGif*        gif;
     RataWavWriter*  wav;
     RataFlacWriter* flac;
     IMFSinkWriter*  sw;           /* MP3 */
@@ -667,7 +669,7 @@ struct ExportFile {
     Part*          cur;
     Part*          next;          /* after a split, until the tracks have all passed it */
     /* Container */
-    bool           is_avi, is_mp4, is_wav, is_flac, is_mp3;
+    bool           is_avi, is_mp4, is_gif, is_wav, is_flac, is_mp3;
     RataPcmFormat  afmt;          /* WAV / AVI sample format */
     RataDither     dither;
     int            flac_level;
@@ -683,6 +685,7 @@ struct ExportFile {
     bool           bgra;          /* frames come as full RGB: uncompressed, and JPEG with more colour than NV12 has */
     RataJpegEnc*   jpeg;
     uint8_t*       rgb;           /* bottom-up RGB24 frame */
+    RataGifOpts    gif;
     uint64_t       vslots;        /* frame slots written (constant rate) */
 
     /* Video (from one Video Encoder run) */
@@ -1167,6 +1170,11 @@ static bool part_open(ExportFile* f, Part* p, int64_t t0) {
         p->avi   = rata_avi_open(path, &c);
         p->slot0 = f->vslots;
         p->open  = p->avi != NULL;
+    } else if (f->is_gif) {
+        f->gif.w = (int)f->vw;
+        f->gif.h = (int)f->vh;
+        p->gif   = rata_gif_open(path, &f->gif);
+        p->open  = p->gif != NULL;
     } else if (f->is_wav) {
         p->wav  = rata_wav_open(path, f->asr, 2, f->afmt, f->dither, &mi);
         p->open = p->wav != NULL;
@@ -1186,6 +1194,7 @@ static uint64_t part_size(const ExportFile* f, const Part* p) {
     if (!p || !p->open) return 0;
     if (p->mp4)  return rata_mp4_size(p->mp4);
     if (p->avi)  return rata_avi_size(p->avi);
+    if (p->gif)  return rata_gif_size(p->gif);
     if (p->wav)  return rata_wav_size(p->wav);
     if (p->flac) return rata_flac_size(p->flac);
     uint64_t from = track_frame(f, p->t0), n = f->nat ? f->at[0]->out.written : 0u;
@@ -1201,6 +1210,7 @@ static bool part_close(ExportFile* f, Part* p, int64_t end) {
     bool ok = true;
     if (p->mp4)  ok = rata_mp4_close(p->mp4, end - p->t0);
     if (p->avi)  ok = rata_avi_close(p->avi);
+    if (p->gif)  ok = rata_gif_close(p->gif, end - p->t0);
     if (p->wav)  ok = rata_wav_close(p->wav);
     if (p->flac) ok = rata_flac_close(p->flac);
     if (!ok) hr = last_hr();
@@ -1208,7 +1218,7 @@ static bool part_close(ExportFile* f, Part* p, int64_t end) {
         hr = IMFSinkWriter_Finalize(p->sw);
         IMFSinkWriter_Release(p->sw);
     }
-    p->mp4 = NULL; p->avi = NULL; p->wav = NULL; p->flac = NULL; p->sw = NULL;
+    p->mp4 = NULL; p->avi = NULL; p->gif = NULL; p->wav = NULL; p->flac = NULL; p->sw = NULL;
     p->open = false;
     if (FAILED(hr)) {
         char msg[96];
@@ -1484,12 +1494,33 @@ static void avi_put_frame(ExportFile* f, IMFMediaBuffer* buf, uint64_t end) {
     }
 }
 
+static void gif_put_frame(ExportFile* f, IMFMediaBuffer* buf, int64_t t) {
+    if (FAILED(f->vhr)) return;
+    split_by_size(f, t);
+    if (!f->next && t >= f->split_at) {
+        if (!split_begin(f, t)) { f->vhr = last_hr(); return; }
+        f->vpassed = true;
+    }
+    Part* q   = f->next ? f->next : f->cur;
+    BYTE* p   = NULL;
+    DWORD len = 0;
+    if (FAILED(f->vhr = IMFMediaBuffer_Lock(buf, &p, NULL, &len))) return;
+    if (len < (size_t)f->vw * (size_t)f->vh * 4u) f->vhr = E_UNEXPECTED;
+    else if (!rata_gif_frame(q->gif, p, (int)f->vw * 4, t - q->t0)) f->vhr = last_hr();
+    else InterlockedIncrement64(&f->vframes);
+    IMFMediaBuffer_Unlock(buf);
+}
+
 /* Frame `buf`, taken at `t`, is followed by another at `end`; `again`: it is in the file already */
 static void put_frame(ExportFile* f, IMFMediaBuffer* buf, int64_t t, int64_t end, bool again) {
     if (f->is_avi) {
         /* AVI has a constant frame rate: the frame fills the slots up to the next one (none
            when a newer frame replaced it within the same slot) */
         avi_put_frame(f, buf, avi_slot(f, end));
+        return;
+    }
+    if (f->is_gif) {
+        if (!again) gif_put_frame(f, buf, t);
         return;
     }
     if (!again) mp4_put_frame(f, buf, t);
@@ -1613,8 +1644,9 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
             /* No new picture (a still source): the last one starts the next file */
             int64_t t = f->split_at;
             put_frame(f, pend, pend_pts, t, again);
-            if (f->is_avi) avi_put_frame(f, pend, avi_slot(f, t) + 2u);
-            else           mp4_put_frame(f, pend, t);
+            if (f->is_avi)      avi_put_frame(f, pend, avi_slot(f, t) + 2u);
+            else if (f->is_gif) gif_put_frame(f, pend, t);
+            else                mp4_put_frame(f, pend, t);
             pend_pts = last_pts = t;
             again = true;
         }
@@ -1752,11 +1784,16 @@ static void file_set_video(ExportSession* s, ExportFile* f, const RataNode* enc,
     f->vcodec = enc->venc_codec;
     f->vlock  = enc->scr_fps_lock;
     f->is_avi = rata_video_codec_is_avi(f->vcodec);
-    f->is_mp4 = !f->is_avi;
+    f->is_gif = f->vcodec == RATA_VCODEC_GIF;
+    f->is_mp4 = !f->is_avi && !f->is_gif;
+    f->gif.colors  = enc->venc_gif_colors;
+    f->gif.dither  = enc->venc_gif_dither;
+    f->gif.quality = enc->venc_gif_q;
+    f->gif.loop    = !enc->venc_gif_once;
     f->ext    = rata_video_codec_ext(f->vcodec);
     f->jpeg_q = (enc->venc_jpeg_q >= 1u && enc->venc_jpeg_q <= 100u) ? enc->venc_jpeg_q : 90u;
     f->jpeg_sub = enc->venc_jpeg_sub < 3u ? enc->venc_jpeg_sub : 1u;
-    f->bgra   = f->vcodec == RATA_VCODEC_RAW || (f->vcodec == RATA_VCODEC_MJPEG && f->jpeg_sub != RATA_JPEG_420);
+    f->bgra   = f->is_gif || f->vcodec == RATA_VCODEC_RAW || (f->vcodec == RATA_VCODEC_MJPEG && f->jpeg_sub != RATA_JPEG_420);
     s->vencs[v].pix = f->bgra ? RATA_VENC_BGRA : RATA_VENC_NV12;
     f->vo.hevc      = f->vcodec == RATA_VCODEC_HEVC;
     f->vo.rc        = enc->venc_rc;
@@ -1895,7 +1932,7 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
         ExportFile* f = add_file(s, ex, NULL, ex->exp_mix_name, ex->name);
         ok = f != NULL;
         if (ok && nv > 0) file_set_video(s, f, &st->nodes[venc[0]], venc[0]);
-        if (ok && na > 0) {
+        if (ok && na > 0 && !f->is_gif) {
             const RataNode* a0 = &st->nodes[aenc[0]];
             file_set_audio(f, a0);
             /* Tracks: the mix, every encoder on its own, or both (the mix first: players use it) */

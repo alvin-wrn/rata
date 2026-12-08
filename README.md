@@ -650,6 +650,16 @@ Audio recording and export explore formats including WAV, RF64, FLAC, AAC, and M
 
 Video encoding and export include native Windows multimedia encoding and additional image-based or uncompressed recording approaches.
 
+Recordings can be MP4 (H.264 or HEVC), AVI (Motion JPEG or uncompressed), or animated GIF.
+
+The GIF encoder is part of RATA:
+
+- Each picture has up to 256 colors of its own, chosen in a perceptual color space, or exactly its own colors when there are few enough.
+- Only what changes between pictures is stored, so a screen recording with little movement stays small.
+- Quality, number of colors, and dithering (none, pattern, or diffusion) decide between size and picture. At quality 100 no change is left out.
+- It plays in a loop or once, and uses several cores.
+- A GIF has no sound, and viewers play at most 50 pictures per second.
+
 Available formats and encoding capabilities can depend on the selected configuration, operating system, and hardware.
 
 ### Live streaming
@@ -832,6 +842,8 @@ As an example, on a laptop with 16 logical processors, with blocks of 64 samples
 | 3 encoders with the same 1080p60 picture | 3.5 cores | 2.1 cores |
 
 The sound of the second was identical at both levels; that of the first differed by less than -150 dB, the rounding of the numbers.
+
+On the same laptop, two ASIO buses of 128 channels each way, every pair with a gate, an EQ, a compressor, and a gain (516 nodes), took 1.2 cores with blocks of 128 samples.
 
 ### Audio engine diagnostics
 

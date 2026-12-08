@@ -111,13 +111,13 @@ static inline const wchar_t* rata_audio_codec_ext(int c) {
 }
 
 static inline const char* rata_video_codec_name(int c) {
-    static const char* const names[RATA_VCODEC_COUNT] = { "H.264", "HEVC", "Motion JPEG", "Uncompressed" };
+    static const char* const names[RATA_VCODEC_COUNT] = { "H.264", "HEVC", "Motion JPEG", "Uncompressed", "GIF" };
     return (c >= 0 && c < RATA_VCODEC_COUNT) ? names[c] : "H.264";
 }
 
-/* H.264 / HEVC go in MP4, Motion JPEG and uncompressed RGB in AVI (OpenDML) */
+/* H.264 / HEVC go in MP4, Motion JPEG and uncompressed RGB in AVI (OpenDML), and GIF is a file of its own */
 static inline bool rata_video_codec_is_avi(int c) { return c == RATA_VCODEC_MJPEG || c == RATA_VCODEC_RAW; }
-static inline const wchar_t* rata_video_codec_ext(int c) { return rata_video_codec_is_avi(c) ? L".avi" : L".mp4"; }
+static inline const wchar_t* rata_video_codec_ext(int c) { return rata_video_codec_is_avi(c) ? L".avi" : (c == RATA_VCODEC_GIF ? L".gif" : L".mp4"); }
 
 /* WAV / AVI sample formats (RataPcmFormat order) */
 static inline const char* rata_pcm_fmt_name(int f) {
@@ -133,6 +133,11 @@ static inline const char* rata_jpeg_sub_name(int s) {
     return (s >= 0 && s < 3) ? names[s] : "4:2:2";
 }
 
+static inline const char* rata_gif_dither_name(int d) {
+    static const char* const names[3] = { "No dither", "Pattern", "Diffusion" };
+    return (d >= 0 && d < 3) ? names[d] : "Diffusion";
+}
+
 static inline const char* rata_venc_rc_name(int r) {
     static const char* const names[RATA_VENC_RC_COUNT] = { "Variable", "Constant", "Quality" };
     return (r >= 0 && r < RATA_VENC_RC_COUNT) ? names[r] : "Variable";
@@ -140,6 +145,10 @@ static inline const char* rata_venc_rc_name(int r) {
 static inline const char* rata_venc_profile_name(int p) {
     static const char* const names[3] = { "High", "Main", "Baseline" };
     return (p >= 0 && p < 3) ? names[p] : "High";
+}
+/* The slider of a Video Encoder called Quality: each codec has its own */
+static inline uint8_t* rata_venc_quality(RataNode* nd) {
+    return nd->venc_codec == RATA_VCODEC_MJPEG ? &nd->venc_jpeg_q : (nd->venc_codec == RATA_VCODEC_GIF ? &nd->venc_gif_q : &nd->venc_quality);
 }
 /* Exact frame rate of a Video Encoder as a fraction (59.94 = 60000 / 1001) */
 static inline void rata_node_fps(const RataNode* nd, uint32_t* num, uint32_t* den) {
@@ -268,6 +277,10 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->venc_codec        = RATA_VCODEC_H264;
     nd->venc_jpeg_q       = 90u;
     nd->venc_jpeg_sub     = 1u;      /* 4:2:2 */
+    nd->venc_gif_q        = 90u;
+    nd->venc_gif_colors   = 256u;
+    nd->venc_gif_dither   = 2u;      /* Diffusion */
+    nd->venc_gif_once     = false;
     nd->venc_rc           = RATA_VENC_RC_VBR;
     nd->venc_quality      = 75u;
     nd->venc_max_kbps     = 0u;

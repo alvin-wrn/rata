@@ -85,6 +85,7 @@ echo [RATA] Building bin\rata.exe...
     src\media\rata_mfile.c ^
     src\media\rata_wav.c ^
     src\media\rata_flac.c ^
+    src\media\rata_gif.c ^
     src\media\rata_jpeg.c ^
     src\media\rata_webp.c ^
     src\media\rata_avi.c ^
