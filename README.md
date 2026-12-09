@@ -32,7 +32,7 @@
 >
 > Somewhere along the way, my ambitions for RATA outgrew it. What I want to build now reaches into territory where RATA's minimal, friendly interface, and many of the design decisions behind it, start to get in the way.
 >
-> Rather than bend RATA into something it was never meant to be, I've started a parallel project called **Greedy**, designed from the ground up for that larger scope.
+> Rather than bend RATA into something it was never meant to be, I've started a parallel project called [**Greedy**](https://github.com/alvin-wrn/greedy), designed from the ground up for that larger scope.
 >
 > RATA isn't going anywhere, but its updates will be less frequent from now on.
 
