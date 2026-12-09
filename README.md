@@ -27,6 +27,15 @@
 >
 > Defender won't scan anything inside an excluded folder, so keep only RATA in it.
 
+> [!NOTE]
+> **About the future of RATA.**
+>
+> Somewhere along the way, my ambitions for RATA outgrew it. What I want to build now reaches into territory where RATA's minimal, friendly interface, and many of the design decisions behind it, start to get in the way.
+>
+> Rather than bend RATA into something it was never meant to be, I've started a parallel project called **Greedy**, designed from the ground up for that larger scope.
+>
+> RATA isn't going anywhere, but its updates will be less frequent from now on.
+
 ## What is RATA?
 
 RATA is my personal playground for audio, video, digital signal processing, audiovisual production, analysis, and whatever else I feel like experimenting with.
