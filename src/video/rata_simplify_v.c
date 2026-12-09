@@ -266,7 +266,11 @@ static bool merge_transform(const Step* a, const Step* b, int way, Step* o)
 
 #define NG RATA_SIMPLIFY_GRID
 
-static bool is_color(const Step* s) { return s->nd.proc_type == RATA_VPROC_HSL || s->nd.proc_type == RATA_VPROC_CURVE || s->nd.proc_type == RATA_VPROC_COLOR; }
+/* A Color reading a camera's log is the start of the grade, and stays as it is */
+static bool is_color(const Step* s) {
+    return s->nd.proc_type == RATA_VPROC_HSL || s->nd.proc_type == RATA_VPROC_CURVE ||
+           (s->nd.proc_type == RATA_VPROC_COLOR && lroundf(s->nd.fx.val[RATA_VCC_CAMERA]) == 0);
+}
 static bool has_lut(const Step* s) { return s->nd.proc_type == RATA_VPROC_COLOR && s->nd.vc_lut_path[0] && s->nd.fx.val[RATA_VCC_LUT_MIX] > 0.001f; }
 
 /* When each channel only depends on itself: what it does to it. False otherwise */

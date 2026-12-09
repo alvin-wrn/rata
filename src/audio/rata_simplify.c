@@ -478,8 +478,14 @@ static bool add_output(Step* s, float g)
     case RATA_APROC_GAIN:       i = RATA_GAI_LEVEL;  break;
     case RATA_APROC_LIMITER:
         return set_val(s, RATA_LIM_INPUT, get_val(s, RATA_LIM_INPUT) + g) && set_val(s, RATA_LIM_CEILING, get_val(s, RATA_LIM_CEILING) + g);
-    case RATA_APROC_NORMALIZE:
+    case RATA_APROC_NORMALIZE: {
+        const int sd = (int)lroundf(get_val(s, RATA_NRM_STANDARD));
+        if (sd > 0 && sd < RATA_LOUD_STD_COUNT) {          /* a standard's level, moved: it says it itself */
+            if (!set_val(s, RATA_NRM_STANDARD, 0.0f) || !set_val(s, RATA_NRM_MEASURE, (float)RATA_NRMM_LOUDNESS) ||
+                !set_val(s, RATA_NRM_TARGET, rata_loud_std[sd].lufs) || !set_val(s, RATA_NRM_CEILING, rata_loud_std[sd].tp - 0.5f)) return false;
+        }
         return set_val(s, RATA_NRM_TARGET, get_val(s, RATA_NRM_TARGET) + g) && set_val(s, RATA_NRM_CEILING, get_val(s, RATA_NRM_CEILING) + g);
+    }
     default: return false;
     }
     return set_val(s, i, get_val(s, i) + g);

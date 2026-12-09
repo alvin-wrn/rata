@@ -1,4 +1,5 @@
 #include "media/rata_mp4.h"
+#include "media/rata_hdr.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,10 @@ struct RataMp4Writer {
     uint64_t  created;                /* seconds since 1904 */
     int64_t   end_hns;                /* length of the recording, 0 = unknown */
     Buf       box;
+    bool      tc;                     /* a timecode track */
+    uint32_t  tc_frame;               /* its one sample: frames since midnight */
+    uint32_t  tc_num, tc_den;         /* frame rate */
+    uint64_t  tc_at;                  /* where the sample is in the file */
 };
 
 /* ---- big-endian boxes in memory ---- */
@@ -122,6 +127,15 @@ static void box_stsd(Buf* b, const Track* t) {
         b16(b, t->t.transfer ? 9 : 1); b16(b, t->t.transfer ? t->t.transfer : 1); b16(b, t->t.transfer ? 9 : 1); b8(b, 0);
         close_box(b, c);
         if (t->max_cll) { c = open_box(b, "clli"); b16(b, t->max_cll); b16(b, t->max_fall); close_box(b, c); }
+        if (t->t.transfer == 16) {
+            /* Mastering display (SMPTE ST 2086): BT.2020 colours, D65, the project's HDR peak; green, blue, red in
+               0.00002, light in 0.0001 nits */
+            static const uint16_t pr[8] = { 8500, 39850, 6550, 2300, 35400, 14600, 15635, 16450 };
+            c = open_box(b, "mdcv");
+            for (int i = 0; i < 8; ++i) b16(b, pr[i]);
+            b32(b, (uint32_t)(rata_hdr_peak() * 10000.0f + 0.5f)); b32(b, 1);
+            close_box(b, c);
+        }
         c = open_box(b, "pasp"); b32(b, 1); b32(b, 1); close_box(b, c);
         close_box(b, e);
     } else {
@@ -241,7 +255,8 @@ static void box_moov(RataMp4Writer* w, bool final) {
     b32(b, 0x10000); b16(b, 0x100); bpad(b, 10);
     box_matrix(b);
     bpad(b, 24);
-    b32(b, (uint32_t)w->nt + 1u);
+    const bool tc = final && w->tc && w->tr[w->lead].t.video && w->tr[w->lead].done;
+    b32(b, (uint32_t)w->nt + (tc ? 2u : 1u));
     close_box(b, x);
 
     bool first_audio = true, first_video = true;
@@ -262,6 +277,11 @@ static void box_moov(RataMp4Writer* w, bool final) {
         box_matrix(b);
         b32(b, t->t.video ? t->t.w << 16 : 0); b32(b, t->t.video ? t->t.h << 16 : 0);
         close_box(b, x);
+        if (tc && i == w->lead) {                            /* the video's time code */
+            size_t tr = open_box(b, "tref");
+            x = open_box(b, "tmcd"); b32(b, (uint32_t)w->nt + 1u); close_box(b, x);
+            close_box(b, tr);
+        }
 
         /* Edit list: where recording time 0 is in the track (a file cut inside an AAC frame).
            Windows' AAC encoder needs no entry for its delay: frame n decodes to samples n * 1024
@@ -322,6 +342,77 @@ static void box_moov(RataMp4Writer* w, bool final) {
             x = open_box(b, "name"); bput(b, t->t.name, strlen(t->t.name)); close_box(b, x);
             close_box(b, ud);
         }
+        close_box(b, tk);
+    }
+    if (tc) {
+        /* Timecode track (QuickTime file format): one sample, the frame number of the first picture, lasting the
+           whole video */
+        const Track* v = &w->tr[w->lead];
+        uint64_t len = rescale((uint64_t)v->done_dts, w->tc_num, v->t.timescale);
+        if (!len) len = 1;
+        uint64_t sh = rescale(len, MOVIE_SCALE, w->tc_num);
+        v1 = sh > 0xFFFFFFFFull || len > 0xFFFFFFFFull;
+        size_t tk = open_box(b, "trak");
+        x = open_full(b, "tkhd", v1, 3);
+        if (v1) { b64(b, w->created); b64(b, w->created); } else { b32(b, (uint32_t)w->created); b32(b, (uint32_t)w->created); }
+        b32(b, (uint32_t)w->nt + 1u); b32(b, 0);
+        if (v1) b64(b, sh); else b32(b, (uint32_t)sh);
+        bpad(b, 8); b16(b, 0); b16(b, 0); b16(b, 0); b16(b, 0);
+        box_matrix(b);
+        b32(b, 0); b32(b, 0);
+        close_box(b, x);
+        size_t md = open_box(b, "mdia");
+        x = open_full(b, "mdhd", v1, 0);
+        if (v1) { b64(b, w->created); b64(b, w->created); } else { b32(b, (uint32_t)w->created); b32(b, (uint32_t)w->created); }
+        b32(b, w->tc_num);
+        if (v1) b64(b, len); else b32(b, (uint32_t)len);
+        b16(b, 0x55C4); b16(b, 0);
+        close_box(b, x);
+        x = open_full(b, "hdlr", 0, 0);
+        b32(b, 0); bput(b, "tmcd", 4); bpad(b, 12);
+        bput(b, "Timecode", 9);
+        close_box(b, x);
+        size_t mi = open_box(b, "minf");
+        size_t gm = open_box(b, "gmhd");
+        x = open_full(b, "gmin", 0, 0);
+        b16(b, 0x40); b16(b, 0x8000); b16(b, 0x8000); b16(b, 0x8000); b16(b, 0); b16(b, 0);
+        close_box(b, x);
+        size_t tm = open_box(b, "tmcd");
+        x = open_full(b, "tcmi", 0, 0);
+        b16(b, 0); b16(b, 0); b16(b, 12); b16(b, 0);         /* font, face, size */
+        bpad(b, 6); b16(b, 0xFFFF); b16(b, 0xFFFF); b16(b, 0xFFFF);   /* black text on white */
+        b8(b, 0);                                            /* no font name */
+        close_box(b, x);
+        close_box(b, tm);
+        close_box(b, gm);
+        size_t di = open_box(b, "dinf");
+        x = open_full(b, "dref", 0, 0);
+        b32(b, 1);
+        size_t u = open_full(b, "url ", 0, 1);
+        close_box(b, u);
+        close_box(b, x);
+        close_box(b, di);
+        size_t st = open_box(b, "stbl");
+        size_t sd = open_full(b, "stsd", 0, 0);
+        b32(b, 1);
+        size_t e = open_box(b, "tmcd");
+        bpad(b, 6); b16(b, 1);
+        b32(b, 0);
+        b32(b, 0x02);                                        /* 24 hours, not drop frame */
+        b32(b, w->tc_num); b32(b, w->tc_den);
+        b8(b, (w->tc_num + w->tc_den / 2u) / w->tc_den); b8(b, 0);
+        close_box(b, e);
+        close_box(b, sd);
+        x = open_full(b, "stts", 0, 0); b32(b, 1); b32(b, 1); b32(b, (uint32_t)(len < 0xFFFFFFFFull ? len : 0xFFFFFFFFull)); close_box(b, x);
+        x = open_full(b, "stsc", 0, 0); b32(b, 1); b32(b, 1); b32(b, 1); b32(b, 1); close_box(b, x);
+        x = open_full(b, "stsz", 0, 0); b32(b, 4); b32(b, 1); close_box(b, x);
+        bool big = w->tc_at > 0xFFFFFFFFull;
+        x = open_full(b, big ? "co64" : "stco", 0, 0); b32(b, 1);
+        if (big) b64(b, w->tc_at); else b32(b, (uint32_t)w->tc_at);
+        close_box(b, x);
+        close_box(b, st);
+        close_box(b, mi);
+        close_box(b, md);
         close_box(b, tk);
     }
     if (!final) {
@@ -518,6 +609,15 @@ bool rata_mp4_write(RataMp4Writer* w, int track, const uint8_t* data, size_t len
     return true;
 }
 
+void rata_mp4_timecode(RataMp4Writer* w, const SYSTEMTIME* start, uint32_t num, uint32_t den) {
+    if (!w || !start || !num || !den || num / den > 255u) return;
+    uint32_t nf = (num + den / 2u) / den;                    /* frames counted per second */
+    w->tc       = true;
+    w->tc_num   = num;
+    w->tc_den   = den;
+    w->tc_frame = (((uint32_t)start->wHour * 60u + start->wMinute) * 60u + start->wSecond) * nf + (uint32_t)start->wMilliseconds * nf / 1000u;
+}
+
 void rata_mp4_light(RataMp4Writer* w, uint32_t max_cll, uint32_t max_fall) {
     for (int i = 0; w && i < w->nt; ++i) {
         if (!w->tr[i].t.video) continue;
@@ -566,21 +666,25 @@ bool rata_mp4_close(RataMp4Writer* w, int64_t end_hns) {
     while (w->npc) {
         uint64_t end = w->pc[w->npc - 1u].end;
         if (f->failed && end > f->disk) { drop_piece(w); continue; }
+        /* the time code's sample goes at the end of the data, in front of the index */
+        const uint32_t tcs = w->tc ? 4u : 0u;
+        w->tc_at = end;
         box_moov(w, true);
         if (w->box.fail) { e = ERROR_NOT_ENOUGH_MEMORY; ok = false; break; }     /* stays a fragmented MP4 */
         if (!ok) {
             /* Disk full: the index goes where the last piece was */
-            if (end + w->box.n > f->disk) { if (w->npc == 1u) break; drop_piece(w); continue; }
+            if (end + tcs + w->box.n > f->disk) { if (w->npc == 1u) break; drop_piece(w); continue; }
             if (!rata_mf_rewind(f, end)) break;
         }
+        uint8_t tcb[4] = { (uint8_t)(w->tc_frame >> 24), (uint8_t)(w->tc_frame >> 16), (uint8_t)(w->tc_frame >> 8), (uint8_t)w->tc_frame };
         /* The index first; only then the pieces turn into the data of one ordinary MP4 */
-        if (!rata_mf_write(f, w->box.p, w->box.n) || !rata_mf_flush(f)) {
+        if ((tcs && !rata_mf_write(f, tcb, tcs)) || !rata_mf_write(f, w->box.p, w->box.n) || !rata_mf_flush(f)) {
             ok = false;
             e  = f->error;
             continue;
         }
         uint8_t h[16] = { 0, 0, 0, 1, 'm', 'd', 'a', 't' };
-        uint64_t n = end - w->free_at;
+        uint64_t n = end + tcs - w->free_at;
         for (int i = 0; i < 8; ++i) h[8 + i] = (uint8_t)(n >> (56 - 8 * i));
         if (!rata_mf_patch(f, w->free_at, h, 16)) { ok = false; e = f->error; }
         break;

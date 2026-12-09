@@ -5,6 +5,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+static volatile float g_white = RATA_HDR_WHITE_STD, g_peak = RATA_HDR_PEAK_STD, g_gamma = 1.2f;
+
+void rata_hdr_set(float white, float peak) {
+    white = white >= 40.0f && white <= 1000.0f ? roundf(white) : RATA_HDR_WHITE_STD;
+    peak  = peak >= 400.0f && peak <= 10000.0f ? roundf(peak) : RATA_HDR_PEAK_STD;
+    if (peak < white * 1.5f) peak = white * 1.5f;
+    g_white = white;
+    g_peak  = peak;
+    g_gamma = 1.2f * powf(1.111f, log2f(peak / 1000.0f));
+}
+float rata_hdr_white(void) { return g_white; }
+float rata_hdr_peak(void) { return g_peak; }
+float rata_hdr_hlg_gamma(void) { return g_gamma; }
+
 float rata_half_to_float(uint16_t h) {
     uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;
     float f;
@@ -75,13 +89,13 @@ void rata_hlg_to_nits(const float v[3], float nits[3]) {
         float x = v[i] > 0.0f ? v[i] : 0.0f;
         s[i] = x <= 0.5f ? x * x / 3.0f : (expf((x - HLG_C) / HLG_A) + HLG_B) / 12.0f;
     }
-    float y = LUM2020(s), k = y > 0.0f ? RATA_HDR_PEAK * powf(y, 0.2f) : 0.0f;
+    float y = LUM2020(s), k = y > 0.0f ? RATA_HDR_PEAK * powf(y, g_gamma - 1.0f) : 0.0f;
     for (int i = 0; i < 3; i++) nits[i] = s[i] * k;
 }
 void rata_hlg_from_nits(const float nits[3], float v[3]) {
     float s[3];
     for (int i = 0; i < 3; i++) s[i] = nits[i] > 0.0f ? nits[i] / RATA_HDR_PEAK : 0.0f;
-    float y = LUM2020(s), k = y > 0.0f ? powf(y, -1.0f / 6.0f) : 0.0f;
+    float y = LUM2020(s), k = y > 0.0f ? powf(y, (1.0f - g_gamma) / g_gamma) : 0.0f;
     for (int i = 0; i < 3; i++) {
         float x = s[i] * k;
         x = x <= 1.0f / 12.0f ? sqrtf(3.0f * x) : HLG_A * logf(12.0f * x - HLG_B) + HLG_C;
@@ -134,10 +148,12 @@ static void tab_color(RataHdrMap map, const float v[3], float o[3]) {
 }
 
 bool rata_hdr_tab(RataHdrTab* t, RataHdrMap map) {
-    if (t->v && t->map == map) return true;
+    if (t->v && t->map == map && t->white == g_white && t->peak == g_peak) return true;
     if (!t->v) t->v = (float*)malloc(sizeof(float) * (TAB_L + 4u * TAB_N * TAB_N * TAB_N));
     if (!t->v) return false;
-    t->map = map;
+    t->map   = map;
+    t->white = g_white;
+    t->peak  = g_peak;
     float at[TAB_N], *o = t->v + TAB_L, top = 1.0f;
     for (int i = TAB_L - 1; i >= 0; i--) {
         const float x = (float)i / (TAB_L - 1), v[3] = { x, x, x };

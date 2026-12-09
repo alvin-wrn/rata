@@ -33,6 +33,9 @@ bool           rata_mp4_config(RataMp4Writer* w, int track, const uint8_t* cfg, 
 /* One frame in decoding order. Times in ticks of the track, 0 = start of the recording (dts may
    be negative); every frame lasts until the next one. */
 bool           rata_mp4_write(RataMp4Writer* w, int track, const uint8_t* data, size_t len, int64_t pts, int64_t dts, bool key);
+/* Time code: a QuickTime timecode track (tmcd) starting at the local time of day of the first frame, at the
+   frame rate num / den (non-drop frame, 24 hours), linked to the video. Editors line recordings up by it. */
+void           rata_mp4_timecode(RataMp4Writer* w, const SYSTEMTIME* start, uint32_t num, uint32_t den);
 /* HDR10: the brightest pixel and the highest average of a frame of the whole file, in nits; before the end */
 void           rata_mp4_light(RataMp4Writer* w, uint32_t max_cll, uint32_t max_fall);
 uint64_t       rata_mp4_size(const RataMp4Writer* w);

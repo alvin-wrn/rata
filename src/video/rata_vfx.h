@@ -26,6 +26,9 @@ enum {
     RATA_VFX_TAB_HUE_SAT, RATA_VFX_TAB_HUE_HUE, RATA_VFX_TAB_LUMA_SAT,    /* fractions, 0 = neutral */
     RATA_VFX_TAB_HUE_LUMA, RATA_VFX_TAB_SAT_SAT, RATA_VFX_TAB_LUMA_LUMA,
     RATA_VFX_TAB_LUT_R, RATA_VFX_TAB_LUT_G, RATA_VFX_TAB_LUT_B,           /* 1D .cube */
+    RATA_VFX_TAB_CAM_R, RATA_VFX_TAB_CAM_G, RATA_VFX_TAB_CAM_B,           /* camera log to scene light, with exposure */
+    RATA_VFX_TAB_CAM_OUT,                                                  /* scene light into the frame, at rata_camlog_u */
+    RATA_VFX_TAB_CAM_TONE_R, RATA_VFX_TAB_CAM_TONE_G, RATA_VFX_TAB_CAM_TONE_B,   /* the same and then the tone stage */
     RATA_VFX_TABS
 };
 typedef struct RataVfxTab {
@@ -33,8 +36,10 @@ typedef struct RataVfxTab {
     float    t[RATA_VFX_TABS][RATA_VFX_TAB_N];     /* hue rows are periodic */
 } RataVfxTab;
 
-/* Tables of a Color or Light Curve processor, cached per thread. NULL: out of memory. */
+/* Tables of a Color or Light Curve processor, cached per thread. NULL: out of memory. The signal they work on is
+   sRGB; with pq, PQ (the processors of an HDR frame), for the light Exposure and White Balance multiply */
 const RataVfxTab* rata_vfx_tables(const RataVideoFx* fx);
+const RataVfxTab* rata_vfx_tables_pq(const RataVideoFx* fx, bool pq);
 
 /* ---- .cube LUTs --------------------------------------------------------------------------- */
 
@@ -66,6 +71,9 @@ bool rata_vfx_prepare(RataVideoFx* fx, const RataNode* nd);
 /* Constants of the processor's own pixel pass for a box of bw x bh pixels (layouts are listed in
    rata_vfx.c, next to each formula) */
 void rata_vfx_consts(const RataVideoFx* fx, float bw, float bh, RataVfxK* out);
+/* Of a Color processor with a camera's log: its colours into BT.709, or BT.2020 (HDR frames); rata_vfx_consts
+   gives the BT.709 ones */
+void rata_vfx_cam_consts(const RataVideoFx* fx, bool bt2020, RataVfxK* out);
 /* True when the processor can write transparency */
 bool rata_vfx_writes_alpha(const RataVideoFx* fx);
 

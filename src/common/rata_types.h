@@ -746,6 +746,11 @@ typedef struct RataViewConfig {
     uint8_t       perf_cores;     /* audio: most processors it may use, 0 = Auto (half of them) */
     uint8_t       perf_detail;    /* RataMapDetail */
     uint8_t       perf_fps;       /* map: pictures per second, 0 = Auto */
+
+    /* HDR of the project, in nits (media/rata_hdr.h): where the white of ordinary pictures and graphics sits,
+       and the peak (of an HLG screen, and what tone mapping brings down to that white) */
+    uint16_t      hdr_white;      /* 203 (BT.2408) */
+    uint16_t      hdr_peak;       /* 1000 */
 } RataViewConfig;
 
 typedef struct RataAppState {

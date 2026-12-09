@@ -1177,6 +1177,7 @@ static bool part_open(ExportFile* f, Part* p, int64_t t0) {
         }
         p->mp4 = rata_mp4_open(path, tr, n);
         free(tr);
+        if (p->mp4 && f->venc >= 0) rata_mp4_timecode(p->mp4, &mi.start, f->fps_num, f->fps_den);
         for (int k = 0; p->mp4 && k < f->nat; k++) {
             uint8_t asc[2];
             size_t  al = rata_aac_config(f->at[k]->aac, asc);

@@ -3,6 +3,7 @@
 #include "common/rata_fx.h"
 #include "common/rata_node.h"
 #include "audio/rata_eq.h"
+#include "video/rata_camlog.h"
 
 #include <windows.h>
 #include <math.h>
@@ -28,6 +29,15 @@ static inline float smooth(float e0, float e1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 static float srgb2lin(float x) { return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f); }
+/* PQ (SMPTE ST 2084): signal 0..1 to light, 1 = 10000 nits, and back */
+static float pq2lin(float x) {
+    float p = powf(x > 0.0f ? x : 0.0f, 1.0f / 78.84375f), n = p - 0.8359375f;
+    return n <= 0.0f ? 0.0f : powf(n / (18.8515625f - 18.6875f * p), 1.0f / 0.1593017578125f);
+}
+static float lin2pq(float x) {
+    float p = powf(x > 0.0f ? x : 0.0f, 0.1593017578125f);
+    return powf((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f);
+}
 static float lin2srgb(float x) {
     if (x <= 0.0f) return 0.0f;
     return x <= 0.0031308f ? 12.92f * x : 1.055f * powf(x, 1.0f / 2.4f) - 0.055f;
@@ -117,13 +127,23 @@ static float range_w(float x, float p) {
     return 1.4f * (4.0f / 27.0f) / peak * x * powf(1.0f - x, p);
 }
 
-/* Per-channel tone stage of Color for channel ch (0 R, 1 G, 2 B) */
-static void color_stage_a(const RataVideoFx* fx, int ch, float* out) {
-    const float* v = fx->v;
+/* Per-channel tone stage of Color for channel ch (0 R, 1 G, 2 B). Exposure and white balance multiply the light:
+   the signal is taken back to light with its own curve, sRGB or, in an HDR frame, PQ, and nothing above white is
+   lost on the way, so in HDR a lower exposure brings back what was brighter */
+static float light_gain(const float* v, int ch) {
     float t = v[RATA_VCC_TEMP] * 0.01f, m = v[RATA_VCC_TINT] * 0.01f;
     float wb[3] = { 1.0f + 0.25f * t, 1.0f - 0.25f * m, 1.0f - 0.25f * t };
     float wn = luma709(wb[0], wb[1], wb[2]);
-    float k_lin = powf(2.0f, v[RATA_VCC_EXPOSURE]) * (wb[ch] > 0.0f ? wb[ch] : 0.0f) / (wn > 1e-3f ? wn : 1e-3f);
+    return powf(2.0f, v[RATA_VCC_EXPOSURE]) * (wb[ch] > 0.0f ? wb[ch] : 0.0f) / (wn > 1e-3f ? wn : 1e-3f);
+}
+static int cam_of(const RataVideoFx* fx) {
+    int c = fx->type == RATA_VPROC_COLOR ? (int)lroundf(fx->v[RATA_VCC_CAMERA]) : 0;
+    return c > 0 && c < RATA_CLOG_COUNT ? c : 0;
+}
+
+static void color_stage_a(const RataVideoFx* fx, int ch, bool pq, float* out) {
+    const float* v = fx->v;
+    float k_lin = cam_of(fx) ? 1.0f : light_gain(v, ch);      /* with a camera's log it went on the scene light */
     float bi = v[RATA_VCC_BLACK_IN], wi = v[RATA_VCC_WHITE_IN];
     if (wi < bi + 0.01f) wi = bi + 0.01f;
     float piv = v[RATA_VCC_PIVOT], k_con = 1.0f + v[RATA_VCC_CONTRAST] * 0.01f;
@@ -140,7 +160,7 @@ static void color_stage_a(const RataVideoFx* fx, int ch, float* out) {
     bool use_ch  = !rata_fx_curve_is_default(c_ch, RATA_FXC_TONE);
     for (int i = 0; i < RATA_VFX_TAB_N; ++i) {
         float x = (float)i / (float)(RATA_VFX_TAB_N - 1);
-        if (k_lin != 1.0f) x = lin2srgb(srgb2lin(x) * k_lin);
+        if (k_lin != 1.0f) x = pq ? lin2pq(pq2lin(x) * k_lin) : lin2srgb(srgb2lin(x) * k_lin);
         x = (x - bi) / (wi - bi);
         x = piv + (x - piv) * k_con;
         float xc = clamp01(x);
@@ -167,6 +187,7 @@ static void pct_row(const RataEqCurve* c, int kind, float* out) {
 
 typedef struct TabEntry {
     bool        used;
+    bool        pq;        /* made for PQ signal */
     uint32_t    stamp;
     RataVideoFx key;
     RataVfxTab  tab;
@@ -181,19 +202,25 @@ void rata_vfx_thread_cleanup(void) {
     for (int i = 0; i < TAB_CACHE; ++i) { free(t_tabs[i]); t_tabs[i] = NULL; }
 }
 
-const RataVfxTab* rata_vfx_tables(const RataVideoFx* fx) {
+static inline float tab_lin(const float* t, float x);
+
+const RataVfxTab* rata_vfx_tables(const RataVideoFx* fx) { return rata_vfx_tables_pq(fx, false); }
+
+const RataVfxTab* rata_vfx_tables_pq(const RataVideoFx* fx, bool pq) {
+    pq = pq && fx->type == RATA_VPROC_COLOR;
     TabEntry* e = NULL;
     int old = 0;
     ++t_tab_clock;
     for (int i = 0; i < TAB_CACHE; ++i) {
         if (!t_tabs[i]) { old = i; break; }
-        if (memcmp(&t_tabs[i]->key, fx, sizeof(*fx)) == 0) { t_tabs[i]->stamp = t_tab_clock; return &t_tabs[i]->tab; }
+        if (t_tabs[i]->pq == pq && memcmp(&t_tabs[i]->key, fx, sizeof(*fx)) == 0) { t_tabs[i]->stamp = t_tab_clock; return &t_tabs[i]->tab; }
         if ((int32_t)(t_tabs[i]->stamp - t_tabs[old]->stamp) < 0) old = i;
     }
     if (!t_tabs[old]) t_tabs[old] = (TabEntry*)malloc(sizeof(TabEntry));
     e = t_tabs[old];
     if (!e) return NULL;
     memcpy(&e->key, fx, sizeof(*fx));
+    e->pq    = pq;
     e->stamp = t_tab_clock;
     do { e->tab.id = (uint32_t)InterlockedIncrement(&g_tab_id); } while (e->tab.id == 0u);
     memset(e->tab.t, 0, sizeof(e->tab.t));
@@ -204,7 +231,19 @@ const RataVfxTab* rata_vfx_tables(const RataVideoFx* fx) {
         }
         return &e->tab;
     }
-    for (int ch = 0; ch < 3; ++ch) color_stage_a(fx, ch, e->tab.t[RATA_VFX_TAB_R + ch]);
+    for (int ch = 0; ch < 3; ++ch) color_stage_a(fx, ch, pq, e->tab.t[RATA_VFX_TAB_R + ch]);
+    const int cam = cam_of(fx);
+    if (cam) {
+        float g[3] = { light_gain(fx->v, 0), light_gain(fx->v, 1), light_gain(fx->v, 2) };
+        for (int i = 0; i < RATA_VFX_TAB_N; ++i) {
+            const float x = rata_camlog_decode(cam, (float)i / (float)(RATA_VFX_TAB_N - 1));
+            for (int ch = 0; ch < 3; ++ch) e->tab.t[RATA_VFX_TAB_CAM_R + ch][i] = x * g[ch];
+            /* the light at u of rata_camlog_u */
+            const float y = rata_camlog_display(rata_camlog_x((float)i / (float)(RATA_VFX_TAB_N - 1)), pq);
+            e->tab.t[RATA_VFX_TAB_CAM_OUT][i] = y;
+            for (int ch = 0; ch < 3; ++ch) e->tab.t[RATA_VFX_TAB_CAM_TONE_R + ch][i] = tab_lin(e->tab.t[RATA_VFX_TAB_R + ch], y);
+        }
+    }
     pct_row(&fx->curve[RATA_VCC_C_HUE_SAT],   RATA_FXC_HUE,  e->tab.t[RATA_VFX_TAB_HUE_SAT]);
     pct_row(&fx->curve[RATA_VCC_C_HUE_HUE],   RATA_FXC_HUE,  e->tab.t[RATA_VFX_TAB_HUE_HUE]);
     pct_row(&fx->curve[RATA_VCC_C_HUE_LUMA],  RATA_FXC_HUE,  e->tab.t[RATA_VFX_TAB_HUE_LUMA]);
@@ -500,6 +539,7 @@ static void key_chroma_dir(float hue_deg, float d[3]) {
    Color      0: saturation, vibrance, hue rotation, limited range   1: any hue curve, luma-sat curve, mix, cross-channel stage on
               2: sat-sat curve, luma-luma curve, mixer on, LUT kind (0 none, 1 1D, 2 3D)
               3-5: mixer rows; 3.w LUT before grading, 4.w LUT mix    6: LUT domain low, size   7: 1 / domain span
+              8-9: camera colours into the frame's (m00 m01 m10 | m11 m20 m21; each row adds up to 1), 8.w camera log on
    Keyer      0: mode, key hue, min saturation, hue width   1: hue softness, luma low, high, softness
               2: saturation softness, matte clip black, 1 / (white - black), invert
               3: 1 / matte gamma, spill, spill hue width, view   4: colour background, mix, shape on, shape inverted
@@ -508,6 +548,26 @@ static void key_chroma_dir(float hue_deg, float d[3]) {
    Stylize    0: glow, vignette, its start, its width   1: its exponent, its y scale, grain, grain colour
               2: 1 / grain size, pixel block, posterize levels, scanlines   3: scanline spacing, aberration (fraction), 1 / block
    Transform  0: inverse matrix   1: offset, edge mode */
+void rata_vfx_cam_consts(const RataVideoFx* fx, bool bt2020, RataVfxK* out) {
+    float (*k)[4] = out->k, m[9];
+    const int cam = cam_of(fx);
+    k[8][3] = cam ? 1.0f : 0.0f;
+    if (!cam) return;
+    rata_camlog_matrix(cam, bt2020, m);
+    k[8][0] = m[0]; k[8][1] = m[1]; k[8][2] = m[3];
+    k[9][0] = m[4]; k[9][1] = m[6]; k[9][2] = m[7];
+}
+
+/* The camera's log of c into the frame; with tone, through the tone stage too */
+static inline void cam_in(const RataVfxTab* t, const float (*k)[4], float c[3], bool tone) {
+    float l[3], o[3];
+    for (int q = 0; q < 3; ++q) l[q] = tab_lin(t->t[RATA_VFX_TAB_CAM_R + q], c[q]);
+    o[0] = k[8][0] * l[0] + k[8][1] * l[1] + (1.0f - k[8][0] - k[8][1]) * l[2];
+    o[1] = k[8][2] * l[0] + k[9][0] * l[1] + (1.0f - k[8][2] - k[9][0]) * l[2];
+    o[2] = k[9][1] * l[0] + k[9][2] * l[1] + (1.0f - k[9][1] - k[9][2]) * l[2];
+    for (int q = 0; q < 3; ++q) c[q] = tab_lin(t->t[tone ? RATA_VFX_TAB_CAM_TONE_R + q : RATA_VFX_TAB_CAM_OUT], rata_camlog_u(o[q]));
+}
+
 void rata_vfx_consts(const RataVideoFx* fx, float bw, float bh, RataVfxK* out) {
     float (*k)[4] = out->k;
     const float* v = fx->v;
@@ -542,6 +602,7 @@ void rata_vfx_consts(const RataVideoFx* fx, float bw, float bh, RataVfxK* out) {
         k[2][0] = ss ? 1.0f : 0.0f;
         k[2][1] = ll ? 1.0f : 0.0f;
         k[2][2] = mx ? 1.0f : 0.0f;
+        if (cam_of(fx)) rata_vfx_cam_consts(fx, false, out);
         const RataLut* l = rata_lut_get(fx->lut);
         if (l) {
             k[2][3] = l->is_1d ? 1.0f : 2.0f;
@@ -955,14 +1016,33 @@ static void hue_matrix(float deg, float m[9]) {
 static void color_blocks(const RataVfxTab* t, const RataVfxK* kk, float* p, size_t n) {
     const float (*k)[4] = kk->k;
     bool  full = k[1][3] > 0.5f, mixer = k[2][2] > 0.5f, ss = k[2][0] > 0.5f, ls = k[1][1] > 0.5f, ll = k[2][1] > 0.5f;
-    bool  vib = fabsf(k[0][1]) > 1e-4f, rot = fabsf(k[0][2]) > 1e-3f;
+    bool  vib = fabsf(k[0][1]) > 1e-4f, rot = fabsf(k[0][2]) > 1e-3f, cam = k[8][3] > 0.5f;
     float m[9], in[3][VFX_BLK], c[3][VFX_BLK], s[VFX_BLK], Y[VFX_BLK], sf[VFX_BLK], br[VFX_BLK], tb[VFX_BLK];
     float oa = k[0][3] > 0.5f ? 16.0f / 255.0f : 0.0f, ob = k[0][3] > 0.5f ? 219.0f / 255.0f : 1.0f, mix = k[1][2];
+    const float cm[9] = { k[8][0], k[8][1], 1.0f - k[8][0] - k[8][1], k[8][2], k[9][0], 1.0f - k[8][2] - k[9][0],
+                          k[9][1], k[9][2], 1.0f - k[9][1] - k[9][2] };
     hue_matrix(k[0][2], m);
     for (size_t done = 0; done < n; done += VFX_BLK, p += VFX_BLK * 4) {
         int nb = n - done < VFX_BLK ? (int)(n - done) : VFX_BLK;
         for (int i = 0; i < nb; ++i) { in[0][i] = p[i * 4]; in[1][i] = p[i * 4 + 1]; in[2][i] = p[i * 4 + 2]; }
-        for (int q = 0; q < 3; ++q) tab_block(t->t[RATA_VFX_TAB_R + q], in[q], c[q], nb);
+        if (cam) {
+            /* the camera's log into the frame (cam_in), a block at a time; s, Y and sf are free until the
+               cross-channel stage */
+            float* restrict u[3] = { s, Y, sf };
+            for (int q = 0; q < 3; ++q) tab_block(t->t[RATA_VFX_TAB_CAM_R + q], in[q], c[q], nb);
+            for (int i = 0; i < nb; ++i) {
+                const float l0 = c[0][i], l1 = c[1][i], l2 = c[2][i];
+                const float o0 = cm[0] * l0 + cm[1] * l1 + cm[2] * l2;
+                const float o1 = cm[3] * l0 + cm[4] * l1 + cm[5] * l2;
+                const float o2 = cm[6] * l0 + cm[7] * l1 + cm[8] * l2;
+                u[0][i] = o0 > 0.0f ? o0 / (o0 + RATA_CAMLOG_K) : 0.0f;
+                u[1][i] = o1 > 0.0f ? o1 / (o1 + RATA_CAMLOG_K) : 0.0f;
+                u[2][i] = o2 > 0.0f ? o2 / (o2 + RATA_CAMLOG_K) : 0.0f;
+            }
+            for (int q = 0; q < 3; ++q) tab_block(t->t[RATA_VFX_TAB_CAM_TONE_R + q], u[q], c[q], nb);
+        } else {
+            for (int q = 0; q < 3; ++q) tab_block(t->t[RATA_VFX_TAB_R + q], in[q], c[q], nb);
+        }
         float* restrict R = c[0], * restrict G = c[1], * restrict B = c[2];
         if (full) {
             if (mixer) {
@@ -1027,8 +1107,10 @@ static void color_rows(void* ctx, int y0, int y1) {
     hue_matrix(k[0][2], m0);
     for (size_t i = 0; i < n; ++i, p += 4) {
         float c[3] = { p[0], p[1], p[2] };
+        const bool cam = k[8][3] > 0.5f, cam_tone = cam && !(lut && lut_first);
+        if (cam) cam_in(t, k, c, cam_tone);
         if (lut && lut_first) apply_lut(lut, t, kk, c);
-        for (int q = 0; q < 3; ++q) c[q] = tab_lin(t->t[RATA_VFX_TAB_R + q], c[q]);
+        if (!cam_tone) for (int q = 0; q < 3; ++q) c[q] = tab_lin(t->t[RATA_VFX_TAB_R + q], c[q]);
         if (k[1][3] > 0.5f) {
             float r = c[0], g = c[1], b = c[2];
             if (k[2][2] > 0.5f) {

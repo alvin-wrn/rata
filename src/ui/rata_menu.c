@@ -885,6 +885,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             *out_w = 200;
             add_item(out, out_cnt, L"Background", RATA_ICON_LAYERS, true, RATA_GRP_BG, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Performance", RATA_ICON_SLIDERS, true, RATA_GRP_PERF, RATA_ACT_NONE, 0);
+            add_item(out, out_cnt, L"HDR", RATA_ICON_SUN, true, RATA_GRP_HDR, RATA_ACT_NONE, 0);
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Allow Several RATA Open", RATA_ICON_CHECK, rata_config_several(), -1, RATA_ACT_SEVERAL, 0);
             break;
@@ -951,6 +952,38 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 wchar_t lbl[16];
                 swprintf(lbl, 16, L"%d fps", kF[i]);
                 add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_PERF_FPS, kF[i]);
+            }
+            break;
+        }
+
+        case RATA_GRP_HDR: {
+            *out_w = 236;
+            wchar_t lbl[64];
+            swprintf(lbl, 64, L"Reference White \u00B7 %u nits", st ? (unsigned)st->cfg.hdr_white : 203u);
+            add_item(out, out_cnt, lbl, 0, false, RATA_GRP_HDR_WHITE, RATA_ACT_NONE, 0);
+            swprintf(lbl, 64, L"Peak \u00B7 %u nits", st ? (unsigned)st->cfg.hdr_peak : 1000u);
+            add_item(out, out_cnt, lbl, 0, false, RATA_GRP_HDR_PEAK, RATA_ACT_NONE, 0);
+            break;
+        }
+
+        case RATA_GRP_HDR_WHITE: {      /* where ordinary pictures and graphics sit in HDR */
+            *out_w = 236;
+            static const int kW[7] = { 80, 100, 140, 160, 203, 250, 300 };
+            for (int i = 0; i < 7; ++i) {
+                wchar_t lbl[48];
+                swprintf(lbl, 48, kW[i] == 203 ? L"%d nits (BT.2408)" : L"%d nits", kW[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_HDR_WHITE, kW[i]);
+            }
+            break;
+        }
+
+        case RATA_GRP_HDR_PEAK: {       /* of an HLG screen, and what is brought down to white for ordinary screens */
+            *out_w = 236;
+            static const int kP[8] = { 400, 600, 1000, 1500, 2000, 4000, 5000, 10000 };
+            for (int i = 0; i < 8; ++i) {
+                wchar_t lbl[48];
+                swprintf(lbl, 48, kP[i] == 1000 ? L"%d nits (BT.2100 HLG)" : L"%d nits", kP[i]);
+                add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_HDR_PEAK, kP[i]);
             }
             break;
         }
@@ -1650,6 +1683,8 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
     if (it->action == RATA_ACT_PERF_CORES)  return cfg->perf_cores == it->param;
     if (it->action == RATA_ACT_PERF_DETAIL) return cfg->perf_detail == it->param;
     if (it->action == RATA_ACT_PERF_FPS)    return cfg->perf_fps == it->param;
+    if (it->action == RATA_ACT_HDR_WHITE)   return cfg->hdr_white == it->param;
+    if (it->action == RATA_ACT_HDR_PEAK)    return cfg->hdr_peak == it->param;
     if (it->zoom_pct > 0) {
         int cur_pct = (int)roundf(cfg->zoom * 100.0f);
         return (cur_pct == it->zoom_pct);

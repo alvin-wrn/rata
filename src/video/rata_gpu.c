@@ -39,6 +39,7 @@ static const char kHlslA[] =
 "    float4 f_off;\n"      /* target pixel of g_tex's first texel (passes that read one texel), colours (cconv) */
 "    float4 f_org;\n"      /* target pixel of t_org's first texel, 1 = no alpha there, opacity */
 "    float4 f_k[10];\n"
+"    float4 f_hdr;\n"     /* reference white, peak (nits), HLG system gamma - 1, (1 - gamma) / gamma */
 "};\n"
 "Texture2D    g_tex : register(t0);\n"
 "Texture2D    t_tab : register(t1);\n"
@@ -65,7 +66,7 @@ static const char kHlslA[] =
 "float3 to2020(float3 c) { return float3(dot(c, float3(0.627403896, 0.329283038, 0.043313066)), dot(c, float3(0.069097289, 0.919540395, 0.011362316)), dot(c, float3(0.016391439, 0.088013308, 0.895595253))); }\n"
 "float3 to709(float3 c) { return float3(dot(c, float3(1.660491002, -0.587641139, -0.072849863)), dot(c, float3(-0.124550475, 1.132899897, -0.008349422)), dot(c, float3(-0.018150763, -0.100578898, 1.118729661))); }\n"
 "float3 tone(float3 c) {\n"
-"    const float k = 0.85, p = (1000.0 / 203.0 - k) / (1.0 - k);\n"
+"    const float k = 0.85, p = (f_hdr.y / f_hdr.x - k) / (1.0 - k);\n"
 "    float m = max(c.r, max(c.g, c.b));\n"
 "    if (m > k) { float t = (m - k) / (1.0 - k); c *= min(k + (1.0 - k) * t * (1.0 + t / (p * p)) / (1.0 + t), 1.0) / m; }\n"
 "    c = to709(c);\n"
@@ -75,8 +76,8 @@ static const char kHlslA[] =
 "}\n"
 "float3 cconv(float m, float3 c) {\n"
 "    [branch] if (m < 1.5) return ls(to2020(sl(c)));\n"
-"    [branch] if (m < 2.5) return ls(pqd(c) / 203.0);\n"
-"    [branch] if (m < 3.5) return pqe(203.0 * sl(c));\n"
+"    [branch] if (m < 2.5) return ls(pqd(c) / f_hdr.x);\n"
+"    [branch] if (m < 3.5) return pqe(f_hdr.x * sl(c));\n"
 "    return tone(sl(c));\n"
 "}\n"
 /* End of a pass. 0: as it is, 1: opaque into 8 bits, 2: blended (premultiplied) into 8 bits,
@@ -187,8 +188,18 @@ static const char kHlslB[] =
 "    if (op == 1) {\n"                           /* Color */
 "        bool lf = k3.w > 0.5, lu = k2.w > 0.5;\n"
 "        float3 r = c.rgb;\n"
+"        if (f_k[8].w > 0.5) {\n"                         /* a camera's log into the frame */
+"            float3 l = float3(tabl(r.r, 12), tabl(r.g, 13), tabl(r.b, 14));\n"
+"            float3 m0 = float3(f_k[8].x, f_k[8].y, 1.0 - f_k[8].x - f_k[8].y);\n"
+"            float3 m1 = float3(f_k[8].z, f_k[9].x, 1.0 - f_k[8].z - f_k[9].x);\n"
+"            float3 m2 = float3(f_k[9].y, f_k[9].z, 1.0 - f_k[9].y - f_k[9].z);\n"
+"            l = max(float3(dot(m0, l), dot(m1, l), dot(m2, l)), 0.0);\n"
+"            l = l / (l + 0.02);\n"
+"            if (lu && lf) r = float3(tabl(l.r, 15), tabl(l.g, 15), tabl(l.b, 15));\n"
+"            else          r = float3(tabl(l.r, 16), tabl(l.g, 17), tabl(l.b, 18));\n"   /* and the tone stage */
+"        }\n"
 "        if (lu && lf) r = lut3(r);\n"
-"        r = float3(tabl(r.r, 0), tabl(r.g, 1), tabl(r.b, 2));\n"
+"        if (!(f_k[8].w > 0.5) || (lu && lf)) r = float3(tabl(r.r, 0), tabl(r.g, 1), tabl(r.b, 2));\n"
 "        if (k1.w > 0.5) {\n"
 "            if (k2.z > 0.5) r = saturate(float3(dot(k3.xyz, r), dot(k4.xyz, r), dot(f_k[5].xyz, r)));\n"
 "            float sf = k0.x, br = 1.0, rot = k0.z;\n"
@@ -490,11 +501,11 @@ static const char kHlslC[] =
 "float3 sig10(int2 p) {\n"
 "    float3 c = g_tex.Load(int3(clamp(p, int2(0, 0), int2(f_size.xy) - 1), 0)).rgb;\n"
 "    [branch] if (f_k[0].x < 0.5) return saturate(c);\n"
-"    c = max(sl(c), 0.0) * 203.0;\n"
+"    c = max(sl(c), 0.0) * f_hdr.x;\n"
 "    [branch] if (f_k[0].x < 1.5) return pqe(min(c, 10000.0));\n"
-"    c /= 1000.0;\n"
+"    c /= f_hdr.y;\n"
 "    float y = dot(c, float3(0.2627, 0.6780, 0.0593));\n"
-"    c *= pow(max(y, 1e-9), -1.0 / 6.0);\n"
+"    c *= pow(max(y, 1e-9), f_hdr.w);\n"
 "    return saturate(c <= 1.0 / 12.0 ? sqrt(3.0 * c) : HA * log(max(12.0 * c - HB, 1e-6)) + HC);\n"
 "}\n"
 "float2 kykb() { return f_k[0].x < 0.5 ? float2(0.2126, 0.0722) : float2(0.2627, 0.0593); }\n"
@@ -529,7 +540,7 @@ static const char kHlslC[] =
 "        }\n"
 "        [branch] if (f_k[0].y > 1.5) {\n"
 "            float3 s = c <= 0.5 ? c * c / 3.0 : (exp((c - HC) / HA) + HB) / 12.0;\n"
-"            n = s * 1000.0 * pow(max(dot(s, float3(0.2627, 0.6780, 0.0593)), 1e-9), 0.2);\n"
+"            n = s * f_hdr.y * pow(max(dot(s, float3(0.2627, 0.6780, 0.0593)), 1e-9), f_hdr.z);\n"
 "            c = pqe(n);\n"
 "        } else n = pqd(c);\n"
 "    } else if (f_k[0].x < 2.5) {\n"
@@ -539,7 +550,7 @@ static const char kHlslC[] =
 "        n = max(to2020(c), 0.0) * f_k[2].w;\n"
 "        c = pqe(min(n, 10000.0));\n"
 "    }\n"
-"    return float4(f_k[0].z > 0.5 ? c : tone(n / 203.0), a);\n"
+"    return float4(f_k[0].z > 0.5 ? c : tone(n / f_hdr.x), a);\n"
 "}\n";
 
 typedef HRESULT (WINAPI *PFN_RataD3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
@@ -625,6 +636,7 @@ typedef struct GpuCB {
     float    off[4];
     float    org[4];
     RataVfxK k;
+    float    hdr[4];      /* f_hdr: the same in every pass */
 } GpuCB;
 
 typedef struct GpuTex {
@@ -994,6 +1006,11 @@ static void run_pass(RataGpu* g, Pass* p) {
     ID3D11DeviceContext_OMSetBlendState(c, p->blend, NULL, 0xFFFFFFFFu);
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, tw, th, 0.0f, 1.0f };
     ID3D11DeviceContext_RSSetViewports(c, 1, &vp);
+    const float gm = rata_hdr_hlg_gamma();
+    p->cb.hdr[0] = rata_hdr_white();
+    p->cb.hdr[1] = rata_hdr_peak();
+    p->cb.hdr[2] = gm - 1.0f;
+    p->cb.hdr[3] = (1.0f - gm) / gm;
     ID3D11DeviceContext_UpdateSubresource(c, (ID3D11Resource*)g->cb, 0, NULL, &p->cb, 0, 0);
     ID3D11ShaderResourceView* srvs[5] = { p->src ? p->src->srv : NULL, p->tab, p->aux ? p->aux->srv : NULL,
                                           p->org ? p->org->srv : NULL, p->lut };
@@ -1200,7 +1217,7 @@ static float clamp01f(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
 
 /* Tables of a processor on the GPU; the last few stay there */
 static ID3D11ShaderResourceView* gpu_tables(RataGpu* g, const RataVideoFx* fx) {
-    const RataVfxTab* t = rata_vfx_tables(fx);
+    const RataVfxTab* t = rata_vfx_tables_pq(fx, g->conv == 2);         /* PQ is what the processors of an HDR frame see */
     if (!t) return NULL;
     int old = 0;
     g->tab_clock++;
@@ -1295,6 +1312,7 @@ static int fx_one(FxRun* r, const RataVideoFx* fx, int in) {
         fx_init(r, &p, 1);
         fx_first(r, &p);
         rata_vfx_consts(fx, r->bw, r->bh, &p.cb.k);
+        if (g->conv == 2) rata_vfx_cam_consts(fx, true, &p.cb.k);   /* an HDR frame has BT.2020 colours */
         p.tab = gpu_tables(g, fx);
         p.lut = p.cb.k.k[2][3] > 1.5f ? gpu_lut(g, fx->lut) : NULL;
         if (p.cb.k.k[2][3] > 1.5f && !p.lut) p.cb.k.k[2][3] = 0.0f;
@@ -1731,6 +1749,10 @@ void rata_gpu_draw(RataGpu* g, const RataGpuDraw* in) {
     g->conv = g->depth != RATA_GPU_HDR ? 0 : d.src > RATA_GPU_SRC_P010 || (d.src == RATA_GPU_SRC_P010 && d.trans) ? 2 : 1;
     const RataVideoFx* fx = d.vfx;
     int n_fx = fx ? d.n_fx : 0;
+    /* A camera's log says nothing about HDR, yet it holds light far above white: read in an HDR frame, the chain works
+       in PQ (Color reads the log as it came and turns it into PQ), so that light reaches the frame */
+    for (int i = 0; g->conv == 1 && i < n_fx; ++i)
+        if (fx[i].type == RATA_VPROC_COLOR && lroundf(fx[i].v[RATA_VCC_CAMERA]) > 0) g->conv = 2;
     if (n_fx <= 0 && d.blend == RATA_BLEND_NORMAL) {
         scale_into(g, &d, s, NULL, d.fx, d.fy, d.fw, d.fh, r.x0, r.y0, r.x1, r.y1);
         return;

@@ -82,9 +82,14 @@ echo [RATA] Building bin\rata.exe...
     src\audio\rata_wasapi.c ^
     src\audio\rata_audio.c ^
     src\video\rata_screen.c ^
+    src\video\rata_screen_cam.c ^
+    src\video\rata_screen_drawn.c ^
+    src\video\rata_screen_venc.c ^
+    src\video\rata_screen_ana.c ^
     src\video\rata_gpu.c ^
     src\video\rata_wgc.c ^
     src\video\rata_vfx.c ^
+    src\video\rata_camlog.c ^
     src\video\rata_simplify_v.c ^
     src\media\rata_mfile.c ^
     src\media\rata_wav.c ^
@@ -135,6 +140,14 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_textedit.c ^
     src\ui\rata_undo.c ^
     src\ui\rata_window.c ^
+    src\ui\rata_win_edit.c ^
+    src\ui\rata_win_modal.c ^
+    src\ui\rata_win_library.c ^
+    src\ui\rata_win_actions.c ^
+    src\ui\rata_win_insp.c ^
+    src\ui\rata_win_fxui.c ^
+    src\ui\rata_win_keys.c ^
+    src\ui\rata_win_share.c ^
     "%STAGE%\rata_res.o" ^
     -o bin\rata.exe ^
     -lm -luser32 -lgdi32 -lole32 -luuid -lshell32 -ladvapi32 -lavrt -lcomdlg32 -lwindowscodecs -lwinmm -ld3d11 -ldxgi -lmf -lmfplat -lmfreadwrite -lmfuuid -ldwmapi -lcrypt32 -lws2_32 -lbcrypt -lsecur32 -loleaut32 -lstrmiids -lhid -municode -mwindows

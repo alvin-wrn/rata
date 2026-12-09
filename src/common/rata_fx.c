@@ -339,18 +339,32 @@ static const RataFxParamDesc kGaiParams[] = {
     TOG("dc", "Remove DC Offset", 0, -1, 0, NULL),
 };
 
+/* ---- Delivery loudness ------------------------------------------------------------------------ */
+const RataLoudStd rata_loud_std[RATA_LOUD_STD_COUNT] = {
+    { L"Custom",                   0.0f,  0.0f,  0.0f },
+    { L"EBU R128 (TV, Europe)",  -23.0f, 0.5f, -1.0f },   /* +-1 LU live */
+    { L"ATSC A/85 (TV, US)",     -24.0f, 2.0f, -2.0f },
+    { L"ARIB TR-B32 (TV, Japan)", -24.0f, 1.0f, -1.0f },
+    { L"OP-59 (TV, Australia)",  -24.0f, 1.0f, -2.0f },
+    { L"Streaming (Spotify, YouTube)", -14.0f, 1.0f, -1.0f },
+    { L"Apple Music & Podcasts", -16.0f, 1.0f, -1.0f },
+};
+static const char* const kLoudStd[RATA_LOUD_STD_COUNT] = { "Custom", "EBU R128 (TV, Europe) -23 LUFS", "ATSC A/85 (TV, US) -24 LKFS",
+    "ARIB TR-B32 (TV, Japan) -24 LKFS", "OP-59 (TV, Australia) -24 LKFS", "Streaming -14 LUFS", "Apple Music & Podcasts -16 LUFS" };
+
 /* ---- Normalize ------------------------------------------------------------------------------ */
 static const char* const kNrmMeasure[] = { "Loudness (LUFS)", "RMS", "Peak" };
 static const RataFxParamDesc kNrmParams[] = {
-    NUM("target", "Target Level", "dB", 1, 0, -18.0f, -40.0f, 0.0f, -60.0f, 0.0f, -1, 0, "Target"),
-    CHO("measure", "Measured As", kNrmMeasure, RATA_NRMM_LOUDNESS, -1, 0, NULL),
+    CHO("standard", "Delivery Standard", kLoudStd, 0, -1, 0, "Target"),
+    NUM("target", "Target Level", "dB", 1, 0, -18.0f, -40.0f, 0.0f, -60.0f, 0.0f, RATA_NRM_STANDARD, 1u, NULL),
+    CHO("measure", "Measured As", kNrmMeasure, RATA_NRMM_LOUDNESS, RATA_NRM_STANDARD, 1u, NULL),
     NUM("window", "Measured Over", "ms", 0, 1, 400.0f, 50.0f, 5000.0f, 10.0f, 30000.0f, -1, 0, NULL),
     NUM("rise", "Turns Up", "dB/s", 1, 1, 6.0f, 0.5f, 60.0f, 0.1f, 500.0f, -1, 0, "Speed"),
     NUM("fall", "Turns Down", "dB/s", 1, 1, 24.0f, 0.5f, 240.0f, 0.1f, 2000.0f, -1, 0, NULL),
     NUM("max_gain", "Most Gain", "dB", 1, 0, 24.0f, 0.0f, 40.0f, 0.0f, 60.0f, -1, 0, "Limits"),
     NUM("max_cut", "Most Reduction", "dB", 1, 0, 24.0f, 0.0f, 40.0f, 0.0f, 60.0f, -1, 0, NULL),
     NUM("gate", "Holds Below (Pauses)", "dB", 1, 0, -50.0f, -80.0f, -20.0f, -120.0f, 0.0f, -1, 0, NULL),
-    NUM("ceiling", "Peak Ceiling", "dB", 2, 0, -1.0f, -24.0f, 0.0f, -60.0f, 0.0f, -1, 0, NULL),
+    NUM("ceiling", "Peak Ceiling", "dB", 2, 0, -1.0f, -24.0f, 0.0f, -60.0f, 0.0f, RATA_NRM_STANDARD, 1u, NULL),
 };
 
 /* ---- Noise Reduction ------------------------------------------------------------------------ */
@@ -631,8 +645,9 @@ static const RataFxParamDesc kAstParams[] = {
     TOG("bands", "Correlation per Band", 0, -1, 0, NULL),
 };
 static const RataFxParamDesc kAldParams[] = {
-    NUM("target", "Target Loudness", "LUFS", 1, 0, -14.0f, -30.0f, -6.0f, -60.0f, 0.0f, -1, 0, "Targets"),
-    NUM("peak_warn", "True Peak Warning", "dBTP", 1, 0, -1.0f, -12.0f, 0.0f, -40.0f, 6.0f, -1, 0, NULL),
+    CHO("standard", "Delivery Standard", kLoudStd, 0, -1, 0, "Targets"),
+    NUM("target", "Target Loudness", "LUFS", 1, 0, -14.0f, -30.0f, -6.0f, -60.0f, 0.0f, RATA_ALD_STANDARD, 1u, NULL),
+    NUM("peak_warn", "True Peak Warning", "dBTP", 1, 0, -1.0f, -12.0f, 0.0f, -40.0f, 6.0f, RATA_ALD_STANDARD, 1u, NULL),
     NUM("hold", "Peak Hold", "s", 1, 0, 2.0f, 0.0f, 10.0f, 0.0f, 60.0f, -1, 0, NULL),
     NUM("span", "History Length", "s", 0, 0, 30.0f, 5.0f, 59.0f, 5.0f, 59.0f, -1, 0, "Display"),
     CHO("rms", "RMS Scale", kAldRms, 0, -1, 0, NULL),
@@ -700,6 +715,8 @@ static const RataFxDef kDefs[] = {
 };
 
 /* ---- Video: Color -------------------------------------------------------------------------
+   First, when the footage is a camera's log, its scene light: exposure and white balance there, the camera's
+   colours into the frame's, a shoulder above white (video/rata_camlog.h).
    Per channel (tables): exposure and white balance in linear light, input levels,
    contrast around a pivot, shadows / highlights, lift / gamma / gain / offset (master and per
    channel), output levels and the tone curves. Then across channels: channel mixer, hue rotation,
@@ -712,7 +729,12 @@ static const char* const kLutPos[] = { "Before Grading", "After Grading" };
     NUMW(RATA_FXW_WHEEL_CH, k "_r", l " R", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL), \
     NUMW(RATA_FXW_WHEEL_CH, k "_g", l " G", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL), \
     NUMW(RATA_FXW_WHEEL_CH, k "_b", l " B", "", 2, 0, 0.0f, -1.0f, 1.0f, -4.0f, 4.0f, -1, 0, NULL)
+/* In the order of RataCamLog */
+static const char* const kVccCam[] = { "None (Video)", "Sony S-Log3 / S-Gamut3.Cine", "Sony S-Log3 / S-Gamut3",
+    "ARRI LogC3 / AWG3", "ARRI LogC4 / AWG4", "Panasonic V-Log / V-Gamut", "Canon Log 3 / Cinema Gamut",
+    "RED Log3G10 / RWG", "Fujifilm F-Log / F-Gamut", "Fujifilm F-Log2 / F-Gamut", "ACEScct / AP1" };
 static const RataFxParamDesc kVccParams[] = {
+    CHO("camera", "Camera Log", kVccCam, 0, -1, 0, "Camera Input"),
     NUM("exposure", "Exposure", "EV", 2, 0, 0.0f, -4.0f, 4.0f, -10.0f, 10.0f, -1, 0, "Exposure & Balance"),
     NUMW(RATA_FXW_PAD, "temperature", "Temperature", "", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),
     NUMW(RATA_FXW_PAD_Y, "tint", "Tint", "", 2, 0, 0.0f, -100.0f, 100.0f, -200.0f, 200.0f, -1, 0, NULL),

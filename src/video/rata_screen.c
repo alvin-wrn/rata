@@ -1,105 +1,26 @@
-#ifndef COBJMACROS
-#define COBJMACROS
-#endif
-#ifndef CINTERFACE
-#define CINTERFACE
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
+/* The video engine: sources and their capture (screens, windows, files, other computers), the layers and effects
+   of each frame, fades and previews. Cameras, drawn sources, the Video Encoder frame producer and analysis
+   pictures are in rata_screen_*.c, which share video/rata_screen_int.h. */
+#include "video/rata_screen_int.h"
 
-#include <stddef.h>
-#include "video/rata_screen.h"
-#include "video/rata_media.h"
-#include "video/rata_gpu.h"
-#include "net/rata_remote.h"
-#include "net/rata_share.h"
-#include "net/rata_files.h"
-#include "video/rata_netvid.h"
-#include "video/rata_wgc.h"
-#include "video/rata_vfx.h"
-#include "audio/rata_eq.h"
-#include "common/rata_graph.h"
-#include "common/rata_fx.h"
-#include "common/rata_node.h"
+const GUID kMF_VidNV12  = { 0x3231564E, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+const GUID kMF_VidYUY2  = { 0x32595559, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+const GUID kMF_VidRGB24 = { 0x00000014, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+const GUID kMF_VidARGB32= { 0x00000015, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+const GUID kMF_VidRGB32 = { 0x00000016, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+const GUID kMF_TypeVid  = { 0x73646976, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+const GUID kMF_MtMajor  = { 0x48eba18e, 0xf8c9, 0x4687, { 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f } };
+const GUID kMF_MtSub    = { 0xf7e34c9a, 0x42e8, 0x4714, { 0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5 } };
+const GUID kMF_MtFSize  = { 0x1652c33d, 0xd6b2, 0x4012, { 0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d } };
+const GUID kMF_MtDefStride = { 0x644b4e48, 0x1e02, 0x4516, { 0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6 } };
+const GUID kMF_SrVidProc       = { 0xfb394f3d, 0xccf1, 0x42ee, { 0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d } };
+const GUID kMF_DevSrcType      = { 0xc60ac5fe, 0x252a, 0x478f, { 0xa0, 0xef, 0xbc, 0x8f, 0xa5, 0xf7, 0xca, 0xd3 } };
+const GUID kMF_VidCapGuid      = { 0x8ac3587a, 0x4ae7, 0x42d8, { 0x99, 0xe0, 0x0a, 0x60, 0x13, 0xee, 0xf9, 0x0f } };
+const GUID kMF_VidCapFriendly  = { 0x60d0e559, 0x52f8, 0x4fa2, { 0xbb, 0xce, 0xac, 0xdb, 0x34, 0xa8, 0xec, 0x01 } };
+const GUID kMF_VidCapSymLink   = { 0x58f0aad8, 0x22bf, 0x4f8a, { 0xbb, 0x3d, 0xd2, 0xc4, 0x97, 0x8c, 0x6e, 0x2f } };
+const GUID kIID_IMF2DBuffer    = { 0x7dc9d5f9, 0x9ed9, 0x44ec, { 0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb } };
 
-#include <windows.h>
-#include <shlobj.h>
-#include <mmsystem.h>
-#include <d3d11.h>
-#include <dxgi1_2.h>
-#include <mfapi.h>
-#include <mfidl.h>
-#include <mfreadwrite.h>
-#include <mferror.h>
-#include <strmif.h>
-#include <wincodec.h>
-#include <avrt.h>
-#include <dwmapi.h>
-#include <emmintrin.h>
-#include <math.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-/* Camera diagnostics, compiled out of normal builds. RATA_CAM_DEBUG prints to stdout
- * (test harnesses); RATA_CAM_DEBUG_LOG appends to the file named by %RATA_CAM_LOG%. */
-#if defined(RATA_CAM_DEBUG_LOG)
-static void cam_dbg_log(const char* fmt, ...) {
-    const char* path = getenv("RATA_CAM_LOG");
-    FILE* f = path ? fopen(path, "a") : NULL;
-    if (!f) return;
-    SYSTEMTIME t; GetLocalTime(&t);
-    fprintf(f, "%02u:%02u:%02u.%03u [%lu] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentThreadId());
-    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
-    fclose(f);
-}
-#ifndef RATA_CAM_DEBUG
-#define RATA_CAM_DEBUG 1
-#endif
-#define CAM_DBG(...) cam_dbg_log(__VA_ARGS__)
-#elif defined(RATA_CAM_DEBUG)
-#define CAM_DBG(...) printf(__VA_ARGS__)
-#else
-#define CAM_DBG(...) ((void)0)
-#endif
-
-#ifndef PW_RENDERFULLCONTENT
-#define PW_RENDERFULLCONTENT 0x00000002u
-#endif
-
-/* A window stays put and uncovered this long before duplication is used: Windows animates a window
- * that opens or is restored, and one that closes on top of it, with the desktop showing through */
-#define WIN_STILL_GRABS 3
-#define WIN_STILL_MS    500u
-#define WGC_WAIT_MS     1500u   /* a visible window without a picture after this long is captured the old way... */
-#define WGC_RETRY_MS    30000u  /* ...for this long */
-#define VENC_LAG_MAX    3000000LL   /* 100 ns: no camera holds a recording back longer */
-#define SCR_PV_MAX_W    320u
-#define SCR_PV_MAX_H    180u
-#define SCR_ANA_MAX_W   1920u   /* analysis frame, long side x short side */
-#define SCR_ANA_MAX_H   1080u
-#define SCR_ANA_LEASE   600u    /* ms the analysis pictures are drawn after the last request */
-
-static const GUID kMF_VidNV12  = { 0x3231564E, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
-static const GUID kMF_VidYUY2  = { 0x32595559, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
-static const GUID kMF_VidRGB24 = { 0x00000014, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
-static const GUID kMF_VidARGB32= { 0x00000015, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
-static const GUID kMF_VidRGB32 = { 0x00000016, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
-static const GUID kMF_TypeVid  = { 0x73646976, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
-static const GUID kMF_MtMajor  = { 0x48eba18e, 0xf8c9, 0x4687, { 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f } };
-static const GUID kMF_MtSub    = { 0xf7e34c9a, 0x42e8, 0x4714, { 0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5 } };
-static const GUID kMF_MtFSize  = { 0x1652c33d, 0xd6b2, 0x4012, { 0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d } };
-static const GUID kMF_MtDefStride = { 0x644b4e48, 0x1e02, 0x4516, { 0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6 } };
-static const GUID kMF_SrVidProc       = { 0xfb394f3d, 0xccf1, 0x42ee, { 0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d } };
-static const GUID kMF_DevSrcType      = { 0xc60ac5fe, 0x252a, 0x478f, { 0xa0, 0xef, 0xbc, 0x8f, 0xa5, 0xf7, 0xca, 0xd3 } };
-static const GUID kMF_VidCapGuid      = { 0x8ac3587a, 0x4ae7, 0x42d8, { 0x99, 0xe0, 0x0a, 0x60, 0x13, 0xee, 0xf9, 0x0f } };
-static const GUID kMF_VidCapFriendly  = { 0x60d0e559, 0x52f8, 0x4fa2, { 0xbb, 0xce, 0xac, 0xdb, 0x34, 0xa8, 0xec, 0x01 } };
-static const GUID kMF_VidCapSymLink   = { 0x58f0aad8, 0x22bf, 0x4f8a, { 0xbb, 0x3d, 0xd2, 0xc4, 0x97, 0x8c, 0x6e, 0x2f } };
-static const GUID kIID_IMF2DBuffer    = { 0x7dc9d5f9, 0x9ed9, 0x44ec, { 0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb } };
-
-static void enable_thread_per_monitor_dpi(void) {
+void enable_thread_per_monitor_dpi(void) {
     typedef HANDLE (WINAPI *PFN_SetThreadDpiCtx)(HANDLE);
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (!u32) return;
@@ -109,181 +30,22 @@ static void enable_thread_per_monitor_dpi(void) {
     }
 }
 
-typedef struct DibSurf {
-    HDC      dc;
-    HBITMAP  bmp;
-    HBITMAP  old;
-    uint8_t* px;
-    int      w;
-    int      h;
-} DibSurf;
-
-/* A picture of more than 8 bits, as rata_gpu takes it */
-typedef struct RawPic {
-    uint8_t* px;
-    size_t   cap;
-    int      w, h;
-    uint8_t  src;                           /* RataGpuSrc; 0: there is none */
-    uint8_t  trans, matrix, range, prim;
-} RawPic;
-
-static bool raw_ensure(RawPic* r, size_t n) {
+bool raw_ensure(RawPic* r, size_t n) {
     if (r->cap >= n) return true;
     free(r->px);
     r->px  = (uint8_t*)malloc(n);
     r->cap = r->px ? n : 0u;
     return r->px != NULL;
 }
-static size_t raw_size(const RawPic* r) {
+size_t raw_size(const RawPic* r) {
     return r->src == RATA_GPU_SRC_P010 ? (size_t)r->w * (size_t)(r->h + (r->h + 1) / 2) * 2u : (size_t)r->w * (size_t)r->h * 8u;
 }
-static void raw_free(RawPic* r) { free(r->px); memset(r, 0, sizeof(*r)); }
-
-/* State shared between a compositor and one of its capture worker threads (camera or
- * window). Reference counted: the compositor and the worker each hold one reference and
- * whoever lets go last frees it. A worker stuck inside a driver call (a stalled Wi-Fi
- * camera in ReadSample, a hung app in PrintWindow) can therefore be abandoned safely
- * instead of having its lock and buffers freed underneath it. */
-typedef struct AsyncSrc {
-    volatile LONG    refs;
-    volatile LONG    stop;
-    CRITICAL_SECTION lock;
-    HANDLE           wake;          /* window worker: compositor asks for a capture */
-    wchar_t          dev_id[256];   /* camera worker: device to open */
-    HWND volatile    target;        /* window worker: window to capture */
-    DibSurf          ready;         /* latest delivered frame (under lock) */
-    bool             ready_valid;
-    int              cx, cy, cw, ch, ox, oy; /* window worker: client area + origin */
-    volatile LONG    frames;        /* new frames delivered */
-    volatile LONG64  last_qpc;      /* QPC time of the newest frame */
-    volatile LONG    lag_us;        /* camera: from the moment a picture was taken until it is here, on average */
-    volatile LONG    lag_n;         /* ...over this many pictures */
-    /* Camera: one worker for every view and encoder that shows it */
-    volatile LONG    users;
-    volatile LONG    idle_ms;       /* GetTickCount when the last one left */
-    volatile LONG    err;           /* why it could not be opened, 0 once frames flow */
-    HANDLE           prev;          /* worker that is still closing the same camera */
-    float            want[RATA_SRC_V];   /* settings asked for (under lock) */
-    volatile LONG    want_gen;
-    bool             opaque;        /* drawn source: nothing of it is transparent (under lock) */
-    /* More than 8 bits: raw for who draws on the GPU. ready then holds the same for the others, made while one asks (px_ms) */
-    RawPic           raw;           /* under lock; only the worker changes it */
-    LONG             px_seq;        /* which picture ready is (under lock) */
-    volatile LONG    px_ms, raw_ms; /* GetTickCount of the last time each was asked for, 0 = never */
-} AsyncSrc;
+void raw_free(RawPic* r) { free(r->px); memset(r, 0, sizeof(*r)); }
 
 #define CAP_TILE_PX 64
-#define CAP_TILES   128        /* per side: monitors up to 8192 pixels, larger ones count whole */
 
-typedef struct RataScreenCap {
-    wchar_t                 cur_dev_id[256];
-    DibSurf                 dib;
-    ID3D11Device*           d3d_dev;
-    ID3D11DeviceContext*    d3d_ctx;
-    IDXGIOutputDuplication* dxgi_dup;
-    /* Two staging textures: each grab maps the copy queued on the previous one (already
-     * finished by the GPU) instead of waiting for the copy it just queued. */
-    ID3D11Texture2D*        staging_tex[2];
-    bool                    stag_pending[2];
-    int                     stag_cur;
-    uint32_t                stag_w;
-    uint32_t                stag_h;
-    DXGI_MODE_ROTATION      rot;            /* how the duplicated surface lies on the desktop */
-    wchar_t                 dxgi_dev_name[64];
-    bool                    dxgi_disabled;
-    int                     dxgi_retry_cd;
-    bool                    have_last_frame;
-    bool                    use_async_win;
-
-    /* Time on screen the next picture is for (QPC, 0 = the newest there is) and the distance to the one after it */
-    LONG64                  want, step;
-
-    /* Window or monitor through Windows.Graphics.Capture: with a GPU compositor its pictures stay on the GPU
-     * (tex), else they are read into dib. A capture that has to be opened again (another window,
-     * pointer on or off) is shown once it has a picture */
-    RataWgc*                wgc[2];         /* shown, and the one to follow it */
-    struct WgcKey { void* of; void* dev; bool cursor, hdr; ULONGLONG ms; } wgc_key[2];   /* of: HWND or HMONITOR */
-    void*                   wgc_bad;        /* this window or monitor cannot be captured that way... */
-    ULONGLONG               wgc_bad_ms;     /* ...as of then */
-    bool                    wgc_mon;
-    uint32_t                wgc_seq;        /* picture of wgc[0] that is shown, 0 = none */
-    LONG                    frames_wgc;     /* pictures of captures already closed */
-    LONG                    shown;          /* bumped when another picture is shown */
-    void*                   tex;            /* the picture, when it is a texture: tex_w x tex_h at its top left */
-    int                     tex_w, tex_h;
-    bool                    hdr;            /* the frame is HDR: what an HDR monitor shows is wanted as it is */
-    float                   white;          /* ...and the nits of white there, when tex is that (else 0) */
-    RawPic                  raw;            /* the picture instead of dib, when raw.src is set */
-
-    /* Async window capture worker (PrintWindow) */
-    AsyncSrc*               win;
-    HANDLE                  win_thread;
-    bool                    win_drawn;      /* it is the worker of a drawn source (image, color, text), */
-    bool                    opaque;         /* whose picture is not transparent anywhere */
-
-    /* Camera worker, shared (g_hub) */
-    AsyncSrc*               cam;
-    bool                    cam_set;        /* cam_v was handed to it (also to the worker of a drawn source) */
-    float                   cam_v[RATA_SRC_V];
-
-    /* Source frame accounting: how many genuinely new frames this source delivered.
-     * Feeds the per-view FPS counters and the unlocked (variable) recording rate. */
-    LONG                    frames_async;   /* frames of workers already let go */
-    LONG                    frames_sync;    /* bumped on the compositor thread (DXGI / GDI) */
-    LONG64                  last_frame_qpc; /* when the newest compositor-thread frame was on screen (QPC) */
-    uint32_t                sync_hash;      /* sparse hash of the last GDI / PrintWindow grab */
-    LONG                    img_new;        /* new desktop frames that landed in dib in the last monitor grab */
-    LONG64                  last_acq_qpc;   /* when the last monitor grab was attempted */
-    LONG                    stag_new[2];    /* new desktop frames each queued copy stands for */
-    LONG64                  stag_qpc[2];    /* when its picture was on screen */
-    LONG64                  img_qpc;        /* the same for the picture in dib */
-    bool                    tiles_all;      /* the whole monitor counts as changed... */
-    uint8_t                 tiles[CAP_TILES * CAP_TILES]; /* ...or the tiles set here (CAP_TILE_PX squares) */
-    bool                    dib_mon;        /* dib holds a monitor picture */
-    uint64_t                content;        /* names the pixels of dib: a new number whenever they change */
-    LONG                    seen_async;     /* worker frames already accounted for by the encoder */
-
-    /* Window view: where the window is in dib, true only while dib holds that window's own
-     * picture. A minimised, hidden or closed window keeps showing it. */
-    bool                    win_ok;
-    int                     win_rc[6];      /* sx, sy, sw, sh, ox, oy */
-    /* The window sits uncovered at the same place since this many grabs: duplication frames
-     * arrive a grab late, so before that they could show what was there before it */
-    HWND                    still_hw;
-    RECT                    still_rc;
-    int                     still_n;
-    ULONGLONG               still_ms;
-    bool                    drawn;          /* source was captured in the last composite */
-    const AsyncSrc*         copied_src;     /* worker whose frame c->dib holds... */
-    LONG                    copied_seq;     /* ...and which of its frames (a->frames) */
-
-    /* Several pictures built from this capture in one round (pass, 0 = not used) show the same one of it */
-    uint32_t                pass, pass_got;
-    bool                    pass_ok;
-    struct RataScreenCap*   pass_owner;
-    int                     pass_v[6];
-} RataScreenCap;
-
-typedef struct RataScreenPreview {
-    CRITICAL_SECTION lock;
-    volatile LONG    target_node;
-    volatile LONG    stop_req;
-    volatile LONG    seq;
-    HANDLE           wake_ev;
-    HANDLE           thread;
-
-    RataVideoJob     job;
-    uint32_t         out_w;
-    uint32_t         out_h;
-
-    uint32_t*        px;
-    uint32_t         pw;
-    uint32_t         ph;
-    bool             valid;
-} RataScreenPreview;
-
-static RataScreenPreview g_pv;
-static bool              g_scr_inited = false;
+RataScreenPreview g_pv;
+bool              g_scr_inited = false;
 
 /* ---- Per-view source FPS ------------------------------------------------------------ */
 
@@ -296,16 +58,6 @@ typedef struct ViewFpsPub {
     volatile LONG stamp_ms;
 } ViewFpsPub;
 static ViewFpsPub g_view_fps[RATA_MAX_NODES];
-
-/* Per-compositor measuring state (one per layer slot). */
-typedef struct ViewFpsMeter {
-    wchar_t  dev_id[256];
-    LONG     last_total;
-    uint64_t win_start_ms;
-    uint32_t cur;
-    uint32_t peak;
-    bool     primed;
-} ViewFpsMeter;
 
 static uint32_t dib_sparse_hash(const DibSurf* d) {
     if (!d || !d->px || d->w <= 0 || d->h <= 0) return 0u;
@@ -327,14 +79,8 @@ static uint64_t new_content(void) {
     return (uint64_t)InterlockedIncrement64(&n);
 }
 
-static inline LONG64 qpc_now(void) {
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (LONG64)t.QuadPart;
-}
-
 /* A worker thread (camera / window) delivered a new frame, taken at time qpc. */
-static void async_note_frame(AsyncSrc* a, LONG64 qpc) {
+void async_note_frame(AsyncSrc* a, LONG64 qpc) {
     InterlockedExchange64(&a->last_qpc, qpc);
     InterlockedIncrement(&a->frames);
 }
@@ -347,7 +93,7 @@ static void cap_note_frames_sync(RataScreenCap* c, LONG n, LONG64 qpc) {
 }
 
 /* Frames delivered by this cap's workers (current ones plus those already let go). */
-static LONG cap_async_frames(RataScreenCap* c) {
+LONG cap_async_frames(RataScreenCap* c) {
     LONG n = c->frames_async;
     if (c->cam) n += InterlockedCompareExchange(&c->cam->frames, 0, 0);
     if (c->win) n += InterlockedCompareExchange(&c->win->frames, 0, 0);
@@ -355,7 +101,7 @@ static LONG cap_async_frames(RataScreenCap* c) {
 }
 
 /* QPC time of the newest frame from any of this cap's sources. */
-static LONG64 cap_last_frame_qpc(RataScreenCap* c) {
+LONG64 cap_last_frame_qpc(RataScreenCap* c) {
     LONG64 q = c->last_frame_qpc;
     if (c->cam) { LONG64 v = InterlockedCompareExchange64(&c->cam->last_qpc, 0, 0); if (v > q) q = v; }
     if (c->win) { LONG64 v = InterlockedCompareExchange64(&c->win->last_qpc, 0, 0); if (v > q) q = v; }
@@ -376,7 +122,7 @@ static LONG cap_frame_total(RataScreenCap* c) {
 }
 
 /* Update the per-layer meters after a composite and publish them for `node_idx`. */
-static void view_fps_update(ViewFpsMeter* m, const RataLayoutLayer* layers, int n,
+void view_fps_update(ViewFpsMeter* m, const RataLayoutLayer* layers, int n,
                             RataScreenCap* caps, int node_idx) {
     uint64_t now_ms = GetTickCount64();
     bool publish = false;
@@ -645,7 +391,7 @@ typedef struct CamDimEntry {
 static CamDimEntry g_cam_dims[CAMS_MAX];
 static int         g_cam_dim_cnt = 0;
 
-static void cam_cache_set_dims(const wchar_t* dev_id, uint32_t w, uint32_t h) {
+void cam_cache_set_dims(const wchar_t* dev_id, uint32_t w, uint32_t h) {
     if (!dev_id || !dev_id[0] || w < 16u || h < 16u) return;
     if (g_scr_inited) EnterCriticalSection(&g_pv.lock);
     for (int i = 0; i < g_cam_dim_cnt; i++) {
@@ -666,9 +412,9 @@ static void cam_cache_set_dims(const wchar_t* dev_id, uint32_t w, uint32_t h) {
 }
 
 /* Sources with a worker of their own, whose size is the one of what arrives */
-static bool comes_in(const wchar_t* id) { return wcsncmp(id, L"CAM:", 4) == 0 || wcsncmp(id, L"NET:", 4) == 0 || wcsncmp(id, L"MED:", 4) == 0; }
+bool comes_in(const wchar_t* id) { return wcsncmp(id, L"CAM:", 4) == 0 || wcsncmp(id, L"NET:", 4) == 0 || wcsncmp(id, L"MED:", 4) == 0; }
 
-static bool cam_cache_get_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h) {
+bool cam_cache_get_dims(const wchar_t* dev_id, uint32_t* out_w, uint32_t* out_h) {
     if (!dev_id || !dev_id[0]) return false;
     bool ok = false;
     if (g_scr_inited) EnterCriticalSection(&g_pv.lock);
@@ -692,27 +438,12 @@ void rata_screen_set_cached_cam_dims(const wchar_t* dev_id, uint32_t w, uint32_t
     cam_cache_set_dims(dev_id, w, h);
 }
 
-/* Cameras already probed once for their size, and number of capture workers that
- * currently hold each camera open (so the device list never opens it concurrently). */
-#define CAM_MODES 160
-typedef struct CamMode { uint16_t w, h; uint32_t mfps; uint8_t fmt; } CamMode;   /* mfps: frames per 1000 s; fmt: RATA_CAMF_*, 0 = other */
-
-typedef struct CamUseEntry {
-    wchar_t  dev_id[256];
-    bool     probed;
-    LONG     open_cnt;
-    CamMode  modes[CAM_MODES];
-    int      n_modes;
-    CamMode  now;                   /* what it delivers */
-    uint32_t ctls;                  /* controls it has: bit RATA_CAMC_* */
-} CamUseEntry;
-
 static CamUseEntry      g_cam_use[CAMS_MAX];
 static int              g_cam_use_cnt = 0;
-static CRITICAL_SECTION g_cam_use_lock;
+CRITICAL_SECTION g_cam_use_lock;
 static LONG             g_cam_use_lock_state = 0; /* 0 = uninit, 1 = initializing, 2 = ready */
 
-static void cam_use_lock(void) {
+void cam_use_lock(void) {
     if (InterlockedCompareExchange(&g_cam_use_lock_state, 0, 0) != 2) {
         if (InterlockedCompareExchange(&g_cam_use_lock_state, 1, 0) == 0) {
             InitializeCriticalSection(&g_cam_use_lock);
@@ -724,7 +455,7 @@ static void cam_use_lock(void) {
     EnterCriticalSection(&g_cam_use_lock);
 }
 
-static CamUseEntry* cam_use_find(const wchar_t* dev_id, bool create) {
+CamUseEntry* cam_use_find(const wchar_t* dev_id, bool create) {
     for (int i = 0; i < g_cam_use_cnt; i++) {
         if (_wcsicmp(g_cam_use[i].dev_id, dev_id) == 0) return &g_cam_use[i];
     }
@@ -736,7 +467,7 @@ static CamUseEntry* cam_use_find(const wchar_t* dev_id, bool create) {
     return e;
 }
 
-static void cam_use_mark_open(const wchar_t* dev_id, bool open) {
+void cam_use_mark_open(const wchar_t* dev_id, bool open) {
     if (!dev_id || !dev_id[0]) return;
     cam_use_lock();
     CamUseEntry* e = cam_use_find(dev_id, true);
@@ -776,7 +507,7 @@ static int orient_quarters(float rot, float* residual) {
 
 /* What is captured for a Screen node. One of another computer of a shared workspace: what it sends ("NET:person:stream",
    "NET:" when it is not there) */
-static const wchar_t* source_id(const RataNode* nd, wchar_t buf[256]) {
+const wchar_t* source_id(const RataNode* nd, wchar_t buf[256]) {
     if (wcsncmp(nd->dev_id, L"IMG:", 4) == 0 && !rata_share_mine(nd->owner)) {      /* a copy of it, transparency and all */
         wchar_t f[260];
         swprintf(buf, 256, L"IMG:%.250ls", rata_files_here(nd->dev_id + 4, nd->owner, f));
@@ -789,8 +520,6 @@ static const wchar_t* source_id(const RataNode* nd, wchar_t buf[256]) {
     else swprintf(buf, 32, L"NET:%x:%x", (unsigned)who, (unsigned)RATA_REMOTE_ID(at, 0, true));
     return buf;
 }
-
-static bool drawn_size(const wchar_t* id, const float* v, uint32_t* out_w, uint32_t* out_h);
 
 static void get_source_native_size(const RataNode* nd, uint32_t* out_w, uint32_t* out_h) {
     wchar_t net[256];
@@ -842,7 +571,7 @@ void rata_screen_source_size(const RataNode* nd, uint32_t* out_w, uint32_t* out_
 }
 
 /* The size the settings of a node give for a source of sw x sh; native: it can have the size of the source */
-static void frame_dims(const RataNode* nd, uint32_t sw, uint32_t sh, bool native, bool any, uint32_t* out_w, uint32_t* out_h) {
+void frame_dims(const RataNode* nd, uint32_t sw, uint32_t sh, bool native, bool any, uint32_t* out_w, uint32_t* out_h) {
     uint32_t an = sw, ad = sh;
     if (nd) get_aspect_pair(nd->scr_aspect, sw, sh, &an, &ad);
 
@@ -960,17 +689,17 @@ float rata_screen_get_aspect_float(const RataNode* screen_nd, RataScreenAspect a
 
 /* A job has room for many views and processors and uses few: only what is in use is cleared, copied
    and compared */
-static void job_clear(RataVideoJob* j) {
+void job_clear(RataVideoJob* j) {
     memset(&j->num_layers, 0, sizeof(*j) - offsetof(RataVideoJob, num_layers));
 }
 
-static void job_copy(RataVideoJob* d, const RataVideoJob* s) {
+void job_copy(RataVideoJob* d, const RataVideoJob* s) {
     for (int k = 0; k < s->num_layers; k++)
         memcpy(&d->layers[k], &s->layers[k], offsetof(RataLayoutLayer, fx) + (size_t)s->layers[k].n_fx * sizeof(RataVideoFx));
     memcpy(&d->num_layers, &s->num_layers, sizeof(*d) - offsetof(RataVideoJob, num_layers));
 }
 
-static bool job_same(const RataVideoJob* a, const RataVideoJob* b) {
+bool job_same(const RataVideoJob* a, const RataVideoJob* b) {
     if (a->num_layers != b->num_layers || a->n_post != b->n_post) return false;
     for (int k = 0; k < a->num_layers; k++) {
         if (a->layers[k].n_fx != b->layers[k].n_fx ||
@@ -980,7 +709,7 @@ static bool job_same(const RataVideoJob* a, const RataVideoJob* b) {
     return memcmp(&a->post_x, &b->post_x, sizeof(*a) - offsetof(RataVideoJob, post_x)) == 0;
 }
 
-static void fill_layer_source_props(RataLayoutLayer* l, const RataNode* src) {
+void fill_layer_source_props(RataLayoutLayer* l, const RataNode* src) {
     wchar_t net[256];
     const wchar_t* id = source_id(src, net);
     wcsncpy(l->dev_id, id, 255);
@@ -1186,7 +915,7 @@ bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w,
     job->post_x = cx; job->post_y = cy; job->post_w = cw; job->post_h = ch;
     return true;
 }
-static void dib_free(DibSurf* d) {
+void dib_free(DibSurf* d) {
     if (d->dc) {
         if (d->old) SelectObject(d->dc, d->old);
         DeleteDC(d->dc);
@@ -1195,7 +924,7 @@ static void dib_free(DibSurf* d) {
     memset(d, 0, sizeof(*d));
 }
 
-static bool dib_ensure(DibSurf* d, int w, int h) {
+bool dib_ensure(DibSurf* d, int w, int h) {
     if (w < 2) w = 2;
     if (h < 2) h = 2;
     if (d->dc && d->w == w && d->h == h && d->px) return true;
@@ -1238,7 +967,7 @@ static void release_cap_dxgi(RataScreenCap* c) {
     c->rot    = DXGI_MODE_ROTATION_IDENTITY;
 }
 
-static AsyncSrc* async_src_create(void) {
+AsyncSrc* async_src_create(void) {
     AsyncSrc* a = (AsyncSrc*)calloc(1, sizeof(AsyncSrc));
     if (!a) return NULL;
     a->refs = 1;
@@ -1246,7 +975,7 @@ static AsyncSrc* async_src_create(void) {
     return a;
 }
 
-static void async_src_release(AsyncSrc* a) {
+void async_src_release(AsyncSrc* a) {
     if (!a || InterlockedDecrement(&a->refs) != 0) return;
     DeleteCriticalSection(&a->lock);
     dib_free(&a->ready);
@@ -1256,7 +985,7 @@ static void async_src_release(AsyncSrc* a) {
 }
 
 /* Start `proc` on a new reference to `a`; returns the thread handle or NULL. */
-static HANDLE async_src_spawn(AsyncSrc* a, LPTHREAD_START_ROUTINE proc) {
+HANDLE async_src_spawn(AsyncSrc* a, LPTHREAD_START_ROUTINE proc) {
     InterlockedIncrement(&a->refs);
     HANDLE th = CreateThread(NULL, 0, proc, a, 0, NULL);
     if (!th) async_src_release(a);
@@ -1297,12 +1026,10 @@ static void stop_win_async(RataScreenCap* c) {
 #define CAM_HUB       64
 
 static struct { AsyncSrc* a; HANDLE th; } g_hub[CAM_HUB];   /* under cam_use_lock */
-
-static DWORD WINAPI cam_worker_proc(LPVOID param);
 static DWORD WINAPI net_worker_proc(LPVOID param);
 static DWORD WINAPI med_worker_proc(LPVOID param);
 
-static AsyncSrc* cam_attach(const wchar_t* dev_id, bool* fresh) {
+AsyncSrc* cam_attach(const wchar_t* dev_id, bool* fresh) {
     AsyncSrc* a = NULL;
     HANDLE prev = NULL;
     int slot = -1;
@@ -1359,7 +1086,7 @@ static void cam_detach(AsyncSrc* a) {
 }
 
 /* The worker asks whether it is done: told to stop, or nobody shows the camera any more */
-static bool cam_over(AsyncSrc* a) {
+bool cam_over(AsyncSrc* a) {
     if (InterlockedCompareExchange(&a->stop, 0, 0)) return true;
     if (InterlockedCompareExchange(&a->users, 0, 0) > 0) return false;
     cam_use_lock();
@@ -1389,7 +1116,7 @@ static void cam_shutdown_all(void) {
     }
 }
 
-static void stop_cam_async(RataScreenCap* c) {
+void stop_cam_async(RataScreenCap* c) {
     AsyncSrc* a = c->cam;
     if (!a) return;
     c->frames_async += InterlockedCompareExchange(&a->frames, 0, 0);
@@ -1410,7 +1137,7 @@ static void stop_wgc(RataScreenCap* c) {
     c->tex     = NULL;
 }
 
-static void cap_free(RataScreenCap* c) {
+void cap_free(RataScreenCap* c) {
     stop_wgc(c);
     stop_win_async(c);
     stop_cam_async(c);
@@ -1822,669 +1549,6 @@ static void ensure_win_async(RataScreenCap* c, HWND hw) {
     InterlockedExchangePointer((PVOID*)&c->win->target, hw);
 }
 
-/* When a camera took a picture (QPC): its driver's own time, or the time of the stream where that runs on the system
- * clock; otherwise the moment it arrived */
-static LONG64 cam_sample_qpc(IMFSample* smp, LONGLONG ts, LONG64 now) {
-    static const GUID kDeviceTime = { 0x8F3E35E7, 0x2DCD, 0x4887, { 0x86, 0x22, 0x2A, 0x58, 0xBA, 0xA6, 0x52, 0xB0 } };
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    UINT64   dev = 0;
-    LONGLONG t[2] = { SUCCEEDED(IMFSample_GetUINT64(smp, &kDeviceTime, &dev)) ? (LONGLONG)dev : 0, ts };
-    for (int i = 0; i < 2; i++) {
-        LONG64 q = (LONG64)((double)t[i] * ((double)f.QuadPart / 1e7));
-        if (t[i] > 0 && q <= now && now - q < f.QuadPart) return q;
-    }
-    return now;
-}
-
-/* How the pixels of an opened camera lie and what their colours mean */
-typedef struct CamPix {
-    UINT32 w, h;
-    INT32  stride;
-    GUID   sub;
-    UINT32 matrix, range;           /* MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE; 0 = not said */
-    UINT32 mfps;
-} CamPix;
-
-static const GUID kMF_MtYuvMatrix  = { 0x3e23d450, 0x2c75, 0x4d25, { 0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27 } };
-static const GUID kMF_MtRange      = { 0xc21b8ee5, 0xb956, 0x4071, { 0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11 } };
-static const GUID kMF_MtFrameRate  = { 0xc459a2e8, 0x3d2c, 0x4e44, { 0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0 } };
-
-static bool guid_is(const GUID* a, const GUID* b) { return memcmp(a, b, sizeof(GUID)) == 0; }
-
-static uint32_t cam_mfps(IMFMediaType* mt) {
-    UINT64 fr = 0;
-    if (FAILED(IMFMediaType_GetUINT64(mt, &kMF_MtFrameRate, &fr)) || !(UINT32)fr) return 0;
-    return (uint32_t)(((fr >> 32) * 1000u + (UINT32)fr / 2u) / (UINT32)fr);
-}
-
-static void cam_read_media_info(IMFSourceReader* reader, CamPix* p) {
-    IMFMediaType* cur = NULL;
-    if (FAILED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) || !cur) return;
-    GUID sub = kMF_VidRGB32;
-    IMFMediaType_GetGUID(cur, &kMF_MtSub, &sub);
-    p->sub = sub;
-    UINT64 fs = 0;
-    if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &kMF_MtFSize, &fs))) {
-        UINT32 w = (UINT32)(fs >> 32), h = (UINT32)(fs & 0xFFFFFFFFu);
-        if (w >= 16u && h >= 16u) { p->w = w; p->h = h; }
-    }
-    UINT32 st_u = 0;
-    if (SUCCEEDED(IMFMediaType_GetUINT32(cur, &kMF_MtDefStride, &st_u)) && st_u != 0u) p->stride = (INT32)st_u;
-    else if (guid_is(&sub, &kMF_VidYUY2))  p->stride = (INT32)(p->w * 2u);
-    else if (guid_is(&sub, &kMF_VidNV12))  p->stride = (INT32)p->w;
-    else if (guid_is(&sub, &kMF_VidRGB24)) p->stride = (INT32)(p->w * 3u);
-    else                                   p->stride = (INT32)(p->w * 4u);
-    p->matrix = p->range = 0;
-    IMFMediaType_GetUINT32(cur, &kMF_MtYuvMatrix, &p->matrix);
-    IMFMediaType_GetUINT32(cur, &kMF_MtRange, &p->range);
-    p->mfps = cam_mfps(cur);
-    IMFMediaType_Release(cur);
-}
-
-static uint8_t cam_fmt_of(const GUID* sub) {
-    if (guid_is(sub, &kMF_VidNV12)) return RATA_CAMF_NV12;
-    if (guid_is(sub, &kMF_VidYUY2)) return RATA_CAMF_YUY2;
-    if (guid_is(sub, &kMF_VidRGB32) || guid_is(sub, &kMF_VidARGB32) || guid_is(sub, &kMF_VidRGB24)) return RATA_CAMF_RGB;
-    if (sub->Data1 == MAKEFOURCC('M', 'J', 'P', 'G')) return RATA_CAMF_MJPG;
-    if (sub->Data1 == MAKEFOURCC('H', '2', '6', '4')) return RATA_CAMF_H264;
-    return RATA_CAMF_AUTO;
-}
-
-/* The offered mode nearest to what is asked: the size first, then the format, then the rate. What is
-   left on Auto stays near the camera's own mode (the first), fast up to 60 fps and not compressed.
-   -1 when everything is on Auto: the camera is not touched. */
-static int cam_pick_mode(const CamMode* m, int n, const float* v) {
-    int ri = (int)v[RATA_CAM_RES], fi = (int)v[RATA_CAM_FPS], fmt = (int)v[RATA_CAM_FMT];
-    if (ri < 0 || ri >= RATA_CAM_RES_N)  ri = 0;
-    if (fi < 0 || fi >= RATA_CAM_FPS_N)  fi = 0;
-    if (fmt < 0 || fmt >= RATA_CAMF_COUNT) fmt = 0;
-    if ((!ri && !fi && !fmt) || n < 1) return -1;
-    int ww = ri ? rata_cam_res[ri][0] : m[0].w, wh = ri ? rata_cam_res[ri][1] : m[0].h, best = -1;
-    double bs = 0.0;
-    for (int i = 0; i < n; i++) {
-        double size = fabs((double)m[i].w - ww) + fabs((double)m[i].h - wh);
-        double form = fmt ? (m[i].fmt == fmt ? 0.0 : 1.0)
-                          : (m[i].fmt == RATA_CAMF_NV12 ? 0.0 : m[i].fmt == RATA_CAMF_YUY2 || m[i].fmt == RATA_CAMF_RGB ? 0.1 : m[i].fmt == RATA_CAMF_MJPG ? 0.2 : 0.3);
-        double fps  = (double)m[i].mfps / 1000.0;
-        double rate = fi ? fabs(fps - rata_cam_fps[fi]) : fabs(60.0 - fps);
-        double s = size * 1e6 + (fmt ? form * 1e4 + rate * 10.0 : rate * 10.0 + form);
-        if (best < 0 || s < bs) { best = i; bs = s; }
-    }
-    return best;
-}
-
-/* Controls: which interface and property each one is */
-static const struct { uint8_t amp, prop; } kCamCtl[RATA_CAMC_COUNT] = {
-    { 0, 4 }, { 0, 5 }, { 1, 9 }, { 1, 8 }, { 0, 6 }, { 1, 7 }, { 1, 0 }, { 1, 1 }, { 1, 3 }, { 1, 2 }, { 1, 5 }, { 1, 4 }, { 0, 3 }, { 0, 0 }, { 0, 1 }
-};
-static const GUID kIID_CamControl = { 0xC6E13370, 0x30AC, 0x11d0, { 0xA1, 0x8C, 0x00, 0xA0, 0xC9, 0x11, 0x89, 0x56 } };
-static const GUID kIID_ProcAmp    = { 0xC6E13360, 0x30AC, 0x11d0, { 0xA1, 0x8C, 0x00, 0xA0, 0xC9, 0x11, 0x89, 0x56 } };
-
-/* Sets the controls that differ between have and want; one whose switch goes off returns to automatic, or to
-   the driver's default. have: what was set so far (all off after opening). Returns the controls the camera has. */
-static uint32_t cam_apply_ctls(IMFMediaSource* src, const float* want, float* have) {
-    IAMCameraControl* cc = NULL;
-    IAMVideoProcAmp*  pa = NULL;
-    uint32_t has = 0;
-    IMFMediaSource_QueryInterface(src, &kIID_CamControl, (void**)&cc);
-    IMFMediaSource_QueryInterface(src, &kIID_ProcAmp, (void**)&pa);
-    for (int k = 0; k < RATA_CAMC_COUNT; k++) {
-        long lo = 0, hi = 0, step = 0, def = 0, caps = 0;
-        int  p = kCamCtl[k].prop, io = RATA_CAM_CTL + 2 * k;
-        HRESULT hr = E_FAIL;
-        if (kCamCtl[k].amp) { if (pa) hr = IAMVideoProcAmp_GetRange(pa, p, &lo, &hi, &step, &def, &caps); }
-        else                { if (cc) hr = IAMCameraControl_GetRange(cc, p, &lo, &hi, &step, &def, &caps); }
-        if (FAILED(hr) || hi <= lo) continue;
-        has |= 1u << k;
-        bool on = want[io] >= 0.5f, was = have[io] >= 0.5f;
-        if (!on && !was) continue;
-        if (on && was && want[io + 1] == have[io + 1]) continue;
-        long val = def, flags = (caps & 1) ? 1 : 2;       /* 1 = automatic, 2 = manual */
-        if (on) {
-            if (step < 1) step = 1;
-            double f = want[io + 1] * 0.01;
-            f = f < 0.0 ? 0.0 : f > 1.0 ? 1.0 : f;
-            val = lo + (long)llround(f * (double)(hi - lo) / (double)step) * step;
-            if (val > hi) val = hi;
-            flags = 2;
-        }
-        if (kCamCtl[k].amp) IAMVideoProcAmp_Set(pa, p, val, flags);
-        else                IAMCameraControl_Set(cc, p, val, flags);
-        have[io]     = want[io];
-        have[io + 1] = want[io + 1];
-    }
-    if (cc) IAMCameraControl_Release(cc);
-    if (pa) IAMVideoProcAmp_Release(pa);
-    return has;
-}
-
-/* Notes the modes the camera offers, sets the one asked for and a format RATA can read */
-static void cam_set_mode(const wchar_t* dev_id, IMFSourceReader* reader, bool use_vp, const float* v) {
-    CamMode modes[CAM_MODES];
-    uint8_t idx[CAM_MODES];
-    int n = 0;
-    for (DWORD i = 0; i < 256u && n < CAM_MODES; i++) {
-        IMFMediaType* mt = NULL;
-        if (FAILED(IMFSourceReader_GetNativeMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, &mt)) || !mt) break;
-        UINT64 fs = 0;
-        GUID sub;
-        memset(&sub, 0, sizeof(sub));
-        IMFMediaType_GetGUID(mt, &kMF_MtSub, &sub);
-        if (SUCCEEDED(IMFMediaType_GetUINT64(mt, &kMF_MtFSize, &fs)) && (fs >> 32) >= 16u && (fs >> 32) < 65536u && (UINT32)fs >= 16u && (UINT32)fs < 65536u) {
-            CamMode m = { (uint16_t)(fs >> 32), (uint16_t)fs, cam_mfps(mt), cam_fmt_of(&sub) };
-            idx[n] = (uint8_t)i;
-            modes[n++] = m;
-        }
-        IMFMediaType_Release(mt);
-    }
-    cam_use_lock();
-    CamUseEntry* e = cam_use_find(dev_id, true);
-    if (e) { memcpy(e->modes, modes, (size_t)n * sizeof(CamMode)); e->n_modes = n; }
-    LeaveCriticalSection(&g_cam_use_lock);
-
-    int pick = cam_pick_mode(modes, n, v);
-    if (pick >= 0) {
-        IMFMediaType* mt = NULL;
-        if (SUCCEEDED(IMFSourceReader_GetNativeMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, idx[pick], &mt)) && mt) {
-            HRESULT hr = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, mt);
-            CAM_DBG("[cam] mode %ux%u %u.%03u fps fmt %u hr=%08lx\n", modes[pick].w, modes[pick].h, modes[pick].mfps / 1000u, modes[pick].mfps % 1000u, modes[pick].fmt, (unsigned long)hr);
-            (void)hr;
-            IMFMediaType_Release(mt);
-        }
-    }
-    const GUID* fmts_vp[4]   = { &kMF_VidRGB32, &kMF_VidARGB32, &kMF_VidYUY2, &kMF_VidNV12 };
-    const GUID* fmts_novp[4] = { &kMF_VidARGB32, &kMF_VidYUY2, &kMF_VidNV12, &kMF_VidRGB32 };
-    const GUID* const* fmts  = use_vp ? fmts_vp : fmts_novp;
-    /* with the size and rate of the mode first: without them the reader may choose another one */
-    for (int pass = pick >= 0 ? 0 : 1; pass < 2; pass++) {
-        for (int k = 0; k < 4; k++) {
-            IMFMediaType* mt_try = NULL;
-            if (FAILED(MFCreateMediaType(&mt_try)) || !mt_try) continue;
-            IMFMediaType_SetGUID(mt_try, &kMF_MtMajor, &kMF_TypeVid);
-            IMFMediaType_SetGUID(mt_try, &kMF_MtSub,   fmts[k]);
-            if (pass == 0) {
-                IMFMediaType_SetUINT64(mt_try, &kMF_MtFSize, ((UINT64)modes[pick].w << 32) | modes[pick].h);
-                if (modes[pick].mfps) IMFMediaType_SetUINT64(mt_try, &kMF_MtFrameRate, ((UINT64)modes[pick].mfps << 32) | 1000u);
-            }
-            HRESULT hr_mt = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, mt_try);
-            IMFMediaType_Release(mt_try);
-            if (SUCCEEDED(hr_mt)) return;
-        }
-    }
-}
-
-/* Opens the camera in the mode nearest to v (settings of the source) */
-static bool cam_open_source(const wchar_t* dev_id, bool use_vp, bool prefer_devsrc, const float* v,
-                            IMFMediaSource** out_src, IMFSourceReader** out_reader, CamPix* pix, HRESULT* out_hr) {
-    *out_src = NULL; *out_reader = NULL;
-    *out_hr = E_FAIL;
-    const wchar_t* key = (dev_id && wcsncmp(dev_id, L"CAM:", 4) == 0) ? (dev_id + 4) : L"";
-    size_t key_len = wcslen(key);
-
-    IMFAttributes* enum_attr = NULL;
-    if (FAILED(MFCreateAttributes(&enum_attr, 1)) || !enum_attr) return false;
-    IMFAttributes_SetGUID(enum_attr, &kMF_DevSrcType, &kMF_VidCapGuid);
-
-    IMFActivate** acts = NULL;
-    UINT32 cnt = 0;
-    HRESULT hr = MFEnumDeviceSources(enum_attr, &acts, &cnt);
-    IMFAttributes_Release(enum_attr);
-    CAM_DBG("[cam] enum hr=%08lx count=%u key=%ls\n", (unsigned long)hr, cnt, key);
-    if (FAILED(hr) || !acts || cnt == 0u) {
-        if (acts) CoTaskMemFree(acts);
-        *out_hr = FAILED(hr) ? hr : MF_E_NOT_FOUND;
-        return false;
-    }
-
-    int match_idx = -1;
-    wchar_t match_sym[512] = L"";
-    for (UINT32 i = 0; i < cnt; i++) {
-        LPWSTR fname = NULL, slink = NULL;
-        UINT32 fl = 0, sl = 0;
-        IMFActivate_GetAllocatedString(acts[i], &kMF_VidCapFriendly, &fname, &fl);
-        IMFActivate_GetAllocatedString(acts[i], &kMF_VidCapSymLink,  &slink, &sl);
-        bool hit = false;
-        if (key_len == 0u && i == 0u) {
-            hit = true;
-        } else if (key_len > 0u) {
-            if (slink && _wcsnicmp(slink, key, key_len) == 0) hit = true;
-            else if (fname && _wcsicmp(fname, key) == 0)     hit = true;
-        }
-        if (hit && match_idx < 0) {
-            match_idx = (int)i;
-            if (slink && slink[0]) {
-                wcsncpy(match_sym, slink, 511);
-                match_sym[511] = L'\0';
-            }
-        }
-        if (fname) CoTaskMemFree(fname);
-        if (slink) CoTaskMemFree(slink);
-    }
-
-    IMFMediaSource* src = NULL;
-    if (match_idx >= 0) {
-        if (prefer_devsrc && match_sym[0]) {
-            IMFAttributes* d_attr = NULL;
-            if (SUCCEEDED(MFCreateAttributes(&d_attr, 2)) && d_attr) {
-                IMFAttributes_SetGUID(d_attr, &kMF_DevSrcType, &kMF_VidCapGuid);
-                IMFAttributes_SetString(d_attr, &kMF_VidCapSymLink, match_sym);
-                MFCreateDeviceSource(d_attr, &src);
-                IMFAttributes_Release(d_attr);
-            }
-        }
-        if (!src) {
-            hr = IMFActivate_ActivateObject(acts[match_idx], &IID_IMFMediaSource, (void**)&src);
-            if ((FAILED(hr) || !src) && match_sym[0]) {
-                IMFAttributes* d_attr = NULL;
-                if (SUCCEEDED(MFCreateAttributes(&d_attr, 2)) && d_attr) {
-                    IMFAttributes_SetGUID(d_attr, &kMF_DevSrcType, &kMF_VidCapGuid);
-                    IMFAttributes_SetString(d_attr, &kMF_VidCapSymLink, match_sym);
-                    MFCreateDeviceSource(d_attr, &src);
-                    IMFAttributes_Release(d_attr);
-                }
-            }
-        }
-    }
-    for (UINT32 i = 0; i < cnt; i++) IMFActivate_Release(acts[i]);
-    CoTaskMemFree(acts);
-    CAM_DBG("[cam] match=%d activate hr=%08lx src=%p\n", match_idx, (unsigned long)hr, (void*)src);
-    if (!src) {
-        *out_hr = (match_idx < 0) ? MF_E_NOT_FOUND : (FAILED(hr) ? hr : E_FAIL);
-        return false;
-    }
-
-    IMFAttributes* sr_attr = NULL;
-    MFCreateAttributes(&sr_attr, 1);
-    if (sr_attr) IMFAttributes_SetUINT32(sr_attr, &kMF_SrVidProc, use_vp ? 1u : 0u);
-    IMFSourceReader* reader = NULL;
-    hr = MFCreateSourceReaderFromMediaSource(src, sr_attr, &reader);
-    if (sr_attr) IMFAttributes_Release(sr_attr);
-    CAM_DBG("[cam] reader hr=%08lx\n", (unsigned long)hr);
-    *out_hr = hr;
-    if (FAILED(hr) || !reader) {
-        IMFMediaSource_Shutdown(src);
-        IMFMediaSource_Release(src);
-        return false;
-    }
-
-    cam_set_mode(dev_id, reader, use_vp, v);
-    pix->w = 1280u; pix->h = 720u; pix->stride = 1280 * 4; pix->sub = kMF_VidRGB32;
-    cam_read_media_info(reader, pix);
-    *out_src    = src;
-    *out_reader = reader;
-    return true;
-}
-
-/* YUV to RGB, 14-bit fixed point; chroma comes multiplied by 8 */
-typedef struct YuvK { int y0, ky, rv, gu, gv, bu; } YuvK;
-
-/* A camera that does not say how its colours are coded: Rec. 709 from 720 lines up, 601 below, limited range
-   (what Windows itself assumes, so both ways of opening a camera give the same picture) */
-static YuvK cam_yuv_k(UINT32 h, UINT32 matrix, UINT32 range) {
-    if (matrix < 1u || matrix > 5u) matrix = h >= 720u ? 1u : 2u;
-    double kr = matrix == 2u ? 0.299 : matrix == 3u ? 0.212 : matrix >= 4u ? 0.2627 : 0.2126;
-    double kb = matrix == 2u ? 0.114 : matrix == 3u ? 0.087 : matrix >= 4u ? 0.0593 : 0.0722;
-    double kg = 1.0 - kr - kb;
-    bool full = range == 1u;
-    double ys = full ? 1.0 : 255.0 / 219.0, cs = full ? 1.0 : 255.0 / 224.0;
-    YuvK k;
-    k.y0 = full ? 0 : 16;
-    k.ky = (int)lround(ys * 16384.0);
-    k.rv = (int)lround(cs * 2.0 * (1.0 - kr) * 2048.0);
-    k.bu = (int)lround(cs * 2.0 * (1.0 - kb) * 2048.0);
-    k.gu = (int)lround(cs * 2.0 * (1.0 - kb) * kb / kg * 2048.0);
-    k.gv = (int)lround(cs * 2.0 * (1.0 - kr) * kr / kg * 2048.0);
-    return k;
-}
-
-#define CAM_MAX_W 8192
-
-/* cu, cv: chroma of each pixel pair times 4 (one more after the last), centred on the even pixel */
-static void cam_yuv_row(const YuvK* kk, const uint8_t* restrict y, const int16_t* restrict cu, const int16_t* restrict cv,
-                        uint32_t* restrict d, int w) {
-    const YuvK k = *kk;
-    int n = w / 2;
-    for (int i = 0; i < n; i++) {
-        int u0 = 2 * cu[i], v0 = 2 * cv[i], u1 = cu[i] + cu[i + 1], v1 = cv[i] + cv[i + 1];
-        int a = (y[2 * i] - k.y0) * k.ky + 8192, b = (y[2 * i + 1] - k.y0) * k.ky + 8192;
-        int r0 = (a + k.rv * v0) >> 14, g0 = (a - k.gu * u0 - k.gv * v0) >> 14, b0 = (a + k.bu * u0) >> 14;
-        int r1 = (b + k.rv * v1) >> 14, g1 = (b - k.gu * u1 - k.gv * v1) >> 14, b1 = (b + k.bu * u1) >> 14;
-        r0 = r0 < 0 ? 0 : r0; r0 = r0 > 255 ? 255 : r0;
-        g0 = g0 < 0 ? 0 : g0; g0 = g0 > 255 ? 255 : g0;
-        b0 = b0 < 0 ? 0 : b0; b0 = b0 > 255 ? 255 : b0;
-        r1 = r1 < 0 ? 0 : r1; r1 = r1 > 255 ? 255 : r1;
-        g1 = g1 < 0 ? 0 : g1; g1 = g1 > 255 ? 255 : g1;
-        b1 = b1 < 0 ? 0 : b1; b1 = b1 > 255 ? 255 : b1;
-        d[2 * i]     = 0xFF000000u | (uint32_t)r0 << 16 | (uint32_t)g0 << 8 | (uint32_t)b0;
-        d[2 * i + 1] = 0xFF000000u | (uint32_t)r1 << 16 | (uint32_t)g1 << 8 | (uint32_t)b1;
-    }
-    if ((w & 1) && w > 1) d[w - 1] = d[w - 2];
-}
-
-static void cam_yuy2_to_bgra(const YuvK* k, const uint8_t* src, int src_stride, uint8_t* dst, int w, int h) {
-    uint8_t y[CAM_MAX_W];
-    int16_t cu[CAM_MAX_W / 2 + 1], cv[CAM_MAX_W / 2 + 1];
-    if (w < 2 || w > CAM_MAX_W) return;
-    int n = w / 2;
-    for (int r = 0; r < h; r++) {
-        const uint8_t* s = src + (size_t)r * (size_t)src_stride;
-        for (int i = 0; i < n; i++) {
-            y[2 * i]     = s[4 * i];
-            y[2 * i + 1] = s[4 * i + 2];
-            cu[i] = (int16_t)(4 * (s[4 * i + 1] - 128));
-            cv[i] = (int16_t)(4 * (s[4 * i + 3] - 128));
-        }
-        cu[n] = cu[n - 1];
-        cv[n] = cv[n - 1];
-        cam_yuv_row(k, y, cu, cv, (uint32_t*)(void*)(dst + (size_t)r * (size_t)w * 4u), w);
-    }
-}
-
-/* A chroma row lies between two rows of luma: three parts of the nearer one and one of the next */
-static void cam_nv12_planes(const YuvK* k, const uint8_t* src, const uint8_t* uvp, int src_stride, uint8_t* dst, int w, int h) {
-    int16_t cu[CAM_MAX_W / 2 + 1], cv[CAM_MAX_W / 2 + 1];
-    if (w < 2 || w > CAM_MAX_W) return;
-    int n = w / 2, rows = h / 2;
-    for (int r = 0; r < h; r++) {
-        int near_r = r >> 1, far_r = (r & 1) ? near_r + 1 : near_r - 1;
-        if (near_r > rows - 1) near_r = rows - 1;
-        if (far_r < 0) far_r = 0;
-        if (far_r > rows - 1) far_r = rows - 1;
-        const uint8_t* a = uvp + (size_t)near_r * (size_t)src_stride;
-        const uint8_t* b = uvp + (size_t)far_r * (size_t)src_stride;
-        for (int i = 0; i < n; i++) {
-            cu[i] = (int16_t)(3 * a[2 * i] + b[2 * i] - 512);
-            cv[i] = (int16_t)(3 * a[2 * i + 1] + b[2 * i + 1] - 512);
-        }
-        cu[n] = cu[n - 1];
-        cv[n] = cv[n - 1];
-        cam_yuv_row(k, src + (size_t)r * (size_t)src_stride, cu, cv, (uint32_t*)(void*)(dst + (size_t)r * (size_t)w * 4u), w);
-    }
-}
-
-static void cam_nv12_to_bgra(const YuvK* k, const uint8_t* src, int src_stride, uint8_t* dst, int w, int h) {
-    cam_nv12_planes(k, src, src + (size_t)src_stride * (size_t)h, src_stride, dst, w, h);
-}
-
-static void cam_rgb24_to_bgra(const uint8_t* src, int src_stride, uint8_t* dst, int w, int h, bool bottom_up) {
-    for (int y = 0; y < h; y++) {
-        const uint8_t* sp = bottom_up ? (src + (size_t)(h - 1 - y) * (size_t)src_stride)
-                                      : (src + (size_t)y * (size_t)src_stride);
-        uint8_t* dp = dst + (size_t)y * (size_t)w * 4u;
-        for (int x = 0; x < w; x++, sp += 3, dp += 4) {
-            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
-        }
-    }
-}
-
-static void cam_copy_bgra_opaque(const uint8_t* src, int src_stride, uint8_t* dst, int w, int h, bool bottom_up) {
-    for (int y = 0; y < h; y++) {
-        const uint32_t* sp = (const uint32_t*)(bottom_up ? (src + (size_t)(h - 1 - y) * (size_t)src_stride)
-                                                         : (src + (size_t)y * (size_t)src_stride));
-        uint32_t* dp = (uint32_t*)(dst + (size_t)y * (size_t)w * 4u);
-        for (int x = 0; x < w; x++) dp[x] = sp[x] | 0xFF000000u;
-    }
-}
-
-/* The camera runs in this mode now; ctls: the controls it has (0: as noted before) */
-static void cam_note_open(const wchar_t* dev_id, const CamPix* p, uint32_t ctls) {
-    cam_cache_set_dims(dev_id, p->w, p->h);
-    cam_use_lock();
-    CamUseEntry* e = cam_use_find(dev_id, true);
-    if (e) {
-        CamMode m = { (uint16_t)p->w, (uint16_t)p->h, p->mfps, cam_fmt_of(&p->sub) };
-        e->now = m;
-        if (ctls) e->ctls = ctls;
-    }
-    LeaveCriticalSection(&g_cam_use_lock);
-}
-
-static DWORD WINAPI cam_worker_proc(LPVOID param) {
-    AsyncSrc* c = (AsyncSrc*)param;
-    if (c->prev) {
-        WaitForSingleObject(c->prev, 4000);
-        CloseHandle(c->prev);
-        c->prev = NULL;
-    }
-    HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    HRESULT hr_mf  = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-    DibSurf local = {0};
-
-    if (SUCCEEDED(hr_mf)) {
-        wchar_t target_id[256];
-        wcsncpy(target_id, c->dev_id, 255);
-        target_id[255] = L'\0';
-        int   attempt    = 0;         /* way of opening it: kept while it delivers pictures, the next one after a failure */
-        bool  black_done = false;
-        float want[RATA_SRC_V];
-        LONG  want_gen   = 0;
-        DWORD backoff_ms = 250u;
-        int   open_fails = 0;
-
-        while (!cam_over(c)) {
-            /* After a camera drops out (e.g. iVCam losing Wi-Fi) the process can keep a
-             * stale Frame Server session: the device still enumerates but activation
-             * fails with HRESULT_FROM_WIN32(ERROR_NOT_FOUND) forever, while a fresh
-             * process opens it fine. Every few failures, fully restart Media Foundation
-             * on this thread (this worker is the only long-lived MFStartup holder). */
-            if (open_fails > 0 && (open_fails % 3) == 0) {
-                MFShutdown();
-                hr_mf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-                if (FAILED(hr_mf)) break;
-            }
-            IMFMediaSource*  src    = NULL;
-            IMFSourceReader* reader = NULL;
-            CamPix pix;
-            float  have[RATA_SRC_V];
-            memset(&pix, 0, sizeof(pix));
-            memset(have, 0, sizeof(have));
-            bool   use_vp = ((attempt & 1) == 0);
-            bool   prefer_devsrc = ((attempt & 2) != 0);
-            EnterCriticalSection(&c->lock);
-            memcpy(want, c->want, sizeof(want));
-            want_gen = c->want_gen;
-            LeaveCriticalSection(&c->lock);
-
-            HRESULT open_hr = S_OK;
-            if (!cam_open_source(target_id, use_vp, prefer_devsrc, want, &src, &reader, &pix, &open_hr)) {
-                CAM_DBG("[cam] open failed (attempt %d) hr=%08lx\n", attempt, (unsigned long)open_hr);
-                InterlockedExchange(&c->err, (LONG)open_hr);
-                if (open_hr != MF_E_NOT_FOUND) attempt++;   /* not plugged in: the way it was opened is not to blame */
-                /* Back off exponentially (250 ms .. 4 s): re-enumerating and activating a
-                 * busy or disconnected camera every 150 ms kept Wi-Fi cameras (iVCam)
-                 * renegotiating and starved the device. Wake early on stop. */
-                for (DWORD waited = 0; waited < backoff_ms && !cam_over(c); waited += 50u) {
-                    Sleep(50);
-                }
-                if (backoff_ms < 4000u) backoff_ms *= 2u;
-                open_fails++;
-                continue;
-            }
-            open_fails = 0;
-            CAM_DBG("[cam] opened vp=%d devsrc=%d %ux%u stride=%d sub=%08lx\n", use_vp, prefer_devsrc,
-                    pix.w, pix.h, pix.stride, (unsigned long)pix.sub.Data1);
-            cam_use_mark_open(target_id, true);
-            cam_note_open(target_id, &pix, cam_apply_ctls(src, want, have));
-            YuvK  yuv = cam_yuv_k(pix.h, pix.matrix, pix.range);
-            bool  remode = false, next_way = false;
-            DWORD last_smp_ms = GetTickCount();
-            bool  saw_nonzero = false;
-            bool  got_frame   = false;
-            int   zero_frames = 0;
-
-            while (!cam_over(c)) {
-                if (InterlockedCompareExchange(&c->want_gen, 0, 0) != want_gen) {
-                    float old[3] = { want[0], want[1], want[2] };
-                    EnterCriticalSection(&c->lock);
-                    memcpy(want, c->want, sizeof(want));
-                    want_gen = c->want_gen;
-                    LeaveCriticalSection(&c->lock);
-                    if (memcmp(old, want, sizeof(old)) != 0) { remode = true; break; }    /* another mode: open it again */
-                    cam_apply_ctls(src, want, have);
-                }
-                IMFSample* smp = NULL;
-                DWORD fl = 0; LONGLONG ts = 0;
-                HRESULT hr = IMFSourceReader_ReadSample(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                                                        0, NULL, &fl, &ts, &smp);
-                if (FAILED(hr) || (fl & MF_SOURCE_READERF_ENDOFSTREAM)) {
-                    CAM_DBG("[cam] read end hr=%08lx fl=%lx\n", (unsigned long)hr, (unsigned long)fl);
-                    if (smp) IMFSample_Release(smp);
-                    break;
-                }
-                if (fl & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-                    cam_read_media_info(reader, &pix);
-                    yuv = cam_yuv_k(pix.h, pix.matrix, pix.range);
-                    cam_note_open(target_id, &pix, 0);
-                }
-                if (!smp) {
-                    /* Stream ticks / gaps: Wi-Fi cameras routinely stall for a second or two.
-                     * Tearing the device down after ~1 s (as before) forced iVCam to reconnect
-                     * to the phone again and again; only give up after a long silence. */
-                    if ((DWORD)(GetTickCount() - last_smp_ms) > 8000u) break;
-                    Sleep(15);
-                    continue;
-                }
-                last_smp_ms = GetTickCount();
-                LONG64 taken = cam_sample_qpc(smp, ts, qpc_now());
-                if (!got_frame) { got_frame = true; backoff_ms = 250u; InterlockedExchange(&c->err, 0); }
-
-                IMFMediaBuffer* buf = NULL;
-                if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(smp, &buf)) && buf) {
-                    int iw = (int)pix.w, ih = (int)pix.h, stride = pix.stride;
-                    bool decoded = false;
-                    if (iw >= 16 && ih >= 16 && dib_ensure(&local, iw, ih)) {
-                        IMF2DBuffer* b2d = NULL;
-                        BYTE* sptr = NULL;
-                        LONG  spitch = 0;
-                        bool is_rgb32 = (memcmp(&pix.sub, &kMF_VidRGB32,  sizeof(GUID)) == 0 ||
-                                         memcmp(&pix.sub, &kMF_VidARGB32, sizeof(GUID)) == 0);
-                        bool is_yuy2  = (memcmp(&pix.sub, &kMF_VidYUY2,   sizeof(GUID)) == 0);
-                        bool is_nv12  = (memcmp(&pix.sub, &kMF_VidNV12,   sizeof(GUID)) == 0);
-                        bool is_rgb24 = (memcmp(&pix.sub, &kMF_VidRGB24,  sizeof(GUID)) == 0);
-                        if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &kIID_IMF2DBuffer, (void**)&b2d)) && b2d) {
-                            if (SUCCEEDED(IMF2DBuffer_Lock2D(b2d, &sptr, &spitch)) && sptr) {
-                                int abs_sp = (spitch < 0) ? (int)(-spitch) : (int)spitch;
-                                /* Lock2D returns the TOP row; with a negative pitch (bottom-up)
-                                 * the other rows live at lower addresses. The RGB helpers expect
-                                 * the lowest-address row plus a positive stride and flip
-                                 * themselves, so rebase instead of reading past the buffer. */
-                                const BYTE* low_ptr = (spitch < 0) ? (sptr + (ptrdiff_t)(ih - 1) * (ptrdiff_t)spitch) : sptr;
-                                if (is_rgb32 && abs_sp >= iw * 4) {
-                                    cam_copy_bgra_opaque(low_ptr, abs_sp, local.px, iw, ih, spitch < 0);
-                                    decoded = true;
-                                } else if (is_yuy2 && abs_sp >= iw * 2 && spitch > 0) {
-                                    cam_yuy2_to_bgra(&yuv, sptr, abs_sp, local.px, iw, ih);
-                                    decoded = true;
-                                } else if (is_nv12 && abs_sp >= iw && spitch > 0) {
-                                    cam_nv12_to_bgra(&yuv, sptr, abs_sp, local.px, iw, ih);
-                                    decoded = true;
-                                } else if (is_rgb24 && abs_sp >= iw * 3) {
-                                    cam_rgb24_to_bgra(low_ptr, abs_sp, local.px, iw, ih, spitch < 0);
-                                    decoded = true;
-                                }
-                                IMF2DBuffer_Unlock2D(b2d);
-                            }
-                            IMF2DBuffer_Release(b2d);
-                        }
-                        if (!decoded) {
-                            DWORD cur_len = 0;
-                            if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &sptr, NULL, &cur_len)) && sptr) {
-                                int abs_st = (stride < 0) ? -stride : stride;
-                                if (is_yuy2) {
-                                    if (abs_st < iw * 2) abs_st = iw * 2;
-                                    if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
-                                        cam_yuy2_to_bgra(&yuv, sptr, abs_st, local.px, iw, ih);
-                                        decoded = true;
-                                    }
-                                } else if (is_nv12) {
-                                    if (abs_st < iw) abs_st = iw;
-                                    if ((size_t)abs_st * (size_t)(ih * 3 / 2) <= (size_t)cur_len) {
-                                        cam_nv12_to_bgra(&yuv, sptr, abs_st, local.px, iw, ih);
-                                        decoded = true;
-                                    }
-                                } else if (is_rgb24) {
-                                    if (abs_st < iw * 3) abs_st = iw * 3;
-                                    if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
-                                        cam_rgb24_to_bgra(sptr, abs_st, local.px, iw, ih, stride < 0);
-                                        decoded = true;
-                                    }
-                                } else {
-                                    if (abs_st < iw * 4) abs_st = iw * 4;
-                                    if ((size_t)abs_st * (size_t)ih <= (size_t)cur_len) {
-                                        cam_copy_bgra_opaque(sptr, abs_st, local.px, iw, ih, stride < 0);
-                                        decoded = true;
-                                    }
-                                }
-                                IMFMediaBuffer_Unlock(buf);
-                            }
-                        }
-                        bool retry_mode = false;
-                        if (decoded) {
-                            EnterCriticalSection(&c->lock);
-                            if (dib_ensure(&c->ready, iw, ih)) {
-                                memcpy(c->ready.px, local.px, (size_t)iw * (size_t)ih * 4u);
-                                c->ready_valid = true;
-                            }
-                            LeaveCriticalSection(&c->lock);
-                            async_note_frame(c, taken);
-                            LARGE_INTEGER fq;
-                            QueryPerformanceFrequency(&fq);
-                            LONG lag = (LONG)((qpc_now() - taken) * 1000000 / fq.QuadPart), cnt = c->lag_n;
-                            InterlockedExchange(&c->lag_us, c->lag_us + (lag - c->lag_us) / (cnt < 60 ? cnt + 1 : 60));
-                            if (cnt < 1000) InterlockedIncrement(&c->lag_n);
-                            if (!saw_nonzero) {
-                                size_t total_px = (size_t)iw * (size_t)ih;
-                                size_t step_px  = (total_px > 1024u) ? (total_px / 1024u) : 1u;
-                                const uint32_t* p32 = (const uint32_t*)local.px;
-                                for (size_t pi = 0; pi < total_px; pi += step_px) {
-                                    if ((p32[pi] & 0x00FFFFFFu) > 0x060606u) { saw_nonzero = true; break; }
-                                }
-                                /* Virtual/Wi-Fi cameras send black frames while they connect.
-                                 * Try the alternate pipeline only once, after ~3 s of black. */
-                                if (!saw_nonzero && ++zero_frames >= 90 && !black_done) {
-                                    retry_mode = black_done = true;
-                                }
-                            }
-                        }
-                        if (retry_mode) {
-                            next_way = true;
-                            IMFMediaBuffer_Release(buf);
-                            IMFSample_Release(smp);
-                            break;
-                        }
-                    }
-                    IMFMediaBuffer_Release(buf);
-                }
-                IMFSample_Release(smp);
-            }
-            IMFSourceReader_Release(reader);
-            IMFMediaSource_Shutdown(src);
-            IMFMediaSource_Release(src);
-            cam_use_mark_open(target_id, false);
-            /* A camera that worked comes back the same way, with the same colours */
-            if ((!got_frame || next_way) && !remode) attempt++;
-            if (!remode && !cam_over(c)) {
-                DWORD pause_ms = got_frame ? 300u : backoff_ms;
-                for (DWORD waited = 0; waited < pause_ms && !cam_over(c); waited += 50u) {
-                    Sleep(50);
-                }
-                if (!got_frame && backoff_ms < 4000u) backoff_ms *= 2u;
-            }
-        }
-        if (SUCCEEDED(hr_mf)) MFShutdown();
-    }
-
-    dib_free(&local);
-    if (SUCCEEDED(hr_com)) CoUninitialize();
-    InterlockedExchange(&c->stop, 1);      /* whoever still shows it starts another worker */
-    async_src_release(c);
-    return 0;
-}
-
-/* ---- What another computer of a shared workspace sends: like a camera, with its own decoder ---- */
-typedef struct NetPic { AsyncSrc* a; DibSurf local; } NetPic;
-
 static void net_pic(void* user, const RataH264Pic* p) {
     NetPic* n = (NetPic*)user;
     AsyncSrc* a = n->a;
@@ -2678,670 +1742,6 @@ static DWORD WINAPI med_worker_proc(LPVOID param) {
     return 0;
 }
 
-/* Attaches c to the camera and hands it the settings of the layer when they change. Two views may show one
- * camera with different settings: the last change counts, they do not fight over it. */
-static void ensure_cam_async(RataScreenCap* c, const RataLayoutLayer* l) {
-    if (c->cam && InterlockedCompareExchange(&c->cam->stop, 0, 0)) stop_cam_async(c);
-    if (!c->cam) {
-        bool fresh = false;
-        c->cam = cam_attach(l->dev_id, &fresh);
-        if (!c->cam) return;
-        c->frames_async -= InterlockedCompareExchange(&c->cam->frames, 0, 0);   /* frames from before do not count */
-        bool asks = l->src_v[0] != 0.0f || l->src_v[1] != 0.0f || l->src_v[2] != 0.0f;
-        for (int k = 0; k < RATA_CAMC_COUNT; k++) asks = asks || l->src_v[RATA_CAM_CTL + 2 * k] >= 0.5f;
-        c->cam_set = !fresh && !asks;                 /* nothing of its own: the camera stays as the others have it */
-        memcpy(c->cam_v, l->src_v, sizeof(c->cam_v));
-    }
-    if (c->cam_set && memcmp(c->cam_v, l->src_v, sizeof(c->cam_v)) == 0) return;
-    memcpy(c->cam_v, l->src_v, sizeof(c->cam_v));
-    c->cam_set = true;
-    EnterCriticalSection(&c->cam->lock);
-    if (memcmp(c->cam->want, l->src_v, sizeof(c->cam->want)) != 0) {
-        memcpy(c->cam->want, l->src_v, sizeof(c->cam->want));
-        c->cam->want_gen++;
-    }
-    LeaveCriticalSection(&c->cam->lock);
-}
-
-/* ---- Drawn sources --------------------------------------------------------------------------
- * An image file, a color or a text, drawn once on a worker whenever its settings (or the file)
- * change: BGRA with straight alpha. */
-#define DRAWN_MAX_SIDE 8192
-#define DRAWN_MAX_PX   16000000.0      /* a larger image is reduced to this when it is read */
-
-static void hsv_rgb(const float* v, float* rgb) {
-    float h = fmodf(v[0], 360.0f) / 60.0f, s = v[1] * 0.01f, b = v[2] * 0.01f;
-    for (int i = 0; i < 3; i++) {
-        float k = fmodf((i == 0 ? 5.0f : i == 1 ? 3.0f : 1.0f) + h, 6.0f), m = k < 4.0f - k ? k : 4.0f - k;
-        m = m < 0.0f ? 0.0f : m > 1.0f ? 1.0f : m;
-        rgb[i] = b - b * s * m;
-    }
-}
-
-static uint32_t pack_bgra(const float* rgb, float a) {
-    uint32_t c[4];
-    for (int i = 0; i < 4; i++) {
-        float f = i < 3 ? rgb[i] : a;
-        c[i] = (uint32_t)((f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f) * 255.0f + 0.5f);
-    }
-    return c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2];
-}
-
-static bool draw_color(const float* v, DibSurf* d, bool* opaque) {
-    int w = (int)lroundf(v[RATA_COL_W]), h = (int)lroundf(v[RATA_COL_HT]), fill = (int)v[RATA_COL_FILL];
-    if (!dib_ensure(d, w, h)) return false;
-    w = d->w;
-    h = d->h;
-    float c0[4], c1[4];
-    hsv_rgb(&v[RATA_COL_H], c0);
-    hsv_rgb(&v[RATA_COL_H2], c1);
-    c0[3] = v[RATA_COL_A] * 0.01f;
-    c1[3] = v[RATA_COL_A2] * 0.01f;
-    *opaque = c0[3] >= 1.0f && (fill == RATA_COLF_SOLID || c1[3] >= 1.0f);
-    uint32_t* px = (uint32_t*)(void*)d->px;
-    if (fill == RATA_COLF_SOLID) {
-        uint32_t p = pack_bgra(c0, c0[3]);
-        for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++) px[i] = p;
-        return true;
-    }
-    float ang = v[RATA_COL_ANGLE] * 3.14159265f / 180.0f, dx = sinf(ang), dy = -cosf(ang);   /* 0 = up, clockwise */
-    float len = fabsf(dx) * (float)w + fabsf(dy) * (float)h, rr = 0.5f * sqrtf((float)w * (float)w + (float)h * (float)h);
-    for (int y = 0; y < h; y++) {
-        float ky = (float)y + 0.5f - 0.5f * (float)h;
-        for (int x = 0; x < w; x++) {
-            float kx = (float)x + 0.5f - 0.5f * (float)w;
-            float t = fill == RATA_COLF_LINEAR ? (kx * dx + ky * dy) / len + 0.5f : sqrtf(kx * kx + ky * ky) / rr;
-            t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
-            float a = c0[3] + (c1[3] - c0[3]) * t, wa = c0[3] * (1.0f - t), wb = c1[3] * t, rgb[3];
-            /* less than a step of noise: no bands in a slow gradient */
-            uint32_t q = (uint32_t)x * 0x9E3779B1u ^ (uint32_t)y * 0x85EBCA77u;
-            q = (q ^ q >> 15) * 0x2C1B3C6Du;
-            float nz = ((float)(q >> 16) / 65536.0f - 0.5f) / 255.0f;
-            for (int i = 0; i < 3; i++) rgb[i] = (a > 0.0f ? (c0[i] * wa + c1[i] * wb) / a : c0[i]) + nz;
-            px[(size_t)y * (size_t)w + (size_t)x] = pack_bgra(rgb, a);
-        }
-    }
-    return true;
-}
-
-/* Text: laid out and drawn TXT_SS times larger with one bit per pixel, so a pixel of the picture gets one of
- * TXT_SS * TXT_SS + 1 coverages and the letters stand exactly where they belong at any size */
-#define TXT_SS    8
-#define TXT_LINES 64
-typedef struct TextLay {
-    HDC     dc;
-    HFONT   font, old;
-    wchar_t s[256];
-    int     n, at[TXT_LINES], len[TXT_LINES], lw[TXT_LINES];   /* lines: start, length, width (large pixels) */
-    int     step, margin;                                       /* large pixels */
-    int     w, h;                                               /* size of the picture */
-} TextLay;
-
-static void text_close(TextLay* t) {
-    if (t->dc) {
-        if (t->old) SelectObject(t->dc, t->old);
-        DeleteDC(t->dc);
-    }
-    if (t->font) DeleteObject(t->font);
-    t->dc   = NULL;
-    t->font = NULL;
-}
-
-static bool text_open(TextLay* t, const wchar_t* dev_id, const float* v) {
-    memset(t, 0, sizeof(*t));
-    const wchar_t* f = dev_id + 4;
-    const wchar_t* bar = wcschr(f, L'|');
-    const wchar_t* txt = bar ? bar + 1 : f;
-    LOGFONTW lf;
-    memset(&lf, 0, sizeof(lf));
-    wcscpy(lf.lfFaceName, L"Segoe UI");
-    if (bar && bar > f && bar - f < LF_FACESIZE) {
-        memcpy(lf.lfFaceName, f, (size_t)(bar - f) * sizeof(wchar_t));
-        lf.lfFaceName[bar - f] = 0;
-    }
-    float size = v[RATA_TXT_SIZE];
-    lf.lfHeight  = -(LONG)lroundf(size * TXT_SS);
-    lf.lfWeight  = v[RATA_TXT_BOLD] >= 0.5f ? FW_BOLD : FW_NORMAL;
-    lf.lfItalic  = v[RATA_TXT_ITALIC] >= 0.5f;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfQuality = NONANTIALIASED_QUALITY;
-    lf.lfOutPrecision = OUT_OUTLINE_PRECIS;
-    t->dc   = CreateCompatibleDC(NULL);
-    t->font = CreateFontIndirectW(&lf);
-    if (!t->dc || !t->font) { text_close(t); return false; }
-    t->old = (HFONT)SelectObject(t->dc, t->font);
-    SetTextCharacterExtra(t->dc, (int)lroundf(v[RATA_TXT_SPACING] * 0.01f * size * TXT_SS));
-
-    int wrap = (int)lroundf(v[RATA_TXT_WRAP] * TXT_SS), wide = 0, p = 0;
-    while (t->n < TXT_LINES) {
-        int a = p;
-        const wchar_t* nl = wcsstr(txt, L"\\n");
-        size_t part = nl ? (size_t)(nl - txt) : wcslen(txt);
-        memcpy(t->s + p, txt, part * sizeof(wchar_t));
-        p += (int)part;
-        while (t->n < TXT_LINES) {
-            SIZE e = { 0, 0 };
-            int  left = p - a, fit = left;
-            if (wrap > 0 && left > 0 && GetTextExtentExPointW(t->dc, t->s + a, left, wrap, &fit, NULL, &e) && fit < left) {
-                int b = fit;
-                while (b > 0 && t->s[a + b] != L' ') b--;      /* at the last space that fits, or inside a word that does not */
-                if (b > 0) fit = b;
-                if (fit < 1) fit = 1;
-                if (fit < left && t->s[a + fit] >= 0xDC00 && t->s[a + fit] <= 0xDFFF) fit++;   /* not inside a pair */
-            }
-            int next = a + fit;
-            while (next < p && t->s[next] == L' ') next++;
-            GetTextExtentPoint32W(t->dc, t->s + a, fit, &e);
-            t->at[t->n]  = a;
-            t->len[t->n] = fit;
-            t->lw[t->n]  = e.cx;
-            if (e.cx > wide) wide = e.cx;
-            t->n++;
-            a = next;
-            if (a >= p) break;
-        }
-        if (!nl) break;
-        txt = nl + 2;
-    }
-    TEXTMETRICW tm;
-    memset(&tm, 0, sizeof(tm));
-    GetTextMetricsW(t->dc, &tm);
-    t->step   = (int)lroundf((float)tm.tmHeight * v[RATA_TXT_LINE] * 0.01f);
-    t->margin = (int)lroundf((v[RATA_TXT_PAD] + v[RATA_TXT_OUTLINE]) * TXT_SS) + (v[RATA_TXT_ITALIC] >= 0.5f ? (int)tm.tmHeight / 10 : 0);
-    if (t->margin < TXT_SS) t->margin = TXT_SS;
-    t->w = (wide + 2 * t->margin + TXT_SS - 1) / TXT_SS;
-    t->h = ((int)tm.tmHeight + (t->n - 1) * t->step + 2 * t->margin + TXT_SS - 1) / TXT_SS;
-    t->w = t->w < 16 ? 16 : t->w > DRAWN_MAX_SIDE ? DRAWN_MAX_SIDE : t->w;
-    t->h = t->h < 16 ? 16 : t->h > DRAWN_MAX_SIDE ? DRAWN_MAX_SIDE : t->h;
-    return true;
-}
-
-static void text_lines(const TextLay* t, int align, int oy) {
-    for (int i = 0; i < t->n; i++) {
-        int free_w = t->w * TXT_SS - 2 * t->margin - t->lw[i];
-        int x = t->margin + (align == 0 ? 0 : align == 1 ? free_w / 2 : free_w);
-        TextOutW(t->dc, x, t->margin + i * t->step - oy, t->s + t->at[i], t->len[i]);
-    }
-}
-
-/* Coverage (0..1) of the corner-rounded rectangle w x h at a pixel */
-static float round_cover(int x, int y, int w, int h, float r) {
-    if (r < 0.5f) return 1.0f;
-    float px = (float)x + 0.5f, py = (float)y + 0.5f;
-    float dx = px < r ? r - px : px > (float)w - r ? px - ((float)w - r) : 0.0f;
-    float dy = py < r ? r - py : py > (float)h - r ? py - ((float)h - r) : 0.0f;
-    if (dx <= 0.0f || dy <= 0.0f) return 1.0f;
-    float c = r - sqrtf(dx * dx + dy * dy) + 0.5f;
-    return c < 0.0f ? 0.0f : c > 1.0f ? 1.0f : c;
-}
-
-#define TXT_BAND 32
-static bool draw_text(const wchar_t* dev_id, const float* v, DibSurf* d, bool* opaque) {
-    TextLay t;
-    if (!text_open(&t, dev_id, v)) return false;
-    bool ok = dib_ensure(d, t.w, t.h);
-    float fill[3], line[3], back[3], ow = v[RATA_TXT_OUTLINE], fa = v[RATA_TXT_A] * 0.01f, ba = v[RATA_TXT_BACK] * 0.01f;
-    hsv_rgb(&v[RATA_TXT_H], fill);
-    hsv_rgb(&v[RATA_TXT_OH], line);
-    hsv_rgb(&v[RATA_TXT_BH], back);
-    float rad = fminf(v[RATA_TXT_ROUND], 0.5f * (float)(t.w < t.h ? t.w : t.h));
-    int   align = (int)v[RATA_TXT_ALIGN], stride = (t.w + 3) & ~3;
-    struct { BITMAPINFOHEADER h; RGBQUAD c[2]; } bi;
-    memset(&bi, 0, sizeof(bi));
-    bi.h.biSize     = sizeof(bi.h);
-    bi.h.biWidth    = stride * 8;                 /* a byte is one pixel of the picture across */
-    bi.h.biHeight   = -TXT_BAND * TXT_SS;
-    bi.h.biPlanes   = 1;
-    bi.h.biBitCount = 1;
-    bi.c[1].rgbRed = bi.c[1].rgbGreen = bi.c[1].rgbBlue = 255;
-    void*    bits = NULL;
-    HBITMAP  bm  = CreateDIBSection(t.dc, (BITMAPINFO*)(void*)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
-    LOGBRUSH lb  = { BS_SOLID, RGB(255, 255, 255), 0 };
-    HPEN     pen = ow > 0.0f ? ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, (DWORD)lroundf(2.0f * ow * TXT_SS), &lb, 0, NULL) : NULL;
-    uint16_t* cov = (uint16_t*)calloc((size_t)t.w * TXT_BAND * 2u, sizeof(uint16_t));
-    ok = ok && bm && bits && cov;
-    if (ok) {
-        HGDIOBJ obm = SelectObject(t.dc, bm), old_pen = pen ? SelectObject(t.dc, pen) : NULL;
-        size_t  nb = (size_t)stride * TXT_BAND * TXT_SS;
-        SetBkMode(t.dc, TRANSPARENT);
-        SetTextColor(t.dc, RGB(255, 255, 255));
-        for (int y0 = 0; y0 < t.h; y0 += TXT_BAND) {
-            int rows = t.h - y0 < TXT_BAND ? t.h - y0 : TXT_BAND;
-            memset(cov, 0, (size_t)t.w * TXT_BAND * 2u * sizeof(uint16_t));
-            memset(bits, 0, nb);
-            for (int pass = 0; pass < (pen ? 2 : 1); pass++) {   /* the letters, then letters and outline together */
-                if (pass) {
-                    BeginPath(t.dc);
-                    text_lines(&t, align, y0 * TXT_SS);
-                    EndPath(t.dc);
-                    StrokePath(t.dc);
-                } else {
-                    text_lines(&t, align, y0 * TXT_SS);
-                }
-                GdiFlush();
-                for (int y = 0; y < rows * TXT_SS; y++) {
-                    const uint8_t* b = (const uint8_t*)bits + (size_t)y * (size_t)stride;
-                    uint16_t* c = cov + ((size_t)(y / TXT_SS) + (pass ? TXT_BAND : 0)) * (size_t)t.w;
-                    for (int x = 0; x < t.w; x++) {
-                        unsigned q = b[x];                       /* bits set */
-                        q = q - ((q >> 1) & 0x55u);
-                        q = (q & 0x33u) + ((q >> 2) & 0x33u);
-                        c[x] = (uint16_t)(c[x] + ((q + (q >> 4)) & 0x0Fu));
-                    }
-                }
-            }
-            for (int y = 0; y < rows; y++) {
-                uint32_t* px = (uint32_t*)(void*)d->px + (size_t)(y0 + y) * (size_t)d->w;
-                for (int x = 0; x < t.w; x++) {
-                    float cf = (float)cov[(size_t)y * (size_t)t.w + (size_t)x] * (1.0f / 64.0f);
-                    float ca = pen ? (float)cov[(size_t)(y + TXT_BAND) * (size_t)t.w + (size_t)x] * (1.0f / 64.0f) : cf;
-                    float a = ba > 0.0f ? ba * round_cover(x, y0 + y, t.w, t.h, rad) : 0.0f, la = ca * fa, rgb[3];
-                    float mix = pen ? cf : 1.0f;             /* the edge of a letter shows its outline, not what is behind */
-                    for (int i = 0; i < 3; i++) rgb[i] = back[i] * a * (1.0f - la) + (line[i] * (1.0f - mix) + fill[i] * mix) * la;
-                    a = a + la - a * la;
-                    for (int i = 0; i < 3; i++) rgb[i] = a > 0.0f ? rgb[i] / a : fill[i];
-                    px[x] = pack_bgra(rgb, a);
-                }
-            }
-        }
-        if (pen) SelectObject(t.dc, old_pen);
-        SelectObject(t.dc, obm);
-    }
-    if (pen) DeleteObject(pen);
-    if (bm)  DeleteObject(bm);
-    free(cov);
-    text_close(&t);
-    *opaque = ba >= 1.0f && rad < 0.5f;
-    return ok;
-}
-
-/* Image files, through the decoders of Windows. d NULL: only the size it will have. */
-static bool draw_image(const wchar_t* path, DibSurf* d, bool* opaque, uint32_t* out_w, uint32_t* out_h) {
-    IWICImagingFactory*      fac = NULL;
-    IWICBitmapDecoder*       dec = NULL;
-    IWICBitmapFrameDecode*   fr  = NULL;
-    IWICMetadataQueryReader* mq  = NULL;
-    bool ok = false;
-    UINT w = 0, h = 0, turn = 1;
-    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void**)&fac)) || !fac) return false;
-    if (SUCCEEDED(IWICImagingFactory_CreateDecoderFromFilename(fac, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) && dec &&
-        SUCCEEDED(IWICBitmapDecoder_GetFrame(dec, 0, &fr)) && fr && SUCCEEDED(IWICBitmapFrameDecode_GetSize(fr, &w, &h)) && w && h) {
-        if (SUCCEEDED(IWICBitmapFrameDecode_GetMetadataQueryReader(fr, &mq)) && mq) {     /* a photo may lie on its side */
-            static const wchar_t* const kQ[2] = { L"/app1/ifd/{ushort=274}", L"/ifd/{ushort=274}" };
-            for (int i = 0; i < 2; i++) {
-                PROPVARIANT pv;
-                memset(&pv, 0, sizeof(pv));
-                if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(mq, kQ[i], &pv)) && pv.vt == VT_UI2 && pv.uiVal >= 1 && pv.uiVal <= 8) turn = pv.uiVal;
-                PropVariantClear(&pv);
-            }
-            IWICMetadataQueryReader_Release(mq);
-        }
-        double k = 1.0, side = (double)(w > h ? w : h), area = (double)w * (double)h;
-        if (side > DRAWN_MAX_SIDE)       k = DRAWN_MAX_SIDE / side;
-        if (area * k * k > DRAWN_MAX_PX) k = sqrt(DRAWN_MAX_PX / area);
-        UINT sw = k < 1.0 ? (UINT)(w * k) : w, sh = k < 1.0 ? (UINT)(h * k) : h;
-        sw = sw ? sw : 1u;
-        sh = sh ? sh : 1u;
-        bool lies = turn >= 5u;
-        *out_w = lies ? sh : sw;
-        *out_h = lies ? sw : sh;
-        ok = true;
-        if (d) {
-            IWICBitmapSource* s = (IWICBitmapSource*)fr;      /* the last step of the chain; every step holds the one before */
-            IWICBitmapFrameDecode_AddRef(fr);
-            IWICFormatConverter* cv = NULL;
-            ok = SUCCEEDED(IWICImagingFactory_CreateFormatConverter(fac, &cv)) && cv &&
-                 SUCCEEDED(IWICFormatConverter_Initialize(cv, s, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom));
-            if (ok)      { IWICBitmapSource_Release(s); s = (IWICBitmapSource*)cv; }
-            else if (cv) IWICFormatConverter_Release(cv);
-            /* Colors of another space (a phone photo in Display P3) as sRGB */
-            IWICColorContext *cs = NULL, *cd = NULL;
-            IWICColorTransform* ct = NULL;
-            UINT nc = 0;
-            if (ok && SUCCEEDED(IWICImagingFactory_CreateColorContext(fac, &cs)) && SUCCEEDED(IWICImagingFactory_CreateColorContext(fac, &cd)) &&
-                SUCCEEDED(IWICBitmapFrameDecode_GetColorContexts(fr, 1, &cs, &nc)) && nc >= 1u &&
-                SUCCEEDED(IWICColorContext_InitializeFromExifColorSpace(cd, 1)) && SUCCEEDED(IWICImagingFactory_CreateColorTransformer(fac, &ct)) && ct &&
-                SUCCEEDED(IWICColorTransform_Initialize(ct, s, cs, cd, &GUID_WICPixelFormat32bppBGRA))) {
-                IWICBitmapSource_Release(s);
-                s  = (IWICBitmapSource*)ct;
-                ct = NULL;
-            }
-            if (ct) IWICColorTransform_Release(ct);
-            if (cs) IWICColorContext_Release(cs);
-            if (cd) IWICColorContext_Release(cd);
-            if (ok && (sw != w || sh != h)) {
-                IWICBitmapScaler* sc = NULL;
-                ok = SUCCEEDED(IWICImagingFactory_CreateBitmapScaler(fac, &sc)) && sc && SUCCEEDED(IWICBitmapScaler_Initialize(sc, s, sw, sh, WICBitmapInterpolationModeFant));
-                if (ok)      { IWICBitmapSource_Release(s); s = (IWICBitmapSource*)sc; }
-                else if (sc) IWICBitmapScaler_Release(sc);
-            }
-            uint32_t* tmp = ok && turn > 1u ? (uint32_t*)malloc((size_t)sw * (size_t)sh * 4u) : NULL;
-            ok = ok && (turn == 1u || tmp) && dib_ensure(d, (int)*out_w, (int)*out_h);
-            if (ok) {
-                UINT stride = turn == 1u ? (UINT)d->w * 4u : sw * 4u;
-                WICRect rc = { 0, 0, (INT)sw, (INT)sh };
-                ok = SUCCEEDED(IWICBitmapSource_CopyPixels(s, &rc, stride, stride * sh, turn == 1u ? d->px : (BYTE*)tmp));
-            }
-            if (ok && turn > 1u) {
-                uint32_t* out = (uint32_t*)(void*)d->px;
-                for (UINT y = 0; y < *out_h; y++) {
-                    for (UINT x = 0; x < *out_w; x++) {
-                        UINT a = lies ? y : x, b = lies ? x : y;                                  /* column and row of the file */
-                        if (turn == 2u || turn == 3u || turn == 7u || turn == 8u) a = sw - 1u - a;
-                        if (turn == 3u || turn == 4u || turn == 6u || turn == 7u) b = sh - 1u - b;
-                        out[(size_t)y * (size_t)d->w + x] = tmp[(size_t)b * sw + a];
-                    }
-                }
-            }
-            free(tmp);
-            if (ok) {
-                uint32_t all = 0xFF000000u;
-                const uint32_t* p = (const uint32_t*)(const void*)d->px;
-                for (size_t i = 0, n = (size_t)d->w * (size_t)d->h; i < n; i++) all &= p[i];
-                *opaque = all == 0xFF000000u;
-            }
-            IWICBitmapSource_Release(s);
-        }
-    }
-    if (fr)  IWICBitmapFrameDecode_Release(fr);
-    if (dec) IWICBitmapDecoder_Release(dec);
-    IWICImagingFactory_Release(fac);
-    return ok;
-}
-
-/* The colours a PNG says it has (chunk cICP): its transfer, 16 PQ or 18 HLG, and its primaries; 0: a normal one */
-static int png_hdr(const wchar_t* path, int* prim) {
-    static const uint8_t kSig[8] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
-    FILE* f = _wfopen(path, L"rb");
-    if (!f) return 0;
-    uint8_t b[8], c[4];
-    int trans = 0;
-    if (fread(b, 1, 8, f) == 8 && memcmp(b, kSig, 8) == 0) {
-        for (int i = 0; i < 64 && fread(b, 1, 8, f) == 8 && memcmp(b + 4, "IDAT", 4) != 0; i++) {
-            uint32_t n = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
-            if (memcmp(b + 4, "cICP", 4) == 0 && n == 4u && fread(c, 1, 4, f) == 4) {
-                *prim = c[0];
-                trans = c[1];
-                break;
-            }
-            if (n > 0x7FFFFFF0u || _fseeki64(f, (int64_t)n + 4, SEEK_CUR) != 0) break;
-        }
-    }
-    fclose(f);
-    return trans == 16 || trans == 18 ? trans : 0;
-}
-
-static void to_2020(int prim, float n[3]) {
-    float o[3];
-    if (prim == 1) rata_709_to_2020(n, o);
-    else if (prim == 11 || prim == 12) {                     /* Display P3 */
-        o[0] = 0.753833f * n[0] + 0.198597f * n[1] + 0.047570f * n[2];
-        o[1] = 0.045744f * n[0] + 0.941777f * n[1] + 0.012479f * n[2];
-        o[2] = -0.001210f * n[0] + 0.017602f * n[1] + 0.983609f * n[2];
-    } else return;
-    memcpy(n, o, sizeof(o));
-}
-
-/* An image of high dynamic range: a PNG that says so, or floating point light (JPEG XR, the captures of Windows).
-   In raw as it is, in d as a normal picture. False: it is a normal image. */
-static bool draw_image_hdr(const wchar_t* path, RawPic* raw, DibSurf* d, bool* opaque, uint32_t* out_w, uint32_t* out_h) {
-    int prim = 9, trans = png_hdr(path, &prim);
-    IWICImagingFactory*    fac = NULL;
-    IWICBitmapDecoder*     dec = NULL;
-    IWICBitmapFrameDecode* fr  = NULL;
-    IWICFormatConverter*   cv  = NULL;
-    IWICBitmapScaler*      sc  = NULL;
-    UINT  w = 0, h = 0;
-    float* row = NULL;
-    bool  ok = false;
-    WICPixelFormatGUID pf;
-    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void**)&fac)) || !fac) return false;
-    if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(fac, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) || !dec ||
-        FAILED(IWICBitmapDecoder_GetFrame(dec, 0, &fr)) || !fr || FAILED(IWICBitmapFrameDecode_GetSize(fr, &w, &h)) || !w || !h ||
-        FAILED(IWICBitmapFrameDecode_GetPixelFormat(fr, &pf))) goto out;
-    if (!trans) {
-        const GUID* const kLight[] = { &GUID_WICPixelFormat128bppRGBAFloat, &GUID_WICPixelFormat128bppRGBFloat, &GUID_WICPixelFormat128bppPRGBAFloat,
-            &GUID_WICPixelFormat64bppRGBAHalf, &GUID_WICPixelFormat64bppRGBHalf, &GUID_WICPixelFormat48bppRGBHalf, &GUID_WICPixelFormat32bppRGBE,
-            &GUID_WICPixelFormat64bppRGBAFixedPoint, &GUID_WICPixelFormat64bppRGBFixedPoint, &GUID_WICPixelFormat48bppRGBFixedPoint,
-            &GUID_WICPixelFormat128bppRGBAFixedPoint, &GUID_WICPixelFormat128bppRGBFixedPoint };
-        bool light = false;
-        for (size_t i = 0; i < sizeof(kLight) / sizeof(kLight[0]); i++) light = light || IsEqualGUID(&pf, kLight[i]);
-        if (!light) goto out;
-    }
-    if (FAILED(IWICImagingFactory_CreateFormatConverter(fac, &cv)) || !cv ||
-        FAILED(IWICFormatConverter_Initialize(cv, (IWICBitmapSource*)fr, trans ? &GUID_WICPixelFormat64bppRGBA : &GUID_WICPixelFormat128bppRGBAFloat,
-                                              WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto out;
-    {
-        IWICBitmapSource* s = (IWICBitmapSource*)cv;
-        double k = 1.0, side = (double)(w > h ? w : h), area = (double)w * (double)h;
-        if (side > DRAWN_MAX_SIDE)       k = DRAWN_MAX_SIDE / side;
-        if (area * k * k > DRAWN_MAX_PX) k = sqrt(DRAWN_MAX_PX / area);
-        if (k < 1.0) {
-            w = (UINT)(w * k) ? (UINT)(w * k) : 1u;
-            h = (UINT)(h * k) ? (UINT)(h * k) : 1u;
-            if (FAILED(IWICImagingFactory_CreateBitmapScaler(fac, &sc)) || !sc || FAILED(IWICBitmapScaler_Initialize(sc, s, w, h, WICBitmapInterpolationModeFant))) goto out;
-            s = (IWICBitmapSource*)sc;
-        }
-        raw->w = (int)w;
-        raw->h = (int)h;
-        raw->src = RATA_GPU_SRC_PQ16;
-        raw->trans = 1; raw->matrix = 0; raw->range = 1; raw->prim = 0;
-        if (!raw_ensure(raw, raw_size(raw)) || !dib_ensure(d, (int)w, (int)h)) goto out;
-        uint16_t* px   = (uint16_t*)(void*)raw->px;
-        bool      over = trans != 0;
-        uint16_t  all  = 0xFFFFu;
-        row = trans ? NULL : (float*)malloc((size_t)w * 16u);
-        if (!trans && !row) goto out;
-        for (UINT y = 0; y < h; y++) {
-            WICRect   rc = { 0, (INT)y, (INT)w, 1 };
-            uint16_t* p  = px + (size_t)y * w * 4u;
-            if (trans) {
-                if (FAILED(IWICBitmapSource_CopyPixels(s, &rc, w * 8u, w * 8u, (BYTE*)p))) goto out;
-            } else if (FAILED(IWICBitmapSource_CopyPixels(s, &rc, w * 16u, w * 16u, (BYTE*)row))) goto out;
-            for (UINT x = 0; x < w; x++, p += 4) {
-                float n[3];
-                if (trans == 16 && prim == 9) { all &= p[3]; continue; }
-                if (trans) {
-                    float v[3] = { p[0] / 65535.0f, p[1] / 65535.0f, p[2] / 65535.0f };
-                    if (trans == 18) rata_hlg_to_nits(v, n);
-                    else for (int i = 0; i < 3; i++) n[i] = rata_pq_to_nits(v[i]);
-                    to_2020(prim, n);
-                } else {
-                    const float* v = row + (size_t)x * 4u;
-                    for (int i = 0; i < 3; i++) { over = over || v[i] > 1.001f; n[i] = v[i] == v[i] ? v[i] * 80.0f : 0.0f; }
-                    to_2020(1, n);
-                    p[3] = (uint16_t)lroundf((v[3] > 0.0f ? v[3] < 1.0f ? v[3] : 1.0f : 0.0f) * 65535.0f);
-                }
-                for (int i = 0; i < 3; i++) p[i] = (uint16_t)lroundf(rata_pq_from_nits(n[i] > 0.0f ? n[i] < 10000.0f ? n[i] : 10000.0f : 0.0f) * 65535.0f);
-                all &= p[3];
-            }
-        }
-        RataHdrTab tab;
-        memset(&tab, 0, sizeof(tab));
-        if (over && rata_hdr_tab(&tab, RATA_HDR_MAP_PQ)) {     /* nothing brighter than white: as a normal one */
-            rata_hdr_pq16_bgra(&tab, px, (int)w, (int)h, d->px);
-            *opaque = all == 0xFFFFu;
-            *out_w  = w;
-            *out_h  = h;
-            ok = true;
-        }
-        rata_hdr_tab_free(&tab);
-    }
-out:
-    if (!ok) raw->src = 0;
-    free(row);
-    if (sc)  IWICBitmapScaler_Release(sc);
-    if (cv)  IWICFormatConverter_Release(cv);
-    if (fr)  IWICBitmapFrameDecode_Release(fr);
-    if (dec) IWICBitmapDecoder_Release(dec);
-    IWICImagingFactory_Release(fac);
-    return ok;
-}
-
-static uint64_t file_stamp(const wchar_t* path) {
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fa)) return 0;
-    uint64_t t = (uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32 | fa.ftLastWriteTime.dwLowDateTime;
-    return (t ^ (uint64_t)fa.nFileSizeLow * 0x9E3779B97F4A7C15ull) | 1u;
-}
-
-/* Sizes already known, by source and settings */
-#define DRAWN_SIZES 32
-static struct { uint64_t key; uint32_t w, h; bool ok; DWORD ms; } g_drawn[DRAWN_SIZES];
-static int     g_drawn_next;
-static SRWLOCK g_drawn_lock = SRWLOCK_INIT;
-
-static uint64_t drawn_key(const wchar_t* dev_id, const float* v) {
-    uint64_t k = 1469598103934665603ull;
-    for (const wchar_t* p = dev_id; *p; p++) k = (k ^ (uint64_t)*p) * 1099511628211ull;
-    if (wcsncmp(dev_id, L"TXT:", 4) == 0) {
-        for (int i = 0; i < RATA_TXT_COUNT; i++) {
-            uint32_t u;
-            memcpy(&u, &v[i], 4);
-            k = (k ^ u) * 1099511628211ull;
-        }
-    }
-    return k;
-}
-
-static void drawn_size_put(const wchar_t* dev_id, const float* v, uint32_t w, uint32_t h, bool ok) {
-    uint64_t k = drawn_key(dev_id, v);
-    AcquireSRWLockExclusive(&g_drawn_lock);
-    int i = 0;
-    while (i < DRAWN_SIZES && g_drawn[i].key != k) i++;
-    if (i == DRAWN_SIZES) { i = g_drawn_next; g_drawn_next = (g_drawn_next + 1) % DRAWN_SIZES; }
-    g_drawn[i].key = k;
-    g_drawn[i].w   = w;
-    g_drawn[i].h   = h;
-    g_drawn[i].ok  = ok;
-    g_drawn[i].ms  = GetTickCount();
-    ReleaseSRWLockExclusive(&g_drawn_lock);
-}
-
-bool rata_screen_is_drawn(const wchar_t* d) {
-    return d && (wcsncmp(d, L"IMG:", 4) == 0 || wcsncmp(d, L"COL:", 4) == 0 || wcsncmp(d, L"TXT:", 4) == 0);
-}
-
-bool rata_screen_drawn_size(const RataNode* nd, uint32_t* out_w, uint32_t* out_h) {
-    wchar_t buf[256];
-    return drawn_size(source_id(nd, buf), nd->fx.val, out_w, out_h);
-}
-
-static bool drawn_size(const wchar_t* id, const float* v, uint32_t* out_w, uint32_t* out_h) {
-    if (wcsncmp(id, L"COL:", 4) == 0) {
-        *out_w = (uint32_t)lroundf(v[RATA_COL_W]);
-        *out_h = (uint32_t)lroundf(v[RATA_COL_HT]);
-        return true;
-    }
-    bool     img = wcsncmp(id, L"IMG:", 4) == 0, known = false, ok = false;
-    uint32_t w = 1920u, h = 1080u;
-    uint64_t k = drawn_key(id, v);
-    AcquireSRWLockShared(&g_drawn_lock);
-    for (int i = 0; i < DRAWN_SIZES && !known; i++) {
-        if (g_drawn[i].key != k) continue;
-        ok    = g_drawn[i].ok;
-        known = ok || (DWORD)(GetTickCount() - g_drawn[i].ms) < 2000u;      /* a file that could not be read is tried again */
-        if (ok) { w = g_drawn[i].w; h = g_drawn[i].h; }
-    }
-    ReleaseSRWLockShared(&g_drawn_lock);
-    if (!known) {
-        if (img) {
-            HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-            ok = draw_image(id + 4, NULL, NULL, &w, &h);
-            if (SUCCEEDED(co)) CoUninitialize();
-        } else {
-            TextLay t;
-            ok = text_open(&t, id, v);
-            if (ok) { w = (uint32_t)t.w; h = (uint32_t)t.h; text_close(&t); }
-        }
-        drawn_size_put(id, v, w, h, ok);
-    }
-    *out_w = w;
-    *out_h = h;
-    return ok;
-}
-
-static DWORD WINAPI drawn_worker_proc(LPVOID param) {
-    AsyncSrc* a = (AsyncSrc*)param;
-    HRESULT  co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    LONG     gen = -1;
-    uint64_t stamp = 0;
-    wchar_t  id[256] = L"", shown[256] = L"";      /* shown: the source of a->ready */
-    float    v[RATA_SRC_V] = { 0 };
-    RawPic   raw;
-    memset(&raw, 0, sizeof(raw));
-    while (!InterlockedCompareExchange(&a->stop, 0, 0)) {
-        bool fresh = InterlockedCompareExchange(&a->want_gen, 0, 0) != gen;
-        if (fresh) {
-            EnterCriticalSection(&a->lock);
-            gen = a->want_gen;
-            wcscpy(id, a->dev_id);
-            memcpy(v, a->want, sizeof(v));
-            LeaveCriticalSection(&a->lock);
-        }
-        bool     img = wcsncmp(id, L"IMG:", 4) == 0;
-        uint64_t st  = img ? file_stamp(id + 4) : 0;
-        if (fresh || (img && st != stamp)) {            /* asked for something else, or the file was written again */
-            DibSurf  d;
-            bool     opaque = false;
-            uint32_t w = 0, h = 0;
-            memset(&d, 0, sizeof(d));
-            raw.src = 0;
-            bool ok = img                           ? draw_image_hdr(id + 4, &raw, &d, &opaque, &w, &h) || draw_image(id + 4, &d, &opaque, &w, &h)
-                    : wcsncmp(id, L"TXT:", 4) == 0 ? draw_text(id, v, &d, &opaque)
-                                                    : draw_color(v, &d, &opaque);
-            bool other = wcscmp(shown, id) != 0;
-            if (img && (ok || other)) drawn_size_put(id, v, ok ? w : 1920u, ok ? h : 1080u, ok);
-            if (ok || other) {                          /* a file being saved keeps its last picture, another file does not */
-                EnterCriticalSection(&a->lock);
-                DibSurf t = a->ready;
-                a->ready       = d;
-                d              = t;
-                a->ready_valid = ok;
-                a->opaque      = opaque;
-                RawPic u = a->raw;
-                a->raw   = raw;
-                raw      = u;
-                LeaveCriticalSection(&a->lock);
-                async_note_frame(a, qpc_now());
-                wcscpy(shown, ok ? id : L"");
-            }
-            stamp = ok ? st : 0;                        /* not readable now: tried again */
-            dib_free(&d);
-        }
-        if (InterlockedCompareExchange(&a->want_gen, 0, 0) == gen) WaitForSingleObject(a->wake, img ? 1000u : INFINITE);
-    }
-    raw_free(&raw);
-    if (SUCCEEDED(co)) CoUninitialize();
-    async_src_release(a);
-    return 0;
-}
-
-static void ensure_drawn_async(RataScreenCap* c, const RataLayoutLayer* l) {
-    if (!c->win) {
-        AsyncSrc* a = async_src_create();
-        if (!a) return;
-        a->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-        wcscpy(a->dev_id, l->dev_id);
-        memcpy(a->want, l->src_v, sizeof(a->want));
-        memcpy(c->cam_v, l->src_v, sizeof(c->cam_v));
-        c->win        = a;
-        c->win_drawn  = true;
-        c->cam_set    = true;
-        c->win_thread = async_src_spawn(a, drawn_worker_proc);
-        return;
-    }
-    if (c->cam_set && memcmp(c->cam_v, l->src_v, sizeof(c->cam_v)) == 0) return;
-    memcpy(c->cam_v, l->src_v, sizeof(c->cam_v));
-    c->cam_set = true;
-    EnterCriticalSection(&c->win->lock);
-    wcscpy(c->win->dev_id, l->dev_id);
-    memcpy(c->win->want, l->src_v, sizeof(c->win->want));
-    c->win->want_gen++;
-    LeaveCriticalSection(&c->win->lock);
-    SetEvent(c->win->wake);
-}
-
 /* A monitor in HDR: the nits of the white of normal programs on it, 0 when it is not. For a frame of 8 bits it keeps
  * the desktop duplication: how the two turn its colours into 8 bits has not been compared */
 static float monitor_hdr_white(const wchar_t* dev_name) {
@@ -3395,18 +1795,6 @@ static float monitor_hdr_white(const wchar_t* dev_name) {
     ReleaseSRWLockExclusive(&lock);
     return white;
 }
-
-/* Monitors already captured for the frame being built */
-typedef struct FrameMonEntry {
-    wchar_t        dev_name[64];
-    RECT           rc;
-    RataScreenCap* owner;
-} FrameMonEntry;
-
-typedef struct FrameMonCache {
-    FrameMonEntry entries[RATA_MAX_LAYOUT_LAYERS];
-    int           count;
-} FrameMonCache;
 
 /* cursor: with the pointer in the picture or not, for those that bring it along (Windows.Graphics.Capture) */
 static RataScreenCap* fmc_find(const FrameMonCache* fmc, const wchar_t* dev_name, bool cursor, RECT* out_rc) {
@@ -3823,7 +2211,7 @@ static void* frame_buf(int i, size_t n) {
     return t_fb[i];
 }
 
-static void fx_thread_cleanup(void) {
+void fx_thread_cleanup(void) {
     for (int i = 0; i < FB_COUNT; i++) { free(t_fb[i]); t_fb[i] = NULL; t_fb_cap[i] = 0; }
     rata_vfx_thread_cleanup();
 }
@@ -4218,7 +2606,7 @@ static void draw_layer_into_dst(DibSurf* dst, RataGpu* gpu, int slot, const Rata
     cursor_take(src, &cp);
 }
 
-static bool cap_shows(const RataScreenCap* c, const RataLayoutLayer* l) {
+bool cap_shows(const RataScreenCap* c, const RataLayoutLayer* l) {
     if (rata_screen_is_drawn(l->dev_id)) {   /* two colors differ only in their settings */
         return wcscmp(c->cur_dev_id, l->dev_id) == 0 && memcmp(c->cam_v, l->src_v, sizeof(c->cam_v)) == 0;
     }
@@ -4226,7 +2614,7 @@ static bool cap_shows(const RataScreenCap* c, const RataLayoutLayer* l) {
 }
 
 /* A view keeps its capture (an open camera, a window worker) when the list of views changes */
-static void caps_follow(RataScreenCap* caps, const RataLayoutLayer* layers, int n) {
+void caps_follow(RataScreenCap* caps, const RataLayoutLayer* layers, int n) {
     for (int k = 0; k < n && k < RATA_MAX_LAYOUT_LAYERS; k++) {
         if (cap_shows(&caps[k], &layers[k])) continue;
         for (int j = 0; j < RATA_MAX_LAYOUT_LAYERS; j++) {
@@ -4291,7 +2679,7 @@ static void render_composite_layers(DibSurf* dst, RataGpu* gpu, const RataLayout
 /* Renders a whole job: views, then the processors after the root over the root's area.
    With gpu the frame is built on the GPU (dst only gives the size) and read back by the
    caller; without it, into dst on the CPU. */
-static void render_job_from(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, RataScreenCap* const* cap_at, const int* slot,
+void render_job_from(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, RataScreenCap* const* cap_at, const int* slot,
                             FrameMonCache* fmc) {
     render_composite_layers(dst, gpu, job->layers, job->num_layers, cap_at, slot, fmc, job->n_post > 0, job->skip_covered);
     if (job->n_post > 0) {
@@ -4305,7 +2693,7 @@ static void render_job_from(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job,
 }
 
 /* The same with one capture per view, which follows its source when the list of views changes */
-static void render_job(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, RataScreenCap* caps) {
+void render_job(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, RataScreenCap* caps) {
     RataScreenCap* at[RATA_MAX_LAYOUT_LAYERS];
     int            slot[RATA_MAX_LAYOUT_LAYERS];
     FrameMonCache  fmc;
@@ -4315,21 +2703,7 @@ static void render_job(DibSurf* dst, RataGpu* gpu, const RataVideoJob* job, Rata
     render_job_from(dst, gpu, job, at, slot, &fmc);
 }
 
-/* Transition of a Layout (fullscreen switch, Variant change): the outgoing frame is kept when
-   the job's solo_sig changes and mixed with the new frames for fade_ms */
-typedef struct FadeState {
-    uint32_t  sig;
-    bool      have_sig;
-    bool      active;
-    bool      on_gpu;
-    int       type;        /* RataTransition */
-    ULONGLONG start_ms;
-    float     len_ms;
-    uint8_t*  px;          /* CPU copy */
-    int       w, h;
-} FadeState;
-
-static void fade_begin(FadeState* f, const RataVideoJob* job, const DibSurf* frame, RataGpu* gpu, bool frame_valid) {
+void fade_begin(FadeState* f, const RataVideoJob* job, const DibSurf* frame, RataGpu* gpu, bool frame_valid) {
     if (f->have_sig && job->solo_sig != f->sig && job->fade_ms >= 1.0f && frame_valid && frame->px) {
         bool ok = false;
         if (gpu) {
@@ -4360,7 +2734,7 @@ static void fade_begin(FadeState* f, const RataVideoJob* job, const DibSurf* fra
 }
 
 /* After the new frame is drawn; true while the transition runs */
-static bool fade_apply(FadeState* f, DibSurf* frame, RataGpu* gpu) {
+bool fade_apply(FadeState* f, DibSurf* frame, RataGpu* gpu) {
     if (!f->active) return false;
     float t = (float)(GetTickCount64() - f->start_ms) / f->len_ms;
     if (t >= 1.0f || f->on_gpu != (gpu != NULL) || (!gpu && (f->w != frame->w || f->h != frame->h || !f->px))) {
@@ -4395,12 +2769,12 @@ static bool fade_apply(FadeState* f, DibSurf* frame, RataGpu* gpu) {
     return true;
 }
 
-static void fade_free(FadeState* f) {
+void fade_free(FadeState* f) {
     free(f->px);
     memset(f, 0, sizeof(*f));
 }
 
-static void compute_pv_fit_size(uint32_t ow, uint32_t oh, uint32_t box_w, uint32_t box_h,
+void compute_pv_fit_size(uint32_t ow, uint32_t oh, uint32_t box_w, uint32_t box_h,
                                 uint32_t* out_pw, uint32_t* out_ph) {
     if (ow < 2u) ow = 1920u;
     if (oh < 2u) oh = 1080u;
@@ -4422,7 +2796,7 @@ static void compute_pv_fit_size(uint32_t ow, uint32_t oh, uint32_t box_w, uint32
     *out_ph = ph;
 }
 
-static void publish_preview_from_bgra(const uint8_t* src_px, int sw, int sh) {
+void publish_preview_from_bgra(const uint8_t* src_px, int sw, int sh) {
     if (!src_px || sw < 2 || sh < 2 || !g_pv.px) return;
     uint32_t pw = 0, ph = 0;
     compute_pv_fit_size((uint32_t)sw, (uint32_t)sh, SCR_PV_MAX_W, SCR_PV_MAX_H, &pw, &ph);
@@ -4467,7 +2841,7 @@ static inline void unpack_8px_bgr_sse2(__m128i p0, __m128i p1, __m128i* ob, __m1
     *or_ = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 16), m8), _mm_and_si128(_mm_srli_epi32(p1, 16), m8));
 }
 
-static void bgra_to_nv12_bt709(const uint8_t* bgra, int w, int h, uint8_t* nv12) {
+void bgra_to_nv12_bt709(const uint8_t* bgra, int w, int h, uint8_t* nv12) {
     uint8_t* y_plane  = nv12;
     uint8_t* uv_plane = nv12 + (size_t)w * (size_t)h;
     int stride = w * 4;
@@ -4547,838 +2921,16 @@ static void bgra_to_nv12_bt709(const uint8_t* bgra, int w, int h, uint8_t* nv12)
     }
 }
 
-/* ---- Video Encoder frame producer -----------------------------------------------------
- * One thread per running Video Encoder: paces itself at the encoder's fps, renders the
- * encoder's upstream chain into a frame of the encoder's size, converts it to NV12 and
- * hands it to the export. With FPS Lock frames sit on the exact 1/fps grid; without it a
- * frame is only produced when a visible view delivered something new (keep-alive 250 ms). */
-
-#define VENC_MAX_SUBS 64
-
-typedef struct VencCore VencCore;
-
-/* Subscription handle returned by rata_venc_start */
-struct RataVencRun {
-    VencCore*       core;
-    RataVencFrameFn fn;
-    void*           user;
-    RataVencPix     pix;
-    LONGLONG        t0_qpc;     /* the subscriber's own start time */
-    int             enc_node;
-    VencCore*       from;       /* it still gets its frames from there, until `core` has one */
-    LONGLONG        last_pts;
-};
-
-struct VencCore {
-    CRITICAL_SECTION lock;
-    RataVideoJob     job;          /* under lock */
-    volatile LONG    job_gen;      /* new number with every new job */
-    volatile LONG    enc_node;     /* one of the encoders it works for: equal pictures are made once */
-    volatile LONG    takes;        /* subscribers wait for its first frame to leave another */
-    VencCore*        next_dead;
-    bool             raw;          /* a Screen as it is, for other computers: not in g_vencs */
-    uint32_t         w, h, fps;
-    uint32_t         fps_num, fps_den;   /* exact rate */
-    RataVencColor    color;
-    volatile LONG    fps_lock;
-    volatile LONG    stop;
-    volatile LONG    actual_fps;
-    volatile LONG    gpu;          /* 1 while frames are composed on the GPU */
-    HANDLE           thread;
-    LONGLONG         t0_qpc;
-    LONGLONG         freq;
-    SRWLOCK          subs_lock;    /* subscribers: one capture feeds every export using it */
-    RataVencRun*     subs[VENC_MAX_SUBS];
-    int              nsubs;
-};
-
 /* Running encoders, so the preview thread leaves their cameras alone */
-static VencCore* volatile g_vencs[RATA_MAX_NODES];
-static SRWLOCK            g_vencs_lock = SRWLOCK_INIT;   /* start / stop of subscriptions */
+VencCore* volatile g_vencs[RATA_MAX_NODES];
+SRWLOCK            g_vencs_lock = SRWLOCK_INIT;   /* start / stop of subscriptions */
 
-static volatile LONG      g_venc_lead[RATA_MAX_NODES];   /* enc_node of its core + 1 */
-static VencCore*          g_vencs_dead;                  /* stopped by another core's thread, which cannot wait for it */
+volatile LONG      g_venc_lead[RATA_MAX_NODES];   /* enc_node of its core + 1 */
+VencCore*          g_vencs_dead;                  /* stopped by another core's thread, which cannot wait for it */
 
-static void venc_point(int enc_node, VencCore* r) {      /* under g_vencs_lock */
+void venc_point(int enc_node, VencCore* r) {      /* under g_vencs_lock */
     InterlockedExchangePointer((PVOID*)&g_vencs[enc_node], r);
     InterlockedExchange(&g_venc_lead[enc_node], r ? r->enc_node + 1 : 0);
-}
-
-/* The node whose pictures and numbers an encoder shows */
-static int venc_lead(int enc_node) {
-    LONG l = enc_node >= 0 && enc_node < RATA_MAX_NODES ? InterlockedCompareExchange(&g_venc_lead[enc_node], 0, 0) : 0;
-    return l > 0 ? (int)l - 1 : enc_node;
-}
-
-/* Takes s out of r; the encoders left are told when the one r was named after has gone. Both under g_vencs_lock. */
-static void core_leave(VencCore* r, const RataVencRun* s) {
-    AcquireSRWLockExclusive(&r->subs_lock);
-    for (int i = 0; i < r->nsubs; i++) {
-        if (r->subs[i] != s) continue;
-        memmove(&r->subs[i], &r->subs[i + 1], (size_t)(r->nsubs - i - 1) * sizeof(r->subs[0]));
-        r->nsubs--;
-        break;
-    }
-    ReleaseSRWLockExclusive(&r->subs_lock);
-    bool node = false, lead = false;
-    for (int i = 0; i < r->nsubs; i++) {
-        if (r->subs[i]->from == r) continue;                        /* on its way to another */
-        node = node || r->subs[i]->enc_node == s->enc_node;
-        lead = lead || r->subs[i]->enc_node == r->enc_node;
-    }
-    if (!node && g_vencs[s->enc_node] == r) venc_point(s->enc_node, NULL);
-    if (lead) return;
-    for (int i = 0; i < r->nsubs; i++) {
-        if (r->subs[i]->from == r) continue;
-        InterlockedExchange(&r->enc_node, r->subs[i]->enc_node);
-        break;
-    }
-    for (int i = 0; i < r->nsubs; i++) if (g_vencs[r->subs[i]->enc_node] == r) venc_point(r->subs[i]->enc_node, r);
-}
-
-/* A core with its first frame: from here on its subscribers get theirs from it. False: not now. */
-static bool core_take(VencCore* r) {
-    if (!InterlockedCompareExchange(&r->takes, 0, 0)) return true;
-    if (!TryAcquireSRWLockExclusive(&g_vencs_lock)) return false;   /* somebody starts or stops: the next frame */
-    for (int i = 0; i < r->nsubs; i++) {
-        VencCore* old = r->subs[i]->from;
-        if (!old) continue;
-        r->subs[i]->from = NULL;
-        core_leave(old, r->subs[i]);
-        if (old->nsubs > 0) continue;
-        InterlockedExchange(&old->stop, 1);
-        old->next_dead = g_vencs_dead;
-        g_vencs_dead   = old;
-    }
-    InterlockedExchange(&r->takes, 0);
-    ReleaseSRWLockExclusive(&g_vencs_lock);
-    return true;
-}
-
-/* Formats the subscribers want (RATA_GPU_OUT_*) */
-static unsigned core_formats(VencCore* r) {
-    unsigned f = 0u;
-    AcquireSRWLockShared(&r->subs_lock);
-    for (int i = 0; i < r->nsubs; i++) f |= 1u << r->subs[i]->pix;          /* RATA_GPU_OUT_* in the order of RataVencPix */
-    ReleaseSRWLockShared(&r->subs_lock);
-    return f ? f : RATA_GPU_OUT_NV12;
-}
-
-/* Hands a frame to every subscriber of its format, with times relative to each one's own start */
-static void core_dispatch(VencCore* r, IMFMediaBuffer* buf, RataVencPix pix, LONGLONG pts, LONGLONG now) {
-    if (!core_take(r)) return;
-    AcquireSRWLockShared(&r->subs_lock);
-    for (int i = 0; i < r->nsubs; i++) {
-        RataVencRun* s = r->subs[i];
-        LONGLONG d = ((r->t0_qpc - s->t0_qpc) * 10000000LL) / r->freq;
-        if (s->pix != pix || pts + d < 0 || pts + d <= s->last_pts) continue;      /* on screen before that one started, or had from another core */
-        s->last_pts = pts + d;
-        s->fn(s->user, buf, pts + d, now + d);
-    }
-    ReleaseSRWLockShared(&r->subs_lock);
-}
-
-/* The GPU failed mid-recording: release it and render this frame on the CPU */
-static RataGpu* venc_drop_gpu(VencCore* r, RataGpu* gpu, DibSurf* frame, const RataVideoJob* job,
-                              RataScreenCap* caps, bool* io_on_cpu) {
-    rata_gpu_destroy(gpu);
-    InterlockedExchange(&r->gpu, 0);
-    render_job(frame, NULL, job, caps);
-    *io_on_cpu = true;
-    return NULL;
-}
-
-/* Frame buffers go round: one is free again when only the pool still holds it. Allocating (and
-   page-faulting) 3 to 33 MB for every frame costs more than converting it. */
-#define VENC_POOL 12
-typedef struct BufPool {
-    IMFMediaBuffer* b[VENC_POOL];
-    DWORD           size;
-} BufPool;
-
-/* A buffer of p->size bytes with its own reference for the caller */
-static IMFMediaBuffer* pool_get(BufPool* p) {
-    IMFMediaBuffer* b = NULL;
-    for (int i = 0; i < VENC_POOL; i++) {
-        if (!p->b[i]) {
-            if (FAILED(MFCreateMemoryBuffer(p->size, &p->b[i]))) { p->b[i] = NULL; return NULL; }
-            IMFMediaBuffer_AddRef(p->b[i]);
-            return p->b[i];
-        }
-        IMFMediaBuffer_AddRef(p->b[i]);
-        if (IMFMediaBuffer_Release(p->b[i]) == 1u) {
-            IMFMediaBuffer_AddRef(p->b[i]);
-            return p->b[i];
-        }
-    }
-    return SUCCEEDED(MFCreateMemoryBuffer(p->size, &b)) ? b : NULL;   /* a slow consumer holds them all */
-}
-
-static void pool_free(BufPool* p) {
-    for (int i = 0; i < VENC_POOL; i++) if (p->b[i]) IMFMediaBuffer_Release(p->b[i]);
-    memset(p->b, 0, sizeof(p->b));
-}
-
-/* Buffers of one frame in the formats somebody wants, by RataVencPix */
-typedef struct FrameOut {
-    IMFMediaBuffer* buf[RATA_VENC_PIXES];
-    BYTE*           ptr[RATA_VENC_PIXES];
-} FrameOut;
-
-static void frame_out_open(FrameOut* f, BufPool pool[RATA_VENC_PIXES], unsigned formats) {
-    memset(f, 0, sizeof(*f));
-    for (int i = 0; i < RATA_VENC_PIXES; i++) {
-        if (!(formats & 1u << i)) continue;
-        f->buf[i] = pool_get(&pool[i]);
-        if (f->buf[i] && FAILED(IMFMediaBuffer_Lock(f->buf[i], &f->ptr[i], NULL, NULL))) {
-            IMFMediaBuffer_Release(f->buf[i]);
-            f->buf[i] = NULL;
-            f->ptr[i] = NULL;
-        }
-    }
-}
-
-/* Delivers the formats in `got` and lets go of the buffers */
-static void frame_out_close(VencCore* r, FrameOut* f, const BufPool pool[RATA_VENC_PIXES], unsigned got, LONGLONG pts, LONGLONG now) {
-    for (int i = 0; i < RATA_VENC_PIXES; i++) {
-        if (!f->buf[i]) continue;
-        IMFMediaBuffer_Unlock(f->buf[i]);
-        if (got & 1u << i) {
-            IMFMediaBuffer_SetCurrentLength(f->buf[i], pool[i].size);
-            core_dispatch(r, f->buf[i], (RataVencPix)i, pts, now);
-        }
-        IMFMediaBuffer_Release(f->buf[i]);
-    }
-}
-
-/* Hands the oldest frame queued on the GPU to the subscribers; false when the GPU failed */
-static bool venc_emit_queued(VencCore* r, RataGpu* gpu, BufPool pool[RATA_VENC_PIXES], unsigned formats, LONGLONG pts, LONGLONG now) {
-    FrameOut f;
-    unsigned got = 0u;
-    frame_out_open(&f, pool, formats);
-    bool ok = rata_gpu_fetch(gpu, f.ptr, &got);
-    frame_out_close(r, &f, pool, ok ? got : 0u, pts, now);
-    return ok;
-}
-
-static RataGpu* venc_gpu(int w, int h, RataVencColor color) {
-    RataGpu* g = rata_gpu_create(w, h);
-    if (!g || color == RATA_VCOLOR_SDR || rata_gpu_set_depth(g, color == RATA_VCOLOR_SDR10 ? RATA_GPU_DEEP : RATA_GPU_HDR, color == RATA_VCOLOR_HLG)) return g;
-    rata_gpu_destroy(g);
-    return NULL;
-}
-
-/* A frame made on the CPU, in the formats of more than 8 bits: with the right colours, but nothing in it is brighter than white */
-static void cpu_deep(const uint8_t* bgra, int w, int h, RataVencColor color, RataHdrTab* tab, BYTE* p010, BYTE* f16) {
-    const bool hdr = color >= RATA_VCOLOR_PQ;
-    if (p010 && (!hdr || rata_hdr_tab(tab, color == RATA_VCOLOR_HLG ? RATA_HDR_MAP_TO_HLG : RATA_HDR_MAP_TO_PQ)))
-        rata_hdr_bgra_p010(hdr ? tab : NULL, bgra, w, h, (uint16_t*)(void*)p010);
-    if (f16) rata_hdr_bgra_f16(bgra, w, h, hdr, (uint16_t*)(void*)f16);
-}
-
-/* A new GPU compositor after the last one was lost, made on a helper thread: creating a device
-   takes longer than a frame */
-typedef struct GpuRemake {
-    HANDLE    thread;
-    RataGpu*  g;
-    int       w, h;
-    RataVencColor color;
-    bool      wanted;
-    ULONGLONG next_ms;
-    DWORD     wait_ms;
-} GpuRemake;
-
-static DWORD WINAPI gpu_remake_proc(LPVOID p) {
-    GpuRemake* m = (GpuRemake*)p;
-    m->g = venc_gpu(m->w, m->h, m->color);
-    return 0;
-}
-
-static void gpu_remake_want(GpuRemake* m) {
-    m->wanted  = true;
-    m->wait_ms = m->wait_ms ? (m->wait_ms < 15000u ? m->wait_ms * 2u : 30000u) : 2000u;
-    m->next_ms = GetTickCount64() + m->wait_ms;
-}
-
-/* The new compositor once it is ready, else NULL */
-static RataGpu* gpu_remake_poll(GpuRemake* m) {
-    if (!m->wanted) return NULL;
-    if (!m->thread) {
-        if (GetTickCount64() >= m->next_ms) m->thread = CreateThread(NULL, 0, gpu_remake_proc, m, 0, NULL);
-        return NULL;
-    }
-    if (WaitForSingleObject(m->thread, 0) != WAIT_OBJECT_0) return NULL;
-    CloseHandle(m->thread);
-    m->thread = NULL;
-    RataGpu* g = m->g;
-    m->g = NULL;
-    if (g) m->wanted = false;
-    else   gpu_remake_want(m);
-    return g;
-}
-
-static void gpu_remake_end(GpuRemake* m) {
-    if (!m->thread) return;
-    WaitForSingleObject(m->thread, INFINITE);
-    CloseHandle(m->thread);
-    rata_gpu_destroy(m->g);
-}
-
-static DWORD WINAPI venc_thread(LPVOID param) {
-    VencCore* r = (VencCore*)param;
-    enable_thread_per_monitor_dpi();
-    HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    HRESULT hr_mf  = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-
-    /* Scheduled as a capture task, below the audio engine: a busy machine must not cost frames */
-    DWORD  mm_idx = 0;
-    HANDLE mm = AvSetMmThreadCharacteristicsW(L"Capture", &mm_idx);
-    bool period_set = (timeBeginPeriod(1) == TIMERR_NOERROR);
-    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (!timer) timer = CreateWaitableTimerW(NULL, FALSE, NULL);
-
-    RataScreenCap* caps = (RataScreenCap*)calloc(RATA_MAX_LAYOUT_LAYERS, sizeof(RataScreenCap));
-    if (caps) {
-        for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) { caps[k].use_async_win = true; caps[k].hdr = r->color >= RATA_VCOLOR_PQ; }
-    }
-    RataVideoJob* job = (RataVideoJob*)calloc(1, sizeof(RataVideoJob));
-    ViewFpsMeter* meters = (ViewFpsMeter*)calloc(RATA_MAX_LAYOUT_LAYERS, sizeof(ViewFpsMeter));
-    DibSurf frame = {0};
-    dib_ensure(&frame, (int)r->w, (int)r->h);
-    BufPool pool[RATA_VENC_PIXES];
-    memset(pool, 0, sizeof(pool));
-    pool[RATA_VENC_NV12].size = r->w * r->h * 3u / 2u;
-    pool[RATA_VENC_BGRA].size = r->w * r->h * 4u;
-    pool[RATA_VENC_P010].size = r->w * r->h * 3u;
-    pool[RATA_VENC_F16].size  = r->w * r->h * 8u;
-    RataHdrTab tab;
-    memset(&tab, 0, sizeof(tab));
-    /* GPU composition when a D3D11 device is available, the CPU path otherwise or as soon
-       as the GPU fails (device removed, driver update) */
-    RataGpu* gpu = venc_gpu((int)r->w, (int)r->h, r->color);
-    InterlockedExchange(&r->gpu, gpu ? 1 : 0);
-    GpuRemake remake;
-    memset(&remake, 0, sizeof(remake));
-    remake.w = (int)r->w;
-    remake.h = (int)r->h;
-    remake.color = r->color;
-    bool had_gpu = gpu != NULL;
-    bool frame_on_cpu = false; /* frame.px holds this frame (CPU render or BGRA readback) */
-
-    /* Frame i belongs at i * sec / num (100 ns units): exact for 29.97 and the like, and nothing
-       adds up over hours */
-    const LONGLONG num = (LONGLONG)r->fps_num, sec = 10000000LL * (LONGLONG)r->fps_den;
-    const LONGLONG frame_dur_hns = sec / num;
-    static const LONGLONG kKeepAliveHns = 2500000LL;
-    uint64_t frame_idx     = 0;
-    DWORD    last_pv_ms    = 0;
-    LONG     snap_async[RATA_MAX_LAYOUT_LAYERS];
-    LONG     snap_sync[RATA_MAX_LAYOUT_LAYERS];
-    LONG     snap_shown[RATA_MAX_LAYOUT_LAYERS];
-    LONGLONG last_emit_hns = -1;
-    LONGLONG last_emit_pts = -1;
-    POINT    last_cursor   = { -1000000, -1000000 };
-    struct { unsigned fmt; LONGLONG pts, now; } queued[2];   /* frames in the GPU readback slots, oldest first */
-    memset(queued, 0, sizeof(queued));
-    uint64_t win_frames    = 0;
-    LONGLONG win_start_hns = 0;
-    /* Pictures reach this thread after they were on screen, so a frame is built a little after its own time, always by
-       as many frames: one for monitors (their copy lands a pass later), more when a camera is slower. Frame i is built at
-       i and belongs at i - lag */
-    LONGLONG lag           = 0;
-    bool     lag_set       = false;
-    bool     started       = false;       /* a capture takes a moment to open: no black frames before its first picture */
-    LONG     job_gen       = 0;
-    FadeState fade;
-    memset(&fade, 0, sizeof(fade));
-
-#define VENC_NOW_HNS() ((qpc_now() - r->t0_qpc) * 10000000LL / r->freq)
-
-    while (caps && job && frame.px && !InterlockedCompareExchange(&r->stop, 0, 0)) {
-        LONGLONG elapsed_hns = VENC_NOW_HNS();
-        LONGLONG next_hns    = ((LONGLONG)frame_idx * sec) / num;
-        if (elapsed_hns < next_hns) {
-            LONGLONG wait_hns = next_hns - elapsed_hns;
-            if (wait_hns > 5000LL && timer) {
-                LARGE_INTEGER due;
-                due.QuadPart = -(wait_hns > 100000LL ? 100000LL : wait_hns);
-                SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
-                WaitForSingleObject(timer, 12);
-                continue;
-            }
-            if (wait_hns > 10000LL) { Sleep(1); continue; }
-        }
-
-        /* Frames queued on earlier passes: usually the GPU has finished the last one by now. A
-           late one waits for the next pass, so this thread only stalls when the GPU is two behind */
-        while (gpu && rata_gpu_ready(gpu)) {
-            bool sent = venc_emit_queued(r, gpu, pool, queued[0].fmt, queued[0].pts, queued[0].now);
-            queued[0] = queued[1];
-            if (sent) continue;
-            rata_gpu_destroy(gpu);
-            gpu = NULL;
-            InterlockedExchange(&r->gpu, 0);
-        }
-        if (!gpu && had_gpu) {
-            if (!remake.wanted) gpu_remake_want(&remake);
-            gpu = gpu_remake_poll(&remake);
-            if (gpu) InterlockedExchange(&r->gpu, 1);
-        }
-
-        if (InterlockedCompareExchange(&r->job_gen, 0, 0) != job_gen) {
-            EnterCriticalSection(&r->lock);
-            job_copy(job, &r->job);
-            job_gen = r->job_gen;
-            LeaveCriticalSection(&r->lock);
-        }
-        int n_layers = job->num_layers;
-        if (caps) caps_follow(caps, job->layers, n_layers);
-
-        for (int k = 0; k < n_layers; k++) {
-            snap_async[k] = cap_async_frames(&caps[k]);
-            snap_sync[k]  = caps[k].frames_sync;
-            snap_shown[k] = caps[k].shown;
-        }
-        if (!lag_set) {
-            int cams = 0, known = 0;
-            LONGLONG slow = 0;
-            for (int k = 0; k < n_layers; k++) {
-                if (!comes_in(job->layers[k].dev_id)) continue;
-                cams++;
-                const AsyncSrc* a = caps[k].cam;
-                if (!a || a->lag_n < 20) continue;
-                known++;
-                if (a->lag_us * 10LL > slow) slow = a->lag_us * 10LL;
-            }
-            if (cams > 0 && known == cams) {
-                if (slow > VENC_LAG_MAX) slow = VENC_LAG_MAX;
-                lag = (slow * num + sec / 2) / sec;
-                lag_set = true;
-            }
-        }
-        bool     locked = InterlockedCompareExchange(&r->fps_lock, 0, 0) != 0;
-        LONGLONG at_hns = VENC_NOW_HNS();                      /* time on screen this frame shows */
-        if (locked) at_hns = ((LONGLONG)frame_idx - lag) * sec / num;
-        for (int k = 0; k < n_layers; k++) {
-            caps[k].want = r->t0_qpc + (LONG64)((double)at_hns * ((double)r->freq / 1e7));
-            caps[k].step = (LONG64)((double)frame_dur_hns * ((double)r->freq / 1e7));
-        }
-        fade_begin(&fade, job, &frame, gpu, frame_idx > 0);
-        render_job(&frame, gpu, job, caps);
-        bool fading = fade_apply(&fade, &frame, gpu);
-        frame_on_cpu = (gpu == NULL);
-        if (gpu && !rata_gpu_ok(gpu)) gpu = venc_drop_gpu(r, gpu, &frame, job, caps, &frame_on_cpu);
-        if (meters) view_fps_update(meters, job->layers, n_layers, caps, r->raw ? -1 : (int)InterlockedCompareExchange(&r->enc_node, 0, 0));
-
-        DWORD now_ms = GetTickCount();
-        if (!r->raw && venc_lead((int)InterlockedCompareExchange(&g_pv.target_node, 0, 0)) == (int)InterlockedCompareExchange(&r->enc_node, 0, 0) &&
-            (uint32_t)(now_ms - last_pv_ms) >= 50u) {
-            last_pv_ms = now_ms;
-            if (!frame_on_cpu && gpu) {
-                if (rata_gpu_read_bgra(gpu, frame.px)) frame_on_cpu = true;
-                else gpu = venc_drop_gpu(r, gpu, &frame, job, caps, &frame_on_cpu);
-            }
-            publish_preview_from_bgra(frame.px, (int)r->w, (int)r->h);
-        }
-
-        LONGLONG now_hns = VENC_NOW_HNS();
-        LONGLONG pts     = now_hns;
-        bool     emit    = true;
-        if (locked) {
-            pts  = at_hns;
-            emit = pts >= 0 && pts > last_emit_pts;   /* not after the lag grew, or FPS Lock was just switched on */
-        } else {
-            bool   changed    = fading;   /* a crossfade changes every frame */
-            bool   want_cur   = false;
-            LONG64 newest_qpc = 0;
-            for (int k = 0; k < n_layers; k++) {
-                if (caps[k].drawn) {
-                    if (snap_async[k] != caps[k].seen_async || caps[k].frames_sync != snap_sync[k] || caps[k].shown != snap_shown[k]) {
-                        changed = true;
-                        LONG64 q = cap_last_frame_qpc(&caps[k]);
-                        if (q > newest_qpc) newest_qpc = q;
-                    }
-                    if (job->layers[k].cursor && !comes_in(job->layers[k].dev_id) && !rata_screen_is_drawn(job->layers[k].dev_id)) want_cur = true;
-                }
-                caps[k].seen_async = snap_async[k];
-            }
-            if (want_cur) {
-                POINT cp;
-                if (GetCursorPos(&cp) && (cp.x != last_cursor.x || cp.y != last_cursor.y)) {
-                    last_cursor = cp;
-                    changed     = true;
-                    newest_qpc  = 0;
-                }
-            }
-            if (!changed && last_emit_hns >= 0 && now_hns - last_emit_hns < kKeepAliveHns) {
-                emit = false;
-            } else if (changed && newest_qpc > 0) {
-                LONGLONG src_hns = ((newest_qpc - r->t0_qpc) * 10000000LL) / r->freq;
-                if (src_hns >= 0 && src_hns <= now_hns + frame_dur_hns && src_hns > now_hns - VENC_LAG_MAX) pts = src_hns;
-            }
-            if (emit && last_emit_pts >= 0 && pts < last_emit_pts + frame_dur_hns / 2) {
-                pts = last_emit_pts + frame_dur_hns / 2;
-                if (pts > now_hns) pts = now_hns;
-            }
-        }
-
-        if (!started) {
-            started = true;
-            for (int k = 0; k < n_layers && now_hns < 20000000LL; k++) {
-                if (now_hns < 6000000LL && caps[k].wgc[0] && caps[k].wgc_seq == 0) started = false;
-                if ((caps[k].cam || caps[k].win) && !snap_async[k]) started = false;      /* a camera or a file takes longer; this frame has none of it */
-            }
-            if (!started) emit = false;
-        }
-        if (emit && SUCCEEDED(hr_mf)) {
-            unsigned fmts = core_formats(r);
-            if (gpu) {
-                /* Queued now, handed over on the next pass (see venc_emit_queued) */
-                int q = rata_gpu_pending(gpu) ? 1 : 0;
-                if (rata_gpu_submit(gpu, fmts)) {
-                    queued[q].fmt = fmts;
-                    queued[q].pts = pts;
-                    queued[q].now = now_hns;
-                } else {
-                    gpu = venc_drop_gpu(r, gpu, &frame, job, caps, &frame_on_cpu);
-                }
-            }
-            if (!gpu) {
-                FrameOut f;
-                frame_out_open(&f, pool, fmts);
-                if (f.ptr[RATA_VENC_NV12]) bgra_to_nv12_bt709(frame.px, (int)r->w, (int)r->h, f.ptr[RATA_VENC_NV12]);
-                cpu_deep(frame.px, (int)r->w, (int)r->h, r->color, &tab, f.ptr[RATA_VENC_P010], f.ptr[RATA_VENC_F16]);
-                if (f.ptr[RATA_VENC_BGRA]) {
-                    const uint32_t* s = (const uint32_t*)(const void*)frame.px;
-                    uint32_t* d = (uint32_t*)(void*)f.ptr[RATA_VENC_BGRA];
-                    for (size_t i = 0, n = (size_t)r->w * (size_t)r->h; i < n; i++) d[i] = s[i] | 0xFF000000u;
-                }
-                frame_out_close(r, &f, pool, fmts, pts, now_hns);
-            }
-            last_emit_hns = now_hns;
-            last_emit_pts = pts;
-            win_frames++;
-            if (win_start_hns == 0) {
-                win_start_hns = now_hns;
-            } else if (now_hns - win_start_hns >= 5000000LL) {
-                double dt_s = (double)(now_hns - win_start_hns) / 10000000.0;
-                InterlockedExchange(&r->actual_fps, (LONG)llround((double)win_frames / dt_s));
-                win_frames    = 0;
-                win_start_hns = now_hns;
-            }
-        }
-
-        frame_idx++;
-        LONGLONG after_hns   = VENC_NOW_HNS();
-        LONGLONG target_next = ((LONGLONG)frame_idx * sec) / num;
-        if (after_hns > target_next + frame_dur_hns * 2LL) {
-            frame_idx = (uint64_t)((after_hns * num) / sec) + 1ULL;
-        }
-    }
-#undef VENC_NOW_HNS
-
-    /* The last frames are still queued: deliver them before the writer is told to stop */
-    for (int i = 0; i < 2 && gpu && rata_gpu_pending(gpu) && SUCCEEDED(hr_mf); i++) {
-        if (!venc_emit_queued(r, gpu, pool, queued[i].fmt, queued[i].pts, queued[i].now)) break;
-    }
-    gpu_remake_end(&remake);
-    for (int i = 0; i < RATA_VENC_PIXES; i++) pool_free(&pool[i]);
-    rata_hdr_tab_free(&tab);
-
-    if (timer) CloseHandle(timer);
-    if (period_set) timeEndPeriod(1);
-    if (mm) AvRevertMmThreadCharacteristics(mm);
-    rata_gpu_destroy(gpu);
-    fx_thread_cleanup();
-    fade_free(&fade);
-    if (caps) {
-        for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) cap_free(&caps[k]);
-        free(caps);
-    }
-    dib_free(&frame);
-    free(job);
-    free(meters);
-    if (SUCCEEDED(hr_mf)) MFShutdown();
-    if (SUCCEEDED(hr_com)) CoUninitialize();
-    return 0;
-}
-
-static void venc_build_job(const VencCore* r, int enc_node, const RataAppState* st, RataVideoJob* job) {
-    if (r->raw) {
-        RataLayoutLayer* l = &job->layers[0];
-        job_clear(job);
-        job->post_w = job->post_h = 1.0f;
-        memset(l, 0, offsetof(RataLayoutLayer, fx));
-        fill_layer_source_props(l, &st->nodes[enc_node]);
-        l->crop_x = l->crop_y = 0.0f;
-        l->crop_w = l->crop_h = 1.0f;
-        l->orient_q = 0u;
-        l->flip_h = l->flip_v = false;
-        l->level  = 0.0f;
-        l->aspect = RATA_ASP_FREE;
-        l->fit    = RATA_SCR_FIT;
-        l->w = l->h = 1.0f;
-        job->num_layers = 1;
-        return;
-    }
-    if (!rata_screen_build_job(st, enc_node, r->w, r->h, st->nodes[enc_node].scr_fit, job)) {
-        job_clear(job); /* No source connected: black frames */
-    }
-}
-
-RataVencColor rata_venc_color(const RataNode* nd) {
-    if (nd->kind == RATA_NODE_IMAGE_ENC) {
-        const RataImageDepth d = rata_image_depth(nd);
-        return d == RATA_IMAGE_HDR ? RATA_VCOLOR_PQ : d == RATA_IMAGE_16 ? RATA_VCOLOR_SDR10 : RATA_VCOLOR_SDR;
-    }
-    return nd->kind == RATA_NODE_VIDEO_ENC && (nd->venc_codec == RATA_VCODEC_HEVC || nd->venc_codec == RATA_VCODEC_AV1 || nd->venc_codec == RATA_VCODEC_AV2) && nd->venc_color < RATA_VCOLOR_COUNT ? (RataVencColor)nd->venc_color : RATA_VCOLOR_SDR;
-}
-
-void rata_venc_size(const RataAppState* st, int enc_node, uint32_t* out_w, uint32_t* out_h) {
-    const RataNode* nd = &st->nodes[enc_node];
-    if (nd->kind != RATA_NODE_IMAGE_ENC) { rata_screen_resolve_dims(nd, out_w, out_h); return; }
-    uint32_t  sw = 1920u, sh = 1080u;                            /* as large as what comes in, or shaped like it */
-    const int src = rata_graph_video_input(st, enc_node), root = src >= 0 ? rata_graph_video_upstream(st, src, NULL, 0, NULL) : -1;
-    if (root >= 0) rata_screen_resolve_dims(&st->nodes[root], &sw, &sh);
-    frame_dims(nd, sw, sh, true, true, out_w, out_h);
-}
-
-/* What of a core does not come from its job */
-static void core_settings(VencCore* r, const RataAppState* st, int enc_node) {
-    const RataNode* nd = &st->nodes[enc_node];
-    rata_venc_size(st, enc_node, &r->w, &r->h);
-    r->color = rata_venc_color(nd);
-    if (nd->kind == RATA_NODE_IMAGE_ENC) {                      /* only its first frame counts */
-        r->fps = r->fps_num = 30u;
-        r->fps_den  = 1u;
-        r->fps_lock = 0;
-        return;
-    }
-    r->fps = nd->scr_fps;
-    if (r->fps < 5u) r->fps = 5u;
-    if (r->fps > 120u) r->fps = 120u;
-    r->fps_num = nd->scr_fps_den == 1001 ? r->fps * 1000u : r->fps;
-    r->fps_den = nd->scr_fps_den == 1001 ? 1001u : 1u;
-    r->fps_lock = nd->scr_fps_lock ? 1 : 0;
-}
-
-/* A running core whose frames are those this encoder would make (under g_vencs_lock) */
-static VencCore* core_like(int enc_node, const RataAppState* st) {
-    if (!(st->cfg.perf & RATA_PERF_VSHARE)) return NULL;
-    VencCore*     want  = (VencCore*)calloc(1, sizeof(VencCore));
-    VencCore*     found = NULL;
-    if (!want) return NULL;
-    core_settings(want, st, enc_node);
-    venc_build_job(want, enc_node, st, &want->job);
-    for (int i = 0; i < rata_top.nodes && !found && want->job.num_layers > 0; i++) {
-        VencCore* r = g_vencs[i];
-        if (!r || r->nsubs >= VENC_MAX_SUBS || r->w != want->w || r->h != want->h || r->fps_num != want->fps_num || r->fps_den != want->fps_den || r->fps_lock != want->fps_lock || r->color != want->color) continue;
-        EnterCriticalSection(&r->lock);
-        if (job_same(&r->job, &want->job)) found = r;
-        LeaveCriticalSection(&r->lock);
-    }
-    free(want);
-    return found;
-}
-
-/* like: one whose frames have the size and rate the new ones must have, or NULL */
-static VencCore* core_start(int enc_node, const RataAppState* st, int64_t t0_qpc, const VencCore* like, bool raw) {
-    VencCore* r = (VencCore*)calloc(1, sizeof(VencCore));
-    if (!r) return NULL;
-    InitializeCriticalSection(&r->lock);
-    InitializeSRWLock(&r->subs_lock);
-    r->enc_node = enc_node;
-    core_settings(r, st, enc_node);
-    if (like) { r->w = like->w; r->h = like->h; r->color = like->color; r->fps = like->fps; r->fps_num = like->fps_num; r->fps_den = like->fps_den; }
-    r->raw = raw;
-    if (raw) r->fps_lock = 0;
-    r->job_gen = 1;
-    r->actual_fps = (LONG)r->fps;
-    r->t0_qpc     = t0_qpc;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    r->freq = f.QuadPart;
-    venc_build_job(r, enc_node, st, &r->job);
-
-    if (!raw) venc_point(enc_node, r);
-    r->thread = CreateThread(NULL, 0, venc_thread, r, 0, NULL);
-    if (!r->thread) {
-        if (!raw) venc_point(enc_node, NULL);
-        DeleteCriticalSection(&r->lock);
-        free(r);
-        return NULL;
-    }
-    return r;
-}
-
-static void core_stop(VencCore* r) {
-    InterlockedExchange(&r->stop, 1);
-    if (r->thread) {
-        WaitForSingleObject(r->thread, INFINITE);
-        CloseHandle(r->thread);
-    }
-    for (int i = 0; i < rata_top.nodes; i++) if (g_vencs[i] == r) venc_point(i, NULL);
-    DeleteCriticalSection(&r->lock);
-    free(r);
-}
-
-static void cores_bury(void) {                               /* under g_vencs_lock */
-    while (g_vencs_dead) {
-        VencCore* r = g_vencs_dead;
-        g_vencs_dead = r->next_dead;
-        core_stop(r);
-    }
-}
-
-/* Subscribes to the encoder: the first subscriber starts its capture thread, later ones
-   (another export using the same encoder, or an encoder with the same picture) share it */
-RataVencRun* rata_venc_start_ex(int enc_node, const RataAppState* st, int64_t t0_qpc, RataVencPix pix,
-                                RataVencFrameFn fn, void* user) {
-    if (!g_scr_inited) rata_screen_init_all();
-    if (!st || !fn || enc_node < 0 || enc_node >= RATA_MAX_NODES) return NULL;
-    const RataNode* nd = &st->nodes[enc_node];
-    if (!nd->used || !rata_node_is_venc(nd->kind)) return NULL;
-
-    RataVencRun* s = (RataVencRun*)calloc(1, sizeof(RataVencRun));
-    if (!s) return NULL;
-    s->fn     = fn;
-    s->user   = user;
-    s->pix    = pix;
-    s->t0_qpc = t0_qpc;
-    s->enc_node = enc_node;
-    s->last_pts = -1;
-    AcquireSRWLockExclusive(&g_vencs_lock);
-    cores_bury();
-    VencCore* r = (VencCore*)InterlockedCompareExchangePointer((PVOID*)&g_vencs[enc_node], NULL, NULL);
-    if (r && r->nsubs >= VENC_MAX_SUBS) r = NULL, s->core = NULL;
-    else if (!r) {
-        r = core_like(enc_node, st);
-        if (r) venc_point(enc_node, r);
-        else   r = core_start(enc_node, st, t0_qpc, NULL, false);
-    }
-    if (r) {
-        AcquireSRWLockExclusive(&r->subs_lock);
-        r->subs[r->nsubs++] = s;
-        ReleaseSRWLockExclusive(&r->subs_lock);
-        s->core = r;
-    }
-    ReleaseSRWLockExclusive(&g_vencs_lock);
-    if (!s->core) { free(s); return NULL; }
-    return s;
-}
-
-RataVencRun* rata_venc_start(int enc_node, const RataAppState* st, int64_t t0_qpc,
-                             RataVencFrameFn fn, void* user) {
-    return rata_venc_start_ex(enc_node, st, t0_qpc, RATA_VENC_NV12, fn, user);
-}
-
-RataVencRun* rata_venc_start_source(int node, const RataAppState* st, int64_t t0_qpc, uint32_t w, uint32_t h, uint32_t fps,
-                                    RataVencFrameFn fn, void* user) {
-    if (!g_scr_inited) rata_screen_init_all();
-    if (!st || !fn || node < 0 || node >= RATA_MAX_NODES || !st->nodes[node].used || st->nodes[node].kind != RATA_NODE_SCREEN) return NULL;
-    RataVencRun* s    = (RataVencRun*)calloc(1, sizeof(RataVencRun));
-    VencCore*    like = (VencCore*)calloc(1, sizeof(VencCore));
-    VencCore*    r    = NULL;
-    if (s && like) {
-        like->w = w; like->h = h; like->fps = like->fps_num = fps; like->fps_den = 1u;
-        s->fn = fn; s->user = user; s->pix = RATA_VENC_NV12; s->t0_qpc = t0_qpc; s->enc_node = node; s->last_pts = -1;
-        AcquireSRWLockExclusive(&g_vencs_lock);
-        cores_bury();
-        r = core_start(node, st, t0_qpc, like, true);
-        if (r) {
-            AcquireSRWLockExclusive(&r->subs_lock);
-            r->subs[r->nsubs++] = s;
-            ReleaseSRWLockExclusive(&r->subs_lock);
-            s->core = r;
-        }
-        ReleaseSRWLockExclusive(&g_vencs_lock);
-    }
-    free(like);
-    if (r) return s;
-    free(s);
-    return NULL;
-}
-
-/* Ends a subscription: no callback reaches it once this returns; the last one stops the
-   capture thread */
-void rata_venc_stop(RataVencRun* s) {
-    if (!s) return;
-    AcquireSRWLockExclusive(&g_vencs_lock);
-    VencCore* both[2] = { s->core, s->from };
-    for (int i = 0; i < 2; i++) {
-        if (!both[i]) continue;
-        core_leave(both[i], s);
-        if (both[i]->nsubs == 0) core_stop(both[i]);
-    }
-    cores_bury();
-    ReleaseSRWLockExclusive(&g_vencs_lock);
-    free(s);
-}
-
-/* An encoder whose picture is no longer that of the others of its core gets one of its own. Until that
-   one has a frame it keeps getting the old ones, so there is no gap. Under g_vencs_lock. */
-static void core_split(VencCore* r, int enc_node, const RataAppState* st, LONGLONG t0_qpc) {
-    VencCore* own = core_start(enc_node, st, t0_qpc, r, false);
-    if (!own) { venc_point(enc_node, r); return; }
-    InterlockedExchange(&own->takes, 1);
-    AcquireSRWLockExclusive(&own->subs_lock);
-    for (int i = 0; i < r->nsubs; i++) {
-        RataVencRun* s = r->subs[i];
-        if (s->enc_node != enc_node || s->from) continue;
-        s->from = r;
-        s->core = own;
-        own->subs[own->nsubs++] = s;
-    }
-    ReleaseSRWLockExclusive(&own->subs_lock);
-}
-
-void rata_venc_update_live(RataVencRun* s, const RataAppState* st) {
-    if (!s || !st) return;
-    RataVideoJob* job = (RataVideoJob*)malloc(2u * sizeof(RataVideoJob));
-    if (!job) return;
-    AcquireSRWLockExclusive(&g_vencs_lock);
-    cores_bury();
-    VencCore* r = s->core;
-    if (r) {
-        const LONG lock = !r->raw && st->nodes[s->enc_node].kind == RATA_NODE_VIDEO_ENC && st->nodes[s->enc_node].scr_fps_lock ? 1 : 0;
-        venc_build_job(r, s->enc_node, st, &job[0]);
-        bool change = lock != r->fps_lock, together = true;
-        EnterCriticalSection(&r->lock);
-        change = change || !job_same(&r->job, &job[0]);
-        LeaveCriticalSection(&r->lock);
-        for (int i = 0; change && together && i < r->nsubs; i++) {      /* do the others change with it? */
-            const int e = r->subs[i]->enc_node;
-            if (e == s->enc_node || r->subs[i]->from == r || !st->nodes[e].used || !rata_node_is_venc(st->nodes[e].kind)) continue;
-            venc_build_job(r, e, st, &job[1]);
-            together = job_same(&job[0], &job[1]) && (st->nodes[e].scr_fps_lock ? 1 : 0) == lock;
-        }
-        if (change && together) {
-            InterlockedExchange(&r->fps_lock, lock);
-            EnterCriticalSection(&r->lock);
-            job_copy(&r->job, &job[0]);
-            InterlockedIncrement(&r->job_gen);
-            LeaveCriticalSection(&r->lock);
-        } else if (change && !r->takes) {
-            core_split(r, s->enc_node, st, s->t0_qpc);
-        }
-    }
-    ReleaseSRWLockExclusive(&g_vencs_lock);
-    free(job);
-}
-
-void rata_venc_get_info(RataVencRun* s, uint32_t* out_w, uint32_t* out_h, uint32_t* out_fps,
-                        bool* out_lock, uint32_t* out_actual_fps) {
-    if (!s || !s->core) return;
-    VencCore* r = s->core;
-    if (out_w)   *out_w   = r->w;
-    if (out_h)   *out_h   = r->h;
-    if (out_fps) *out_fps = r->fps;
-    if (out_lock) *out_lock = InterlockedCompareExchange(&r->fps_lock, 0, 0) != 0;
-    if (out_actual_fps) *out_actual_fps = (uint32_t)InterlockedCompareExchange(&r->actual_fps, 0, 0);
-}
-
-bool rata_venc_uses_gpu(RataVencRun* s) {
-    return s && s->core && InterlockedCompareExchange(&s->core->gpu, 0, 0) != 0;
 }
 static DWORD WINAPI screen_preview_thread(LPVOID param) {
     (void)param;
@@ -5482,366 +3034,6 @@ static DWORD WINAPI screen_preview_thread(LPVOID param) {
     }
     if (SUCCEEDED(hr_com)) CoUninitialize();
     return 0;
-}
-
-static bool is_video_node(RataNodeKind k) {
-    return k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT || k == RATA_NODE_VIDEO_PROC || rata_node_is_venc(k);
-}
-
-/* ---- Analysis pictures -------------------------------------------------------------------- */
-
-/* What a node shows, at the size it is measured. Three pictures go round: the thread draws one, one is the newest
- * finished, one belongs to the UI until its next rata_screen_analysis_latch */
-typedef struct AnaJob {
-    bool         dead;             /* nobody asks for it: the thread frees it */
-    uint32_t     gen;              /* bumped when job changes */
-    RataVideoJob job;
-    uint32_t     ow, oh;
-    uint32_t*    px[3];
-    uint32_t     w[3], h[3];
-    uint32_t     seq[3];
-    int          back, ready, ui;
-    bool         fresh;            /* ready is newer than ui */
-    /* Only the thread touches these */
-    uint32_t     my_gen;
-    RataVideoJob my;
-    FadeState    fade;
-    bool         done;             /* back was drawn in this round */
-} AnaJob;
-
-/* The pictures of one size, built on one device from one set of captures */
-typedef struct AnaSet {
-    uint32_t       w, h;
-    ULONGLONG      used_ms, gpu_retry;
-    RataGpu*       gpu;
-    RataScreenCap* caps;                                 /* RATA_MAX_LAYOUT_LAYERS of them */
-    bool           cursor[RATA_MAX_LAYOUT_LAYERS];
-    bool           taken[RATA_MAX_LAYOUT_LAYERS];        /* in this round */
-    ULONGLONG      cap_ms[RATA_MAX_LAYOUT_LAYERS];       /* last used */
-    FrameMonCache  fmc;
-} AnaSet;
-
-#define ANA_SETS    6
-#define ANA_KEEP_MS 6000u          /* captures stay open this long after the last picture */
-
-static struct {
-    CRITICAL_SECTION lock;
-    HANDLE           wake, thread;
-    volatile LONG    stop, asked_ms, asked;              /* asked: how many nodes want theirs */
-    AnaJob*          jobs[RATA_MAX_NODES];
-    AnaJob*          of[RATA_MAX_NODES];                 /* which one a node shows */
-    uint32_t         seq;
-} g_ana;
-
-static void ana_job_free(AnaJob* a) {
-    if (!a) return;
-    for (int i = 0; i < 3; i++) free(a->px[i]);
-    fade_free(&a->fade);
-    free(a);
-}
-
-static void ana_set_free(AnaSet* s) {
-    rata_gpu_destroy(s->gpu);
-    if (s->caps) for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) cap_free(&s->caps[k]);
-    free(s->caps);
-    memset(s, 0, sizeof(*s));
-}
-
-/* One capture for every distinct source of the round, so all the pictures show the same moment of it */
-static bool ana_pick_caps(AnaSet* s, const RataVideoJob* job, RataScreenCap** at, int* slot) {
-    ULONGLONG now = GetTickCount64();
-    for (int k = 0; k < job->num_layers; k++) {
-        const RataLayoutLayer* l = &job->layers[k];
-        int got = -1;
-        for (int i = 0; i < RATA_MAX_LAYOUT_LAYERS && got < 0; i++) {
-            if (cap_shows(&s->caps[i], l) && s->cursor[i] == l->cursor) got = i;
-        }
-        for (int i = 0; i < RATA_MAX_LAYOUT_LAYERS && got < 0; i++) {   /* a text or color being edited keeps its worker */
-            if (!s->taken[i] && rata_screen_is_drawn(l->dev_id) && wcsncmp(s->caps[i].cur_dev_id, l->dev_id, 4) == 0) got = i;
-        }
-        for (int i = 0; i < RATA_MAX_LAYOUT_LAYERS && got < 0; i++) if (!s->caps[i].cur_dev_id[0] && !s->taken[i]) got = i;
-        if (got < 0) {
-            for (int i = 0; i < RATA_MAX_LAYOUT_LAYERS; i++) {
-                if (!s->taken[i] && (got < 0 || s->cap_ms[i] < s->cap_ms[got])) got = i;
-            }
-        }
-        if (got < 0) return false;
-        s->taken[got]  = true;
-        s->cursor[got] = l->cursor;
-        s->cap_ms[got] = now;
-        at[k]   = &s->caps[got];
-        slot[k] = got;
-    }
-    return true;
-}
-
-static void ana_render(AnaSet* s, AnaJob* a, uint32_t w, uint32_t h, uint32_t pass) {
-    size_t n = (size_t)w * h * 4u;
-    int    b = a->back;
-    if (!a->px[b] || a->w[b] != w || a->h[b] != h) {
-        free(a->px[b]);
-        a->px[b] = (uint32_t*)malloc(n);
-        a->w[b]  = w;
-        a->h[b]  = h;
-        if (!a->px[b]) return;
-    }
-    RataScreenCap* at[RATA_MAX_LAYOUT_LAYERS];
-    int            slot[RATA_MAX_LAYOUT_LAYERS];
-    if (!ana_pick_caps(s, &a->my, at, slot)) return;
-    for (int k = 0; k < a->my.num_layers; k++) at[k]->pass = pass;
-
-    DibSurf dst, last;
-    memset(&dst, 0, sizeof(dst));
-    memset(&last, 0, sizeof(last));
-    dst.px = (uint8_t*)a->px[b];
-    dst.w  = (int)w;
-    dst.h  = (int)h;
-    /* The picture before this one, for the transition of a Layout: the thread wrote it and the UI only reads it */
-    int p = a->fresh ? a->ready : a->ui;
-    if (a->px[p] && a->w[p] == w && a->h[p] == h) { last = dst; last.px = (uint8_t*)a->px[p]; }
-    fade_begin(&a->fade, &a->my, &last, NULL, last.px != NULL);
-
-    bool ok = false;
-    if (s->gpu) {
-        render_job_from(&dst, s->gpu, &a->my, at, slot, &s->fmc);
-        ok = rata_gpu_read_bgra(s->gpu, dst.px);
-        if (!ok) {
-            rata_gpu_destroy(s->gpu);
-            s->gpu       = NULL;
-            s->gpu_retry = GetTickCount64() + 5000u;
-            s->fmc.count = 0;
-            for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) s->caps[k].pass_got = 0;   /* their pictures were on that device */
-        }
-    }
-    if (!ok) render_job_from(&dst, NULL, &a->my, at, slot, &s->fmc);
-    fade_apply(&a->fade, &dst, NULL);
-    a->done = !last.px || !a->seq[p] || memcmp(a->px[b], a->px[p], n) != 0;   /* the same again is not measured again */
-}
-
-static DWORD WINAPI screen_analysis_thread(LPVOID param) {
-    (void)param;
-    enable_thread_per_monitor_dpi();
-    HRESULT  hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    AnaSet*  sets = (AnaSet*)calloc(ANA_SETS, sizeof(AnaSet));
-    uint32_t pass = 0;
-    while (sets && !InterlockedCompareExchange(&g_ana.stop, 0, 0)) {
-        ULONGLONG t0 = GetTickCount64();
-        AnaJob*   run[RATA_MAX_NODES];
-        int       n = 0;
-        bool      wanted = (DWORD)(GetTickCount() - (DWORD)InterlockedCompareExchange(&g_ana.asked_ms, 0, 0)) < SCR_ANA_LEASE;
-        EnterCriticalSection(&g_ana.lock);
-        for (int i = 0; i < rata_top.nodes; i++) {
-            AnaJob* a = g_ana.jobs[i];
-            if (!a) continue;
-            if (a->dead) {
-                ana_job_free(a);
-                g_ana.jobs[i] = NULL;
-                continue;
-            }
-            if (a->my_gen != a->gen) {
-                job_copy(&a->my, &a->job);
-                a->my_gen = a->gen;
-            }
-            if (wanted) run[n++] = a;
-        }
-        LeaveCriticalSection(&g_ana.lock);
-
-        if (++pass == 0) pass = 1;
-        for (int i = 0; i < ANA_SETS; i++) {
-            memset(sets[i].taken, 0, sizeof(sets[i].taken));
-            sets[i].fmc.count = 0;
-        }
-        for (int j = 0; j < n; j++) {
-            AnaJob*  a = run[j];
-            uint32_t ow = a->ow, oh = a->oh, w = 0, h = 0;
-            const RataLayoutLayer* l0 = &a->my.layers[0];
-            a->done = false;
-            if (a->my.num_layers == 1 && l0->x <= 0.001f && l0->w >= 0.999f && comes_in(l0->dev_id)) {
-                uint32_t cw = 0, ch = 0;
-                if (cam_cache_get_dims(l0->dev_id, &cw, &ch) && cw && ch) { ow = cw; oh = ch; }
-            }
-            uint32_t bw = ow >= oh ? SCR_ANA_MAX_W : SCR_ANA_MAX_H, bh = ow >= oh ? SCR_ANA_MAX_H : SCR_ANA_MAX_W;
-            if (ow >= 2u && ow < bw) bw = ow;
-            if (oh >= 2u && oh < bh) bh = oh;
-            compute_pv_fit_size(ow, oh, bw, bh, &w, &h);
-            w = w > 2u ? w & ~1u : 2u;
-            h = h > 2u ? h & ~1u : 2u;
-
-            AnaSet* s = NULL;
-            for (int i = 0; i < ANA_SETS && !s; i++) if (sets[i].caps && sets[i].w == w && sets[i].h == h) s = &sets[i];
-            for (int i = 0; i < ANA_SETS && !s; i++) {
-                if (sets[i].caps) continue;
-                s = &sets[i];
-                s->caps = (RataScreenCap*)calloc(RATA_MAX_LAYOUT_LAYERS, sizeof(RataScreenCap));
-                if (!s->caps) { s = NULL; break; }
-                for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) s->caps[k].use_async_win = true;
-                s->w = w;
-                s->h = h;
-            }
-            if (!s) continue;
-            s->used_ms = t0;
-            if (s->gpu && !rata_gpu_ok(s->gpu)) {
-                rata_gpu_destroy(s->gpu);
-                s->gpu       = NULL;
-                s->gpu_retry = t0 + 5000u;
-            }
-            if (!s->gpu && t0 >= s->gpu_retry) {
-                s->gpu = rata_gpu_create((int)w, (int)h);
-                if (!s->gpu) s->gpu_retry = t0 + 30000u;
-            }
-            ana_render(s, a, w, h, pass);
-        }
-
-        if (n > 0) {   /* all at once: they are of the same moment */
-            EnterCriticalSection(&g_ana.lock);
-            uint32_t seq = ++g_ana.seq;
-            for (int j = 0; j < n; j++) {
-                AnaJob* a = run[j];
-                if (!a->done) continue;
-                int t = a->ready;
-                a->ready = a->back;
-                a->back  = t;
-                a->seq[a->ready] = seq;
-                a->fresh = true;
-            }
-            LeaveCriticalSection(&g_ana.lock);
-        }
-
-        ULONGLONG now = GetTickCount64();
-        for (int i = 0; i < ANA_SETS; i++) {
-            AnaSet* s = &sets[i];
-            if (!s->caps) continue;
-            if (now - s->used_ms > ANA_KEEP_MS) { ana_set_free(s); continue; }
-            for (int k = 0; k < RATA_MAX_LAYOUT_LAYERS; k++) {
-                if (!s->caps[k].cur_dev_id[0] || now - s->cap_ms[k] <= ANA_KEEP_MS) continue;
-                cap_free(&s->caps[k]);
-                memset(&s->caps[k], 0, sizeof(s->caps[k]));
-                s->caps[k].use_async_win = true;
-            }
-        }
-        DWORD spent = (DWORD)(now - t0);
-        DWORD every = InterlockedCompareExchange(&g_ana.asked, 0, 0) > 1 ? 50u : 33u;    /* several to measure: 20 pictures a second */
-        WaitForSingleObject(g_ana.wake, n == 0 ? 140u : (spent + 5u >= every ? 5u : every - spent));
-    }
-    if (sets) for (int i = 0; i < ANA_SETS; i++) if (sets[i].caps) ana_set_free(&sets[i]);
-    free(sets);
-    fx_thread_cleanup();
-    if (SUCCEEDED(hr_com)) CoUninitialize();
-    return 0;
-}
-
-static void node_frame_size(const RataAppState* st, int node_idx, uint32_t* ow, uint32_t* oh, RataScreenFit* fit);
-
-void rata_screen_analysis_want(const RataAppState* st, const int* nodes, int n) {
-    if (!g_scr_inited) return;
-    if (n <= 0 && !g_ana.thread) return;
-    AnaJob* of[RATA_MAX_NODES];
-    memset(of, 0, sizeof(of));
-    bool wake = false;
-    RataVideoJob* job = n > 0 ? (RataVideoJob*)malloc(sizeof(RataVideoJob)) : NULL;
-    if (n > 0 && !job) return;
-    DWORD t = GetTickCount();
-    InterlockedExchange(&g_ana.asked, n);
-    if (n > 0 && (DWORD)(t - (DWORD)InterlockedExchange(&g_ana.asked_ms, (LONG)t)) >= SCR_ANA_LEASE) wake = true;
-    for (int i = 0; i < n; i++) {
-        int x = nodes[i];
-        uint32_t ow, oh;
-        RataScreenFit fit;
-        if (x < 0 || x >= RATA_MAX_NODES || !st->nodes[x].used || !is_video_node(st->nodes[x].kind)) continue;
-        node_frame_size(st, x, &ow, &oh, &fit);
-        if (!rata_screen_build_job(st, x, ow, oh, fit, job)) continue;
-        EnterCriticalSection(&g_ana.lock);
-        AnaJob* a = NULL;
-        for (int k = 0; k < rata_top.nodes && !a; k++) {   /* nodes that show the same share it */
-            AnaJob* j = g_ana.jobs[k];
-            if (j && !j->dead && j->ow == ow && j->oh == oh && job_same(&j->job, job)) a = j;
-        }
-        if (!a && g_ana.of[x] && !g_ana.of[x]->dead) {     /* the one it had, unless another node shows it as it was */
-            a = g_ana.of[x];
-            for (int k = 0; k < rata_top.nodes && a; k++) if (k != x && (g_ana.of[k] == a || of[k] == a)) a = NULL;
-            if (a) {
-                job_copy(&a->job, job);
-                a->ow = ow;
-                a->oh = oh;
-                a->gen++;
-            }
-        }
-        if (!a) {
-            int at = -1;
-            for (int k = 0; k < rata_top.nodes && at < 0; k++) if (!g_ana.jobs[k]) at = k;
-            a = at >= 0 ? (AnaJob*)calloc(1, sizeof(AnaJob)) : NULL;
-            if (a) {
-                job_copy(&a->job, job);
-                a->ow = ow;
-                a->oh = oh;
-                a->gen   = 1;
-                a->ready = 1;
-                a->ui    = 2;
-                g_ana.jobs[at] = a;
-                wake = true;
-            }
-        }
-        LeaveCriticalSection(&g_ana.lock);
-        of[x] = a;
-    }
-    EnterCriticalSection(&g_ana.lock);
-    for (int k = 0; k < rata_top.nodes; k++) {
-        AnaJob* j = g_ana.jobs[k];
-        bool    used = false;
-        for (int x = 0; x < rata_top.nodes && j && !used; x++) used = of[x] == j;
-        if (j && !used) j->dead = true;
-    }
-    memcpy(g_ana.of, of, sizeof(of));
-    LeaveCriticalSection(&g_ana.lock);
-    free(job);
-    if (!g_ana.thread && n > 0) g_ana.thread = CreateThread(NULL, 0, screen_analysis_thread, NULL, 0, NULL);
-    else if (wake) SetEvent(g_ana.wake);
-}
-
-bool rata_screen_analysis_new(void) {
-    bool fresh = false;
-    if (!g_scr_inited || !g_ana.thread) return false;
-    InterlockedExchange(&g_ana.asked_ms, (LONG)GetTickCount());
-    EnterCriticalSection(&g_ana.lock);
-    for (int k = 0; k < rata_top.nodes && !fresh; k++) fresh = g_ana.jobs[k] && g_ana.jobs[k]->fresh;
-    LeaveCriticalSection(&g_ana.lock);
-    return fresh;
-}
-
-void rata_screen_analysis_latch(void) {
-    if (!g_scr_inited || !g_ana.thread) return;
-    EnterCriticalSection(&g_ana.lock);
-    for (int k = 0; k < rata_top.nodes; k++) {
-        AnaJob* a = g_ana.jobs[k];
-        if (!a || !a->fresh) continue;
-        int t = a->ui;
-        a->ui    = a->ready;
-        a->ready = t;
-        a->fresh = false;
-    }
-    LeaveCriticalSection(&g_ana.lock);
-}
-
-const uint32_t* rata_screen_analysis_get(int node_idx, uint32_t* seq, uint32_t* w, uint32_t* h) {
-    AnaJob* a = g_scr_inited && node_idx >= 0 && node_idx < RATA_MAX_NODES ? g_ana.of[node_idx] : NULL;
-    if (!a || !a->px[a->ui] || !a->seq[a->ui]) return NULL;
-    *seq = a->seq[a->ui];
-    *w   = a->w[a->ui];
-    *h   = a->h[a->ui];
-    return a->px[a->ui];
-}
-
-static void ana_shutdown(void) {
-    InterlockedExchange(&g_ana.stop, 1);
-    SetEvent(g_ana.wake);
-    bool done = !g_ana.thread || WaitForSingleObject(g_ana.thread, 5000) == WAIT_OBJECT_0;
-    if (g_ana.thread) CloseHandle(g_ana.thread);
-    g_ana.thread = NULL;
-    memset(g_ana.of, 0, sizeof(g_ana.of));
-    if (!done) return;                     /* it may still touch the rest; the process is ending */
-    for (int k = 0; k < rata_top.nodes; k++) { ana_job_free(g_ana.jobs[k]); g_ana.jobs[k] = NULL; }
-    CloseHandle(g_ana.wake);
-    DeleteCriticalSection(&g_ana.lock);
 }
 
 void rata_screen_init_all(void) {
@@ -5970,7 +3162,7 @@ int rata_screen_get_view_fps(int node_idx, uint32_t* out_cur, uint32_t* out_peak
 }
 
 /* Size a node is looked at: the encoder's output, else the root's own (Layout canvas or Screen native size) */
-static void node_frame_size(const RataAppState* st, int node_idx, uint32_t* ow, uint32_t* oh, RataScreenFit* fit) {
+void node_frame_size(const RataAppState* st, int node_idx, uint32_t* ow, uint32_t* oh, RataScreenFit* fit) {
     const RataNode* nd = &st->nodes[node_idx];
     *ow  = 1920u;
     *oh  = 1080u;

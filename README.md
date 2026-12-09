@@ -418,8 +418,15 @@ Different processing configurations can coexist without necessarily affecting on
 An HDR screen, an HDR image, or a 10-bit video keeps its highlights through Layouts and Video Processors, and leaves as HDR10 (PQ) or HLG video, or as an HDR image. Ordinary material and HDR can be mixed in one composition.
 
 - The preview, the virtual camera, live streams, and everything recorded in 8 bits get a version adapted to ordinary screens.
-- The Exposure of a Video Processor works on the encoded signal, not on linear light.
+- Exposure and white balance work on linear light, in HDR too: −1 EV halves the light, so 1000 nits become 500.
+- Reference white and peak are 203 and 1000 nits by default (BT.2408 and BT.2100), and can be changed in Customize › HDR. White decides how bright ordinary material and the white of a composition are; peak decides where highlights stop, the HLG system gamma, and the mastering display written in HDR10 files.
 - The laptop RATA is developed on has no HDR screen. The way from the file to the recording has been measured. Capturing a real HDR screen has not.
+
+### Camera log footage
+
+A Video Processor's Camera Log setting takes footage shot in a camera's log curve and gamut and turns it into the picture of the composition: the curve is undone to scene light, the gamut converted to BT.709 or BT.2020, and the highlights rolled off up to 16 times the white of the scene. Exposure and white balance then work on the scene light, as on the camera. In an HDR composition the highlights stay HDR.
+
+Sony S-Log3 (S-Gamut3.Cine and S-Gamut3), ARRI LogC3 and LogC4, Panasonic V-Log, Canon Log 3, RED Log3G10, Fujifilm F-Log and F-Log2, and ACEScct. Each curve was checked against its maker's mid grey (18% gray gives 0.1800), and each gamut matrix against the published one.
 
 ## Audio and video analyzers
 
@@ -451,10 +458,12 @@ The **Analyzers: Live / Frozen** button in the title bar, or the Space key, free
 | Waveform | Time-domain signal visualization. |
 | Spectrum | Frequency distribution, spectral analysis, spectrograms, peak tracking, and reference curves. |
 | Stereo | Stereo imaging, phase correlation, balance, and frequency-dependent stereo analysis. |
-| Loudness | LUFS, peak levels, True Peak, Loudness Range (LRA), and Peak-to-Loudness Ratio (PLR). |
+| Loudness | LUFS, peak levels, True Peak, Loudness Range (LRA), and Peak-to-Loudness Ratio (PLR), and whether the programme passes a delivery standard. |
 | Tonality | Musical note, scale, and tonal structure estimation, including experimental microtonal analysis. |
 | Diagnosis | Identification of potential audio problems, with proposed processing solutions. |
 | Match | Comparative analysis of two audio signals, with proposed processing configurations to bring their characteristics closer together. |
+
+Normalize and the Loudness analyzer know the usual delivery standards: EBU R128 (−23 LUFS, −1 dBTP), ATSC A/85 (−24 LKFS, −2 dBTP), ARIB TR-B32, OP-59, streaming (−14 LUFS), and Apple Music and Podcasts (−16 LUFS). Choosing one sets the target, the tolerance, and the true peak ceiling; the analyzer says whether the integrated loudness and the true peak pass. Custom leaves every value to you. Loudness gated on dialogue only, as some platforms ask, is not measured.
 
 ### Video analysis
 
@@ -738,11 +747,15 @@ Video encoding and export include native Windows multimedia encoding and additio
 
 Recordings can be MP4 (H.264, HEVC, AV1, or AV2), AVI (Motion JPEG or uncompressed), or animated GIF. HEVC, AV1, and AV2 can be 8-bit, 10-bit, HDR10, or HLG.
 
+An MP4 with video carries a timecode track that starts at the time of day the recording started, so editing programs can line up recordings of several computers or cameras. HDR10 files also say which display they were mastered for (BT.2020, D65, the peak set in Customize › HDR).
+
 | Codec | Encoder |
 |---|---|
 | H.264, HEVC | The graphics card or Windows. |
 | AV1 | RATA's own, or the graphics card where it has one. |
 | AV2 | RATA's own. |
+
+The graphics card's encoder is a separate circuit, not its shaders: AV1 needs one that has it (NVIDIA RTX 40 and later, AMD RX 7000 and later, Intel Arc). Without one, RATA's own encoder runs on the processor. No card encodes AV2 yet.
 
 RATA's own AV1 and AV2 encoders run on the processor, and each picture comes out in the same call it goes in. On a Ryzen 7 4800H, AV1 took 5 to 8 ms for a 1080p picture, and AV2 5 to 13 ms. A very noisy camera in 1080p60 at a high bitrate can be too much for AV2 there.
 

@@ -5,12 +5,23 @@
 #include <stdint.h>
 
 /* High dynamic range. Light is counted in nits (cd/m2); the white of a normal picture inside an HDR
-   one is RATA_HDR_WHITE (BT.2408). An HDR frame holds the sRGB curve, which goes on above 1, of the
-   light divided by that white, with BT.2020 colours: what is not brighter than white mixes as in a
-   normal frame. The shaders of rata_gpu.c have the same formulas. */
+   one is the reference white, 203 nits unless the project says otherwise (BT.2408). An HDR frame holds the
+   sRGB curve, which goes on above 1, of the light divided by that white, with BT.2020 colours: what is
+   not brighter than white mixes as in a normal frame. The shaders of rata_gpu.c have the same formulas. */
 
-#define RATA_HDR_WHITE 203.0f
-#define RATA_HDR_PEAK  1000.0f      /* of an HLG screen, and what tone mapping turns into white */
+#define RATA_HDR_WHITE_STD 203.0f
+#define RATA_HDR_PEAK_STD  1000.0f
+
+/* The project's reference white and the peak of its HDR (of an HLG screen, and what tone mapping turns
+   into white), in nits. Whole numbers, white 40 to 1000 and peak 400 to 10000 and above white; out of
+   that they are kept */
+void  rata_hdr_set(float white, float peak);
+float rata_hdr_white(void);
+float rata_hdr_peak(void);
+/* BT.2100's system gamma of an HLG screen of that peak (1.2 at 1000 nits, BT.2390 beyond 400 to 2000) */
+float rata_hdr_hlg_gamma(void);
+#define RATA_HDR_WHITE rata_hdr_white()
+#define RATA_HDR_PEAK  rata_hdr_peak()
 
 float    rata_half_to_float(uint16_t h);
 uint16_t rata_float_to_half(float f);
@@ -22,7 +33,7 @@ float rata_pq_to_nits(float v);
 
 void rata_709_to_2020(const float in[3], float out[3]);     /* light */
 void rata_2020_to_709(const float in[3], float out[3]);
-/* HLG signal to the light of a screen of RATA_HDR_PEAK nits, and back */
+/* HLG signal to the light of a screen of the peak, and back */
 void rata_hlg_to_nits(const float v[3], float nits[3]);
 void rata_hlg_from_nits(const float nits[3], float v[3]);
 
@@ -42,7 +53,7 @@ typedef enum RataHdrMap {
     RATA_HDR_MAP_TO_PQ,         /* normal sRGB to PQ or HLG */
     RATA_HDR_MAP_TO_HLG
 } RataHdrMap;
-typedef struct RataHdrTab { RataHdrMap map; float* v; } RataHdrTab;     /* v: where each level lies in the table, then the colours */
+typedef struct RataHdrTab { RataHdrMap map; float white, peak; float* v; } RataHdrTab;     /* v: where each level lies in the table, then the colours */
 
 bool rata_hdr_tab(RataHdrTab* t, RataHdrMap map);       /* makes it when it is another one */
 void rata_hdr_tab_free(RataHdrTab* t);

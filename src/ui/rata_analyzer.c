@@ -936,6 +936,9 @@ static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     if (!m) return y;
     if (g_hold && g_an.mem[0]) m = (const RataLoudMeter*)g_an.mem[0];      /* it goes on measuring; shown is how it was */
     float target = v[RATA_ALD_TARGET], warn = v[RATA_ALD_PEAK_WARN], hold_s = v[RATA_ALD_HOLD];
+    const int sd = (int)lroundf(v[RATA_ALD_STANDARD]);
+    const RataLoudStd* std = sd > 0 && sd < RATA_LOUD_STD_COUNT ? &rata_loud_std[sd] : NULL;
+    if (std) { target = std->lufs; warn = std->tp; }
     LONG seq  = InterlockedCompareExchange((volatile LONG*)&m->seq, 0, 0);
     LONG seq0 = InterlockedCompareExchange((volatile LONG*)&m->seq0, 0, 0);
 
@@ -1083,6 +1086,18 @@ static int loudness_render(RataSurface* s, const RataTheme* th, HFONT f_sm, HFON
     swprintf(t, 160, L"RMS (AES17)  L %ls  \u00B7  R %ls  %ls", rm[0], rm[1], kKn[ks]);
     flush_text(s, (RECT){ px + 12, y + 54, px + pw - 14, y + 72 }, t, th->text_soft, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     y += 36;
+    if (std) {      /* whether the programme so far is as the standard asks */
+        wchar_t vi[48], vp[48];
+        bool    in_ok = integ > -69.95f && fabsf(integ - std->lufs) <= std->tol + 0.05f;
+        bool    tp_ok = max_tp <= 1e-6f || db_of(max_tp) <= std->tp + 0.05f;
+        if (integ <= -69.95f) wcscpy(vi, L"Integrated \u2014");
+        else swprintf(vi, 48, L"Integrated %.1f %ls (%.0f \u00B1%.1f)", (double)integ, in_ok ? L"passes" : L"fails", (double)std->lufs, (double)std->tol);
+        swprintf(vp, 48, L"true peak %ls (%.0f dBTP)", tp_ok ? L"passes" : L"fails", (double)std->tp);
+        swprintf(t, 160, L"%ls  \u00B7  %ls  \u00B7  %ls", std->name, vi, vp);
+        flush_text(s, (RECT){ px + 12, y + 36, px + pw - 14, y + 54 }, t, in_ok && tp_ok ? kColOk : (integ <= -69.95f ? th->text_soft : th->danger),
+                   f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 18;
+    }
     flush_text(s, (RECT){ px + 12, y + 36, px + pw - 14, y + 54 }, L"Measured all the time  \u00B7  click Integrated to reset",
                th->text_muted, f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     return y + 62;

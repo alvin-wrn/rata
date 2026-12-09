@@ -174,7 +174,9 @@ typedef enum RataMenuAction {
     RATA_ACT_SHARE_PICS,        /* param: how good the pictures sent from here are, 0..3 */
     RATA_ACT_ADD_IMAGE_ENC,
     RATA_ACT_SEL_SIMPLIFY,      /* the selected chains of processors with as few as can be */
-    RATA_ACT_SCREENSHOT         /* param: RataImageFormat, + RATA_IMAGE_FORMAT_COUNT for the whole window */
+    RATA_ACT_SCREENSHOT,        /* param: RataImageFormat, + RATA_IMAGE_FORMAT_COUNT for the whole window */
+    RATA_ACT_HDR_WHITE,         /* param: nits of the reference white */
+    RATA_ACT_HDR_PEAK           /* param: nits of the peak */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {
@@ -212,6 +214,9 @@ typedef enum RataMenuGroup {
     RATA_GRP_PERF_CORES,
     RATA_GRP_PERF_DETAIL,
     RATA_GRP_PERF_FPS,
+    RATA_GRP_HDR,             /* Customize > HDR */
+    RATA_GRP_HDR_WHITE,
+    RATA_GRP_HDR_PEAK,
     RATA_GRP_BG_OPACITY,
     RATA_GRP_SR,
     RATA_GRP_NODE_MODE,

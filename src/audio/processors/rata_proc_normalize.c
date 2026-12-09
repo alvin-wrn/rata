@@ -90,7 +90,7 @@ static double k_tick(Nrm* q, int ch, double x)
     return x;
 }
 
-static void control(Nrm* q, const float* v, int meas)
+static void control(Nrm* q, const float* v, int meas, float target)
 {
     float dt = (float)NRM_CTL / q->sr;
     double ms = q->acc / (double)NRM_CTL;          /* sum of both channels */
@@ -117,7 +117,7 @@ static void control(Nrm* q, const float* v, int meas)
     q->m_in = fast_db;
     float next = q->g_db;
     if (open && q->heard_s > 0.010f) {
-        float want = rata_proc_clampf(v[RATA_NRM_TARGET] - lv, -v[RATA_NRM_MAX_CUT], v[RATA_NRM_MAX_GAIN]);
+        float want = rata_proc_clampf(target - lv, -v[RATA_NRM_MAX_CUT], v[RATA_NRM_MAX_GAIN]);
         float err = want - q->g_db, sp = err / 0.15f;            /* eases in over the last 150 ms */
         sp = rata_proc_clampf(sp, -v[RATA_NRM_FALL], v[RATA_NRM_RISE]);
         next += sp * dt;
@@ -132,8 +132,16 @@ void rata_norm_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
     Nrm* q = (Nrm*)p;
     if (!q || !fx) return;
     const float* v = fx->val;
-    int meas = (int)lroundf(v[RATA_NRM_MEASURE]);
-    float ceil_l = rata_db_to_lin(rata_proc_clampf(v[RATA_NRM_CEILING], -60.0f, 0.0f));
+    int meas = (int)lroundf(v[RATA_NRM_MEASURE]), sd = (int)lroundf(v[RATA_NRM_STANDARD]);
+    float target = v[RATA_NRM_TARGET], ceil_db = v[RATA_NRM_CEILING];
+    if (sd > 0 && sd < RATA_LOUD_STD_COUNT) {
+        /* a delivery standard: its loudness, and the peaks held half a decibel under its true peak, room
+           for what comes back between the samples */
+        meas    = RATA_NRMM_LOUDNESS;
+        target  = rata_loud_std[sd].lufs;
+        ceil_db = rata_loud_std[sd].tp - 0.5f;
+    }
+    float ceil_l = rata_db_to_lin(rata_proc_clampf(ceil_db, -60.0f, 0.0f));
     float k_rel = rata_coef_ms(60.0f, q->sr);
     for (uint32_t f = 0; f < n; ++f) {
         float l = lr[f * 2u], r = lr[f * 2u + 1u];
@@ -142,7 +150,7 @@ void rata_norm_process(void* p, const RataFxSettings* fx, float* lr, uint32_t n)
         q->acc += a * a + b * b;
         float pk = fmaxf(fabsf(l), fabsf(r));
         if (pk > q->blk_pk) q->blk_pk = pk;
-        if (++q->pos >= NRM_CTL) { q->pos = 0u; control(q, v, meas); }
+        if (++q->pos >= NRM_CTL) { q->pos = 0u; control(q, v, meas, target); }
         q->g_lin += q->g_step;
         float o = pk * q->g_lin, need = (o > ceil_l) ? ceil_l / o : 1.0f;
         q->lim = (need < q->lim) ? need : q->lim + (need - q->lim) * k_rel;

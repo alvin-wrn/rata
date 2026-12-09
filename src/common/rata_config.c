@@ -5,6 +5,7 @@
 #include "common/rata_variant.h"
 #include "common/rata_node.h"
 #include "common/rata_text.h"
+#include "media/rata_hdr.h"
 
 #include <windows.h>
 #include <wincrypt.h>
@@ -49,6 +50,8 @@ void rata_config_init_defaults(RataViewConfig* cfg) {
     cfg->perf_cores     = 0;
     cfg->perf_detail    = RATA_DETAIL_AUTO;
     cfg->perf_fps       = 0;
+    cfg->hdr_white      = (uint16_t)RATA_HDR_WHITE_STD;
+    cfg->hdr_peak       = (uint16_t)RATA_HDR_PEAK_STD;
 }
 
 void rata_config_clamp(RataViewConfig* cfg) {
@@ -78,6 +81,10 @@ void rata_config_clamp(RataViewConfig* cfg) {
     if (cfg->perf_cores > 64u) cfg->perf_cores = 0;
     if (cfg->perf_detail >= RATA_DETAIL_COUNT) cfg->perf_detail = RATA_DETAIL_AUTO;
     if (cfg->perf_fps > 144u) cfg->perf_fps = 0;
+    /* ...and the HDR levels are the ones in use from now on */
+    rata_hdr_set((float)cfg->hdr_white, (float)cfg->hdr_peak);
+    cfg->hdr_white = (uint16_t)rata_hdr_white();
+    cfg->hdr_peak  = (uint16_t)rata_hdr_peak();
 }
 
 void rata_state_init_defaults(RataAppState* st) {
@@ -824,6 +831,8 @@ static void load_view_key(RataAppState* st, const char* k, const char* v, int* v
     else if (strcmp(k, "perf_cores") == 0)     cfg->perf_cores = (uint8_t)atoi(v);
     else if (strcmp(k, "perf_detail") == 0)    cfg->perf_detail = (uint8_t)atoi(v);
     else if (strcmp(k, "perf_fps") == 0)       cfg->perf_fps = (uint8_t)atoi(v);
+    else if (strcmp(k, "hdr_white") == 0)      cfg->hdr_white = (uint16_t)atoi(v);
+    else if (strcmp(k, "hdr_peak") == 0)       cfg->hdr_peak = (uint16_t)atoi(v);
     else if (strcmp(k, "win_h") == 0)          cfg->win_h = atoi(v);
     else if (strcmp(k, "win_max") == 0)        cfg->win_max = parse_bool(v);
     else if (strcmp(k, "next_bus_id") == 0)    { uint32_t nb = (uint32_t)atoi(v); if (nb > st->next_bus_id) st->next_bus_id = nb; }
@@ -1433,6 +1442,7 @@ static bool write_config(const RataAppState* st, const wchar_t* path) {
     fprintf(f, "insp_w=%d\n",         (int)cfg->insp_w);
     fprintf(f, "perf_change=%u\nperf_cores=%u\nperf_detail=%u\nperf_fps=%u\n", (unsigned)(RATA_PERF_O2 ^ cfg->perf),
             (unsigned)cfg->perf_cores, (unsigned)cfg->perf_detail, (unsigned)cfg->perf_fps);
+    fprintf(f, "hdr_white=%u\nhdr_peak=%u\n", (unsigned)cfg->hdr_white, (unsigned)cfg->hdr_peak);
     fprintf(f, "win_h=%d\n",          (int)cfg->win_h);
     fprintf(f, "win_max=%d\n",        cfg->win_max ? 1 : 0);
     fprintf(f, "next_bus_id=%u\n",    (unsigned)st->next_bus_id);
