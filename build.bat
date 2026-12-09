@@ -109,6 +109,7 @@ echo [RATA] Building bin\rata.exe...
     src\video\rata_media.c ^
     src\stream\rata_net.c ^
     src\net\rata_lan.c ^
+    src\net\rata_seal.c ^
     src\net\rata_share.c ^
     src\net\rata_remote.c ^
     src\net\rata_files.c ^
@@ -136,7 +137,7 @@ echo [RATA] Building bin\rata.exe...
     src\ui\rata_window.c ^
     "%STAGE%\rata_res.o" ^
     -o bin\rata.exe ^
-    -lm -luser32 -lgdi32 -lole32 -luuid -lshell32 -ladvapi32 -lavrt -lcomdlg32 -lwindowscodecs -lwinmm -ld3d11 -ldxgi -lmf -lmfplat -lmfreadwrite -lmfuuid -ldwmapi -lcrypt32 -lws2_32 -lsecur32 -loleaut32 -lstrmiids -lhid -municode -mwindows
+    -lm -luser32 -lgdi32 -lole32 -luuid -lshell32 -ladvapi32 -lavrt -lcomdlg32 -lwindowscodecs -lwinmm -ld3d11 -ldxgi -lmf -lmfplat -lmfreadwrite -lmfuuid -ldwmapi -lcrypt32 -lws2_32 -lbcrypt -lsecur32 -loleaut32 -lstrmiids -lhid -municode -mwindows
 set "BUILD_ERR=%ERRORLEVEL%"
 
 rmdir /s /q "%STAGE%" 2>nul

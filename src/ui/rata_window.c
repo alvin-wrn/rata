@@ -101,6 +101,7 @@ typedef enum RataModalMode {
     MODAL_NOTE,             /* the note editor (its own drawing and keys) */
     MODAL_SHARE_NAME,       /* how the workspace is called */
     MODAL_SHARE_USER,       /* modal_bus_idx: 0 to share it, 1 to join ws->join */
+    MODAL_SHARE_PASS,       /* the same */
     MODAL_CONFIRM_CLOSE,    /* closing while recording or live: a question, no field */
     MODAL_SRC_TEXT          /* modal_node_idx: text source */
 } RataModalMode;
@@ -617,6 +618,7 @@ typedef struct RataWinState {
     /* Shared workspace */
     RataShare*         share;              /* NULL: the map is only of this RATA */
     RataTeam           team;
+    char               share_pass[RATA_LAN_PASS];            /* the last one this map was shared with; not kept on disk */
     RataLanSpace       join;               /* the one about to be joined */
     RataAppState*      own;                /* guest: the own map and its steps, waiting */
     RataUndo           own_undo;
@@ -2354,7 +2356,7 @@ static void open_modal(RataWinState* ws, RataModalMode mode, int bus_idx, const 
     MultiByteToWideChar(CP_UTF8, 0, init_txt ? init_txt : "", -1, ws->modal_w, 256);
     ws->modal_w[255]  = L'\0';
     rata_te_bind(&ws->modal_te, ws->modal_w, 256, false);
-    ws->modal_te.secret = (mode == MODAL_STREAM_KEY);
+    ws->modal_te.secret = mode == MODAL_STREAM_KEY || (mode == MODAL_SHARE_PASS && bus_idx == 1);      /* who shares has to tell it: they see it */
     rata_te_reset(&ws->modal_te, true);   /* typing replaces the old text */
     modal_sync_buf(ws);
 }
@@ -2388,6 +2390,7 @@ static size_t modal_max_len(const RataWinState* ws) {
     if (modal_is_wide(ws)) return sizeof(ws->modal_buf) - 1u;
     if (ws->modal_mode == MODAL_PRESET_NAME || ws->modal_mode == MODAL_PRESET_RENAME) return 90u;   /* UTF-8 bytes */
     if (ws->modal_mode == MODAL_SHARE_NAME || ws->modal_mode == MODAL_SHARE_USER) return RATA_LAN_NAME - 1u;
+    if (ws->modal_mode == MODAL_SHARE_PASS) return RATA_LAN_PASS - 1u;
     if (ws->modal_mode == MODAL_RENAME_POSITION) return RATA_VARIANT_POS_NAME - 4u;   /* short: it is a tab */
     return 44u;
 }
@@ -2398,7 +2401,7 @@ static bool modal_char_allowed(const RataWinState* ws, wchar_t ch) {
         return ch >= 32 && !(ch >= 0xD800 && ch <= 0xDFFF) && wcschr(L"<>:\"/\\|?*", ch) == NULL;
     }
     if (ch < 32 || ch == 127 || (ch >= 0xD800 && ch <= 0xDFFF)) return false;
-    if (ws->modal_mode == MODAL_SRC_TEXT || ws->modal_mode == MODAL_SHARE_NAME || ws->modal_mode == MODAL_SHARE_USER) return true;
+    if (ws->modal_mode == MODAL_SRC_TEXT || ws->modal_mode == MODAL_SHARE_PASS || ws->modal_mode == MODAL_SHARE_NAME || ws->modal_mode == MODAL_SHARE_USER) return true;
     if (ch > 127) {
         /* Names in any language; a bus name is also its ASIO driver name, which hosts read as ASCII */
         switch (ws->modal_mode) {
@@ -2813,7 +2816,7 @@ static bool share_commit_modal(HWND hwnd, RataWinState* ws);
 
 static void commit_modal(HWND hwnd, RataWinState* ws) {
     if (ws->modal_mode == MODAL_NONE || ws->modal_mode == MODAL_NOTE) return;
-    if (ws->modal_mode == MODAL_SHARE_NAME || ws->modal_mode == MODAL_SHARE_USER) { share_commit_modal(hwnd, ws); return; }
+    if (ws->modal_mode == MODAL_SHARE_PASS || ws->modal_mode == MODAL_SHARE_NAME || ws->modal_mode == MODAL_SHARE_USER) { share_commit_modal(hwnd, ws); return; }
     if (ws->modal_mode == MODAL_CONFIRM_CLOSE) {
         ws->modal_mode = MODAL_NONE;
         ws->close_ok   = true;
@@ -11990,6 +11993,9 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
         ok_lbl = L"Next";
     } else if (ws->modal_mode == MODAL_SHARE_USER) {
         title  = L"Your Name, for the Others";
+        ok_lbl = ws->modal_bus_idx == 0 || ws->join.locked ? L"Next" : L"Join";
+    } else if (ws->modal_mode == MODAL_SHARE_PASS) {
+        title  = ws->modal_bus_idx == 0 ? L"Password (empty: anyone in the network)" : L"Password of the Workspace";
         ok_lbl = ws->modal_bus_idx == 0 ? L"Share" : L"Join";
     } else if (ws->modal_mode == MODAL_RENAME_NODE) {
         title  = L"Rename Node";
@@ -12009,7 +12015,7 @@ static void render_modal(RataWinState* ws, const RataTheme* th) {
     }
 
     static wchar_t masked[256];
-    bool secret = (ws->modal_mode == MODAL_STREAM_KEY);
+    bool secret = ws->modal_te.secret;
     if (secret) {
         int n = rata_te_len(&ws->modal_te);   /* masked: the key is never shown */
         for (int i = 0; i < n && i < 255; ++i) masked[i] = L'\x2022';
@@ -13708,6 +13714,7 @@ static void share_ports(RataWinState* ws) {
             rata_share_send(ws->share, i, SHARE_M_PORT, &port, sizeof(port), false);
             ws->share_port_told[i] = true;
         }
+        rata_remote_key(rata_share_media(ws->share));
         rata_remote_peer(i, !p ? 0u : i == 0 && !rata_share_is_host(ws->share) ? ws->join.ip : p->ip, ws->share_port[i]);
     }
 }
@@ -13793,7 +13800,7 @@ static RataShareHooks share_hooks(RataWinState* ws) {
     return h;
 }
 
-static void share_begin(HWND hwnd, RataWinState* ws, bool host) {
+static void share_begin(HWND hwnd, RataWinState* ws, bool host, const char* password) {
     RataAppState* st = ws->app;
     const RataTeamPrefs* p = rata_team_prefs();
     if (ws->share) return;
@@ -13802,7 +13809,7 @@ static void share_begin(HWND hwnd, RataWinState* ws, bool host) {
     const RataShareHooks hk = share_hooks(ws);
     const RataNode* before = nodes_before(st);
     if (host) {
-        ws->share = rata_share_host(hwnd, RATA_MSG_SHARE, st, &ws->undo, p->space, p->user, p->ban, p->n_ban, &hk);
+        ws->share = rata_share_host(hwnd, RATA_MSG_SHARE, st, &ws->undo, p->space, p->user, password, p->ban, p->n_ban, &hk);
         if (!ws->share) { set_toast(ws, L"Windows does not let RATA listen on the network", 4000); return; }
         rata_team_start(&ws->team);
         variant_resync(hwnd, ws, before);
@@ -13817,7 +13824,7 @@ static void share_begin(HWND hwnd, RataWinState* ws, bool host) {
         ws->own_undo = ws->undo;
         memset(&ws->undo, 0, sizeof(ws->undo));
         rata_config_hold(true);
-        ws->share = rata_share_join(hwnd, RATA_MSG_SHARE, st, &ws->undo, ws->join.ip, ws->join.port, ws->join.name, p->user, &hk);
+        ws->share = rata_share_join(hwnd, RATA_MSG_SHARE, st, &ws->undo, ws->join.ip, ws->join.port, ws->join.name, p->user, password, &hk);
         if (!ws->share) {
             memcpy(st, ws->own, sizeof(*st));
             ws->undo = ws->own_undo;
@@ -14144,6 +14151,18 @@ static bool share_commit_modal(HWND hwnd, RataWinState* ws) {
     while (*a == ' ') a++;
     copy_trunc(s, sizeof(s), a);
     for (size_t n = strlen(s); n > 0 && s[n - 1] == ' ';) s[--n] = '\0';
+    if (ws->modal_mode == MODAL_SHARE_PASS) {
+        char pass[RATA_LAN_PASS];
+        const bool host = ws->modal_bus_idx == 0;
+        copy_trunc(pass, sizeof(pass), ws->modal_buf);
+        if (!host && !pass[0]) return false;
+        if (host) memcpy(ws->share_pass, pass, sizeof(pass));
+        ws->modal_mode = MODAL_NONE;
+        share_begin(hwnd, ws, host, pass);
+        SecureZeroMemory(pass, sizeof(pass));
+        if (!host) { SecureZeroMemory(ws->modal_buf, sizeof(ws->modal_buf)); SecureZeroMemory(ws->modal_w, sizeof(ws->modal_w)); }
+        return true;
+    }
     if (!s[0]) return false;
     if (ws->modal_mode == MODAL_SHARE_NAME) {
         memcpy(p->space, s, sizeof(s));
@@ -14152,9 +14171,10 @@ static bool share_commit_modal(HWND hwnd, RataWinState* ws) {
     }
     memcpy(p->user, s, sizeof(s));
     rata_team_prefs_save();
-    const bool host = ws->modal_bus_idx == 0;
+    if (ws->modal_bus_idx == 0) { open_modal(ws, MODAL_SHARE_PASS, 0, ws->share_pass); return false; }
+    if (ws->join.locked)        { open_modal(ws, MODAL_SHARE_PASS, 1, ""); return false; }
     ws->modal_mode = MODAL_NONE;
-    share_begin(hwnd, ws, host);
+    share_begin(hwnd, ws, false, "");
     return true;
 }
 

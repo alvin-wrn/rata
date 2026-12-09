@@ -188,7 +188,7 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 wchar_t nm[RATA_LAN_NAME], ho[RATA_LAN_NAME], lbl[128];
                 utf8_to_wide(sp[i].name, nm, RATA_LAN_NAME);
                 utf8_to_wide(sp[i].host, ho, RATA_LAN_NAME);
-                swprintf(lbl, 128, L"Join %ls \u00B7 %ls (%d)", nm, ho, sp[i].people);
+                swprintf(lbl, 128, L"Join %ls \u00B7 %ls (%d)%ls", nm, ho, sp[i].people, sp[i].locked ? L" \u00B7 password" : L"");
                 add_item(out, out_cnt, lbl, RATA_ICON_SOURCES, true, -1, RATA_ACT_SHARE_JOIN, (int32_t)(uint32_t)sp[i].id);
             }
             if (!n) {

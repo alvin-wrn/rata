@@ -72,10 +72,10 @@ typedef struct RataShareHooks {
 } RataShareHooks;
 
 /* Host: st is the map everyone will see. Guest: st is emptied and fills up with the host's. NULL: not possible */
-RataShare* rata_share_host(HWND hwnd, UINT msg, RataAppState* st, RataUndo* undo, const char* name, const char* user,
+RataShare* rata_share_host(HWND hwnd, UINT msg, RataAppState* st, RataUndo* undo, const char* name, const char* user, const char* password,
                            const uint32_t* ban, int n_ban, const RataShareHooks* hooks);
 RataShare* rata_share_join(HWND hwnd, UINT msg, RataAppState* st, RataUndo* undo, uint32_t ip, uint16_t port,
-                           const char* name, const char* user, const RataShareHooks* hooks);
+                           const char* name, const char* user, const char* password, const RataShareHooks* hooks);
 void       rata_share_close(RataShare* sh);
 
 /* The window got msg: RATA_SHARE_* bits. Call rata_share_tell before, so the local changes are not mixed up */
@@ -94,6 +94,7 @@ const char*       rata_share_why(const RataShare* sh);
 int               rata_share_me(const RataShare* sh);         /* 0: the host */
 const RataPerson* rata_share_person(const RataShare* sh, int no);
 int               rata_share_count(const RataShare* sh);
+const uint8_t*    rata_share_media(const RataShare* sh);      /* the key of the sound and pictures (32 bytes), NULL not yet. Another when someone leaves */
 uint32_t          rata_share_color(int no);                   /* COLORREF */
 /* The person at that computer now, -1: not here */
 int               rata_share_node_at(const RataShare* sh, const RataNode* nd);     /* its number on the map, the same for everyone; -1 none */

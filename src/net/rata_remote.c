@@ -3,11 +3,15 @@
 #include <avrt.h>
 
 #include "net/rata_remote.h"
+#include "net/rata_seal.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#define MAGIC      0x31415452u             /* RTA1 */
+#define MAGIC      0x32415452u             /* RTA2 */
+#define KEY_MS     400u                    /* a new key is understood at once, and used this much later */
+#define RUNS       4
+#define WINDOW     1024u                   /* packets that may come late */
 #define PART       80u                     /* frames of a piece of sound: two of them fit in a packet */
 #define IN_PARTS   1024u                   /* power of two: 1.7 s at 48 kHz */
 #define OUT_PARTS  256u
@@ -25,6 +29,9 @@
 enum { P_HELLO = 1, P_WANT, P_SOUND, P_PIC, P_AGAIN, P_KEY };
 
 #pragma pack(push, 1)
+/* Before everything, in clear. run: each time someone starts or gets a new key, and with it the key of those
+   packets comes out of the shared one; no: never twice in a run */
+typedef struct Cover { uint32_t magic; uint64_t run, no; } Cover;
 typedef struct Head  { uint32_t magic; uint8_t type, flags; uint16_t n; } Head;
 typedef struct Sound { Head h; uint32_t id, rate, run; uint64_t at; int64_t t; uint16_t before, pad; } Sound;     /* at: first frame of the second piece; n: frames of it */
 typedef struct Pic   { Head h; uint32_t id, no, size; uint16_t chunk, w, hh, pad; uint32_t run; int64_t t; } Pic;
@@ -92,6 +99,10 @@ typedef struct Peer {
     int      n_want, cap_want;
 } Peer;
 
+/* What someone sends, as it is opened */
+typedef struct Run { bool used; uint64_t id, top; uint64_t seen[WINDOW / 64u]; RataSeal k; } Run;
+typedef struct Runs { Run r[RUNS]; int next; } Runs;
+
 #define MAX_HIST 32
 
 static struct {
@@ -104,6 +115,15 @@ static struct {
     HANDLE        rx, tx, ev;
     volatile LONG stop;
     Peer          p[RATA_REMOTE_PEOPLE];
+    Runs          runs[RATA_REMOTE_PEOPLE];
+    uint8_t       key[2][RATA_SEAL_KEY];   /* the last and the one before */
+    bool          key_on[2];
+    SRWLOCK       klock;                   /* below: what is sent with */
+    RataSeal      seal;
+    uint64_t      tx_run, tx_no;
+    uint8_t       tx_key[RATA_SEAL_KEY];   /* the next one, from tx_at on */
+    bool          tx_new;
+    DWORD         tx_at;
     RataRemoteIn* in;
     RataRemoteOut* out;
     RataRemoteVid* vid;
@@ -112,7 +132,7 @@ static struct {
     volatile LONG want_now;
     int           loss;
     uint32_t      rnd;
-} g = { .lock = SRWLOCK_INIT, .vlock = SRWLOCK_INIT, .s = INVALID_SOCKET };
+} g = { .lock = SRWLOCK_INIT, .vlock = SRWLOCK_INIT, .klock = SRWLOCK_INIT, .s = INVALID_SOCKET };
 
 static LONG lget(const volatile LONG* v) { return InterlockedCompareExchange((volatile LONG*)v, 0, 0); }
 
@@ -133,13 +153,108 @@ static uint32_t fresh_run(void)
 
 static Head head(int type, int flags, uint32_t n) { return (Head){ MAGIC, (uint8_t)type, (uint8_t)flags, (uint16_t)n }; }
 
+/* ---- closed to others ---- */
+
+static bool run_key(const uint8_t* key, uint64_t run, RataSeal* k)
+{
+    uint8_t l[16] = { 'R', 'A', 'T', 'A', ' ', 'U', 'D', 'P' }, o[RATA_SEAL_KEY];
+    memcpy(l + 8, &run, 8);
+    const bool ok = rata_seal_derive(key, l, sizeof(l), o) && rata_seal_open(k, o);
+    SecureZeroMemory(o, sizeof(o));
+    return ok;
+}
+
+/* d: room for the cover, the n bytes and the tag */
+static bool cover(uint8_t* d, int n)
+{
+    Cover c = { MAGIC, 0u, 0u };
+    AcquireSRWLockExclusive(&g.klock);
+    if (g.tx_new && (!g.seal.k || (int32_t)(GetTickCount() - g.tx_at) >= 0)) {
+        g.tx_new = false;
+        g.tx_no  = 0u;
+        if (!rata_seal_random(&g.tx_run, 8) || !run_key(g.tx_key, g.tx_run, &g.seal)) rata_seal_free(&g.seal);
+    }
+    c.run = g.tx_run; c.no = ++g.tx_no;
+    memcpy(d, &c, sizeof(c));
+    const bool ok = rata_seal_put(&g.seal, c.no, d, sizeof(c), d + sizeof(c), (size_t)n, d + sizeof(c) + n);
+    ReleaseSRWLockExclusive(&g.klock);
+    return ok;
+}
+
+static void runs_free(Runs* r)
+{
+    for (int i = 0; i < RUNS; ++i) rata_seal_free(&r->r[i].k);
+    memset(r, 0, sizeof(*r));
+}
+
+/* Opened in place, and only once: one that was copied on the way and comes again is not taken. Under lock */
+static bool uncover(Runs* r, uint8_t* d, int n)
+{
+    Cover c;
+    memcpy(&c, d, sizeof(c));
+    uint8_t*     x = d + sizeof(c);
+    const size_t len = (size_t)n - sizeof(c) - RATA_SEAL_TAG;
+    Run* q = NULL;
+    for (int i = 0; i < RUNS; ++i) if (r->r[i].used && r->r[i].id == c.run) q = &r->r[i];
+    if (q) {
+        if (c.no + WINDOW <= q->top || (c.no <= q->top && (q->seen[c.no % WINDOW / 64u] >> (c.no % 64u) & 1u))) return false;
+        if (!rata_seal_get(&q->k, c.no, d, sizeof(c), x, len, x + len)) return false;
+    } else {
+        RataSeal k = { NULL };
+        uint8_t  was[2048];
+        bool     ok = false;
+        memcpy(was, x, len);
+        for (int i = 0; i < 2 && !ok; ++i) {
+            if (!g.key_on[i] || !run_key(g.key[i], c.run, &k)) continue;
+            ok = rata_seal_get(&k, c.no, d, sizeof(c), x, len, x + len);
+            if (!ok) memcpy(x, was, len);
+        }
+        if (!ok) { rata_seal_free(&k); return false; }
+        q = &r->r[r->next];
+        r->next = (r->next + 1) % RUNS;
+        rata_seal_free(&q->k);
+        memset(q, 0, sizeof(*q));
+        q->used = true; q->id = c.run; q->k = k;
+    }
+    if (c.no > q->top) {
+        if (c.no - q->top >= WINDOW) memset(q->seen, 0, sizeof(q->seen));
+        else for (uint64_t i = q->top + 1u; i <= c.no; ++i) q->seen[i % WINDOW / 64u] &= ~((uint64_t)1 << (i % 64u));
+        q->top = c.no;
+    }
+    q->seen[c.no % WINDOW / 64u] |= (uint64_t)1 << (c.no % 64u);
+    return true;
+}
+
+void rata_remote_key(const uint8_t* key)
+{
+    if (!key) return;
+    AcquireSRWLockExclusive(&g.lock);
+    if (!g.key_on[0] || memcmp(g.key[0], key, RATA_SEAL_KEY) != 0) {
+        memcpy(g.key[1], g.key[0], RATA_SEAL_KEY);
+        g.key_on[1] = g.key_on[0];
+        memcpy(g.key[0], key, RATA_SEAL_KEY);
+        g.key_on[0] = true;
+        AcquireSRWLockExclusive(&g.klock);
+        memcpy(g.tx_key, key, RATA_SEAL_KEY);
+        g.tx_new = true;
+        g.tx_at  = GetTickCount() + KEY_MS;
+        ReleaseSRWLockExclusive(&g.klock);
+    }
+    ReleaseSRWLockExclusive(&g.lock);
+}
+
 static void send_to(const Peer* p, const void* a, int an, const void* b, int bn)
 {
+    uint8_t d[sizeof(Cover) + 1600 + RATA_SEAL_TAG];
+    if (an + bn > 1600) return;
+    memcpy(d + sizeof(Cover), a, (size_t)an);
+    if (bn) memcpy(d + sizeof(Cover) + an, b, (size_t)bn);
+    if (!cover(d, an + bn)) return;                                /* no key yet */
     if (g.loss) { g.rnd = g.rnd * 1664525u + 1013904223u; if ((int)(g.rnd >> 8) % 1000 < g.loss) return; }
-    WSABUF w[2] = { { (ULONG)an, (char*)(size_t)a }, { (ULONG)bn, (char*)(size_t)b } };
+    WSABUF w = { (ULONG)(sizeof(Cover) + RATA_SEAL_TAG) + (ULONG)(an + bn), (char*)d };
     DWORD  sent = 0;
     for (int k = 0; k < 20; ++k) {
-        if (WSASendTo(g.s, w, bn ? 2 : 1, &sent, 0, (const struct sockaddr*)&p->to, sizeof(p->to), NULL, NULL) == 0) return;
+        if (WSASendTo(g.s, &w, 1, &sent, 0, (const struct sockaddr*)&p->to, sizeof(p->to), NULL, NULL) == 0) return;
         if (WSAGetLastError() != WSAEWOULDBLOCK && WSAGetLastError() != WSAENOBUFS) return;
         Sleep(1);
     }
@@ -686,7 +801,8 @@ static DWORD WINAPI rx_main(LPVOID arg)
     (void)arg;
     DWORD  idx = 0;
     HANDLE av = AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx);
-    static uint8_t d[2048];
+    static uint8_t in[2048];
+    uint8_t* const d = in + sizeof(Cover);
     bool busy = false;
     while (!lget(&g.stop)) {
         fd_set r;
@@ -697,18 +813,22 @@ static DWORD WINAPI rx_main(LPVOID arg)
         for (int k = 0; ready > 0 && k < 256; ++k) {
             struct sockaddr_in from;
             int fl = sizeof(from);
-            const int n = recvfrom(g.s, (char*)d, sizeof(d), 0, (struct sockaddr*)&from, &fl);
+            int n = recvfrom(g.s, (char*)in, sizeof(in), 0, (struct sockaddr*)&from, &fl);
             if (n < 0 && WSAGetLastError() == WSAECONNRESET) continue;       /* nobody there yet */
             if (n < 0) break;
             Head h;
-            if (n < (int)sizeof(h)) continue;
-            memcpy(&h, d, sizeof(h));
-            if (h.magic != MAGIC) continue;
+            uint32_t magic;
+            if (n < (int)(sizeof(Cover) + sizeof(h) + RATA_SEAL_TAG)) continue;
+            memcpy(&magic, in, 4);
+            if (magic != MAGIC) continue;
             const int64_t now = now_hns();
             AcquireSRWLockExclusive(&g.lock);
             int no = -1;
             for (int i = 0; i < RATA_REMOTE_PEOPLE; ++i)
                 if (g.p[i].on && g.p[i].to.sin_port == from.sin_port && g.p[i].to.sin_addr.s_addr == from.sin_addr.s_addr) no = i;
+            if (no >= 0 && !uncover(&g.runs[no], in, n)) no = -1;
+            n -= (int)(sizeof(Cover) + RATA_SEAL_TAG);
+            memcpy(&h, d, sizeof(h));
             if (no >= 0) {
                 Peer* p = &g.p[no];
                 p->heard = GetTickCount();
@@ -788,8 +908,14 @@ void rata_remote_stop(void)
     closesocket(g.s);
     g.s = INVALID_SOCKET;
     g.port = 0;
-    for (int i = 0; i < RATA_REMOTE_PEOPLE; ++i) { free(g.p[i].want); free(g.p[i].want_at); }
+    for (int i = 0; i < RATA_REMOTE_PEOPLE; ++i) { free(g.p[i].want); free(g.p[i].want_at); runs_free(&g.runs[i]); }
     memset(g.p, 0, sizeof(g.p));
+    AcquireSRWLockExclusive(&g.klock);
+    rata_seal_free(&g.seal);
+    g.tx_new = g.key_on[0] = g.key_on[1] = false;
+    SecureZeroMemory(g.key, sizeof(g.key));
+    SecureZeroMemory(g.tx_key, sizeof(g.tx_key));
+    ReleaseSRWLockExclusive(&g.klock);
     for (RataRemoteIn* s = g.in; s; s = s->next) InterlockedExchange(&s->dead, 1);
     for (int i = 0; i < MAX_HIST; ++i) {
         for (int k = 0; g.hist[i] && k < VID_HIST; ++k) frame_free(&g.hist[i]->f[k]);
@@ -810,6 +936,7 @@ void rata_remote_peer(int no, uint32_t ip, uint16_t port)
     const bool on = port != 0 && ip != 0u;
     if (on != p->on || (on && (p->to.sin_port != htons(port) || p->to.sin_addr.s_addr != ip))) {
         free(p->want); free(p->want_at);
+        runs_free(&g.runs[no]);
         memset(p, 0, sizeof(*p));
         p->on = on;
         p->to.sin_family = AF_INET;

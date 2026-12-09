@@ -1,4 +1,5 @@
 #include "net/rata_share.h"
+#include "net/rata_seal.h"
 #include "common/rata_config.h"
 #include "common/rata_graph.h"
 #include "common/rata_node.h"
@@ -12,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SHARE_VERSION 1u
+#define SHARE_VERSION 2u
 #define PART_BYTES    (192u * 1024u)        /* the whole map goes in parts of about this */
 #define CHAT_LINES    200
 #define MOUSE_MS      7u                    /* no more of them than a fast screen shows */
@@ -146,7 +147,8 @@ typedef struct Person {
 
 struct RataShare {
     RataLan*       lan;
-    bool           host, ready, over, busy, before, met;
+    bool           host, ready, over, busy, before, met, locked, keyed;
+    uint8_t        media[RATA_SEAL_KEY];
     RataAppState*  st;
     RataUndo*      undo;
     RataShareHooks hk;
@@ -772,10 +774,14 @@ static void note_of(RataShare* sh, const char* who, const char* what) {
     chat_add(sh, -1, "", s);
 }
 
+/* Who left does not understand what is said from then on */
+static void new_media(RataShare* sh) { sh->keyed = rata_seal_random(sh->media, sizeof(sh->media)); }
+
 static void send_people(RataShare* sh) {
     Buf b = { 0 };
     int n = 0;
     for (int i = 0; i < RATA_SHARE_PEOPLE; ++i) if (sh->who[i].pub.used) n++;
+    put(&b, sh->media, RATA_SEAL_KEY);
     put8(&b, (uint8_t)n);
     for (int i = 0; i < RATA_SHARE_PEOPLE; ++i) {
         const RataPerson* p = &sh->who[i].pub;
@@ -837,6 +843,7 @@ static void person_gone(RataShare* sh, int no) {
     hold_set(p, NULL, 0);
     memset(&p->pub, 0, sizeof(p->pub));
     sh->found |= RATA_SHARE_PEOPLE_;
+    new_media(sh);
     send_people(sh);
     uint8_t m = (uint8_t)no;
     rata_lan_send(sh->lan, -1, -1, M_HOLD, &m, 1u, false);
@@ -1019,7 +1026,9 @@ static void from_host(RataShare* sh, const RataLanMsg* m) {
         break;
     }
     case RATA_LAN_OUT:
-        end_with(sh, sh->ready ? "The connection with the host was lost" : "The host does not answer");
+        end_with(sh, m->len && m->data[0] == RATA_LAN_OUT_WAIT ? "The host does not take more passwords for now. Wait half a minute" :
+                     m->len && m->data[0] == RATA_LAN_OUT_PASS ? (sh->locked ? "That is not the password" : "Someone changed what was said on the way, or that workspace asks for a password") :
+                     sh->ready ? "The connection with the host was lost" : "The host does not answer");
         break;
     case M_NO:
         get_text(&r, sh->why, sizeof(sh->why));
@@ -1035,6 +1044,8 @@ static void from_host(RataShare* sh, const RataLanMsg* m) {
         break;
     case M_PEOPLE: {
         bool seen[RATA_SHARE_PEOPLE] = { false };
+        get(&r, sh->media, RATA_SEAL_KEY);
+        if (!r.bad) sh->keyed = true;
         const int n = get8(&r);
         for (int k = 0; k < n && !r.bad; ++k) {
             const int i = get8(&r) & 15;
@@ -1164,6 +1175,7 @@ void rata_share_expel(RataShare* sh, int no, bool ban) {
     memset(sh->who[no].pub.name, 0, sizeof(sh->who[no].pub.name));
     hold_set(&sh->who[no], NULL, 0);
     memset(&sh->who[no].pub, 0, sizeof(sh->who[no].pub));
+    new_media(sh);
     send_people(sh);
     sh->found |= RATA_SHARE_PEOPLE_;
 }
@@ -1182,6 +1194,7 @@ void rata_share_send(RataShare* sh, int to, uint8_t type, const void* data, uint
     free(m);
 }
 
+const uint8_t*    rata_share_media(const RataShare* sh)   { return sh && sh->keyed ? sh->media : NULL; }
 bool              rata_share_is_host(const RataShare* sh) { return sh && sh->host; }
 bool              rata_share_ready(const RataShare* sh)   { return sh && sh->ready; }
 const char*       rata_share_name(const RataShare* sh)    { return sh ? sh->name : ""; }
@@ -1243,14 +1256,15 @@ static RataShare* share_new(RataAppState* st, RataUndo* undo, const char* name, 
     return sh;
 }
 
-RataShare* rata_share_host(HWND hwnd, UINT msg, RataAppState* st, RataUndo* undo, const char* name, const char* user,
+RataShare* rata_share_host(HWND hwnd, UINT msg, RataAppState* st, RataUndo* undo, const char* name, const char* user, const char* password,
                            const uint32_t* ban, int n_ban, const RataShareHooks* hooks) {
     RataShare* sh = share_new(st, undo, name, user, hooks);
     if (!sh) return NULL;
     sh->host = sh->ready = true;
     for (int i = 0; i < rata_top.nodes; ++i) if (rata_owner_same(st->nodes[i].owner, kHost)) st->nodes[i].owner = kNobody;
-    sh->lan = rata_lan_host(hwnd, msg, name, user, ban, n_ban);
-    if (!sh->lan) { rata_share_close(sh); return NULL; }
+    sh->lan = rata_lan_host(hwnd, msg, name, user, password, ban, n_ban);
+    new_media(sh);
+    if (!sh->lan || !sh->keyed) { rata_share_close(sh); return NULL; }
     g_sh = sh;
     rata_slot_lane = 0;
     RataPerson* p = &sh->who[0].pub;
@@ -1268,10 +1282,11 @@ RataShare* rata_share_host(HWND hwnd, UINT msg, RataAppState* st, RataUndo* undo
 }
 
 RataShare* rata_share_join(HWND hwnd, UINT msg, RataAppState* st, RataUndo* undo, uint32_t ip, uint16_t port,
-                           const char* name, const char* user, const RataShareHooks* hooks) {
+                           const char* name, const char* user, const char* password, const RataShareHooks* hooks) {
     RataShare* sh = share_new(st, undo, name, user, hooks);
     if (!sh) return NULL;
-    sh->lan = rata_lan_join(hwnd, msg, ip, port);
+    sh->locked = password[0] != 0;
+    sh->lan = rata_lan_join(hwnd, msg, ip, port, password);
     if (!sh->lan) { rata_share_close(sh); return NULL; }
     for (int t = 0; t < RATA_T_COUNT; ++t)
         for (int i = 0; i < rata_table_top(t); ++i) memset(rata_table_at(st, t, i), 0, rata_table_size(t));
@@ -1295,6 +1310,7 @@ void rata_share_close(RataShare* sh) {
     for (int p = 0; p < RATA_SHARE_PEOPLE; ++p) free(sh->who[p].hold);
     for (int k = 0; k < 3; ++k) free(sh->tmp[k]);
     free(sh->chat);
+    SecureZeroMemory(sh->media, sizeof(sh->media));
     free(sh);
 }
 

@@ -6,7 +6,8 @@
    Nobody sends anything that was not asked for: whoever needs a source says so again and again, and it stops
    when they no longer do. Sound goes as it is, 32-bit float at the rate of the engine it comes from, every
    packet with the one before it, so one that gets lost is not missed. Pictures go as H.264: a piece that does
-   not arrive is asked for again.
+   not arrive is asked for again. Everything is sealed (net/rata_seal.h) with a key that the people of the
+   workspace share.
 
    Persons are numbered as in rata_share.h. Streams: what a node of the sender gives, see RATA_REMOTE_ID. */
 
@@ -26,6 +27,8 @@ bool     rata_remote_start(HWND hwnd, UINT msg);
 void     rata_remote_stop(void);                          /* the streams open here are silent from then on */
 uint16_t rata_remote_port(void);                          /* 0: not running */
 void     rata_remote_peer(int no, uint32_t ip, uint16_t port);   /* where they are; port 0: not there */
+/* The key everyone has (32 bytes). Another one can come while it runs: nothing is lost if all get it within KEY_MS */
+void     rata_remote_key(const uint8_t* key);
 /* Streams of this computer that others want now, sorted */
 int      rata_remote_asked(uint32_t* ids, int cap);
 

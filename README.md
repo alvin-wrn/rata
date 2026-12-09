@@ -638,10 +638,15 @@ Several computers of the same local network can work on one map. In the map's co
 - There is a small chat in the corner, which fades when nothing happens.
 - The host can remove people or ban their computer, by its address in the network.
 
-Sound and pictures travel directly between the computers. In tests on one computer, sound took about 13 ms from a program through another RATA and back, and 720p60 pictures 38 to 46 ms. A real network adds its own delay.
+Sound and pictures travel directly between the computers. In tests on one computer, sound took about 14 ms from a program through another RATA and back, and 720p60 pictures 38 to 46 ms. A real network adds its own delay.
 
-> [!CAUTION]
-> A shared workspace has no password and its traffic is not encrypted. Everybody in the network who can see it can join it and use what is on the map. Share only in networks you trust.
+A workspace can have a password, which is asked for when sharing it. Left empty, everybody in the network can join and use what is on the map.
+
+- The map, the chat, the sound, and the pictures are always encrypted between the computers, with or without a password (X25519 and AES-256-GCM).
+- The password itself never travels, and nothing that travels lets anyone try passwords on their own. After five wrong ones, a computer has to wait half a minute for each further try.
+- Without a password nobody can listen in passively, but someone able to stand between two computers could pretend to be one of them. With a password they can't.
+- The name of the workspace, the name of who shares it, and how many people are in it are visible to the whole network.
+- This protocol was written for RATA and nobody else has reviewed it.
 
 MIDI and the computer keyboard as an instrument stay on their own computer. Windows Firewall asks for permission the first time.
 

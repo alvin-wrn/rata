@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 
 #include "net/rata_lan.h"
+#include "net/rata_seal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -13,16 +14,21 @@
 #define MAX_EARLY  4096u               /* before it was let in */
 #define MAX_QUEUE  (96u * 1024u * 1024u)
 #define HEAD       5u                  /* length of what follows the type, then the type */
-enum { T_PING = 3, T_PONG = 4 };
+#define TRIES      5                   /* wrong passwords of a computer before it has to wait, */
+#define TRIES_MS   30000u              /* this long for each one more */
+enum { T_PING = 3, T_PONG = 4, T_KEY = 5, T_PROOF = 6 };
+/* A connection begins with the host's half of the keys and the guest's, in clear. From there on everything is
+   sealed: a first message of each shows that they got the same keys, so the same password */
+enum { MEET_KEYS, MEET_PROOF, MEET_DONE };
 
-static const char kAsk[8] = { 'R', 'A', 'T', 'A', '?', 'w', 's', '1' }, kHere[8] = { 'R', 'A', 'T', 'A', '!', 'w', 's', '1' };
+static const char kAsk[8] = { 'R', 'A', 'T', 'A', '?', 'w', 's', '2' }, kHere[8] = { 'R', 'A', 'T', 'A', '!', 'w', 's', '2' };
 
 #pragma pack(push, 1)
 typedef struct Here {
     char     magic[8];
     uint64_t id;
     uint16_t port;
-    uint8_t  people;
+    uint8_t  people, locked;
     char     name[RATA_LAN_NAME], host[RATA_LAN_NAME];
 } Here;
 #pragma pack(pop)
@@ -101,6 +107,7 @@ static void heard(const Here* h, uint32_t ip)
         if (s->ip == htonl(INADDR_LOOPBACK) && ip != s->ip) s->ip = ip;
         if (s->people != c.people || strcmp(s->name, c.name) || strcmp(s->host, c.host)) changed = true;
         s->people = c.people;
+        s->locked = c.locked != 0;
         memcpy(s->name, c.name, sizeof(s->name));
         memcpy(s->host, c.host, sizeof(s->host));
         g_look.seen[i] = now_ms();
@@ -185,6 +192,10 @@ typedef struct Peer {
     WSAEVENT ev;
     uint32_t ip, since, heard, pinged;
     bool     open, trusted, leaving;
+    uint8_t  meet;
+    uint8_t  sid[RATA_SEAL_SID], mine[32], say[32];
+    RataSeal tx, rx;
+    uint64_t tx_no, rx_no;
     float    ping;
     uint8_t *in, *out;                 /* what arrived of the next message; what is left to send from at on */
     size_t   in_n, in_cap, out_n, out_at, out_cap;
@@ -203,6 +214,8 @@ struct RataLan {
     Here          here;
     uint32_t      ban[RATA_LAN_BANS];
     int           n_ban;
+    char          pass[RATA_LAN_PASS];
+    struct { uint32_t ip, at; int n; } wrong[32];
     Peer          p[RATA_LAN_PEERS + 1];
     RataLanMsg   *first, *last;
 };
@@ -229,8 +242,12 @@ static void peer_free(RataLan* l, int i, bool tell)
     WSACloseEvent(p->ev);
     free(p->in); free(p->out);
     p->in = p->out = NULL;
+    rata_seal_free(&p->tx);
+    rata_seal_free(&p->rx);
+    SecureZeroMemory(p->mine, sizeof(p->mine));
+    const uint8_t why = l->host || !p->open || p->leaving ? RATA_LAN_OUT_GONE : p->meet == MEET_PROOF ? RATA_LAN_OUT_PASS : p->meet == MEET_KEYS ? RATA_LAN_OUT_WAIT : RATA_LAN_OUT_GONE;
     p->in_n = p->in_cap = p->out_n = p->out_at = p->out_cap = 0;
-    if (tell) push(l, i, RATA_LAN_OUT, NULL, 0);
+    if (tell) push(l, i, RATA_LAN_OUT, &why, 1);
 }
 
 static bool peer_take(RataLan* l, int i, SOCKET s, uint32_t ip)
@@ -262,26 +279,109 @@ static bool flush(Peer* p)
     return true;
 }
 
-static void put(RataLan* l, int i, uint8_t type, const void* data, uint32_t len, bool spare)
+static void put_any(RataLan* l, int i, uint8_t type, const void* data, uint32_t len)
 {
     Peer* p = &l->p[i];
-    if (p->s == INVALID_SOCKET || p->leaving || (spare && p->out_n > 0)) return;
-    if (p->out_at > 0 && p->out_n + HEAD + len > p->out_cap) {
+    const size_t all = HEAD + len + (p->tx.k ? RATA_SEAL_TAG : 0u);
+    if (p->out_at > 0 && p->out_n + all > p->out_cap) {
         memmove(p->out, p->out + p->out_at, p->out_n - p->out_at);
         p->out_n -= p->out_at; p->out_at = 0;
     }
-    if (p->out_n + HEAD + len > p->out_cap) {
+    if (p->out_n + all > p->out_cap) {
         size_t cap = p->out_cap ? p->out_cap : 4096u;
-        while (cap < p->out_n + HEAD + len) cap *= 2u;
+        while (cap < p->out_n + all) cap *= 2u;
         uint8_t* q = cap <= MAX_QUEUE * 2u ? (uint8_t*)realloc(p->out, cap) : NULL;
         if (!q) { SetEvent(l->wake); p->leaving = true; p->out_n = p->out_at = 0; return; }       /* it can't keep up */
         p->out = q; p->out_cap = cap;
     }
-    memcpy(p->out + p->out_n, &len, 4);
-    p->out[p->out_n + 4u] = type;
-    if (len) memcpy(p->out + p->out_n + HEAD, data, len);
-    p->out_n += HEAD + len;
-    if (!flush(p)) { p->leaving = true; p->out_n = p->out_at = 0; SetEvent(l->wake); }
+    uint8_t* o = p->out + p->out_n;
+    memcpy(o, &len, 4);
+    o[4] = type;
+    if (len) memcpy(o + HEAD, data, len);
+    const bool ok = !p->tx.k || rata_seal_put(&p->tx, p->tx_no++, o, 4, o + 4, 1u + (size_t)len, o + HEAD + len);
+    if (ok) p->out_n += all;
+    if (!ok || !flush(p)) { p->leaving = true; p->out_n = p->out_at = 0; SetEvent(l->wake); }
+}
+
+static void put(RataLan* l, int i, uint8_t type, const void* data, uint32_t len, bool spare)
+{
+    const Peer* p = &l->p[i];
+    if (p->s == INVALID_SOCKET || p->leaving || p->meet != MEET_DONE || (spare && p->out_n > 0)) return;
+    put_any(l, i, type, data, len);
+}
+
+/* ---- wrong passwords ---- */
+
+static bool must_wait(const RataLan* l, uint32_t ip)
+{
+    for (int i = 0; i < 32; ++i) if (l->wrong[i].ip == ip && l->wrong[i].n >= TRIES) return now_ms() - l->wrong[i].at < TRIES_MS;
+    return false;
+}
+
+static void tried(RataLan* l, uint32_t ip, bool right)
+{
+    int k = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (l->wrong[i].ip == ip) { k = i; break; }
+        if (now_ms() - l->wrong[i].at > now_ms() - l->wrong[k].at) k = i;          /* the oldest */
+    }
+    if (l->wrong[k].ip != ip) { if (right) return; l->wrong[k].n = 0; }
+    l->wrong[k].ip = ip;
+    l->wrong[k].at = now_ms();
+    l->wrong[k].n  = right ? 0 : l->wrong[k].n + 1;
+}
+
+static bool is_banned(const RataLan* l, uint32_t ip)
+{
+    for (int i = 0; i < l->n_ban; ++i) if (l->ban[i] == ip) return true;
+    return false;
+}
+
+/* ---- the first messages ---- */
+
+static bool meet_begin(RataLan* l, int i)                        /* host */
+{
+    Peer* p = &l->p[i];
+    uint8_t d[RATA_SEAL_SID + 32];
+    if (!rata_seal_random(p->sid, sizeof(p->sid)) || !rata_seal_half(l->pass, p->sid, p->mine, p->say)) return false;
+    memcpy(d, p->sid, RATA_SEAL_SID);
+    memcpy(d + RATA_SEAL_SID, p->say, 32);
+    put_any(l, i, T_KEY, d, sizeof(d));
+    return true;
+}
+
+static bool meet(RataLan* l, int i, uint8_t type, const uint8_t* d, uint32_t len)
+{
+    Peer* p = &l->p[i];
+    if (p->meet == MEET_KEYS) {
+        uint8_t tx[RATA_SEAL_KEY], rx[RATA_SEAL_KEY];
+        if (type != T_KEY || len != (l->host ? 32u : RATA_SEAL_SID + 32u)) return false;
+        if (!l->host) {
+            memcpy(p->sid, d, RATA_SEAL_SID);
+            d += RATA_SEAL_SID;
+            if (!rata_seal_half(l->pass, p->sid, p->mine, p->say)) return false;
+            put_any(l, i, T_KEY, p->say, 32u);
+        }
+        const bool ok = rata_seal_agree(p->sid, p->mine, p->say, d, l->host, tx, rx) && rata_seal_open(&p->tx, tx) && rata_seal_open(&p->rx, rx);
+        SecureZeroMemory(tx, sizeof(tx));
+        SecureZeroMemory(rx, sizeof(rx));
+        SecureZeroMemory(p->mine, sizeof(p->mine));
+        if (!ok) return false;
+        p->meet = MEET_PROOF;
+        if (!l->host) put_any(l, i, T_PROOF, NULL, 0u);
+        return true;
+    }
+    if (type != T_PROOF) return false;
+    p->meet = MEET_DONE;
+    if (l->host) {
+        put_any(l, i, T_PROOF, NULL, 0u);
+        tried(l, p->ip, true);
+        uint8_t q[5];
+        memcpy(q, &p->ip, 4);
+        q[4] = is_banned(l, p->ip);                             /* the user tells it, and sends it away */
+        push(l, i, RATA_LAN_IN, q, 5);
+    } else push(l, i, RATA_LAN_IN, &p->ip, 4);
+    return true;
 }
 
 /* Reads what is there and takes out the whole messages; false: the connection is gone */
@@ -303,30 +403,31 @@ static bool receive(RataLan* l, int i)
         size_t at = 0;
         while (p->in_n - at >= HEAD) {
             uint32_t len;
+            const size_t tail = p->rx.k ? RATA_SEAL_TAG : 0u;
             memcpy(&len, p->in + at, 4);
-            const uint8_t type = p->in[at + 4u];
-            if (len > (p->trusted ? MAX_FRAME : MAX_EARLY)) return false;
-            if (p->in_n - at < HEAD + (size_t)len) break;
-            const uint8_t* d = p->in + at + HEAD;
-            if (type == T_PING) put(l, i, T_PONG, d, len, false);
+            if (len > (p->trusted && p->meet == MEET_DONE ? MAX_FRAME : MAX_EARLY)) return false;
+            if (p->in_n - at < HEAD + (size_t)len + tail) break;
+            uint8_t* o = p->in + at;
+            if (tail && !rata_seal_get(&p->rx, p->rx_no++, o, 4, o + 4, 1u + (size_t)len, o + HEAD + len)) {
+                if (l->host && p->meet == MEET_PROOF) tried(l, p->ip, false);
+                return false;
+            }
+            const uint8_t  type = o[4];
+            const uint8_t* d = o + HEAD;
+            if (p->meet != MEET_DONE) { if (!meet(l, i, type, d, len)) return false; }
+            else if (type == T_PING) put(l, i, T_PONG, d, len, false);
             else if (type == T_PONG && len == 8u) {
                 double t;
                 memcpy(&t, d, 8);
                 const float ms = (float)(now_fine() - t);
                 p->ping = p->ping < 0.0f ? ms : p->ping + 0.3f * (ms - p->ping);
             } else if (type >= 16u) push(l, i, type, d, len);
-            at += HEAD + len;
+            at += HEAD + len + tail;
         }
         if (at) { memmove(p->in, p->in + at, p->in_n - at); p->in_n -= at; }
     }
     WSASetEvent(p->ev);                                         /* more to read, after the others */
     return true;
-}
-
-static bool is_banned(const RataLan* l, uint32_t ip)
-{
-    for (int i = 0; i < l->n_ban; ++i) if (l->ban[i] == ip) return true;
-    return false;
 }
 
 static void arrivals(RataLan* l)
@@ -339,14 +440,10 @@ static void arrivals(RataLan* l)
         int i = 1, same = 0;
         for (int k = 1; k <= RATA_LAN_PEERS; ++k) if (l->p[k].s != INVALID_SOCKET && !l->p[k].trusted && l->p[k].ip == from.sin_addr.s_addr) same++;
         while (i <= RATA_LAN_PEERS && l->p[i].s != INVALID_SOCKET) i++;
-        if (i > RATA_LAN_PEERS || same >= 4) { closesocket(s); continue; }
+        if (i > RATA_LAN_PEERS || same >= 4 || must_wait(l, from.sin_addr.s_addr)) { closesocket(s); continue; }
         if (!peer_take(l, i, s, from.sin_addr.s_addr)) { peer_free(l, i, false); continue; }
         l->p[i].open = true;
-        const uint8_t out = is_banned(l, l->p[i].ip);           /* the user tells it, and sends it away */
-        uint8_t d[5];
-        memcpy(d, &l->p[i].ip, 4);
-        d[4] = out;
-        push(l, i, RATA_LAN_IN, d, 5);
+        if (!meet_begin(l, i)) peer_free(l, i, false);
     }
 }
 
@@ -393,7 +490,7 @@ static DWORD WINAPI lan_main(LPVOID arg)
             bool ok = WSAEnumNetworkEvents(p->s, p->ev, &e) == 0;
             if (ok && (e.lNetworkEvents & FD_CONNECT) && !p->open) {
                 if (e.iErrorCode[FD_CONNECT_BIT]) ok = false;
-                else { p->open = true; p->heard = now_ms(); push(l, i, RATA_LAN_IN, &p->ip, 4); }
+                else { p->open = true; p->heard = now_ms(); }
             }
             if (ok && p->open) ok = receive(l, i) && flush(p);
             const uint32_t t = now_ms();
@@ -424,6 +521,8 @@ static RataLan* lan_new(HWND hwnd, UINT msg)
     return l;
 }
 
+static void copy_pass(RataLan* l, const char* s) { strncpy(l->pass, s, sizeof(l->pass) - 1u); }
+
 static void copy_name(char* o, const char* s)
 {
     size_t n = strlen(s);
@@ -432,11 +531,12 @@ static void copy_name(char* o, const char* s)
     memcpy(o, s, n);
 }
 
-RataLan* rata_lan_host(HWND hwnd, UINT msg, const char* name, const char* user, const uint32_t* ban, int n_ban)
+RataLan* rata_lan_host(HWND hwnd, UINT msg, const char* name, const char* user, const char* password, const uint32_t* ban, int n_ban)
 {
     RataLan* l = lan_new(hwnd, msg);
     if (!l) return NULL;
     l->host = true;
+    copy_pass(l, password);
     rata_lan_ban(l, ban, n_ban);
     struct sockaddr_in a;
     int  al = sizeof(a);
@@ -459,6 +559,7 @@ RataLan* rata_lan_host(HWND hwnd, UINT msg, const char* name, const char* user, 
     l->here.id = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) ^ ((uint64_t)t.QuadPart << 20) ^ ((uint64_t)GetCurrentProcessId() << 44);
     l->here.port   = ntohs(a.sin_port);
     l->here.people = 1;
+    l->here.locked = l->pass[0] != 0;
     copy_name(l->here.name, name);
     copy_name(l->here.host, user);
     if (ok) {                                                   /* several hosts of one computer all hear the question */
@@ -476,10 +577,11 @@ RataLan* rata_lan_host(HWND hwnd, UINT msg, const char* name, const char* user, 
     return l;
 }
 
-RataLan* rata_lan_join(HWND hwnd, UINT msg, uint32_t ip, uint16_t port)
+RataLan* rata_lan_join(HWND hwnd, UINT msg, uint32_t ip, uint16_t port, const char* password)
 {
     RataLan* l = lan_new(hwnd, msg);
     if (!l) return NULL;
+    copy_pass(l, password);
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
@@ -517,6 +619,7 @@ void rata_lan_close(RataLan* l)
     WSACloseEvent(l->wake);
     while (l->first) { RataLanMsg* m = l->first; l->first = m->next; free(m); }
     DeleteCriticalSection(&l->cs);
+    SecureZeroMemory(l->pass, sizeof(l->pass));
     free(l);
 }
 

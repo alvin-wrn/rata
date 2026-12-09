@@ -6,7 +6,8 @@
 
    Looking for them: a guest asks the whole network (UDP, port RATA_LAN_PORT) and every host answers it
    with the name of its workspace and the TCP port it listens on. Each connection carries messages of a
-   type and some bytes, in order. They are sent from the thread that has them, without waiting, and the
+   type and some bytes, in order, closed to others (net/rata_seal.h): with a password only who knows it gets
+   through. They are sent from the thread that has them, without waiting, and the
    window gets a message as soon as one arrives. IPv4. */
 
 #include <windows.h>
@@ -17,6 +18,7 @@
 #define RATA_LAN_PEERS  15             /* guests of a host */
 #define RATA_LAN_NAME   40             /* UTF-8, with its end */
 #define RATA_LAN_BANS   64
+#define RATA_LAN_PASS   64             /* UTF-8, with its end */
 
 /* ---- Workspaces on the network ---- */
 
@@ -25,6 +27,7 @@ typedef struct RataLanSpace {
     uint32_t ip;                       /* network order */
     uint16_t port;
     int      people;
+    bool     locked;                   /* asks for a password */
     char     name[RATA_LAN_NAME];
     char     host[RATA_LAN_NAME];      /* the name of who shares it */
 } RataLanSpace;
@@ -37,8 +40,10 @@ int  rata_lan_spaces(RataLanSpace* out, int cap);      /* by name */
 
 enum {                                 /* message types the connection itself makes; from 16 on they are the user's */
     RATA_LAN_IN  = 1,                  /* host: a guest connected (data: its ip). guest: connected to the host */
-    RATA_LAN_OUT = 2                   /* that peer is gone; a guest could not connect, or lost its host */
+    RATA_LAN_OUT = 2                   /* that peer is gone; a guest could not connect, or lost its host. data: RATA_LAN_OUT_* */
 };
+
+enum { RATA_LAN_OUT_GONE = 0, RATA_LAN_OUT_PASS, RATA_LAN_OUT_WAIT };      /* guest: not the password; too many that were not */
 
 typedef struct RataLanMsg {
     struct RataLanMsg* next;
@@ -50,9 +55,9 @@ typedef struct RataLanMsg {
 
 typedef struct RataLan RataLan;
 
-/* ban: addresses that are not let in; the caller may change them with rata_lan_ban */
-RataLan*    rata_lan_host(HWND hwnd, UINT msg, const char* name, const char* user, const uint32_t* ban, int n_ban);
-RataLan*    rata_lan_join(HWND hwnd, UINT msg, uint32_t ip, uint16_t port);
+/* password: "" none. ban: addresses that are not let in; the caller may change them with rata_lan_ban */
+RataLan*    rata_lan_host(HWND hwnd, UINT msg, const char* name, const char* user, const char* password, const uint32_t* ban, int n_ban);
+RataLan*    rata_lan_join(HWND hwnd, UINT msg, uint32_t ip, uint16_t port, const char* password);
 void        rata_lan_close(RataLan* l);
 
 RataLanMsg* rata_lan_next(RataLan* l);                 /* the caller frees it; NULL: no more */
