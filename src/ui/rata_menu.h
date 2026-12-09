@@ -172,8 +172,9 @@ typedef enum RataMenuAction {
     RATA_ACT_SHARE_BAN,         /* target_idx: person */
     RATA_ACT_SHARE_UNBAN,       /* param: which */
     RATA_ACT_SHARE_PICS,        /* param: how good the pictures sent from here are, 0..3 */
+    RATA_ACT_ADD_IMAGE_ENC,
     RATA_ACT_SEL_SIMPLIFY,      /* the selected chains of processors with as few as can be */
-    RATA_ACT_SCREENSHOT         /* param: RataShotFormat, + RATA_SHOT_FORMATS for the whole window */
+    RATA_ACT_SCREENSHOT         /* param: RataImageFormat, + RATA_IMAGE_FORMAT_COUNT for the whole window */
 } RataMenuAction;
 
 typedef enum RataMenuGroup {

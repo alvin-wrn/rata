@@ -34,6 +34,7 @@ typedef struct Track {
     int64_t      done_dts;            /* decoding time of frame `done`, from first_dts */
     int64_t      max_pts;             /* of all frames, recording time */
     bool         any;
+    uint32_t     max_cll, max_fall;
 } Track;
 
 typedef struct Piece { uint64_t end; } Piece;
@@ -99,11 +100,13 @@ static void box_matrix(Buf* b) {
     for (int i = 0; i < 9; ++i) b32(b, m[i]);
 }
 
+static const char kVideo[4][5] = { "avc1", "hvc1", "av01", "av02" }, kConfig[4][5] = { "avcC", "hvcC", "av1C", "av2C" };
+
 static void box_stsd(Buf* b, const Track* t) {
     size_t sd = open_full(b, "stsd", 0, 0);
     b32(b, 1);
     if (t->t.video) {
-        size_t e = open_box(b, t->t.hevc ? "hvc1" : "avc1");
+        size_t e = open_box(b, kVideo[t->t.codec]);
         bpad(b, 6); b16(b, 1);                              /* data reference */
         bpad(b, 16);
         b16(b, t->t.w); b16(b, t->t.h);
@@ -111,12 +114,14 @@ static void box_stsd(Buf* b, const Track* t) {
         b32(b, 0); b16(b, 1);                                /* one frame per sample */
         bpad(b, 32);                                        /* compressor name */
         b16(b, 24); b16(b, 0xFFFF);
-        size_t c = open_box(b, t->t.hevc ? "hvcC" : "avcC");
+        size_t c = open_box(b, kConfig[t->t.codec]);
         bput(b, t->cfg, t->cfg_len);
         close_box(b, c);
-        c = open_box(b, "colr");                             /* BT.709, 16..235 */
-        bput(b, "nclx", 4); b16(b, 1); b16(b, 1); b16(b, 1); b8(b, 0);
+        c = open_box(b, "colr");                             /* primaries, transfer, matrix; 16..235 */
+        bput(b, "nclx", 4);
+        b16(b, t->t.transfer ? 9 : 1); b16(b, t->t.transfer ? t->t.transfer : 1); b16(b, t->t.transfer ? 9 : 1); b8(b, 0);
         close_box(b, c);
+        if (t->max_cll) { c = open_box(b, "clli"); b16(b, t->max_cll); b16(b, t->max_fall); close_box(b, c); }
         c = open_box(b, "pasp"); b32(b, 1); b32(b, 1); close_box(b, c);
         close_box(b, e);
     } else {
@@ -421,11 +426,11 @@ RataMp4Writer* rata_mp4_open(const wchar_t* path, const RataMp4Track* tracks, in
     if (n < 1 || n > RATA_MP4_MAX_TRACKS) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
     RataMp4Writer* w = (RataMp4Writer*)calloc(1, sizeof(*w));
     if (!w) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    bool hevc = false;
+    int codec = 0;
     w->nt = n;
     for (int i = n - 1; i >= 0; --i) {
         w->tr[i].t = tracks[i];
-        if (tracks[i].video) { w->lead = i; hevc |= tracks[i].hevc; }
+        if (tracks[i].video) { w->lead = i; codec = w->tr[i].t.codec = tracks[i].codec < 4 ? tracks[i].codec : 0; }
     }
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
@@ -435,7 +440,7 @@ RataMp4Writer* rata_mp4_open(const wchar_t* path, const RataMp4Track* tracks, in
     size_t x = open_box(b, "ftyp");
     bput(b, "isom", 4); b32(b, 0x200);
     bput(b, "isomiso5iso6mp41mp42", 20);
-    bput(b, hevc ? "hvc1" : "avc1", 4);
+    bput(b, kVideo[codec], 4);
     close_box(b, x);
     w->free_at = b->n;
     x = open_box(b, "free");
@@ -511,6 +516,14 @@ bool rata_mp4_write(RataMp4Writer* w, int track, const uint8_t* data, size_t len
     s->cts  = (int32_t)(pts - dts);
     s->key  = key;
     return true;
+}
+
+void rata_mp4_light(RataMp4Writer* w, uint32_t max_cll, uint32_t max_fall) {
+    for (int i = 0; w && i < w->nt; ++i) {
+        if (!w->tr[i].t.video) continue;
+        w->tr[i].max_cll  = max_cll  < 65535u ? max_cll  : 65535u;
+        w->tr[i].max_fall = max_fall < 65535u ? max_fall : 65535u;
+    }
 }
 
 uint64_t rata_mp4_size(const RataMp4Writer* w) {

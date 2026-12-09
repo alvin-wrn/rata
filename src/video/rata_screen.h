@@ -109,8 +109,17 @@ bool rata_screen_build_job(const RataAppState* st, int node_idx, uint32_t out_w,
 /* Pixels a subscriber receives */
 typedef enum RataVencPix {
     RATA_VENC_NV12 = 0,   /* BT.709 limited range, w*h*3/2 bytes */
-    RATA_VENC_BGRA = 1    /* 8-bit full range, alpha 255, w*h*4 bytes, top row first */
+    RATA_VENC_BGRA,       /* 8-bit full range, alpha 255, w*h*4 bytes, top row first */
+    RATA_VENC_P010,       /* 10 bits limited range, w*h*3 bytes: colours as rata_venc_color says */
+    RATA_VENC_F16,        /* RGBA half floats, w*h*8 bytes: the frame itself (media/rata_hdr.h for HDR) */
+    RATA_VENC_PIXES
 } RataVencPix;
+
+/* What the frames of an encoder are made of. The 8-bit formats are there always, tone mapped when the frame is HDR */
+typedef enum RataVencColor { RATA_VCOLOR_SDR = 0, RATA_VCOLOR_SDR10, RATA_VCOLOR_PQ, RATA_VCOLOR_HLG, RATA_VCOLOR_COUNT } RataVencColor;
+RataVencColor rata_venc_color(const RataNode* enc);
+/* The size of the frames of a Video or Image Encoder */
+void rata_venc_size(const RataAppState* st, int enc_node, uint32_t* out_w, uint32_t* out_h);
 
 /* Called on the encoder's thread for every frame: `mf_buffer` is an IMFMediaBuffer* with the
    picture (AddRef it to keep it, never write to it), pts in 100 ns units since the shared start

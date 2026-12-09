@@ -43,6 +43,7 @@
 #include "ui/rata_diagnosis.h"
 #include "ui/rata_match_view.h"
 #include "ui/rata_shot.h"
+#include "media/rata_avif.h"
 #include "net/rata_remote.h"
 #include "net/rata_files.h"
 #include "video/rata_netvid.h"
@@ -344,6 +345,9 @@ typedef struct RataInspHits {
     RECT               r_insp_venc_q;       /* quality slider: MJPEG, and constant quality of H.264 / HEVC */
     RECT               r_insp_venc_q_val;
     RECT               r_insp_venc_sub;     /* MJPEG chroma dropdown */
+    RECT               r_insp_venc_color[4];
+    RECT               r_insp_img_fmt[RATA_IMAGE_FORMAT_COUNT];
+    RECT               r_insp_img_depth[RATA_IMAGE_DEPTH_COUNT];
     RECT               r_insp_venc_rc[RATA_VENC_RC_COUNT];
     RECT               r_insp_venc_max;
     RECT               r_insp_venc_speed;
@@ -3142,22 +3146,22 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
                     break;
                 case DSP_PARAM_SCR_W: {
                     uint32_t w = (uint32_t)roundf(val);
-                    if (w < 160u) w = 160u;
+                    if (w < (nd->kind == RATA_NODE_IMAGE_ENC ? 16u : 160u)) w = nd->kind == RATA_NODE_IMAGE_ENC ? 16u : 160u;
                     if (w > 3840u) w = 3840u;
                     w &= ~1u;
                     nd->scr_res = RATA_SCR_RES_CUSTOM;
                     nd->scr_w   = w;
-                    if (nd->scr_h < 120u) nd->scr_h = 1080u;
+                    if (nd->scr_h < (nd->kind == RATA_NODE_IMAGE_ENC ? 16u : 120u)) nd->scr_h = 1080u;
                     break;
                 }
                 case DSP_PARAM_SCR_H: {
                     uint32_t h = (uint32_t)roundf(val);
-                    if (h < 120u) h = 120u;
+                    if (h < (nd->kind == RATA_NODE_IMAGE_ENC ? 16u : 120u)) h = nd->kind == RATA_NODE_IMAGE_ENC ? 16u : 120u;
                     if (h > 3840u) h = 3840u;
                     h &= ~1u;
                     nd->scr_res = RATA_SCR_RES_CUSTOM;
                     nd->scr_h   = h;
-                    if (nd->scr_w < 160u) nd->scr_w = 1920u;
+                    if (nd->scr_w < (nd->kind == RATA_NODE_IMAGE_ENC ? 16u : 160u)) nd->scr_w = 1920u;
                     break;
                 }
                 case DSP_PARAM_SCR_FPS: {
@@ -3218,7 +3222,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
             }
             if (nd->kind == RATA_NODE_SCREEN) {
                 sync_screen_node_preview_and_layouts(st, ni);
-            } else if (nd->kind == RATA_NODE_LAYOUT || nd->kind == RATA_NODE_VIDEO_PROC || nd->kind == RATA_NODE_VIDEO_ENC) {
+            } else if (nd->kind == RATA_NODE_LAYOUT || nd->kind == RATA_NODE_VIDEO_PROC || rata_node_is_venc(nd->kind)) {
                 refresh_video_node(st, ni);
             }
             rata_audio_sync(ws->audio);
@@ -3285,7 +3289,7 @@ static void commit_modal(HWND hwnd, RataWinState* ws) {
 /* ---- Library, presets and notes ------------------------------------------------------------ */
 
 static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, int target_idx);
-static void take_screenshot(HWND hwnd, RataWinState* ws, bool app, RataShotFormat fmt);
+static void take_screenshot(HWND hwnd, RataWinState* ws, bool app, RataImageFormat fmt);
 static void variant_resync(HWND hwnd, RataWinState* ws, const RataNode* before);
 static void variant_panel_open(HWND hwnd, RataWinState* ws, int v);
 static void variant_panel_layout(RataWinState* ws);
@@ -3392,6 +3396,7 @@ static const char* lib_kind_label(RataNodeKind k, int proc_type) {
     case RATA_NODE_VIDEO_PROC: return "VIDEO PROCESSOR";
     case RATA_NODE_AUDIO_ENC:  return "AUDIO ENCODER";
     case RATA_NODE_VIDEO_ENC:  return "VIDEO ENCODER";
+    case RATA_NODE_IMAGE_ENC:  return "IMAGE ENCODER";
     case RATA_NODE_EXPORT:     return "FILE EXPORT";
     case RATA_NODE_STREAM:     return "STREAM EXPORT";
     case RATA_NODE_VOICE:      return "GROUP VOICE";
@@ -5391,7 +5396,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
             rata_config_save(st);
             break;
         case RATA_ACT_ARRANGE_ALL: map_arrange(hwnd, ws, false); break;
-        case RATA_ACT_SCREENSHOT:  take_screenshot(hwnd, ws, res.param >= RATA_SHOT_FORMATS, (RataShotFormat)(res.param % RATA_SHOT_FORMATS)); break;
+        case RATA_ACT_SCREENSHOT:  take_screenshot(hwnd, ws, res.param >= RATA_IMAGE_FORMAT_COUNT, (RataImageFormat)(res.param % RATA_IMAGE_FORMAT_COUNT)); break;
         case RATA_ACT_SEL_ARRANGE: map_arrange(hwnd, ws, true);  break;
         case RATA_ACT_INSERT_AUDIO_PROC:
         case RATA_ACT_INSERT_AUDIO_ONE:
@@ -5685,10 +5690,10 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                     int r = (int)res.param;
                     if (r == RATA_SCR_RES_CUSTOM) {
                         uint32_t rw = 1920u, rh = 1080u;
-                        rata_screen_resolve_dims(&st->nodes[target_idx], &rw, &rh);
+                        rata_venc_size(st, target_idx, &rw, &rh);
                         st->nodes[target_idx].scr_w = rw;
                         st->nodes[target_idx].scr_h = rh;
-                        open_dsp_modal(ws, target_idx, DSP_PARAM_SCR_W, "Video Width (px)", (float)rw, 0);
+                        open_dsp_modal(ws, target_idx, DSP_PARAM_SCR_W, "Width (px)", (float)rw, 0);
                     } else if (r >= 0 && r < RATA_SCR_RES_COUNT) {
                         st->nodes[target_idx].scr_res = (RataScreenResPreset)r;
                     }
@@ -5801,12 +5806,15 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
         }
         case RATA_ACT_ADD_AUDIO_ENC:
         case RATA_ACT_ADD_VIDEO_ENC:
+        case RATA_ACT_ADD_IMAGE_ENC:
         case RATA_ACT_ADD_EXPORT:
         case RATA_ACT_ADD_STREAM: {
             RataNodeKind k = (res.action == RATA_ACT_ADD_AUDIO_ENC) ? RATA_NODE_AUDIO_ENC
                            : (res.action == RATA_ACT_ADD_VIDEO_ENC) ? RATA_NODE_VIDEO_ENC
+                           : (res.action == RATA_ACT_ADD_IMAGE_ENC) ? RATA_NODE_IMAGE_ENC
                            : (res.action == RATA_ACT_ADD_STREAM)    ? RATA_NODE_STREAM : RATA_NODE_EXPORT;
             const char* base = (k == RATA_NODE_AUDIO_ENC) ? "Audio Encoder" : (k == RATA_NODE_VIDEO_ENC) ? "Video Encoder"
+                             : (k == RATA_NODE_IMAGE_ENC) ? "Image Encoder"
                              : (k == RATA_NODE_STREAM) ? "Stream" : "File";
             char nm[64];
             unique_node_name(st, base, nm, sizeof(nm));
@@ -5906,7 +5914,16 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                     break;
                 }
                 switch (res.action) {
-                case RATA_ACT_VENC_CODEC: nd->venc_codec = (RataVideoCodec)res.param; break;
+                case RATA_ACT_VENC_CODEC: {
+                    nd->venc_codec = (RataVideoCodec)res.param;
+                    char names[8][RATA_VIDEO_ENGINE_NAME];      /* a card that does not do this one: whichever does */
+                    const int n = nd->venc_engine[0] && strcmp(nd->venc_engine, "software") != 0 && !rata_video_codec_is_avi(nd->venc_codec) && nd->venc_codec != RATA_VCODEC_GIF
+                                ? rata_video_engine_list(rata_venc_list(nd), 0, names, 8) : -1;
+                    bool found = n < 0;
+                    for (int k = 0; k < n; ++k) found = found || strcmp(names[k], nd->venc_engine) == 0;
+                    if (!found) nd->venc_engine[0] = '\0';
+                    break;
+                }
                 case RATA_ACT_AENC_CODEC:
                     nd->aenc_codec = (RataAudioCodec)res.param;
                     /* Lossy formats only exist at 44.1/48 kHz; MP3 has no 96 kbps */
@@ -5924,7 +5941,7 @@ static void apply_menu_action(HWND hwnd, RataWinState* ws, RataMenuResult res, i
                 case RATA_ACT_VENC_BFRAMES:  if (res.param >= 0 && res.param <= 3) nd->venc_bframes = (uint8_t)res.param; break;
                 case RATA_ACT_VENC_ENGINE: {
                     char names[8][RATA_VIDEO_ENGINE_NAME];
-                    int  n = rata_video_engine_list(nd->venc_codec == RATA_VCODEC_HEVC, 0, names, 8);
+                    int  n = rata_video_engine_list(rata_venc_list(nd), 0, names, 8);
                     if (res.param == -1)                        nd->venc_engine[0] = '\0';
                     else if (res.param == -2)                   snprintf(nd->venc_engine, sizeof(nd->venc_engine), "software");
                     else if (res.param >= 0 && res.param < n)   snprintf(nd->venc_engine, sizeof(nd->venc_engine), "%s", names[res.param]);
@@ -6007,7 +6024,7 @@ static bool handle_encoder_click(HWND hwnd, RataWinState* ws, int idx, POINT pt)
         { &ws->ih.r_insp_venc_key, DSP_PARAM_VENC_KEYINT, "Keyframe every (0 = auto, s)", (float)nd->venc_keyint_ds * 0.1f, 1 },
         { &ws->ih.r_insp_aenc_off_val, DSP_PARAM_AENC_OFFSET, "Sync offset (-1000..1000 ms)", (float)nd->aenc_offset_ms, 0 }
     };
-    int slider = -1, menu = -1, number = -1, rc = -1;
+    int slider = -1, menu = -1, number = -1, rc = -1, color = -1, fmt = -1, depth = -1;
     for (int k = 0; k < 3; ++k) {
         RECT hit = *sl[k].track;
         if (hit.right > hit.left) { InflateRect(&hit, 0, 5); if (PtInRect(&hit, pt)) slider = k; }
@@ -6015,7 +6032,10 @@ static bool handle_encoder_click(HWND hwnd, RataWinState* ws, int idx, POINT pt)
     }
     for (int k = 0; k < 5; ++k) if (PtInRect(num[k].r, pt)) number = k;
     for (int k = 0; k < RATA_VENC_RC_COUNT; ++k) if (PtInRect(&ws->ih.r_insp_venc_rc[k], pt)) rc = k;
-    if (slider < 0 && menu < 0 && number < 0 && rc < 0) return false;
+    for (int k = 0; k < 4; ++k) if (PtInRect(&ws->ih.r_insp_venc_color[k], pt)) color = k;
+    for (int k = 0; k < RATA_IMAGE_FORMAT_COUNT; ++k) if (PtInRect(&ws->ih.r_insp_img_fmt[k], pt)) fmt = k;
+    for (int k = 0; k < RATA_IMAGE_DEPTH_COUNT; ++k) if (PtInRect(&ws->ih.r_insp_img_depth[k], pt)) depth = k;
+    if (slider < 0 && menu < 0 && number < 0 && rc < 0 && color < 0 && fmt < 0 && depth < 0) return false;
 
     if (node_is_recording(ws->app, idx)) {
         set_toast(ws, L"Stop recording before changing the format", 1800);
@@ -6026,12 +6046,18 @@ static bool handle_encoder_click(HWND hwnd, RataWinState* ws, int idx, POINT pt)
         SetCapture(hwnd);
     } else if (menu >= 0) {
         char names[1][RATA_VIDEO_ENGINE_NAME];
-        if (dd[menu].grp == RATA_GRP_VENC_ENGINE && rata_video_engine_list(false, 0, names, 1) < 0)
+        if (dd[menu].grp == RATA_GRP_VENC_ENGINE && rata_video_engine_list(RATA_VIDEO_LIST_H264, 0, names, 1) < 0)
             set_toast(ws, L"Still looking for the encoders of this computer", 1600);
         else
             rata_menu_open_node_dropdown(&ws->menu, dd[menu].grp, idx, *dd[menu].r, ws->w, ws->h, ws->app);
     } else if (number >= 0) {
         open_dsp_modal(ws, idx, num[number].id, num[number].title, num[number].v, num[number].dec);
+    } else if (color >= 0 || fmt >= 0 || depth >= 0) {
+        if (color >= 0) nd->venc_color = (uint8_t)color;
+        if (fmt >= 0)   nd->img_fmt = (uint8_t)fmt;
+        if (depth >= 0) nd->img_depth = (uint8_t)depth;
+        refresh_video_node(ws->app, idx);
+        rata_config_save(ws->app);
     } else {
         if (gif) nd->venc_gif_dither = (uint8_t)rc;
         else     nd->venc_rc = (uint8_t)rc;
@@ -6092,7 +6118,7 @@ static void node_do_here(RataWinState* ws, ShareDo d, char* said, size_t cap) {
     } else if (es.recording != (d.on != 0)) {
         if (!d.on) { rata_export_stop(idx); snprintf(said, cap, "Stopped \xC2\xB7 finishing files"); return; }
         rata_export_sync_sections(st, idx);
-        if (rata_export_start(idx, st, msg, sizeof(msg))) snprintf(said, cap, "Recording started");
+        if (rata_export_start(idx, st, msg, sizeof(msg))) snprintf(said, cap, rata_export_only_images(st, idx) ? "Saving the image" : "Recording started");
         else snprintf(said, cap, "%s", msg[0] ? msg : "Cannot start recording");
     }
 }
@@ -7211,12 +7237,12 @@ static int render_video_proc_inspector(RataWinState* ws, const RataTheme* th, in
     return pr.bottom + 42;
 }
 
-/* Resolution preset + Width x Height + Aspect (Layout canvas and Video Encoder frame) */
+/* Resolution preset + Width x Height + Aspect (Layout canvas, frame of a Video or Image Encoder) */
 static int render_frame_size_rows(RataWinState* ws, const RataTheme* th, const RataNode* nd,
                                   int px, int pw, int y, POINT mpt, bool with_fit) {
     RataSurface* s = &ws->surf;
     uint32_t rw = 1920u, rh = 1080u;
-    rata_screen_resolve_dims(nd, &rw, &rh);
+    rata_venc_size(ws->app, (int)(nd - ws->app->nodes), &rw, &rh);
 
     ws->ih.r_insp_scr_res = (RECT){ px + 12,  y, px + 148, y + 22 };
     ws->ih.r_insp_scr_w   = (RECT){ px + 154, y, px + 228, y + 22 };
@@ -7685,7 +7711,7 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
     if (mp4) {
         wchar_t lbl[128];
         char    names[1][RATA_VIDEO_ENGINE_NAME];
-        rata_video_engine_list(false, 0, names, 1);   /* looked up meanwhile, for the Encoder menu */
+        rata_video_engine_list(RATA_VIDEO_LIST_H264, 0, names, 1);   /* looked up meanwhile, for the Encoder menu */
 
         /* Rate control: three ways, one click */
         int third = (pw - 26 - 8) / 3;
@@ -7712,15 +7738,15 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
                           &ws->ih.r_insp_venc_speed_val, &ws->ih.r_insp_venc_speed, mpt);
         y += 28;
 
-        bool avc = nd->venc_codec == RATA_VCODEC_H264;
-        int  cw  = avc ? third : (pw - 30) / 2;
+        const bool avc = nd->venc_codec == RATA_VCODEC_H264, av1 = nd->venc_codec == RATA_VCODEC_AV1 || nd->venc_codec == RATA_VCODEC_AV2;
+        int  cw  = avc ? third : av1 ? pw - 26 : (pw - 30) / 2;
         ws->ih.r_insp_venc_key  = (RECT){ px + 12, y, px + 12 + cw, y + 22 };
-        ws->ih.r_insp_venc_bf   = (RECT){ px + 16 + cw, y, avc ? px + 16 + 2 * cw : px + pw - 14, y + 22 };
+        ws->ih.r_insp_venc_bf   = av1 ? (RECT){ 0, 0, 0, 0 } : (RECT){ px + 16 + cw, y, avc ? px + 16 + 2 * cw : px + pw - 14, y + 22 };
         if (nd->venc_keyint_ds) swprintf(lbl, 128, L"Key: %.1f s", (double)nd->venc_keyint_ds * 0.1);
         else                    swprintf(lbl, 128, L"Key: Auto");
         draw_insp_box(ws, th, ws->ih.r_insp_venc_key, lbl, false, mpt);
         swprintf(lbl, 128, L"B-frames: %u \u25BE", (unsigned)nd->venc_bframes);
-        draw_insp_box(ws, th, ws->ih.r_insp_venc_bf, lbl, false, mpt);
+        if (!av1) draw_insp_box(ws, th, ws->ih.r_insp_venc_bf, lbl, false, mpt);
         if (avc) {
             ws->ih.r_insp_venc_prof = (RECT){ px + 20 + 2 * cw, y, px + pw - 14, y + 22 };
             swprintf(lbl, 128, L"%ls \u25BE", wtxt(rata_venc_profile_name(nd->venc_profile)));
@@ -7728,13 +7754,25 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
         }
         y += 28;
 
+        if (!avc) {                        /* what the file holds: one click */
+            const int cw4 = (pw - 26 - 12) / 4;
+            for (int k = 0; k < 4; ++k) {
+                const int x = px + 12 + k * (cw4 + 4);
+                ws->ih.r_insp_venc_color[k] = (RECT){ x, y, k == 3 ? px + pw - 14 : x + cw4, y + 22 };
+                draw_insp_box(ws, th, ws->ih.r_insp_venc_color[k], wtxt(rata_venc_color_name(k)), nd->venc_color == k, mpt);
+            }
+            y += 28;
+        }
+
         wchar_t en[RATA_VIDEO_ENGINE_NAME] = L"Auto";
-        if (strcmp(nd->venc_engine, "software") == 0) wcscpy(en, L"Software");
-        else if (nd->venc_engine[0]) MultiByteToWideChar(CP_UTF8, 0, nd->venc_engine, -1, en, RATA_VIDEO_ENGINE_NAME);
-        ws->ih.r_insp_venc_engine = (RECT){ px + 12, y, px + pw - 14, y + 22 };
-        swprintf(lbl, 128, L"Encoder: %ls \u25BE", en);
-        draw_insp_box(ws, th, ws->ih.r_insp_venc_engine, lbl, false, mpt);
-        y += 30;
+        if (nd->venc_codec != RATA_VCODEC_AV2) {              /* there only ours exists */
+            if (strcmp(nd->venc_engine, "software") == 0) wcscpy(en, L"Software");
+            else if (nd->venc_engine[0]) MultiByteToWideChar(CP_UTF8, 0, nd->venc_engine, -1, en, RATA_VIDEO_ENGINE_NAME);
+            ws->ih.r_insp_venc_engine = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+            swprintf(lbl, 128, L"Encoder: %ls \u25BE", en);
+            draw_insp_box(ws, th, ws->ih.r_insp_venc_engine, lbl, false, mpt);
+            y += 30;
+        }
     }
     if (nd->venc_codec == RATA_VCODEC_MJPEG) {
         /* quality: a slider (1..100, granular), chroma: three named choices */
@@ -7769,6 +7807,8 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
     }
     const wchar_t* hint = L"Wire the output into an Export node to record";
     if (rec) hint = L"Recording \u00B7 format settings are locked";
+    else if (nd->venc_codec == RATA_VCODEC_AV1) hint = L"MP4 \u00B7 the smallest files \u00B7 older players may not open it";
+    else if (nd->venc_codec == RATA_VCODEC_AV2) hint = L"MP4 \u00B7 experimental \u00B7 hardly any player opens it yet";
     else if (nd->venc_codec == RATA_VCODEC_MJPEG) hint = L"AVI \u00B7 every frame a key frame, ideal for editing";
     else if (nd->venc_codec == RATA_VCODEC_RAW) hint = L"AVI \u00B7 lossless RGB, about 6 MB per 1080p frame";
     else if (gif) hint = nd->scr_fps > 50u ? L"GIF \u00B7 no sound \u00B7 viewers play at most 50 fps, the rest is left out" : L"GIF \u00B7 no sound \u00B7 small sizes and 10 to 25 fps keep it light";
@@ -7778,6 +7818,75 @@ static int render_video_enc_inspector(RataWinState* ws, const RataTheme* th, int
     if (applied[0]) {          /* encoders round, cap or ignore settings */
         y = insp_applied(ws, th, px, pw, y + 20, applied) - 20;
     }
+    return y + 26;
+}
+
+static int render_image_enc_inspector(RataWinState* ws, const RataTheme* th, int idx, const RataNode* nd,
+                                      int px, int pw, int y, POINT mpt) {
+    uint32_t rw = 1920u, rh = 1080u;
+    rata_venc_size(ws->app, idx, &rw, &rh);
+    const bool rec = node_is_recording(ws->app, idx);
+    draw_preview_widget(ws, th, px, pw, y, rec, rw, rh);
+    y += 184;
+
+    const int third = (pw - 26 - 8) / 3;
+    for (int k = 0; k < RATA_IMAGE_FORMAT_COUNT; ++k) {
+        const int c = k % 3, x = px + 12 + c * (third + 4), ry = y + k / 3 * 26;
+        ws->ih.r_insp_img_fmt[k] = (RECT){ x, ry, c == 2 ? px + pw - 14 : x + third, ry + 22 };
+        draw_insp_box(ws, th, ws->ih.r_insp_img_fmt[k], wtxt(rata_image_format_name(k)), nd->img_fmt == k, mpt);
+    }
+    y += (RATA_IMAGE_FORMAT_COUNT + 2) / 3 * 26 + 2;
+
+    const RataImageFormat fmt = (RataImageFormat)nd->img_fmt;
+    const RataImageDepth  now = rata_image_depth(nd);
+    const unsigned        has = rata_image_depths(fmt);
+    int n = 0, i = 0;
+    for (int d = 0; d < RATA_IMAGE_DEPTH_COUNT; ++d) n += has >> d & 1u;
+    if (n > 1) {
+        const int cw = (pw - 26 - 4 * (n - 1)) / n;
+        for (int d = 0; d < RATA_IMAGE_DEPTH_COUNT; ++d) {
+            if (!(has >> d & 1u)) continue;
+            const int x = px + 12 + i * (cw + 4);
+            ws->ih.r_insp_img_depth[d] = (RECT){ x, y, ++i == n ? px + pw - 14 : x + cw, y + 22 };
+            draw_insp_box(ws, th, ws->ih.r_insp_img_depth[d], wtxt(rata_image_depth_name(fmt, d)), (int)now == d, mpt);
+        }
+        y += 28;
+    }
+    if (rata_image_has_quality(fmt) && fmt != RATA_IMAGE_JPEG) {
+        wchar_t q_lbl[32];
+        if (rata_image_lossless(fmt, nd->venc_jpeg_q)) swprintf(q_lbl, 32, L"Lossless");
+        else       swprintf(q_lbl, 32, L"Quality %u", (unsigned)nd->venc_jpeg_q);
+        insp_value_slider(ws, th, px + 12, px + pw - 14, y, q_lbl, 76, (float)nd->venc_jpeg_q, 1.0f, 100.0f,
+                          &ws->ih.r_insp_venc_q_val, &ws->ih.r_insp_venc_q, mpt);
+        y += 28;
+    }
+    if (fmt == RATA_IMAGE_JPEG) {
+        wchar_t q_lbl[32], s_lbl[40];
+        swprintf(q_lbl, 32, L"Quality %u", (unsigned)nd->venc_jpeg_q);
+        insp_value_slider(ws, th, px + 12, px + pw - 120, y, q_lbl, 76, (float)nd->venc_jpeg_q, 1.0f, 100.0f,
+                          &ws->ih.r_insp_venc_q_val, &ws->ih.r_insp_venc_q, mpt);
+        ws->ih.r_insp_venc_sub = (RECT){ px + pw - 112, y, px + pw - 14, y + 22 };
+        swprintf(s_lbl, 40, L"%hs \u25BE", rata_jpeg_sub_name(nd->venc_jpeg_sub));
+        draw_insp_box(ws, th, ws->ih.r_insp_venc_sub, s_lbl, false, mpt);
+        y += 28;
+    }
+    y = render_frame_size_rows(ws, th, nd, px, pw, y, mpt, true);
+    wchar_t sf_lbl[48];
+    ws->ih.r_insp_scr_filter = (RECT){ px + 12, y, px + pw - 14, y + 22 };
+    swprintf(sf_lbl, 48, L"Scaling Filter: %ls \u25BE", rata_scaler_label(nd->scr_filter));
+    draw_insp_box(ws, th, ws->ih.r_insp_scr_filter, sf_lbl, false, mpt);
+    y += 30;
+
+    static const wchar_t* const kHint[RATA_IMAGE_FORMAT_COUNT] = {
+        L"PNG \u00B7 lossless", L"JPEG \u00B7 small files, for sharing", L"WebP \u00B7 lossless, smaller than PNG, slower to write",
+        L"TIFF \u00B7 lossless, for print and editing", L"BMP \u00B7 uncompressed", L"EXR \u00B7 linear light in half floats, for compositing",
+        L"JPEG XL \u00B7 small files, at 100 lossless", L"AVIF \u00B7 the smallest photos, for the web",
+        L"AV2 in an AVIF file \u00B7 experimental, hardly any viewer opens it yet"
+    };
+    const wchar_t* hint = rec ? L"Recording \u00B7 format settings are locked" : fmt == RATA_IMAGE_PNG && now == RATA_IMAGE_HDR ? L"PNG \u00B7 BT.2100 PQ, for HDR viewers" : kHint[fmt];
+    insp_hint(ws, th, px, pw, y, hint, rec ? RGB(244, 63, 94) : th->text_muted);
+    y += 20;
+    if (!rec) insp_hint(ws, th, px, pw, y, L"Wired into an Export node: the picture of the moment it starts", th->text_muted);
     return y + 26;
 }
 
@@ -7855,6 +7964,7 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
     RataExportStatus es;
     rata_export_get_status(idx, &es);
     bool rec = es.recording;
+    const bool imgs = rata_export_only_images(ws->app, idx);      /* nothing that takes time */
 
     /* Record/Stop + status */
     ws->ih.r_insp_exp_rec = (RECT){ px + 12, y, rec ? px + 80 : px + 114, y + 26 };
@@ -7887,7 +7997,7 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         swprintf(st_w, 200, ready ? L"Ready" : L"Not ready");
     }
     GdiFlush();
-    rata_draw_text(s->hdc, ws->ih.r_insp_exp_rec, es.finishing ? L"Saving..." : (rec ? L"\x25A0 Stop" : L"\x25CF Record"),
+    rata_draw_text(s->hdc, ws->ih.r_insp_exp_rec, es.finishing ? L"Saving..." : (rec ? L"\x25A0 Stop" : imgs ? L"Save image" : L"\x25CF Record"),
                    es.finishing ? th->text_muted : RGB(255, 255, 255), ws->f_bold, DT_CENTER | DT_VCENTER);
     rata_draw_text(s->hdc, st_box, st_w, es.has_error ? th->danger : (rec ? RGB(244, 63, 94) : th->text_soft),
                    ws->f_sm, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
@@ -7928,28 +8038,32 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
 
     /* Mode + same folder */
     int half = (pw - 30) / 2;
-    ws->ih.r_insp_exp_mode = (RECT){ px + 12, y, px + 12 + half, y + 22 };
-    ws->ih.r_insp_exp_same = (RECT){ px + 16 + half, y, px + pw - 14, y + 22 };
-    wchar_t m_lbl[40];
-    swprintf(m_lbl, 40, L"Mode: %ls \u25BE", wtxt(rata_export_mode_name(nd->exp_mode)));
-    draw_insp_box(ws, th, ws->ih.r_insp_exp_mode, m_lbl, false, mpt);
+    if (!imgs) {
+        wchar_t m_lbl[40];
+        ws->ih.r_insp_exp_mode = (RECT){ px + 12, y, px + 12 + half, y + 22 };
+        swprintf(m_lbl, 40, L"Mode: %ls \u25BE", wtxt(rata_export_mode_name(nd->exp_mode)));
+        draw_insp_box(ws, th, ws->ih.r_insp_exp_mode, m_lbl, false, mpt);
+    }
+    ws->ih.r_insp_exp_same = (RECT){ imgs ? px + 12 : px + 16 + half, y, px + pw - 14, y + 22 };
     draw_insp_box(ws, th, ws->ih.r_insp_exp_same, L"Same folder", nd->exp_same_dir, mpt);
     y += 28;
 
     /* A long recording cut into several files: whichever comes first */
     wchar_t s_lbl[64];
-    ws->ih.r_insp_exp_split_min = (RECT){ px + 12, y, px + 12 + half, y + 22 };
-    ws->ih.r_insp_exp_split_mb  = (RECT){ px + 16 + half, y, px + pw - 14, y + 22 };
-    if (nd->exp_split_min) swprintf(s_lbl, 64, L"New file: %u min", (unsigned)nd->exp_split_min);
-    else                   swprintf(s_lbl, 64, L"Cut by time: Off");
-    draw_insp_box(ws, th, ws->ih.r_insp_exp_split_min, s_lbl, nd->exp_split_min != 0, mpt);
-    if (nd->exp_split_mb)  swprintf(s_lbl, 64, L"New file: %.2f GB", (double)nd->exp_split_mb * 0.001);
-    else                   swprintf(s_lbl, 64, L"Cut by size: Off");
-    draw_insp_box(ws, th, ws->ih.r_insp_exp_split_mb, s_lbl, nd->exp_split_mb != 0, mpt);
-    y += 28;
+    if (!imgs) {
+        ws->ih.r_insp_exp_split_min = (RECT){ px + 12, y, px + 12 + half, y + 22 };
+        ws->ih.r_insp_exp_split_mb  = (RECT){ px + 16 + half, y, px + pw - 14, y + 22 };
+        if (nd->exp_split_min) swprintf(s_lbl, 64, L"New file: %u min", (unsigned)nd->exp_split_min);
+        else                   swprintf(s_lbl, 64, L"Cut by time: Off");
+        draw_insp_box(ws, th, ws->ih.r_insp_exp_split_min, s_lbl, nd->exp_split_min != 0, mpt);
+        if (nd->exp_split_mb)  swprintf(s_lbl, 64, L"New file: %.2f GB", (double)nd->exp_split_mb * 0.001);
+        else                   swprintf(s_lbl, 64, L"Cut by size: Off");
+        draw_insp_box(ws, th, ws->ih.r_insp_exp_split_mb, s_lbl, nd->exp_split_mb != 0, mpt);
+        y += 28;
+    }
 
     wchar_t f_lbl[96];
-    if (nd->exp_same_dir || nd->exp_mode != RATA_EXPORT_SPLIT) {
+    if (nd->exp_same_dir || (!imgs && nd->exp_mode != RATA_EXPORT_SPLIT)) {
         /* exp_dir: the shared folder, or the single file's folder */
         const bool here = rata_share_mine(nd->owner);
         ws->ih.r_insp_exp_dir  = (RECT){ px + 12, y, here ? px + pw - 74 : px + pw - 14, y + 22 };
@@ -7965,7 +8079,7 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
     }
 
     bool split  = (nd->exp_mode != RATA_EXPORT_SINGLE);
-    bool single = (nd->exp_mode != RATA_EXPORT_SPLIT);
+    bool single = (nd->exp_mode != RATA_EXPORT_SPLIT) && !imgs;
     if (single) {
         draw_insp_sep(s, th, px, pw, y + 4);
         y += 12;
@@ -8001,13 +8115,15 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         bool is_v = (en->kind == RATA_NODE_VIDEO_ENC);
         wchar_t hdr[64], wname[64] = L"";
         MultiByteToWideChar(CP_UTF8, 0, en->name, -1, wname, 64);
-        if (is_v) swprintf(hdr, 64, L"%ls \u00B7 %ls", wname, wtxt(rata_video_codec_name(en->venc_codec)));
+        const bool is_i = en->kind == RATA_NODE_IMAGE_ENC;
+        if (is_i) swprintf(hdr, 64, L"%ls \u00B7 %ls", wname, wtxt(rata_image_format_name(en->img_fmt)));
+        else if (is_v) swprintf(hdr, 64, L"%ls \u00B7 %ls", wname, wtxt(rata_video_codec_name(en->venc_codec)));
         else      swprintf(hdr, 64, L"%ls \u00B7 %ls", wname, wtxt(rata_audio_codec_name(en->aenc_codec)));
         GdiFlush();
         rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw - 14, y + 18 }, hdr, th->text, ws->f_bold,
                        DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         y += 22;
-        if (!split) {
+        if (!split && !is_i) {              /* an image is always a file of its own */
             insp_hint(ws, th, px, pw, y, is_v ? L"Picture of the single file" :
                       one_gif ? L"Left out: a GIF has no sound" :
                       nd->exp_tracks == RATA_TRACKS_MIXED ? L"Mixed into the single file" :
@@ -8024,14 +8140,14 @@ static int render_export_inspector(RataWinState* ws, const RataTheme* th, int id
         ws->ih.r_insp_exp_sec_name[i] = (RECT){ px + 12, y, px + pw - 14, y + 22 };
         wchar_t n_lbl[96], wn[64] = L"";
         MultiByteToWideChar(CP_UTF8, 0, rata_text_get(ef->name), -1, wn, 64);
-        const wchar_t* ext = is_v ? rata_video_codec_ext(en->venc_codec) : rata_audio_codec_ext(en->aenc_codec);
-        if (wn[0]) swprintf(n_lbl, 96, L"Name: %ls%ls", wn, ext);
+        const wchar_t* ext = is_i ? rata_image_ext((RataImageFormat)en->img_fmt) : is_v ? rata_video_codec_ext(en->venc_codec) : rata_audio_codec_ext(en->aenc_codec);
+        if (wn[0]) swprintf(n_lbl, 96, is_i ? L"Name: %ls.%ls" : L"Name: %ls%ls", wn, ext);
         else       swprintf(n_lbl, 96, L"Name: (click to set)");
         draw_insp_box(ws, th, ws->ih.r_insp_exp_sec_name[i], n_lbl, false, mpt);
         y += 28;
     }
     if (nsec == 0) {
-        insp_hint(ws, th, px, pw, y + 6, L"Wire a Video Encoder (left pin) or Audio Encoder (right pins)", th->text_muted);
+        insp_hint(ws, th, px, pw, y + 6, L"Wire a Video or Image Encoder (left pin) or Audio Encoder (right pins)", th->text_muted);
         y += 30;
     }
     return y + 8;
@@ -11589,6 +11705,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     else if (nd->kind == RATA_NODE_VIDEO_PROC) klbl = rata_node_is_analyzer(nd) ? L"VIDEO ANALYZER" : L"VIDEO PROCESSOR";
     else if (nd->kind == RATA_NODE_AUDIO_ENC)  klbl = L"AUDIO ENCODER";
     else if (nd->kind == RATA_NODE_VIDEO_ENC)  klbl = L"VIDEO ENCODER";
+    else if (nd->kind == RATA_NODE_IMAGE_ENC)  klbl = L"IMAGE ENCODER";
     else if (nd->kind == RATA_NODE_EXPORT)     klbl = L"FILE EXPORT";
     else if (nd->kind == RATA_NODE_STREAM)     klbl = L"STREAM EXPORT";
     GdiFlush();
@@ -11628,6 +11745,7 @@ static void render_node_inspector(RataWinState* ws, const RataTheme* th) {
     case RATA_NODE_LAYOUT:     y = render_layout_inspector(ws, th, idx, nd, px, pw, y, mpt);     break;
     case RATA_NODE_VIDEO_PROC: y = render_video_proc_inspector(ws, th, idx, nd, px, pw, y, mpt); break;
     case RATA_NODE_VIDEO_ENC:  y = render_video_enc_inspector(ws, th, idx, nd, px, pw, y, mpt);  break;
+    case RATA_NODE_IMAGE_ENC:  y = render_image_enc_inspector(ws, th, idx, nd, px, pw, y, mpt);  break;
     case RATA_NODE_AUDIO_ENC:  y = render_audio_enc_inspector(ws, th, idx, nd, px, pw, y, mpt);  break;
     case RATA_NODE_AUDIO_PROC: y = render_audio_proc_inspector(ws, th, idx, nd, px, pw, y, mpt); break;
     case RATA_NODE_EXPORT:
@@ -12194,17 +12312,17 @@ static void paint_window(HWND hwnd, RataWinState* ws) {
 #define SHOT_SIDE    16384.0
 #define SHOT_MARGIN  64.0f
 
-static bool shot_open(RataSurface* s, int w, int h) {
+static bool shot_open(RataSurface* s, int w, int h, double most, double side) {
     for (int k = SHOT_SCALE; k > 0; --k) {
         double pw = (double)w * k, ph = (double)h * k;
-        if (k > 1 && (pw * ph > SHOT_PIXELS || pw > SHOT_SIDE || ph > SHOT_SIDE)) continue;
+        if (k > 1 && (pw * ph > most || pw > side || ph > side)) continue;
         if (rata_surface_open_fine(s, w, h, k)) return true;
     }
     return false;
 }
 
 /* The map in view (the inside of the open variant, if there is one) from end to end at 100%, whatever part of it is on the screen; nothing selected */
-static bool shot_map(RataWinState* ws, RataSurface* s) {
+static bool shot_map(RataWinState* ws, RataSurface* s, double most, double side) {
     RataAppState*  st   = ws->app;
     RataViewConfig view = st->cfg;
     RECT  vp = get_canvas_vp(ws);
@@ -12212,14 +12330,14 @@ static bool shot_map(RataWinState* ws, RataSurface* s) {
     float x0, y0, x1, y1;
     if (map_bounds(ws, false, &x0, &y0, &x1, &y1)) {
         double mw = (double)(x1 - x0) + 2.0 * SHOT_MARGIN, mh = (double)(y1 - y0) + 2.0 * SHOT_MARGIN;
-        double z  = fmin(1.0, fmin(fmin(SHOT_SIDE / mw, SHOT_SIDE / mh), sqrt(SHOT_PIXELS / (mw * mh))));
+        double z  = fmin(1.0, fmin(fmin((side - 1) / mw, (side - 1) / mh), sqrt(most / (mw * mh))));
         w = (int)ceil(mw * z);
         h = (int)ceil(mh * z);
         st->cfg.zoom  = (float)z;
         st->cfg.pan_x = 0.5f * (x0 + x1);
         st->cfg.pan_y = 0.5f * (y0 + y1);
     }
-    bool ok = shot_open(s, w, h);
+    bool ok = shot_open(s, w, h, most, side);
     if (ok) {
         static const bool none[RATA_MAX_NOTES];
         RataTheme         th = rata_get_theme(st->cfg.theme);
@@ -12253,8 +12371,8 @@ static bool shot_map(RataWinState* ws, RataSurface* s) {
 }
 
 /* The window as it is, without the menu this was asked from */
-static bool shot_app(HWND hwnd, RataWinState* ws, RataSurface* s) {
-    if (!shot_open(s, ws->w, ws->h)) return false;
+static bool shot_app(HWND hwnd, RataWinState* ws, RataSurface* s, double most, double side) {
+    if (!shot_open(s, ws->w, ws->h, most, side)) return false;
     RataSurface live = ws->surf;
     bool menu = ws->menu.open;
     int  mx = ws->mouse_x, my = ws->mouse_y;
@@ -12272,8 +12390,9 @@ static bool shot_app(HWND hwnd, RataWinState* ws, RataSurface* s) {
     return true;
 }
 
-static void take_screenshot(HWND hwnd, RataWinState* ws, bool app, RataShotFormat fmt) {
-    static const wchar_t* const kExt[RATA_SHOT_FORMATS] = { L"png", L"jpg", L"webp" };
+static void take_screenshot(HWND hwnd, RataWinState* ws, bool app, RataImageFormat fmt) {
+    const bool   lean = fmt == RATA_IMAGE_PNG || fmt == RATA_IMAGE_JPEG || fmt == RATA_IMAGE_WEBP || fmt == RATA_IMAGE_BMP;      /* the others take several times the picture */
+    const double most = lean ? SHOT_PIXELS : SHOT_PIXELS / 2, side = fmt == RATA_IMAGE_AV2 ? RATA_AV2_SIDE : SHOT_SIDE;
     InvalidateRect(hwnd, NULL, FALSE);
     if (ws->shot) { set_toast(ws, L"The last screenshot is still being saved", 1800); return; }
     wchar_t dir[MAX_PATH], path[MAX_PATH + 64];
@@ -12289,12 +12408,12 @@ static void take_screenshot(HWND hwnd, RataWinState* ws, bool app, RataShotForma
         wchar_t more[8] = L"";
         if (i > 1) swprintf(more, 8, L" (%d)", i);
         swprintf(path, MAX_PATH + 64, L"%ls\\RATA %ls %04d-%02d-%02d %02d.%02d.%02d%ls.%ls", dir, app ? L"App" : L"Map",
-                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, more, kExt[fmt]);
+                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, more, rata_image_ext(fmt));
         if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) break;
     }
     HCURSOR     cur = SetCursor(LoadCursorW(NULL, IDC_WAIT));
     RataSurface s;
-    bool        ok = app ? shot_app(hwnd, ws, &s) : shot_map(ws, &s);
+    bool        ok = app ? shot_app(hwnd, ws, &s, most, side) : shot_map(ws, &s, most, side);
     if (ok) {
         swprintf(ws->shot_msg, 96, L"Screenshot saved in Pictures\\RATA \u00B7 %d \u00D7 %d", s.w * s.scale, s.h * s.scale);
         ws->shot = rata_shot_save(&s, fmt, path, hwnd, RATA_MSG_SHOT_DONE);
@@ -15552,7 +15671,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (!notes_lbutton(hwnd, ws, sni, nd, pt)) fx_insp_lbutton(hwnd, ws, sni, nd, pt);
                     return 0;
                 }
-                if ((nd->kind == RATA_NODE_AUDIO_ENC || nd->kind == RATA_NODE_VIDEO_ENC) && handle_encoder_click(hwnd, ws, sni, pt)) return 0;
+                if (rata_node_is_encoder(nd->kind) && handle_encoder_click(hwnd, ws, sni, pt)) return 0;
                 if (nd->kind == RATA_NODE_AUDIO_ENC) {
                     struct { RECT* r; int grp; } dd[6] = {
                         { &ws->ih.r_insp_aenc_codec, RATA_GRP_AENC_CODEC }, { &ws->ih.r_insp_aenc_sr, RATA_GRP_AENC_SR },
@@ -15575,15 +15694,16 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     handle_stream_click(hwnd, ws, sni, pt);
                     return 0;
                 }
-                if (nd->kind == RATA_NODE_LAYOUT || nd->kind == RATA_NODE_VIDEO_ENC) {
+                if (nd->kind == RATA_NODE_LAYOUT || rata_node_is_venc(nd->kind)) {
                     bool locked = node_is_recording(ws->app, sni);
                     if (PtInRect(&ws->ih.r_insp_venc_codec, pt)) {
                         if (locked) set_toast(ws, L"Stop recording before changing the codec", 1800);
                         else rata_menu_open_node_dropdown(&ws->menu, RATA_GRP_VENC_CODEC, sni, ws->ih.r_insp_venc_codec, ws->w, ws->h, ws->app);
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
-                    }                    if (nd->kind == RATA_NODE_VIDEO_ENC && PtInRect(&ws->ih.r_insp_venc_sub, pt)) {
+                    }
+                    if (rata_node_is_venc(nd->kind) && PtInRect(&ws->ih.r_insp_venc_sub, pt)) {
                         if (locked) set_toast(ws, L"Stop recording before changing the codec", 1800);
-                        else if (nd->venc_codec == RATA_VCODEC_GIF) {
+                        else if (nd->kind == RATA_NODE_VIDEO_ENC && nd->venc_codec == RATA_VCODEC_GIF) {
                             nd->venc_gif_once = !nd->venc_gif_once;
                             rata_config_save(ws->app);
                         }
@@ -15601,9 +15721,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             set_toast(ws, L"Stop recording before changing the size", 1800);
                         } else {
                             uint32_t rw = 1920u, rh = 1080u;
-                            rata_screen_resolve_dims(nd, &rw, &rh);
-                            if (is_w) open_dsp_modal(ws, sni, DSP_PARAM_SCR_W, "Video Width (px)", (float)rw, 0);
-                            else      open_dsp_modal(ws, sni, DSP_PARAM_SCR_H, "Video Height (px)", (float)rh, 0);
+                            rata_venc_size(ws->app, sni, &rw, &rh);
+                            if (is_w) open_dsp_modal(ws, sni, DSP_PARAM_SCR_W, "Width (px)", (float)rw, 0);
+                            else      open_dsp_modal(ws, sni, DSP_PARAM_SCR_H, "Height (px)", (float)rh, 0);
                         }
                         InvalidateRect(hwnd, NULL, FALSE); return 0;
                     }

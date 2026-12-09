@@ -15,6 +15,8 @@
 #include "media/rata_avi.h"
 #include "media/rata_flac.h"
 #include "media/rata_gif.h"
+#include "media/rata_hdr.h"
+#include "media/rata_image.h"
 #include "media/rata_jpeg.h"
 #include "media/rata_mp4.h"
 #include "media/rata_wav.h"
@@ -640,6 +642,7 @@ typedef struct Part {
     IMFSinkWriter*  sw;           /* MP3 */
     DWORD           sw_stream;
     bool            vcfg;         /* MP4: the video's configuration is in */
+    float           cll, fall;    /* HDR10: nits of the brightest pixel, and of the brightest frame on average */
 } Part;
 
 typedef struct ExportFile ExportFile;
@@ -662,6 +665,7 @@ struct ExportFile {
     /* Name: the parts of a path, put together when a file is created */
     wchar_t        dir[MAX_PATH], tmpl[128];
     const wchar_t* ext;
+    wchar_t        ext_img[8];
     char           node_name[64];
     int            dup;           /* number behind the name, 1 = none: two files of a recording may be named alike */
     int            part_no;       /* of the newest part, from 1 */
@@ -686,12 +690,18 @@ struct ExportFile {
     RataJpegEnc*   jpeg;
     uint8_t*       rgb;           /* bottom-up RGB24 frame */
     RataGifOpts    gif;
+    /* Image: one frame */
+    bool            is_img;
+    RataImageFormat img_fmt;
+    RataImageDepth  img_depth;
+    volatile LONG   img_took;     /* it is in the queue: no more are needed */
     uint64_t       vslots;        /* frame slots written (constant rate) */
 
     /* Video (from one Video Encoder run) */
     int            venc;          /* Index into sess->vencs, -1 = none */
     RataVideoCodec vcodec;
     uint32_t       vw, vh, fps_num, fps_den;
+    RataVencPix    vpix;
     RataVideoEncOpts vo;
     char           engine[RATA_VIDEO_ENGINE_NAME];
     RataVideoEnc*  enc;
@@ -740,6 +750,7 @@ typedef struct ExportSession {
     volatile LONG  venc_on;       /* Frames may be queued */
     bool           running;       /* Between start and the end of finalizing */
     bool           stopping;
+    bool           only_images;   /* stops by itself */
     RecClock       clock;
     volatile LONG64 resume_hns;   /* frames taken before this belong to a pause (encoder time) */
     LONGLONG       stop_t;        /* recording time of the stop, QPC ticks */
@@ -867,7 +878,7 @@ static bool has_take(const ExportFile* f) {
 static bool file_path(const ExportSession* s, const ExportFile* f, int take, int no, int dup, wchar_t* out) {
     wchar_t name[200], part[16] = L"", d[16] = L"";
     if (!expand_name(s, f, take, name, 200)) return false;
-    if (f->split_every || f->split_bytes) _snwprintf(part, 15, L"_%03d", no);
+    if (!f->is_img && (f->split_every || f->split_bytes)) _snwprintf(part, 15, L"_%03d", no);
     if (dup > 1) _snwprintf(d, 15, L" (%d)", dup);
     size_t dl = wcslen(f->dir);
     bool   sl = dl && (f->dir[dl - 1] == L'\\' || f->dir[dl - 1] == L'/');
@@ -962,6 +973,13 @@ bool rata_export_sync_sections(RataAppState* st, int export_node) {
     return changed;
 }
 
+bool rata_export_only_images(const RataAppState* st, int export_node) {
+    int venc[RATA_EXPORT_MAX_FILES], aenc[RATA_EXPORT_MAX_FILES], nv = 0, na = 0;
+    rata_graph_export_encoders(st, export_node, venc, &nv, aenc, &na, RATA_EXPORT_MAX_FILES);
+    for (int k = 0; k < nv; k++) if (st->nodes[venc[k]].kind != RATA_NODE_IMAGE_ENC) return false;
+    return nv > 0 && na == 0;
+}
+
 bool rata_export_check(const RataAppState* st, int export_node, char* msg, size_t cap) {
     if (msg && cap) msg[0] = '\0';
     if (!st || export_node < 0 || export_node >= RATA_MAX_NODES) return false;
@@ -971,12 +989,14 @@ bool rata_export_check(const RataAppState* st, int export_node, char* msg, size_
     rata_graph_export_encoders(st, export_node, venc, &nv, aenc, &na, RATA_EXPORT_MAX_FILES);
 
     if (nv + na == 0) {
-        if (msg) snprintf(msg, cap, "Connect a Video or Audio Encoder");
+        if (msg) snprintf(msg, cap, "Connect a Video, Image or Audio Encoder");
         return false;
     }
+    int nm_v = 0;
+    for (int k = 0; k < nv; k++) nm_v += st->nodes[venc[k]].kind == RATA_NODE_VIDEO_ENC;
     bool split  = (ex->exp_mode != RATA_EXPORT_SINGLE);
-    bool single = (ex->exp_mode != RATA_EXPORT_SPLIT);
-    if (single && nv > 1) {
+    bool single = (ex->exp_mode != RATA_EXPORT_SPLIT) && nm_v + na > 0;
+    if (single && nm_v > 1) {
         if (msg) snprintf(msg, cap, "Single file allows only one Video Encoder");
         return false;
     }
@@ -988,19 +1008,18 @@ bool rata_export_check(const RataAppState* st, int export_node, char* msg, size_
             return false;
         }
     }
-    if (split) {
-        for (int k = 0; k < nv + na; k++) {
-            int e = (k < nv) ? venc[k] : aenc[k - nv];
-            const RataExportFile* ef = NULL;
-            for (int i = 0; i < RATA_EXPORT_MAX_FILES; i++) {
-                if (ex->exp_files[i].enc_node == e) ef = &ex->exp_files[i];
-            }
-            wchar_t nm[128] = L"";
-            if (ef) sanitize_name(rata_text_get(ef->name), nm, 128);
-            if (!nm[0]) {
-                if (msg) snprintf(msg, cap, "Enter a file name for %s", st->nodes[e].name);
-                return false;
-            }
+    for (int k = 0; k < nv + na; k++) {
+        int e = (k < nv) ? venc[k] : aenc[k - nv];
+        if (!split && st->nodes[e].kind != RATA_NODE_IMAGE_ENC) continue;
+        const RataExportFile* ef = NULL;
+        for (int i = 0; i < RATA_EXPORT_MAX_FILES; i++) {
+            if (ex->exp_files[i].enc_node == e) ef = &ex->exp_files[i];
+        }
+        wchar_t nm[128] = L"";
+        if (ef) sanitize_name(rata_text_get(ef->name), nm, 128);
+        if (!nm[0]) {
+            if (msg) snprintf(msg, cap, "Enter a file name for %s", st->nodes[e].name);
+            return false;
         }
     }
     return true;
@@ -1056,7 +1075,7 @@ static uint32_t auto_kbps(const ExportFile* f) {
     double px_scale  = ((double)f->vw * (double)f->vh) / (1920.0 * 1080.0);
     double fps_scale = (double)f->fps_num / (double)f->fps_den / 30.0;
     double est = 8000.0 * px_scale * (0.65 + 0.35 * fps_scale);
-    if (f->vcodec == RATA_VCODEC_HEVC) est *= 0.65;
+    if (f->vcodec == RATA_VCODEC_HEVC || f->vcodec == RATA_VCODEC_AV1 || f->vcodec == RATA_VCODEC_AV2) est *= f->vo.color ? 0.8 : 0.65;       /* ten bits, and lights brighter than white */
     if (est < 1800.0) est = 1800.0;
     if (est > 120000.0) est = 120000.0;
     return (uint32_t)est;
@@ -1144,9 +1163,10 @@ static bool part_open(ExportFile* f, Part* p, int64_t t0) {
         int n = 0;
         if (f->venc >= 0) {
             tr[n].video = true;
-            tr[n].hevc  = f->vcodec == RATA_VCODEC_HEVC;
+            tr[n].codec = (uint8_t)f->vo.codec;
             tr[n].w = f->vw;
             tr[n].h = f->vh;
+            tr[n].transfer = f->vo.color == RATA_VCOLOR_PQ ? 16 : f->vo.color == RATA_VCOLOR_HLG ? 18 : 0;
             tr[n++].timescale = video_scale(f);
         }
         for (int k = 0; k < f->nat; k++) {
@@ -1218,6 +1238,7 @@ static bool part_close(ExportFile* f, Part* p, int64_t end) {
     f->bytes_done += part_size(f, p);
     HRESULT hr = S_OK;
     bool ok = true;
+    if (p->mp4)  rata_mp4_light(p->mp4, (uint32_t)ceilf(p->cll), (uint32_t)ceilf(p->fall));
     if (p->mp4)  ok = rata_mp4_close(p->mp4, end - p->t0);
     if (p->avi)  ok = rata_avi_close(p->avi);
     if (p->gif)  ok = rata_gif_close(p->gif, end - p->t0);
@@ -1405,7 +1426,7 @@ static int64_t grid_time(const ExportFile* f, uint64_t k) {
     return (int64_t)(k / f->fps_num * d + (k % f->fps_num * d + f->fps_num / 2u) / f->fps_num);
 }
 
-/* Encoded H.264 / HEVC frame */
+/* Encoded H.264 / HEVC / AV1 / AV2 frame */
 static void on_video(void* user, const RataVideoFrame* v) {
     ExportFile* f = (ExportFile*)user;
     if (v->keyframe && v->pts > f->last_key) f->last_key = v->pts;
@@ -1434,6 +1455,15 @@ static void mp4_put_frame(ExportFile* f, IMFMediaBuffer* buf, int64_t t) {
     /* By time as well: with a varying frame rate the encoder's own count is not the interval */
     if (f->vo.keyint_ms && t - f->last_key >= (int64_t)f->vo.keyint_ms * 10000) key = true;
     if (key) f->last_key = t;
+    BYTE* px = NULL;
+    if (f->vo.color == RATA_VCOLOR_PQ && SUCCEEDED(IMFMediaBuffer_Lock(buf, &px, NULL, NULL))) {
+        Part* p = f->next ? f->next : f->cur;
+        float hi, avg;
+        rata_hdr_light((const uint16_t*)(const void*)px, (int)f->vw, (int)f->vh, &hi, &avg);
+        if (hi > p->cll)   p->cll  = hi;
+        if (avg > p->fall) p->fall = avg;
+        IMFMediaBuffer_Unlock(buf);
+    }
     if (!rata_video_encode(f->enc, buf, t, key, on_video, f) && SUCCEEDED(f->vhr)) {
         RataVideoEncInfo in;
         rata_video_info(f->enc, &in);
@@ -1577,7 +1607,7 @@ static void file_publish(ExportFile* f) {
         RataVideoEncInfo in;
         char tx[160];
         rata_video_info(f->enc, &in);
-        rata_video_describe(&in, f->vcodec == RATA_VCODEC_HEVC, tx, sizeof(tx));
+        rata_video_describe(&in, f->vo.codec, tx, sizeof(tx));
         EnterCriticalSection(&f->vq_lock);
         memcpy(f->enc_text, tx, sizeof(tx));
         LeaveCriticalSection(&f->vq_lock);
@@ -1702,6 +1732,39 @@ static DWORD WINAPI file_writer_thread(LPVOID param) {
     return 0;
 }
 
+/* An image: the first frame, written whole; then it is done */
+static DWORD WINAPI image_writer_thread(LPVOID param) {
+    ExportFile* f = (ExportFile*)param;
+    VFrame      fr;
+    bool        got = false;
+    while (!(got = vq_pop(f, &fr)) && !InterlockedCompareExchange(&f->stop, 0, 0)) WaitForSingleObject(f->vq_ev, 50);
+    if (!got) got = vq_pop(f, &fr);
+    if (!got) { file_fail(f, "There was no picture yet"); return 1; }
+    BYTE*   p   = NULL;
+    DWORD   len = 0;
+    HRESULT hr  = IMFMediaBuffer_Lock(fr.buf, &p, NULL, &len);
+    if (SUCCEEDED(hr)) {
+        const bool   deep = f->vpix == RATA_VENC_F16;
+        const size_t row  = (size_t)f->vw * (deep ? 8u : 4u);
+        const RataImage im = { (int)f->vw, (int)f->vh, !deep ? RATA_IMAGE_BGRA8 : f->img_depth == RATA_IMAGE_HDR ? RATA_IMAGE_RGBA_F16_HDR : RATA_IMAGE_RGBA_F16, p, row };
+        if (len < row * f->vh) hr = E_UNEXPECTED;
+        else if (!rata_image_write(f->parts[0].path, &im, f->img_fmt, f->img_depth, f->jpeg_q, (RataJpegSub)f->jpeg_sub)) hr = last_hr();
+        IMFMediaBuffer_Unlock(fr.buf);
+    }
+    IMFMediaBuffer_Release(fr.buf);
+    if (FAILED(hr)) {
+        char msg[96];
+        describe_hr(hr, "Cannot write the image", msg, sizeof(msg));
+        file_fail(f, msg);
+        return 1;
+    }
+    f->part_no = 1;
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (GetFileAttributesExW(f->parts[0].path, GetFileExInfoStandard, &a))
+        InterlockedExchange64(&f->bytes, (LONG64)((ULONGLONG)a.nFileSizeHigh << 32 | a.nFileSizeLow));
+    return 0;
+}
+
 /* Video Encoder thread: hand the frame to every file it feeds */
 static void on_venc_frame(void* user, void* mf_buffer, int64_t pts, int64_t now) {
     (void)now;
@@ -1712,6 +1775,7 @@ static void on_venc_frame(void* user, void* mf_buffer, int64_t pts, int64_t now)
     pts -= to_hns(InterlockedCompareExchange64(&s->clock.skipped, 0, 0));
     for (int i = 0; i < vs->nfiles; i++) {
         ExportFile* f = &s->files[vs->files[i]];
+        if (f->is_img && InterlockedExchange(&f->img_took, 1)) continue;
         EnterCriticalSection(&f->vq_lock);
         if (f->vq_count < f->vq_max) {
             int slot = (f->vq_head + f->vq_count) % EXP_VQ_LEN;
@@ -1791,6 +1855,21 @@ static void file_set_video(ExportSession* s, ExportFile* f, const RataNode* enc,
     int v = venc_slot_for(s, enc_node);
     if (v < 0) return;
     f->venc   = v;
+    s->vencs[v].files[s->vencs[v].nfiles++] = (int)(f - s->files);
+    if (enc->kind == RATA_NODE_IMAGE_ENC) {
+        f->is_img      = true;
+        f->img_fmt     = (RataImageFormat)enc->img_fmt;
+        f->img_depth   = rata_image_depth(enc);
+        f->jpeg_q      = (enc->venc_jpeg_q >= 1u && enc->venc_jpeg_q <= 100u) ? enc->venc_jpeg_q : 90u;
+        f->jpeg_sub    = enc->venc_jpeg_sub < 3u ? enc->venc_jpeg_sub : 1u;
+        f->split_every = 0;
+        f->split_bytes = 0;
+        f->split_at    = INT64_MAX;
+        _snwprintf(f->ext_img, 7, L".%ls", rata_image_ext(f->img_fmt));
+        f->ext  = f->ext_img;
+        f->vpix = s->vencs[v].pix = rata_venc_color(enc) != RATA_VCOLOR_SDR ? RATA_VENC_F16 : RATA_VENC_BGRA;
+        return;
+    }
     f->vcodec = enc->venc_codec;
     f->vlock  = enc->scr_fps_lock;
     f->is_avi = rata_video_codec_is_avi(f->vcodec);
@@ -1804,19 +1883,19 @@ static void file_set_video(ExportSession* s, ExportFile* f, const RataNode* enc,
     f->jpeg_q = (enc->venc_jpeg_q >= 1u && enc->venc_jpeg_q <= 100u) ? enc->venc_jpeg_q : 90u;
     f->jpeg_sub = enc->venc_jpeg_sub < 3u ? enc->venc_jpeg_sub : 1u;
     f->bgra   = f->is_gif || f->vcodec == RATA_VCODEC_RAW || (f->vcodec == RATA_VCODEC_MJPEG && f->jpeg_sub != RATA_JPEG_420);
-    s->vencs[v].pix = f->bgra ? RATA_VENC_BGRA : RATA_VENC_NV12;
-    f->vo.hevc      = f->vcodec == RATA_VCODEC_HEVC;
+    f->vo.color     = (uint32_t)rata_venc_color(enc);
+    f->vpix = s->vencs[v].pix = f->bgra ? RATA_VENC_BGRA : f->vo.color ? RATA_VENC_P010 : RATA_VENC_NV12;
+    f->vo.codec     = f->vcodec == RATA_VCODEC_AV2 ? RATA_VIDEO_AV2 : f->vcodec == RATA_VCODEC_AV1 ? RATA_VIDEO_AV1 : f->vcodec == RATA_VCODEC_HEVC ? RATA_VIDEO_HEVC : RATA_VIDEO_H264;
     f->vo.rc        = enc->venc_rc;
     f->vo.kbps      = enc->scr_bitrate_kbps;
     f->vo.max_kbps  = enc->venc_max_kbps;
     f->vo.quality   = enc->venc_quality;
     f->vo.keyint_ms = (uint32_t)enc->venc_keyint_ds * 100u;
-    f->vo.bframes   = enc->venc_bframes;
+    f->vo.bframes   = f->vcodec == RATA_VCODEC_AV1 || f->vcodec == RATA_VCODEC_AV2 ? 0u : enc->venc_bframes;
     f->vo.profile   = enc->venc_profile;
     f->vo.speed     = enc->venc_speed;
     snprintf(f->engine, sizeof(f->engine), "%s", enc->venc_engine);
     f->vo.engine    = f->engine;
-    s->vencs[v].files[s->vencs[v].nfiles++] = (int)(f - s->files);
 }
 
 /* Size and rate the encoder really runs at: one that was already running for another export
@@ -1825,6 +1904,7 @@ static void file_video_format(ExportFile* f, const RataNode* enc, RataVencRun* r
     uint32_t fps = 0;
     rata_venc_get_info(run, &f->vw, &f->vh, &fps, NULL, NULL);
     if (!f->vw || !f->vh) rata_screen_resolve_dims(enc, &f->vw, &f->vh);
+    if (f->is_img) return;
     rata_node_fps(enc, &f->fps_num, &f->fps_den);
     if (fps && fps != enc->scr_fps) { f->fps_num = fps; f->fps_den = 1u; }
     f->vo.w       = f->vw;
@@ -1832,7 +1912,7 @@ static void file_video_format(ExportFile* f, const RataNode* enc, RataVencRun* r
     f->vo.fps_num = f->fps_num;
     f->vo.fps_den = f->fps_den;
     if (!f->vo.kbps) f->vo.kbps = auto_kbps(f);
-    uint32_t sz = f->bgra ? f->vw * f->vh * 4u : f->vw * f->vh * 3u / 2u;
+    uint32_t sz = f->bgra ? f->vw * f->vh * 4u : f->vpix == RATA_VENC_P010 ? f->vw * f->vh * 3u : f->vw * f->vh * 3u / 2u;
     f->vq_max = sz ? (int)(EXP_VQ_BYTES / sz) : 16;
     if (f->vq_max < 8) f->vq_max = 8;
     if (f->vq_max > EXP_VQ_LEN) f->vq_max = EXP_VQ_LEN;
@@ -1920,13 +2000,16 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
     s->grid_num = 0;
     GetLocalTime(&s->start_local);
 
+    int v0 = -1;                                 /* the picture of the single file */
+    for (int k = nv - 1; k >= 0; k--) if (st->nodes[venc[k]].kind == RATA_NODE_VIDEO_ENC) v0 = venc[k];
     bool split  = (ex->exp_mode != RATA_EXPORT_SINGLE);
-    bool single = (ex->exp_mode != RATA_EXPORT_SPLIT);
+    bool single = (ex->exp_mode != RATA_EXPORT_SPLIT) && (v0 >= 0 || na > 0);
     bool ok = true;
 
-    for (int k = 0; split && ok && k < nv + na; k++) {
+    for (int k = 0; ok && k < nv + na; k++) {
         int e = (k < nv) ? venc[k] : aenc[k - nv];
         const RataNode* en = &st->nodes[e];
+        if (!split && en->kind != RATA_NODE_IMAGE_ENC) continue;
         const RataExportFile* ef = NULL;
         for (int i = 0; i < RATA_EXPORT_MAX_FILES; i++) if (ex->exp_files[i].enc_node == e) ef = &ex->exp_files[i];
         ExportFile* f = add_file(s, ex, ef, ef ? rata_text_get(ef->name) : "", en->name);
@@ -1941,7 +2024,7 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
     if (single && ok) {
         ExportFile* f = add_file(s, ex, NULL, ex->exp_mix_name, ex->name);
         ok = f != NULL;
-        if (ok && nv > 0) file_set_video(s, f, &st->nodes[venc[0]], venc[0]);
+        if (ok && v0 >= 0) file_set_video(s, f, &st->nodes[v0], v0);
         if (ok && na > 0 && !f->is_gif) {
             const RataNode* a0 = &st->nodes[aenc[0]];
             file_set_audio(f, a0);
@@ -1987,17 +2070,18 @@ bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_
         for (int k = 0; k < s->vencs[v].nfiles; k++) {
             ExportFile* f = &s->files[s->vencs[v].files[k]];
             file_video_format(f, en, s->vencs[v].run);
-            if (!s->grid_num) { s->grid_num = f->fps_num; s->grid_den = f->fps_den; }
+            if (!s->grid_num && !f->is_img) { s->grid_num = f->fps_num; s->grid_den = f->fps_den; }
         }
     }
     s->running = true;
     for (int i = 0; i < s->nfiles; i++) {
-        s->files[i].thread = CreateThread(NULL, 0, file_writer_thread, &s->files[i], 0, NULL);
+        s->files[i].thread = CreateThread(NULL, 0, s->files[i].is_img ? image_writer_thread : file_writer_thread, &s->files[i], 0, NULL);
         if (!s->files[i].thread) file_fail(&s->files[i], "Cannot start writing");
     }
     MemoryBarrier();
     InterlockedExchange(&s->active, 1);
-    snprintf(s->status, sizeof(s->status), "Recording %d file%s", s->nfiles, s->nfiles == 1 ? "" : "s");
+    s->only_images = !single && na == 0 && v0 < 0;
+    snprintf(s->status, sizeof(s->status), "%s %d file%s", s->only_images ? "Saving" : "Recording", s->nfiles, s->nfiles == 1 ? "" : "s");
     return true;
 }
 
@@ -2032,9 +2116,8 @@ void rata_export_pause(int export_node, bool pause) {
     InterlockedIncrement(&s->clock.seq);
 }
 
-void rata_export_stop(int export_node) {
-    ExportSession* s = sess_of(export_node);
-    if (!s || !s->running || s->stopping) return;
+static void session_stop(ExportSession* s) {
+    if (!s->running || s->stopping) return;
     s->stopping = true;
     LONGLONG now = qpc_now();
     InterlockedExchange64(&s->clock.stop_at, now);
@@ -2042,7 +2125,7 @@ void rata_export_stop(int export_node) {
     /* The pictures stop first so the writers see every last one; the audio thread goes on until
        the sound of this moment has come (clock_sound, audio_all_in) */
     for (int v = 0; v < s->nvencs; v++) {
-        rata_venc_stop(s->vencs[v].run);
+        if (s->vencs[v].run) rata_venc_stop(s->vencs[v].run);
         s->vencs[v].run = NULL;
     }
     InterlockedExchange(&s->venc_on, 0);
@@ -2051,6 +2134,11 @@ void rata_export_stop(int export_node) {
         SetEvent(s->files[i].vq_ev);
     }
     snprintf(s->status, sizeof(s->status), "Finishing files...");
+}
+
+void rata_export_stop(int export_node) {
+    ExportSession* s = sess_of(export_node);
+    if (s) session_stop(s);
 }
 
 /* What was lost on the way, for the status */
@@ -2069,8 +2157,28 @@ static void session_losses(const ExportSession* s, uint64_t* frames, double* aud
     }
 }
 
+/* Encoders whose images have their picture are not needed any more; with nothing but images the session ends */
+static void session_images(ExportSession* s) {
+    if (!s->running || s->stopping) return;
+    bool all = s->only_images;
+    for (int v = 0; v < s->nvencs; v++) {
+        bool took = true;
+        for (int k = 0; k < s->vencs[v].nfiles; k++) {
+            ExportFile* f = &s->files[s->vencs[v].files[k]];
+            took = took && f->is_img && (InterlockedCompareExchange(&f->img_took, 0, 0) || InterlockedCompareExchange(&f->failed, 0, 0));
+        }
+        if (took && s->vencs[v].run) {
+            rata_venc_stop(s->vencs[v].run);
+            s->vencs[v].run = NULL;
+        }
+        all = all && took;
+    }
+    if (all) session_stop(s);
+}
+
 /* Reaps a stopped session once all writers have finished. */
 static void session_reap(ExportSession* s) {
+    session_images(s);
     if (!s->running || !s->stopping) return;
     for (int i = 0; i < s->nfiles; i++) {
         if (s->files[i].thread && WaitForSingleObject(s->files[i].thread, 0) != WAIT_OBJECT_0) return;
@@ -2191,7 +2299,7 @@ void rata_export_update_live(const RataAppState* st) {
             /* A deleted encoder keeps recording its last sources; a node that reuses the slot
                is not it, so it does not take over */
             const RataNode* en = &st->nodes[s->vencs[v].node];
-            if (s->vencs[v].run && en->used && en->kind == RATA_NODE_VIDEO_ENC) rata_venc_update_live(s->vencs[v].run, st);
+            if (s->vencs[v].run && en->used && rata_node_is_venc(en->kind)) rata_venc_update_live(s->vencs[v].run, st);
         }
     }
 }

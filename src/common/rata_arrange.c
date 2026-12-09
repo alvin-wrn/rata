@@ -1527,7 +1527,8 @@ static int loose_group(const RataNode* nd) {
     case RATA_NODE_SCREEN:     return 4;
     case RATA_NODE_VIDEO_PROC: return rata_node_is_analyzer(nd) ? 6 : 5;
     case RATA_NODE_LAYOUT:
-    case RATA_NODE_VIDEO_ENC:  return 7;
+    case RATA_NODE_VIDEO_ENC:
+    case RATA_NODE_IMAGE_ENC:  return 7;
     default:                   return 8;
     }
 }

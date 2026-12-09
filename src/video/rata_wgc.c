@@ -35,6 +35,7 @@ typedef struct { INT32 w, h; } RtSize;
 typedef struct { INT32 x, y, w, h; } RtRect;
 typedef struct { INT64 v; } RtToken;
 #define RT_BGRA 87   /* DirectXPixelFormat.B8G8R8A8UIntNormalized */
+#define RT_F16  10   /* R16G16B16A16Float */
 
 /* Every interface starts with the methods of IUnknown; those of WinRT add three of IInspectable */
 #define UNK(T) HRESULT (STDMETHODCALLTYPE *QueryInterface)(T*, REFIID, void**); \
@@ -173,6 +174,7 @@ struct RataWgc {
     IUnknown*        rt_dev;
     RtPool*          pool;          /* until the capture thread closes it */
     RtSize           pool_size;
+    INT32            fmt;
     CRITICAL_SECTION lock;          /* the pictures */
     bool             closed;
     Pic              cur, held[WGC_HOLD];
@@ -316,7 +318,7 @@ static HRESULT STDMETHODCALLTYPE wgc_on_frame(RataWgc* w, RtPool* pool, IUnknown
 
         if (size.w > 0 && size.h > 0 && (size.w != w->pool_size.w || size.h != w->pool_size.h)) {
             w->pool_size = size;
-            if (FAILED(pool->v->Recreate(pool, w->rt_dev, RT_BGRA, WGC_BUFS, size))) InterlockedExchange(&w->failed, 1);
+            if (FAILED(pool->v->Recreate(pool, w->rt_dev, w->fmt, WGC_BUFS, size))) InterlockedExchange(&w->failed, 1);
         }
     }
     return S_OK;
@@ -392,7 +394,7 @@ static DWORD WINAPI wgc_thread(LPVOID param) {
     if (ok) {
         if (w->pool_size.w < 1) w->pool_size.w = 1;
         if (w->pool_size.h < 1) w->pool_size.h = 1;
-        ok = SUCCEEDED(ps->v->CreateFreeThreaded(ps, w->rt_dev, RT_BGRA, WGC_BUFS, w->pool_size, &w->pool)) && w->pool &&
+        ok = SUCCEEDED(ps->v->CreateFreeThreaded(ps, w->rt_dev, w->fmt, WGC_BUFS, w->pool_size, &w->pool)) && w->pool &&
              SUCCEEDED(w->pool->v->add_FrameArrived(w->pool, w, &tk)) &&
              SUCCEEDED(w->pool->v->CreateCaptureSession(w->pool, it, &se)) && se;
     }
@@ -426,7 +428,7 @@ static DWORD WINAPI wgc_thread(LPVOID param) {
     return 0;
 }
 
-RataWgc* rata_wgc_open(HWND hw, HMONITOR hm, void* dev, bool cursor, uint32_t fps) {
+RataWgc* rata_wgc_open(HWND hw, HMONITOR hm, void* dev, bool cursor, bool hdr, uint32_t fps) {
     if (!rata_wgc_supported(cursor)) return NULL;
     RataWgc* w = (RataWgc*)calloc(1, sizeof(RataWgc));
     if (!w) return NULL;
@@ -437,6 +439,7 @@ RataWgc* rata_wgc_open(HWND hw, HMONITOR hm, void* dev, bool cursor, uint32_t fp
     w->hw      = hw;
     w->hm      = hm;
     w->cursor  = cursor;
+    w->fmt     = hdr && dev ? RT_F16 : RT_BGRA;
     w->own_dev = dev == NULL;
     w->qpf     = f.QuadPart;
     w->min_hns = 2500000 / (int64_t)(fps ? fps : 60u);   /* waiting longer loses pictures that come close together */

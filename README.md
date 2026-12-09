@@ -51,6 +51,7 @@ There is no fixed destination for this project.
 - [Audio and video analyzers](#audio-and-video-analyzers)
 - [Diagnosis and Match](#diagnosis-and-match)
 - [Variants](#variants)
+- [Shared workspaces](#shared-workspaces)
 - [Presets and annotations](#presets-notes-and-workspace-editing)
 - [Recording and streaming](#recording-export-and-streaming)
 - [High-resolution screenshots](#high-resolution-screenshots)
@@ -139,6 +140,14 @@ Start with whatever you actually need.
 
 The rest can wait.
 
+### Keys that mute
+
+Every audio or video input can have a mute key: a keyboard key, a mouse button, or a button of a MIDI device or a game controller, set in its inspector. It works while another program is in front.
+
+By default each press flips the mute. With *While held*, it changes only while the key is down: a producer's microphone that stays closed and opens only while they are talking, for example.
+
+The key is not taken away from the other program. A plain letter also flips the mute when you type it somewhere else, so a key you don't write with is a better choice.
+
 ## Audio
 
 RATA builds upon the audio engine and custom DSP experiments originally developed for LAD.
@@ -150,6 +159,7 @@ RATA builds upon the audio engine and custom DSP experiments originally develope
 - Physical audio devices.
 - Application audio capture.
 - System audio loopback.
+- Audio files as sources.
 - Custom ASIO buses.
 - Independent channel routing.
 - Flexible audio mixing and distribution.
@@ -379,7 +389,8 @@ Things got slightly out of hand.
 - Desktop capture.
 - Individual window capture.
 - Camera capture.
-- Images.
+- Video files.
+- Images, HDR ones included (EXR and HDR PNG).
 - Solid colors.
 - Text.
 
@@ -394,12 +405,21 @@ Things got slightly out of hand.
 - Creative visual processing.
 - Real-time composition previews.
 - GPU-assisted video processing.
+- HDR from the source to the recording.
 
 Video follows the same general philosophy as audio: sources and processors can be connected visually instead of being restricted to a predefined workflow.
 
 A camera can be processed, analyzed, combined with another visual source, independently recorded, or sent to a composition.
 
 Different processing configurations can coexist without necessarily affecting one another.
+
+### HDR
+
+An HDR screen, an HDR image, or a 10-bit video keeps its highlights through Layouts and Video Processors, and leaves as HDR10 (PQ) or HLG video, or as an HDR image. Ordinary material and HDR can be mixed in one composition.
+
+- The preview, the virtual camera, live streams, and everything recorded in 8 bits get a version adapted to ordinary screens.
+- The Exposure of a Video Processor works on the encoded signal, not on linear light.
+- The laptop RATA is developed on has no HDR screen. The way from the file to the recording has been measured. Capturing a real HDR screen has not.
 
 ## Audio and video analyzers
 
@@ -607,6 +627,26 @@ This also makes it possible to organize an elaborate production into smaller, mo
 
 Complexity can exist without necessarily being visible.
 
+## Shared workspaces
+
+Several computers of the same local network can work on one map. In the map's context menu, *Shared Workspace* shares yours under a name, or joins one of those being shared at that moment.
+
+- Everybody sees the others' pointers and has full control of the map. The map stays on the host's computer. Whoever leaves gets their own map back as it was.
+- Two people can work on the same node. A slider, node, or wire somebody is already moving is theirs until they let go, and the other person is told.
+- Each person's library shows only their own devices. Once placed on the map, they belong to everyone's graph, so a microphone on one computer can go through processors and be heard on another one. Nodes of somebody who leaves stay on the map and come back to life when that computer returns.
+- Each person has a Voice node: a microphone in, headphones out. It can be hidden but not deleted.
+- There is a small chat in the corner, which fades when nothing happens.
+- The host can remove people or ban their computer, by its address in the network.
+
+Sound and pictures travel directly between the computers. In tests on one computer, sound took about 13 ms from a program through another RATA and back, and 720p60 pictures 38 to 46 ms. A real network adds its own delay.
+
+> [!CAUTION]
+> A shared workspace has no password and its traffic is not encrypted. Everybody in the network who can see it can join it and use what is on the map. Share only in networks you trust.
+
+MIDI and the computer keyboard as an instrument stay on their own computer. Windows Firewall asks for permission the first time.
+
+By default only one RATA can be open on a computer. *Customize → Allow Several RATA Open* changes that.
+
 ## Presets, notes, and workspace editing
 
 RATA provides several tools to make larger configurations easier to manage:
@@ -691,7 +731,18 @@ Audio recording and export explore formats including WAV, RF64, FLAC, AAC, and M
 
 Video encoding and export include native Windows multimedia encoding and additional image-based or uncompressed recording approaches.
 
-Recordings can be MP4 (H.264 or HEVC), AVI (Motion JPEG or uncompressed), or animated GIF.
+Recordings can be MP4 (H.264, HEVC, AV1, or AV2), AVI (Motion JPEG or uncompressed), or animated GIF. HEVC, AV1, and AV2 can be 8-bit, 10-bit, HDR10, or HLG.
+
+| Codec | Encoder |
+|---|---|
+| H.264, HEVC | The graphics card or Windows. |
+| AV1 | RATA's own, or the graphics card where it has one. |
+| AV2 | RATA's own. |
+
+RATA's own AV1 and AV2 encoders run on the processor, and each picture comes out in the same call it goes in. On a Ryzen 7 4800H, AV1 took 5 to 8 ms for a 1080p picture, and AV2 5 to 13 ms. A very noisy camera in 1080p60 at a high bitrate can be too much for AV2 there.
+
+> [!WARNING]
+> AV2 is experimental. The standard was published recently and hardly any player opens it yet. RATA's still pictures were compared with an independent decoder. Its moving pictures have only been checked with a decoder written for RATA itself. Don't use it for something you can't record again.
 
 The GIF encoder is part of RATA:
 
@@ -700,6 +751,24 @@ The GIF encoder is part of RATA:
 - Quality, number of colors, and dithering (none, pattern, or diffusion) decide between size and picture. At quality 100 no change is left out.
 - It plays in a loop or once, and uses several cores.
 - A GIF has no sound, and viewers play at most 50 pictures per second.
+
+### Still images
+
+The Image Encoder takes any picture of the graph, a composition included, and an Export node saves what it shows at that moment.
+
+| Format | Depth | Notes |
+|---|---|---|
+| PNG | 8, 16, HDR | Lossless. |
+| JPEG | 8 | Opens everywhere. |
+| WebP | 8 | Lossless. |
+| TIFF | 8, 16 | Lossless. |
+| BMP | 8 | Uncompressed. |
+| EXR | HDR | Linear light. |
+| JPEG XL | 8, 16, HDR | Lossless at quality 100. |
+| AVIF | 8, 10, HDR | AV1 inside. Not lossless, not even at 100. |
+| AV2 | 8, 10, HDR | Experimental: AV2 inside an AVIF file. There is no standard for that yet. |
+
+All of these encoders are part of RATA.
 
 Available formats and encoding capabilities can depend on the selected configuration, operating system, and hardware.
 
@@ -788,8 +857,14 @@ Annotations and graphical elements are preserved, while transient selection and 
 | PNG | Lossless encoding through Windows Imaging Component. |
 | JPEG | Custom encoder, quality 100, with full 4:4:4 chroma sampling. |
 | WebP | Custom lossless VP8L encoder. |
+| JPEG XL | Custom encoder, lossless. |
+| AVIF | Custom AV1 encoder, quality 100. |
+| AV2 | Custom AV2 encoder, quality 100. Experimental. |
+| TIFF | Custom encoder, lossless. |
+| BMP | Uncompressed. |
+| EXR | Custom encoder, linear light. |
 
-JPEG and WebP encoding are implemented directly within the project.
+Everything but PNG is encoded by the project itself. Formats that need more memory to encode may come out at a somewhat lower resolution when the map is very large.
 
 After rendering, image encoding and saving are performed in a separate thread.
 
@@ -824,7 +899,8 @@ RATA follows the same general development philosophy as LAD:
 - No third-party application frameworks or external runtime dependencies.
 - Custom DSP and analytical algorithms.
 - Custom graphical interface.
-- Custom image encoders.
+- Custom image encoders, from PNG to JPEG XL and AVIF.
+- Custom AV1 and AV2 video encoders.
 - Performance-conscious implementation.
 - Resource usage that scales with the work being performed.
 

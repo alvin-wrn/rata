@@ -66,6 +66,7 @@ static COLORREF kind_col(RataNodeKind k, bool dark, const RataTheme* th) {
     case RATA_NODE_VIDEO_PROC: return dark ? RGB(244, 114, 182) : RGB(219, 39, 119);
     case RATA_NODE_AUDIO_ENC:  return dark ? RGB(129, 140, 248) : RGB(79, 70, 229);
     case RATA_NODE_VIDEO_ENC:  return dark ? RGB(251, 113, 133) : RGB(190, 18, 60);
+    case RATA_NODE_IMAGE_ENC:  return dark ? RGB(253, 186, 116) : RGB(194, 65, 12);
     case RATA_NODE_EXPORT:     return dark ? RGB(226, 232, 240) : RGB(51, 65, 85);
     case RATA_NODE_STREAM:     return dark ? RGB(163, 230, 53)  : RGB(77, 124, 15);
     default:                   return th->accent_hi;
@@ -232,6 +233,8 @@ static void build_items(RataLibrary* lib, const RataAppState* st, const RataThem
     if (it) { wcscpy(it->meta, L"Audio"); it->on_map = count_nodes(st, RATA_NODE_AUDIO_ENC, NULL, false, -1, 0); }
     it = new_item(lib, G_ENCODERS, RATA_ACT_ADD_VIDEO_ENC, 0, RATA_NODE_VIDEO_ENC, RATA_ICON_ENCODER, kind_col(RATA_NODE_VIDEO_ENC, dark, th), "Video Encoder");
     if (it) { wcscpy(it->meta, L"Video"); it->on_map = count_nodes(st, RATA_NODE_VIDEO_ENC, NULL, false, -1, 0); }
+    it = new_item(lib, G_ENCODERS, RATA_ACT_ADD_IMAGE_ENC, 0, RATA_NODE_IMAGE_ENC, RATA_ICON_LAYERS, kind_col(RATA_NODE_IMAGE_ENC, dark, th), "Image Encoder");
+    if (it) { wcscpy(it->meta, L"Image"); it->on_map = count_nodes(st, RATA_NODE_IMAGE_ENC, NULL, false, -1, 0); }
     it = new_item(lib, G_EXPORTS, RATA_ACT_ADD_EXPORT, 0, RATA_NODE_EXPORT, RATA_ICON_EXPORT, kind_col(RATA_NODE_EXPORT, dark, th), "File");
     if (it) { wcscpy(it->meta, L"Record"); it->on_map = count_nodes(st, RATA_NODE_EXPORT, NULL, false, -1, 0); }
     it = new_item(lib, G_EXPORTS, RATA_ACT_ADD_STREAM, 0, RATA_NODE_STREAM, RATA_ICON_STREAM, kind_col(RATA_NODE_STREAM, dark, th), "Stream");

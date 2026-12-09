@@ -3,6 +3,7 @@
 #include "common/rata_asio_reg.h"
 #include "net/rata_share.h"
 #include "audio/rata_devices.h"
+#include "stream/rata_videnc.h"
 #include "vcam/rata_vcam.h"
 #include "video/rata_stream.h"
 #include "ui/rata_window.h"
@@ -62,6 +63,8 @@ static int handle_cli_args(void) {
         }
         bool reg = wcscmp(argv[1], L"--reg-cam") == 0;
         rc = (n > 0 && (reg ? rata_vcam_reg_direct(ids, n) : rata_vcam_unreg_direct(ids, n))) ? 0 : 1;
+    } else if (argc >= 4 && wcscmp(argv[1], L"--probe-encoder") == 0) {
+        rc = rata_video_probe((uint32_t)_wtoi(argv[2]), _wtoi(argv[3]) != 0) ? 0 : 1;
     }
 
     LocalFree(argv);

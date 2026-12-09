@@ -36,7 +36,7 @@ static const char kHlslA[] =
 "    float4 f_rect;\n"     /* texels of g_tex that count: x0 y0 x1 y1 */
 "    float4 f_box;\n"      /* the view's box in target pixels: x y w h */
 "    int4   f_op;\n"       /* -, 1 = g_tex has no alpha, frame counter, end (fin) */
-"    float4 f_off;\n"      /* target pixel of g_tex's first texel (passes that read one texel) */
+"    float4 f_off;\n"      /* target pixel of g_tex's first texel (passes that read one texel), colours (cconv) */
 "    float4 f_org;\n"      /* target pixel of t_org's first texel, 1 = no alpha there, opacity */
 "    float4 f_k[10];\n"
 "};\n"
@@ -56,9 +56,33 @@ static const char kHlslA[] =
 "    uint h = (uint(p.x) * 12664745u + uint(p.y) * 9560333u) & 0xFFFFFFu;\n"
 "    return (float(h) / 16777216.0 - 0.5) * 0.74;\n"
 "}\n"
+/* Light and colours: the formulas of media/rata_hdr.c. cconv: 1 = normal sRGB signal to the signal of an HDR frame,
+   2 = PQ to it, 3 = it to PQ, 4 = it tone mapped */
+"float3 sl(float3 v) { float3 a = abs(v); return sign(v) * (a <= 0.04045 ? a / 12.92 : pow((a + 0.055) / 1.055, 2.4)); }\n"
+"float3 ls(float3 v) { float3 a = abs(v); return sign(v) * (a <= 0.0031308 ? a * 12.92 : 1.055 * pow(max(a, 1e-9), 1.0 / 2.4) - 0.055); }\n"
+"float3 pqe(float3 n) { float3 p = pow(max(n, 0.0) / 10000.0, 0.1593017578125); return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375); }\n"
+"float3 pqd(float3 v) { float3 p = pow(max(v, 0.0), 1.0 / 78.84375); return 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125); }\n"
+"float3 to2020(float3 c) { return float3(dot(c, float3(0.627403896, 0.329283038, 0.043313066)), dot(c, float3(0.069097289, 0.919540395, 0.011362316)), dot(c, float3(0.016391439, 0.088013308, 0.895595253))); }\n"
+"float3 to709(float3 c) { return float3(dot(c, float3(1.660491002, -0.587641139, -0.072849863)), dot(c, float3(-0.124550475, 1.132899897, -0.008349422)), dot(c, float3(-0.018150763, -0.100578898, 1.118729661))); }\n"
+"float3 tone(float3 c) {\n"
+"    const float k = 0.85, p = (1000.0 / 203.0 - k) / (1.0 - k);\n"
+"    float m = max(c.r, max(c.g, c.b));\n"
+"    if (m > k) { float t = (m - k) / (1.0 - k); c *= min(k + (1.0 - k) * t * (1.0 + t / (p * p)) / (1.0 + t), 1.0) / m; }\n"
+"    c = to709(c);\n"
+"    float lo = min(c.r, min(c.g, c.b)), y = dot(c, float3(0.2126, 0.7152, 0.0722));\n"
+"    if (lo < 0.0 && y > 0.0) c = y + (c - y) * y / (y - lo);\n"
+"    return ls(saturate(c));\n"
+"}\n"
+"float3 cconv(float m, float3 c) {\n"
+"    [branch] if (m < 1.5) return ls(to2020(sl(c)));\n"
+"    [branch] if (m < 2.5) return ls(pqd(c) / 203.0);\n"
+"    [branch] if (m < 3.5) return pqe(203.0 * sl(c));\n"
+"    return tone(sl(c));\n"
+"}\n"
 /* End of a pass. 0: as it is, 1: opaque into 8 bits, 2: blended (premultiplied) into 8 bits,
    3: already premultiplied, 4: blended into the float frame */
 "float4 fin(float4 c, float2 pos) {\n"
+"    [branch] if (f_off.z > 0.5) c.rgb = cconv(f_off.z, c.rgb);\n"
 "    [branch] if (f_op.w == 0) return c;\n"
 "    if (f_op.w == 1) return float4(floor(saturate(c.rgb) * 255.0 + 0.5 + dith(int2(pos))) / 255.0, 1.0);\n"
 "    if (f_op.w != 3) { c.a *= f_org.w; c.rgb *= c.a; }\n"
@@ -377,6 +401,14 @@ static const char kHlslB[] =
 "        return float4(c.rgb * ok, 1.0 - n);\n"
 "    } else if (op == 22) {\n"                           /* blend mode: aux = frame underneath */
 "        float3 d = LD(t_aux, ip).rgb;\n"
+"        [branch] if (k0.z > 0.5) {\n"                  /* HDR: what is above white goes on */
+"            float3 s = cconv(k0.z, c.rgb), r;\n"
+"            int m = int(k0.y + 0.5);\n"
+"            if (m == 1) r = d + s;\n"
+"            else if (m == 2 || m == 4 || m == 5) r = blendm(m, saturate(d), saturate(s)) + max(d - 1.0, 0.0) + (m == 2 ? max(s - 1.0, 0.0) : 0.0);\n"
+"            else r = blendm(m, d, s);\n"
+"            return float4(lerp(d, r, c.a * k0.x), 1.0);\n"
+"        }\n"
 "        return float4(lerp(d, blendm(int(k0.y + 0.5), d, c.rgb), c.a * k0.x), 1.0);\n"
 "    }\n"
 "    return c;\n"                                        /* op 0: final blend */
@@ -434,6 +466,7 @@ static const char kHlslC[] =
 "}\n"
 "float3 px255(int2 p) {\n"                                /* 8-bit values of a frame pixel; 8-bit pictures pass unchanged */
 "    float3 c = g_tex.Load(int3(p, 0)).rgb;\n"
+"    [branch] if (f_off.z > 0.5) c = cconv(f_off.z, c);\n"
 "    return f_op.w ? floor(saturate(c) * 255.0 + 0.5 + dith(p)) : floor(c * 255.0 + 0.5);\n"
 "}\n"
 "float4 ps_out(float4 pos : SV_Position) : SV_Target {\n"
@@ -451,6 +484,62 @@ static const char kHlslC[] =
 "    float  u = floor((-26.0 * a.r - 86.0 * a.g + 112.0 * a.b + 128.0) / 256.0) + 128.0;\n"
 "    float  v = floor((112.0 * a.r - 102.0 * a.g - 10.0 * a.b + 128.0) / 256.0) + 128.0;\n"
 "    return saturate(float2(u, v) / 255.0);\n"
+"}\n"
+/* 10 bits from a float frame. k0: 0 = BT.709, 1 = BT.2020 PQ, 2 = HLG */
+"static const float HA = 0.17883277, HB = 0.28466892, HC = 0.55991073;\n"
+"float3 sig10(int2 p) {\n"
+"    float3 c = g_tex.Load(int3(clamp(p, int2(0, 0), int2(f_size.xy) - 1), 0)).rgb;\n"
+"    [branch] if (f_k[0].x < 0.5) return saturate(c);\n"
+"    c = max(sl(c), 0.0) * 203.0;\n"
+"    [branch] if (f_k[0].x < 1.5) return pqe(min(c, 10000.0));\n"
+"    c /= 1000.0;\n"
+"    float y = dot(c, float3(0.2627, 0.6780, 0.0593));\n"
+"    c *= pow(max(y, 1e-9), -1.0 / 6.0);\n"
+"    return saturate(c <= 1.0 / 12.0 ? sqrt(3.0 * c) : HA * log(max(12.0 * c - HB, 1e-6)) + HC);\n"
+"}\n"
+"float2 kykb() { return f_k[0].x < 0.5 ? float2(0.2126, 0.0722) : float2(0.2627, 0.0593); }\n"
+"float luma(float3 c) { float2 k = kykb(); return dot(c, float3(k.x, 1.0 - k.x - k.y, k.y)); }\n"
+"float ps_y10(float4 pos : SV_Position) : SV_Target {\n"
+"    int2 p = int2(pos.xy);\n"
+"    return floor(64.0 + 876.0 * luma(sig10(p)) + 0.5 + dith(p)) * 64.0 / 65535.0;\n"
+"}\n"
+"float2 ps_uv10(float4 pos : SV_Position) : SV_Target {\n"      /* at the left pixel of the pair, between both rows */
+"    int2   q = int2(pos.xy), p = q * 2;\n"
+"    float3 c = 0.0;\n"
+"    for (int j = 0; j < 2; j++) c += 0.125 * sig10(p + int2(-1, j)) + 0.25 * sig10(p + int2(0, j)) + 0.125 * sig10(p + int2(1, j));\n"
+"    float2 k = kykb(), s = float2(c.b, c.r) - luma(c);\n"
+"    s /= 2.0 * (1.0 - k.yx);\n"
+"    return floor(clamp(512.0 + 896.0 * s + 0.5 + float2(dith(q), dith(q + 71)), 0.0, 1023.0)) * 64.0 / 65535.0;\n"
+"}\n"
+/* A picture that is not BGRA, into the signal the rest works with: normal sRGB, or PQ when the frame is HDR.
+   k0: kind (RataGpuSrc), curve (1 PQ, 2 HLG), 1 = HDR frame, 1 = BT.2020 colours
+   k1: black, scale of Y, V to R, U to B   k2: U to G, V to G, scale of U and V, nits of 1 (scRGB)   k3: 1 / size of the second plane */
+"float4 ps_in(float4 pos : SV_Position) : SV_Target {\n"
+"    int2   p = int2(pos.xy) - int2(f_off.xy);\n"
+"    float4 t = g_tex.Load(int3(p, 0));\n"
+"    float3 c = t.rgb, n;\n"
+"    float  a = 1.0;\n"
+"    [branch] if (f_k[0].x < 1.5) {\n"
+"        float  y = (t.r - f_k[1].x) * f_k[1].y;\n"
+"        float2 uv = (t_aux.SampleLevel(g_smp, float2((float)p.x * 0.5 + 0.5, ((float)p.y + 0.5) * 0.5) * f_k[3].xy, 0).rg - 32768.0 / 65535.0) * f_k[2].z;\n"
+"        c = saturate(float3(y + f_k[1].z * uv.y, y - f_k[2].x * uv.x - f_k[2].y * uv.y, y + f_k[1].w * uv.x));\n"
+"        [branch] if (f_k[0].y < 0.5) {\n"
+"            [branch] if (f_k[0].w > 0.5) c = ls(saturate(to709(sl(c))));\n"
+"            return float4(c, 1.0);\n"
+"        }\n"
+"        [branch] if (f_k[0].y > 1.5) {\n"
+"            float3 s = c <= 0.5 ? c * c / 3.0 : (exp((c - HC) / HA) + HB) / 12.0;\n"
+"            n = s * 1000.0 * pow(max(dot(s, float3(0.2627, 0.6780, 0.0593)), 1e-9), 0.2);\n"
+"            c = pqe(n);\n"
+"        } else n = pqd(c);\n"
+"    } else if (f_k[0].x < 2.5) {\n"
+"        a = t.a;\n"
+"        n = pqd(c);\n"
+"    } else {\n"
+"        n = max(to2020(c), 0.0) * f_k[2].w;\n"
+"        c = pqe(min(n, 10000.0));\n"
+"    }\n"
+"    return float4(f_k[0].z > 0.5 ? c : tone(n / 203.0), a);\n"
 "}\n";
 
 typedef HRESULT (WINAPI *PFN_RataD3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
@@ -459,9 +548,9 @@ typedef HRESULT (WINAPI *PFN_RataD3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_
 
 /* Compiled once per process, on first use; the bytecode is shared by every device */
 #define FX_OPS 23
-enum { SH_FX = 0, SH_SCALE = FX_OPS, SH_SCALE2, SH_COPY, SH_OUT, SH_Y, SH_UV, SH_COUNT };
+enum { SH_FX = 0, SH_SCALE = FX_OPS, SH_SCALE2, SH_COPY, SH_OUT, SH_Y, SH_UV, SH_Y10, SH_UV10, SH_IN, SH_COUNT };
 /* SH_FX + op: operation `op` of ps_fx */
-static const char* const kShName[SH_COUNT - FX_OPS] = { "ps_scale", "ps_scale2", "ps_copy", "ps_out", "ps_y", "ps_uv" };
+static const char* const kShName[SH_COUNT - FX_OPS] = { "ps_scale", "ps_scale2", "ps_copy", "ps_out", "ps_y", "ps_uv", "ps_y10", "ps_uv10", "ps_in" };
 static INIT_ONCE g_sh_once = INIT_ONCE_STATIC_INIT;
 static ID3DBlob* g_bc_vs;
 static ID3DBlob* g_bc_ps[SH_COUNT];
@@ -553,10 +642,18 @@ typedef struct GpuAxis {
     bool   pair;
 } GpuAxis;
 
+typedef struct GpuUp {                /* pictures on their way, in turn: quicker than UpdateSubresource */
+    ID3D11Texture2D* t[2];
+    int              w, h, next;
+    DXGI_FORMAT      fmt;
+} GpuUp;
+
 typedef struct GpuSlot {              /* uploaded view */
     GpuTex   t;
-    ID3D11Texture2D* up[2];           /* pictures on their way, in turn: quicker than UpdateSubresource */
-    int      up_w, up_h, up_next;
+    GpuTex   raw[2];                  /* what t is made from when the picture is not BGRA */
+    GpuUp    up[2];
+    int      src;                     /* RataGpuSrc */
+    float    white;
     uint64_t content;
     int      sx, sy;
     RECT     patch;                   /* texels that differ from the content (image coordinates) */
@@ -568,6 +665,9 @@ typedef struct GpuTabs { GpuTex t; uint32_t id, stamp; } GpuTabs;
 struct RataGpu {
     int                      w, h;
     bool                     ok;
+    RataGpuDepth             depth;
+    bool                     hlg;
+    int                      conv;           /* HDR: how what is being drawn gets into the frame (cconv) */
     ID3D11Device*            dev;
     ID3D11DeviceContext*     ctx;
     ID3D11VertexShader*      vs;
@@ -598,6 +698,10 @@ struct RataGpu {
        the other, so the CPU never waits for the GPU (submit / fetch) */
     ID3D11Texture2D*         y_stage[2];
     ID3D11Texture2D*         uv_stage[2];
+    GpuTex                   y10, uv10;
+    ID3D11Texture2D*         y10_stage[2];
+    ID3D11Texture2D*         uv10_stage[2];
+    ID3D11Texture2D*         f16_stage[2];
     ID3D11Texture2D*         bgra_stage[3];  /* [2]: rata_gpu_read_bgra */
     int                      stage_next;     /* slot the next submit uses */
     unsigned                 stage_has[2];   /* formats queued in each slot, 0 = free */
@@ -772,7 +876,11 @@ void rata_gpu_destroy(RataGpu* g) {
     if (g->ctx) ID3D11DeviceContext_ClearState(g->ctx);
     for (int i = 0; i < GPU_SLOTS; i++) {
         tex_free(&g->slots[i].t);
-        for (int k = 0; k < 2; k++) if (g->slots[i].up[k]) ID3D11Texture2D_Release(g->slots[i].up[k]);
+        for (int k = 0; k < 2; k++) {
+            GpuUp* u = &g->slots[i].up[k];
+            for (int j = 0; j < 2; j++) if (u->t[j]) ID3D11Texture2D_Release(u->t[j]);
+            tex_free(&g->slots[i].raw[k]);
+        }
         tex_free(&g->slots[i].ax[0].t);
         tex_free(&g->slots[i].ax[1].t);
     }
@@ -786,12 +894,17 @@ void rata_gpu_destroy(RataGpu* g) {
     tex_free(&g->out);
     tex_free(&g->y);
     tex_free(&g->uv);
+    tex_free(&g->y10);
+    tex_free(&g->uv10);
 #define REL(T, p) do { if (p) { T##_Release(p); (p) = NULL; } } while (0)
     REL(ID3D11ShaderResourceView, g->lut_srv);
     REL(ID3D11Texture3D, g->lut_tex);
     for (int k = 0; k < 2; k++) {
         REL(ID3D11Texture2D, g->uv_stage[k]);
         REL(ID3D11Texture2D, g->y_stage[k]);
+        REL(ID3D11Texture2D, g->uv10_stage[k]);
+        REL(ID3D11Texture2D, g->y10_stage[k]);
+        REL(ID3D11Texture2D, g->f16_stage[k]);
     }
     for (int k = 0; k < 3; k++) REL(ID3D11Texture2D, g->bgra_stage[k]);
     REL(ID3D11BlendState, g->bs_premul);
@@ -807,6 +920,16 @@ void rata_gpu_destroy(RataGpu* g) {
 }
 
 bool rata_gpu_ok(const RataGpu* g) { return g && g->ok; }
+
+bool rata_gpu_set_depth(RataGpu* g, RataGpuDepth depth, bool hlg) {
+    if (!g || !g->ok) return false;
+    if (depth != RATA_GPU_8 &&
+        (!format_ok(g->dev, DXGI_FORMAT_R16_UNORM, D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_SHADER_LOAD) ||
+         !format_ok(g->dev, DXGI_FORMAT_R16G16_UNORM, D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE))) return false;
+    g->depth = depth;
+    g->hlg   = hlg;
+    return true;
+}
 
 void* rata_gpu_device(RataGpu* g) { return g ? g->dev : NULL; }
 
@@ -830,6 +953,7 @@ static void to_frame(RataGpu* g, Pass* p, bool alpha, float opacity) {
     bool deep = g->fb == &g->rt;
     p->dst = g->fb;
     p->cb.org[3] = opacity;
+    p->cb.off[2] = (float)g->conv;
     if (alpha || opacity < 0.9999f) {
         p->blend    = g->bs_premul;
         p->cb.op[3] = deep ? 4 : 2;
@@ -886,6 +1010,8 @@ static void unbind(RataGpu* g) {
 
 void rata_gpu_clear(RataGpu* g, bool deep) {
     if (!g || !g->ok) return;
+    deep = deep || g->depth != RATA_GPU_8;
+    g->conv = 0;
     if (deep && !tex_ensure(g, &g->rt, g->w, g->h, DXGI_FORMAT_R16G16B16A16_FLOAT, true)) return;
     g->fb = deep ? &g->rt : &g->out;
     ID3D11DeviceContext* c = g->ctx;
@@ -1308,6 +1434,8 @@ static void fx_chain(FxRun* r, const RataVideoFx* fx, int n_fx, bool over_black,
         p.cb.k.k[0][0] = opacity;
         p.cb.k.k[0][1] = (float)blend;
         to_frame(g, &p, false, 1.0f);
+        p.cb.k.k[0][2] = p.cb.off[2];
+        p.cb.off[2]    = 0.0f;
     } else {
         fx_init(r, &p, 0);
         to_frame(g, &p, r->alpha, opacity);
@@ -1318,40 +1446,105 @@ static void fx_chain(FxRun* r, const RataVideoFx* fx, int n_fx, bool over_black,
 
 /* ---- Views ------------------------------------------------------------------------------ */
 
-/* A whole picture into the slot's texture */
-static bool upload_all(RataGpu* g, GpuSlot* s, const uint8_t* p, size_t pitch) {
-    int w = s->t.w, h = s->t.h;
-    if (s->up_w != w || s->up_h != h) {
+/* A whole picture into texture t, px bytes each pixel */
+static void upload_all(RataGpu* g, GpuUp* u, const GpuTex* t, const uint8_t* p, size_t pitch, size_t px) {
+    int w = t->w, h = t->h;
+    if (u->w != w || u->h != h || u->fmt != t->fmt) {
         D3D11_TEXTURE2D_DESC d;
-        ID3D11Texture2D_GetDesc(s->t.tex, &d);
+        ID3D11Texture2D_GetDesc(t->tex, &d);
         d.Usage          = D3D11_USAGE_STAGING;
         d.BindFlags      = 0;
         d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         for (int k = 0; k < 2; k++) {
-            if (s->up[k]) ID3D11Texture2D_Release(s->up[k]);
-            s->up[k] = NULL;
-            if (FAILED(ID3D11Device_CreateTexture2D(g->dev, &d, NULL, &s->up[k]))) s->up[k] = NULL;
+            if (u->t[k]) ID3D11Texture2D_Release(u->t[k]);
+            u->t[k] = NULL;
+            if (FAILED(ID3D11Device_CreateTexture2D(g->dev, &d, NULL, &u->t[k]))) u->t[k] = NULL;
         }
-        s->up_w = w;
-        s->up_h = h;
+        u->w   = w;
+        u->h   = h;
+        u->fmt = t->fmt;
     }
-    ID3D11Texture2D* up = s->up[s->up_next];
-    s->up_next ^= 1;
+    ID3D11Texture2D* up = u->t[u->next];
+    u->next ^= 1;
     D3D11_MAPPED_SUBRESOURCE m;
-    if (!up || FAILED(ID3D11DeviceContext_Map(g->ctx, (ID3D11Resource*)up, 0, D3D11_MAP_WRITE, 0, &m))) return false;
-    size_t rb = (size_t)w * 4u;
+    if (!up || FAILED(ID3D11DeviceContext_Map(g->ctx, (ID3D11Resource*)up, 0, D3D11_MAP_WRITE, 0, &m))) {
+        ID3D11DeviceContext_UpdateSubresource(g->ctx, (ID3D11Resource*)t->tex, 0, NULL, p, (UINT)pitch, 0);
+        return;
+    }
+    size_t rb = (size_t)w * px;
     for (int y = 0; y < h; y++) memcpy((uint8_t*)m.pData + (size_t)y * m.RowPitch, p + (size_t)y * pitch, rb);
     ID3D11DeviceContext_Unmap(g->ctx, (ID3D11Resource*)up, 0);
-    ID3D11DeviceContext_CopyResource(g->ctx, (ID3D11Resource*)s->t.tex, (ID3D11Resource*)up);
-    return true;
+    ID3D11DeviceContext_CopyResource(g->ctx, (ID3D11Resource*)t->tex, (ID3D11Resource*)up);
+}
+
+/* A picture that is not BGRA: up as it is, then its area turned into what the passes work with */
+static GpuSlot* upload_raw(RataGpu* g, GpuSlot* s, const RataGpuDraw* d) {
+    if (d->content != 0u && s->t.tex && s->src == d->src && s->content == d->content && s->white == d->white &&
+        s->sx == d->sx && s->sy == d->sy && s->t.w == d->sw && s->t.h == d->sh) return s;
+    static const DXGI_FORMAT fmt[4] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT };
+    const bool tex = d->src == RATA_GPU_SRC_SCRGB, yuv = d->src == RATA_GPU_SRC_P010;
+    const int  uw = (d->src_w + 1) / 2, uh = (d->src_h + 1) / 2;
+    if (!tex_ensure(g, &s->raw[0], tex ? d->sw : d->src_w, tex ? d->sh : d->src_h, fmt[d->src], false) ||
+        (yuv && !tex_ensure(g, &s->raw[1], uw, uh, DXGI_FORMAT_R16G16_UNORM, false)) ||
+        !tex_ensure(g, &s->t, d->sw, d->sh, DXGI_FORMAT_R16G16B16A16_FLOAT, true)) return NULL;
+    unbind(g);
+    if (tex) {
+        D3D11_BOX b = { (UINT)d->sx, (UINT)d->sy, 0, (UINT)(d->sx + d->sw), (UINT)(d->sy + d->sh), 1 };
+        ID3D11DeviceContext_CopySubresourceRegion(g->ctx, (ID3D11Resource*)s->raw[0].tex, 0, 0, 0, 0, (ID3D11Resource*)d->tex, 0, &b);
+    } else {
+        size_t px = yuv ? 2u : 8u, row = (size_t)d->src_w * px;
+        upload_all(g, &s->up[0], &s->raw[0], d->px, row, px);
+        if (yuv) upload_all(g, &s->up[1], &s->raw[1], d->px + row * (size_t)d->src_h, (size_t)uw * 4u, 4u);
+    }
+    Pass p;
+    memset(&p, 0, sizeof(p));
+    p.shader = SH_IN;
+    p.src    = &s->raw[0];
+    p.dst    = &s->t;
+    p.x1     = d->sw;
+    p.y1     = d->sh;
+    if (!tex) { p.cb.off[0] = (float)-d->sx; p.cb.off[1] = (float)-d->sy; }
+    p.cb.k.k[0][0] = (float)d->src;
+    p.cb.k.k[0][2] = g->depth == RATA_GPU_HDR ? 1.0f : 0.0f;
+    p.cb.k.k[2][3] = 80.0f * RATA_HDR_WHITE / (d->white > 1.0f ? d->white : 80.0f);
+    if (yuv) {
+        unsigned mx = d->matrix >= 1u && d->matrix <= 5u ? d->matrix : (d->trans ? 4u : d->src_h >= 720 ? 1u : 2u);
+        float kr = mx == 2u ? 0.299f : mx == 3u ? 0.212f : mx >= 4u ? 0.2627f : 0.2126f;
+        float kb = mx == 2u ? 0.114f : mx == 3u ? 0.087f : mx >= 4u ? 0.0593f : 0.0722f;
+        float kg = 1.0f - kr - kb;
+        bool  full = d->range == 1u;
+        p.aux = &s->raw[1];
+        p.cb.k.k[0][1] = (float)d->trans;
+        p.cb.k.k[0][3] = d->prim == 9u ? 1.0f : 0.0f;
+        p.cb.k.k[1][0] = full ? 0.0f : 4096.0f / 65535.0f;
+        p.cb.k.k[1][1] = 65535.0f / 64.0f / (full ? 1023.0f : 876.0f);
+        p.cb.k.k[1][2] = 2.0f * (1.0f - kr);
+        p.cb.k.k[1][3] = 2.0f * (1.0f - kb);
+        p.cb.k.k[2][0] = 2.0f * (1.0f - kb) * kb / kg;
+        p.cb.k.k[2][1] = 2.0f * (1.0f - kr) * kr / kg;
+        p.cb.k.k[2][2] = 65535.0f / 64.0f / (full ? 1023.0f : 896.0f);
+        p.cb.k.k[3][0] = 1.0f / (float)uw;
+        p.cb.k.k[3][1] = 1.0f / (float)uh;
+    }
+    run_pass(g, &p);
+    unbind(g);
+    s->src     = d->src;
+    s->white   = d->white;
+    s->content = d->content;
+    s->sx = d->sx;
+    s->sy = d->sy;
+    SetRectEmpty(&s->patch);
+    return s;
 }
 
 /* Puts the source area on the GPU, or only what changed since the last time */
 static GpuSlot* upload(RataGpu* g, const RataGpuDraw* d) {
     GpuSlot* s = &g->slots[d->slot];
-    bool same = d->content != 0u && s->t.tex && s->content == d->content && s->sx == d->sx && s->sy == d->sy &&
+    if (d->src != RATA_GPU_SRC_BGRA) return upload_raw(g, s, d);
+    bool same = d->content != 0u && s->t.tex && s->src == RATA_GPU_SRC_BGRA && s->content == d->content && s->sx == d->sx && s->sy == d->sy &&
                 s->t.w == d->sw && s->t.h == d->sh;
     if (!tex_ensure(g, &s->t, d->sw, d->sh, DXGI_FORMAT_B8G8R8A8_UNORM, false)) return NULL;
+    s->src = RATA_GPU_SRC_BGRA;
     UINT pitch = (UINT)d->src_w * 4u;
     if (d->tex) {
         if (!same) {
@@ -1366,7 +1559,7 @@ static GpuSlot* upload(RataGpu* g, const RataGpuDraw* d) {
     }
     if (!same) {
         const uint8_t* p = d->px + ((size_t)d->sy * (size_t)d->src_w + (size_t)d->sx) * 4u;
-        if (!upload_all(g, s, p, pitch)) ID3D11DeviceContext_UpdateSubresource(g->ctx, (ID3D11Resource*)s->t.tex, 0, NULL, p, pitch, 0);
+        upload_all(g, &s->up[0], &s->t, p, pitch, 4u);
         s->content = d->content;
         s->sx = d->sx;
         s->sy = d->sy;
@@ -1535,6 +1728,7 @@ void rata_gpu_draw(RataGpu* g, const RataGpuDraw* in) {
     if (d.sw < 1 || d.sh < 1 || d.fw < 1 || d.fh < 1 || !run_for_box(g, d.fx, d.fy, d.fw, d.fh, &r)) return;
     GpuSlot* s = upload(g, &d);
     if (!s) return;
+    g->conv = g->depth != RATA_GPU_HDR ? 0 : d.src > RATA_GPU_SRC_P010 || (d.src == RATA_GPU_SRC_P010 && d.trans) ? 2 : 1;
     const RataVideoFx* fx = d.vfx;
     int n_fx = fx ? d.n_fx : 0;
     if (n_fx <= 0 && d.blend == RATA_BLEND_NORMAL) {
@@ -1573,9 +1767,20 @@ void rata_gpu_apply_fx(RataGpu* g, int x, int y, int w, int h, const RataVideoFx
     FxRun r;
     if (!g || !g->ok || g->fb != &g->rt || !fx || n_fx <= 0 || w < 1 || h < 1 || !run_for_box(g, x, y, w, h, &r) || !fx_targets(g)) return;
     unbind(g);
-    D3D11_BOX b = { (UINT)r.x0, (UINT)r.y0, 0, (UINT)r.x1, (UINT)r.y1, 1 };
-    ID3D11DeviceContext_CopySubresourceRegion(g->ctx, (ID3D11Resource*)g->wk[0].tex, 0, (UINT)r.x0, (UINT)r.y0, 0,
-                                              (ID3D11Resource*)g->rt.tex, 0, &b);
+    if (g->depth == RATA_GPU_HDR) {                          /* processors work with what lies between 0 and 1: PQ */
+        Pass p;
+        fx_init(&r, &p, 0);
+        p.src = &g->rt;
+        p.dst = &g->wk[0];
+        p.cb.off[2] = 3.0f;
+        run_pass(g, &p);
+        g->conv = 2;
+    } else {
+        D3D11_BOX b = { (UINT)r.x0, (UINT)r.y0, 0, (UINT)r.x1, (UINT)r.y1, 1 };
+        ID3D11DeviceContext_CopySubresourceRegion(g->ctx, (ID3D11Resource*)g->wk[0].tex, 0, (UINT)r.x0, (UINT)r.y0, 0,
+                                                  (ID3D11Resource*)g->rt.tex, 0, &b);
+        g->conv = 0;
+    }
     fx_chain(&r, fx, n_fx, true, 1.0f, RATA_BLEND_NORMAL);
 }
 
@@ -1604,6 +1809,8 @@ static void whole_pass(RataGpu* g, int shader, const GpuTex* src, const GpuTex* 
     p.x1     = dst->w;
     p.y1     = dst->h;
     p.cb.op[3] = src == &g->rt;          /* float: dither */
+    if (shader == SH_OUT && src == &g->rt && g->depth == RATA_GPU_HDR) p.cb.off[2] = 4.0f;
+    if (g->depth == RATA_GPU_HDR) p.cb.k.k[0][0] = g->hlg ? 2.0f : 1.0f;      /* ps_y10, ps_uv10 */
     run_pass(g, &p);
 }
 
@@ -1615,11 +1822,11 @@ static void make_out(RataGpu* g) {
 }
 
 bool rata_gpu_submit(RataGpu* g, unsigned formats) {
-    if (!g || !g->ok || !(formats & (RATA_GPU_OUT_NV12 | RATA_GPU_OUT_BGRA))) return false;
+    if (!g || !g->ok || !formats || ((formats & (RATA_GPU_OUT_P010 | RATA_GPU_OUT_F16)) && g->fb != &g->rt)) return false;
     int k = g->stage_next;
     if (g->stage_has[k]) return false;   /* both slots waiting: fetch first */
     ID3D11DeviceContext* c = g->ctx;
-    if (formats & RATA_GPU_OUT_BGRA) make_out(g);
+    if ((formats & RATA_GPU_OUT_BGRA) || ((formats & RATA_GPU_OUT_NV12) && g->depth == RATA_GPU_HDR)) make_out(g);
     if (formats & RATA_GPU_OUT_NV12) {
         if (!tex_ensure(g, &g->y, g->w, g->h, DXGI_FORMAT_R8_UNORM, true) ||
             !tex_ensure(g, &g->uv, g->w / 2, g->h / 2, DXGI_FORMAT_R8G8_UNORM, true) ||
@@ -1637,6 +1844,22 @@ bool rata_gpu_submit(RataGpu* g, unsigned formats) {
         unbind(g);
         ID3D11DeviceContext_CopyResource(c, (ID3D11Resource*)g->bgra_stage[k], (ID3D11Resource*)g->out.tex);
     }
+    if (formats & RATA_GPU_OUT_P010) {
+        if (!tex_ensure(g, &g->y10, g->w, g->h, DXGI_FORMAT_R16_UNORM, true) ||
+            !tex_ensure(g, &g->uv10, g->w / 2, g->h / 2, DXGI_FORMAT_R16G16_UNORM, true) ||
+            !make_stage(g, g->w, g->h, DXGI_FORMAT_R16_UNORM, &g->y10_stage[k]) ||
+            !make_stage(g, g->w / 2, g->h / 2, DXGI_FORMAT_R16G16_UNORM, &g->uv10_stage[k])) return false;
+        whole_pass(g, SH_Y10, &g->rt, &g->y10);
+        whole_pass(g, SH_UV10, &g->rt, &g->uv10);
+        unbind(g);
+        ID3D11DeviceContext_CopyResource(c, (ID3D11Resource*)g->y10_stage[k], (ID3D11Resource*)g->y10.tex);
+        ID3D11DeviceContext_CopyResource(c, (ID3D11Resource*)g->uv10_stage[k], (ID3D11Resource*)g->uv10.tex);
+    }
+    if (formats & RATA_GPU_OUT_F16) {
+        if (!make_stage(g, g->w, g->h, DXGI_FORMAT_R16G16B16A16_FLOAT, &g->f16_stage[k])) return false;
+        unbind(g);
+        ID3D11DeviceContext_CopyResource(c, (ID3D11Resource*)g->f16_stage[k], (ID3D11Resource*)g->rt.tex);
+    }
     ID3D11DeviceContext_Flush(c);         /* start the GPU now, not at the next Map */
     g->stage_has[k] = formats;
     g->stage_next = k ^ 1;
@@ -1653,7 +1876,9 @@ bool rata_gpu_ready(RataGpu* g) {
     if (g->stage_has[k]) return true;     /* no slot left: the next submit needs this one */
     k ^= 1;
     /* The last copy queued is the last one done */
-    ID3D11Texture2D* s = (g->stage_has[k] & RATA_GPU_OUT_BGRA) ? g->bgra_stage[k] : g->uv_stage[k];
+    unsigned has = g->stage_has[k];
+    ID3D11Texture2D* s = (has & RATA_GPU_OUT_F16) ? g->f16_stage[k] : (has & RATA_GPU_OUT_P010) ? g->uv10_stage[k] :
+                         (has & RATA_GPU_OUT_BGRA) ? g->bgra_stage[k] : g->uv_stage[k];
     D3D11_MAPPED_SUBRESOURCE m;
     HRESULT hr = ID3D11DeviceContext_Map(g->ctx, (ID3D11Resource*)s, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
     if (SUCCEEDED(hr)) ID3D11DeviceContext_Unmap(g->ctx, (ID3D11Resource*)s, 0);
@@ -1661,7 +1886,7 @@ bool rata_gpu_ready(RataGpu* g) {
 }
 
 /* Reads the oldest submitted frame (waits only if the GPU has not finished it) */
-bool rata_gpu_fetch(RataGpu* g, uint8_t* nv12, uint8_t* bgra, unsigned* got) {
+bool rata_gpu_fetch(RataGpu* g, uint8_t* const dst[RATA_GPU_OUTS], unsigned* got) {
     if (got) *got = 0u;
     if (!g || !g->ok) return false;
     int k = g->stage_next;                /* the older slot, when both are full */
@@ -1669,15 +1894,15 @@ bool rata_gpu_fetch(RataGpu* g, uint8_t* nv12, uint8_t* bgra, unsigned* got) {
     unsigned has = g->stage_has[k];
     if (!has) return false;
     g->stage_has[k] = 0u;
-    size_t w = (size_t)g->w;
-    if ((has & RATA_GPU_OUT_NV12) && nv12) {
-        if (!map_rows(g, g->y_stage[k], nv12, w, g->h) ||
-            !map_rows(g, g->uv_stage[k], nv12 + w * (size_t)g->h, w, g->h / 2)) return false;
-        if (got) *got |= RATA_GPU_OUT_NV12;
-    }
-    if ((has & RATA_GPU_OUT_BGRA) && bgra) {
-        if (!map_rows(g, g->bgra_stage[k], bgra, w * 4u, g->h)) return false;
-        if (got) *got |= RATA_GPU_OUT_BGRA;
+    size_t w = (size_t)g->w, px = w * (size_t)g->h;
+    for (int i = 0; i < RATA_GPU_OUTS; i++) {
+        if (!(has & (1u << i)) || !dst || !dst[i]) continue;
+        bool ok = i == 0 ? map_rows(g, g->y_stage[k], dst[0], w, g->h) && map_rows(g, g->uv_stage[k], dst[0] + px, w, g->h / 2)
+                : i == 1 ? map_rows(g, g->bgra_stage[k], dst[1], w * 4u, g->h)
+                : i == 2 ? map_rows(g, g->y10_stage[k], dst[2], w * 2u, g->h) && map_rows(g, g->uv10_stage[k], dst[2] + px * 2u, w * 2u, g->h / 2)
+                         : map_rows(g, g->f16_stage[k], dst[3], w * 8u, g->h);
+        if (!ok) return false;
+        if (got) *got |= 1u << i;
     }
     return true;
 }
@@ -1685,8 +1910,9 @@ bool rata_gpu_fetch(RataGpu* g, uint8_t* nv12, uint8_t* bgra, unsigned* got) {
 /* Synchronous: the current frame, now (any queued frame is dropped) */
 bool rata_gpu_read_nv12(RataGpu* g, uint8_t* nv12) {
     if (!g || !g->ok || !nv12) return false;
-    while (rata_gpu_pending(g)) if (!rata_gpu_fetch(g, NULL, NULL, NULL)) return false;
-    return rata_gpu_submit(g, RATA_GPU_OUT_NV12) && rata_gpu_fetch(g, nv12, NULL, NULL);
+    while (rata_gpu_pending(g)) if (!rata_gpu_fetch(g, NULL, NULL)) return false;
+    uint8_t* dst[RATA_GPU_OUTS] = { nv12 };
+    return rata_gpu_submit(g, RATA_GPU_OUT_NV12) && rata_gpu_fetch(g, dst, NULL);
 }
 
 bool rata_gpu_read_bgra(RataGpu* g, uint8_t* bgra) {

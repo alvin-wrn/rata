@@ -92,6 +92,15 @@ echo [RATA] Building bin\rata.exe...
     src\media\rata_gif.c ^
     src\media\rata_jpeg.c ^
     src\media\rata_webp.c ^
+    src\media\rata_deflate.c ^
+    src\media\rata_hdr.c ^
+    src\media\rata_image.c ^
+    src\media\rata_jxl.c ^
+    src\media\rata_av1_core.c ^
+    src\media\rata_av1.c ^
+    src\media\rata_av1_video.c ^
+    src\media\rata_av2.c ^
+    src\media\rata_avif.c ^
     src\media\rata_avi.c ^
     src\media\rata_mp4.c ^
     src\video\rata_export.c ^

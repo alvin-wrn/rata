@@ -16,6 +16,7 @@
  * renders the frame with the CPU path instead. One thread at a time per RataGpu. */
 
 #include "video/rata_screen.h"
+#include "media/rata_hdr.h"
 #include <windows.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -26,15 +27,31 @@ typedef struct RataGpu RataGpu;
 RataGpu* rata_gpu_create(int w, int h);
 void     rata_gpu_destroy(RataGpu* g);
 bool     rata_gpu_ok(const RataGpu* g);
+/* Frames with more than 8 bits from now on. DEEP: 16-bit float, normal colours. HDR: also light above
+   white and BT.2020 colours (media/rata_hdr.h); hlg: what RATA_GPU_OUT_P010 gives, else PQ. The 8-bit
+   formats of such a frame are tone mapped. False: this card can't. */
+typedef enum RataGpuDepth { RATA_GPU_8 = 0, RATA_GPU_DEEP, RATA_GPU_HDR } RataGpuDepth;
+bool     rata_gpu_set_depth(RataGpu* g, RataGpuDepth depth, bool hlg);
 /* Its ID3D11Device, for sources whose pictures are textures of it (RataGpuDraw.tex) */
 void*    rata_gpu_device(RataGpu* g);
+
+/* What px or tex holds when it is not BGRA */
+typedef enum RataGpuSrc {
+    RATA_GPU_SRC_BGRA = 0,
+    RATA_GPU_SRC_P010,              /* px: src_w x src_h words, then U and V in turns; rows packed, src_w even */
+    RATA_GPU_SRC_PQ16,              /* px: RGBA, 16 bits each, BT.2020 PQ, straight alpha */
+    RATA_GPU_SRC_SCRGB              /* tex: RGBA half floats, linear light, 1 = 80 nits */
+} RataGpuSrc;
 
 /* One view: an area of a BGRA image (src_w x src_h, tightly packed) turned, mirrored and
    resampled into a frame box, then its Video Processors, opacity and blend mode */
 typedef struct RataGpuDraw {
     int            slot;            /* upload texture: one per view */
     const uint8_t* px;
-    void*          tex;             /* instead of px: an ID3D11Texture2D (BGRA) of rata_gpu_device, the image at its top left */
+    void*          tex;             /* instead of px: an ID3D11Texture2D of rata_gpu_device, the image at its top left */
+    int            src;             /* RataGpuSrc */
+    uint8_t        trans, matrix, range, prim;   /* P010: as in RataMediaPic */
+    float          white;           /* SCRGB: nits of the white of normal programs on that screen */
     int            src_w, src_h;
     uint64_t       content;         /* names the pixels: the same number is not uploaded again; 0 = always upload */
     RECT           patch;           /* px only: part that differs from that content now (the pointer); empty = none */
@@ -69,11 +86,14 @@ bool rata_gpu_read_bgra(RataGpu* g, uint8_t* bgra);
 /* Pipelined readback (two slots): submit queues the current frame in the wanted formats,
    fetch reads the oldest queued one. Submitting frame N and fetching frame N-1 a frame later
    means the CPU does not wait for the GPU. Submit fails while both slots are queued; formats
-   passed as NULL to fetch, or not queued, are skipped (*got says which were written). */
+   whose buffer is NULL in fetch (dst[i]: format 1 << i), or not queued, are skipped (*got says which were written). */
 #define RATA_GPU_OUT_NV12 1u
 #define RATA_GPU_OUT_BGRA 2u
+#define RATA_GPU_OUT_P010 4u       /* w*h*3 bytes, 10 bits limited range: BT.709, of an HDR frame BT.2020 PQ or HLG */
+#define RATA_GPU_OUT_F16  8u       /* w*h*8 bytes, RGBA half floats: the frame as it is. Both need rata_gpu_set_depth */
+#define RATA_GPU_OUTS     4
 bool rata_gpu_submit(RataGpu* g, unsigned formats);
-bool rata_gpu_fetch(RataGpu* g, uint8_t* nv12, uint8_t* bgra, unsigned* got);
+bool rata_gpu_fetch(RataGpu* g, uint8_t* const dst[RATA_GPU_OUTS], unsigned* got);
 bool rata_gpu_pending(const RataGpu* g);
 /* True when the oldest queued frame should be fetched now: it is finished, or both slots are in use */
 bool rata_gpu_ready(RataGpu* g);

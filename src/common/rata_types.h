@@ -92,7 +92,8 @@ typedef enum RataNodeKind {
     RATA_NODE_VAR_IN      = 14, /* Inside a variant: what reaches the variant's inputs (3 out) */
     RATA_NODE_VAR_OUT     = 15, /* Inside a variant: what leaves by the variant's outputs (3 in) */
     RATA_NODE_VOICE       = 16, /* Shared workspace: what its owner says to the others (2 in) and hears from them (2 out) */
-    RATA_NODE_KIND_COUNT  = 17
+    RATA_NODE_IMAGE_ENC   = 17, /* Image encoding settings: 1 video in, 1 out (only to Export): the picture of one moment */
+    RATA_NODE_KIND_COUNT  = 18
 } RataNodeKind;
 
 typedef enum RataAudioProcType {
@@ -162,10 +163,12 @@ typedef enum RataVideoCodec {
     RATA_VCODEC_MJPEG = 2, /* Motion JPEG in AVI (own encoder): every frame a key frame, edit-friendly */
     RATA_VCODEC_RAW   = 3, /* Uncompressed RGB in AVI: lossless, very large */
     RATA_VCODEC_GIF   = 4, /* Animated GIF (own encoder), without sound */
-    RATA_VCODEC_COUNT = 5
+    RATA_VCODEC_AV1   = 5, /* In MP4, on the card or on our own encoder */
+    RATA_VCODEC_AV2   = 6, /* In MP4, on our own encoder */
+    RATA_VCODEC_COUNT = 7
 } RataVideoCodec;
 
-/* Rate control of H.264 / HEVC files */
+/* Rate control of H.264 / HEVC / AV1 files */
 typedef enum RataVencRc {
     RATA_VENC_RC_VBR     = 0, /* Average bitrate (and a peak) */
     RATA_VENC_RC_CBR     = 1, /* Constant bitrate */
@@ -515,13 +518,16 @@ typedef struct RataNode {
     uint8_t             venc_gif_dither;   /* RataGifDither */
     uint16_t            venc_gif_colors;   /* 2..256 in each picture */
     bool                venc_gif_once;     /* played once instead of forever */
-    /* H.264 / HEVC (what the encoder accepted is read back and shown) */
+    /* H.264 / HEVC / AV1 (what the encoder accepted is read back and shown) */
     uint8_t             venc_rc;           /* RataVencRc; servers always get a constant bitrate */
     uint8_t             venc_quality;      /* Constant quality: 1..100 */
     uint32_t            venc_max_kbps;     /* Variable bitrate: peak, 0 = the encoder's choice */
     uint16_t            venc_keyint_ds;    /* Keyframe interval in tenths of a second, 0 = the encoder's choice */
     uint8_t             venc_bframes;      /* 0 .. 3 */
     uint8_t             venc_profile;      /* H.264: 0 High, 1 Main, 2 Baseline */
+    uint8_t             venc_color;        /* HEVC, AV1, AV2: RataVencColor (video/rata_screen.h) */
+    uint8_t             img_fmt;           /* Image Encoder: RataImageFormat; quality and chroma of a JPEG: venc_jpeg_* */
+    uint8_t             img_depth;         /* ...RataImageDepth, where the format has it: rata_image_depth */
     uint8_t             venc_speed;        /* 0 fastest .. 100 best picture for the same bitrate */
     char                venc_engine[96];   /* Encoder used: "" = Auto, "software", or the name of a hardware encoder */
 

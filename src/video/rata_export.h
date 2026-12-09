@@ -7,6 +7,8 @@
             tracks of their own (exp_tracks): .mp4 with AAC for H.264 / HEVC, .avi with PCM for
             Motion JPEG / uncompressed.
    Both   : the split files and the single file.
+   An Image Encoder is a file of its own in every mode: the picture of the moment it starts. With
+   nothing else wired in, the node is done by itself once the images are written.
    Every container but MP3 is our own writer (src/media); all of them leave a playable file
    after a crash or a full disk. A long recording can be cut into several files by time or
    size, without losing a frame in between, and paused. */
@@ -47,6 +49,9 @@ bool rata_export_sync_sections(RataAppState* st, int export_node);
 /* Checks the node can record: encoders connected, required names filled in, at most one
    video encoder in Single/Both. On failure writes a short reason to msg. */
 bool rata_export_check(const RataAppState* st, int export_node, char* msg, size_t msg_cap);
+
+/* Only Image Encoders are wired into it */
+bool rata_export_only_images(const RataAppState* st, int export_node);
 
 bool rata_export_start(int export_node, const RataAppState* st, char* msg, size_t msg_cap);
 void rata_export_stop(int export_node);

@@ -548,8 +548,8 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "gain_max_db") == 0)    nd->gain_max_db = (float)atof(v);
     /* Video frame */
     else if (strcmp(k, "scr_res") == 0)        { int r = atoi(v); if (r >= 0 && r < RATA_SCR_RES_COUNT) nd->scr_res = (RataScreenResPreset)r; }
-    else if (strcmp(k, "scr_w") == 0)          { uint32_t sw = (uint32_t)atoi(v); if (sw >= 160u && sw <= 7680u) nd->scr_w = sw & ~1u; }
-    else if (strcmp(k, "scr_h") == 0)          { uint32_t sh = (uint32_t)atoi(v); if (sh >= 120u && sh <= 4320u) nd->scr_h = sh & ~1u; }
+    else if (strcmp(k, "scr_w") == 0)          { uint32_t sw = (uint32_t)atoi(v); if (sw >= 16u && sw <= 7680u) nd->scr_w = sw & ~1u; }
+    else if (strcmp(k, "scr_h") == 0)          { uint32_t sh = (uint32_t)atoi(v); if (sh >= 16u && sh <= 4320u) nd->scr_h = sh & ~1u; }
     else if (strcmp(k, "scr_aspect") == 0)     { int a = atoi(v); if (a >= 0 && a < RATA_ASP_COUNT) nd->scr_aspect = (RataScreenAspect)a; }
     else if (strcmp(k, "scr_fit") == 0)        { int ft = atoi(v); if (ft >= 0 && ft < RATA_SCR_FIT_CNT) nd->scr_fit = (RataScreenFit)ft; }
     else if (strcmp(k, "scr_filter") == 0)     { int x = atoi(v); if (x >= 0 && x < RATA_SCALER_COUNT) nd->scr_filter = (uint8_t)x; }
@@ -598,6 +598,9 @@ static void load_node_key_inner(RataNode* nd, const char* k, const char* v) {
     else if (strcmp(k, "venc_keyint") == 0)    { int c = atoi(v); if (c >= 0 && c <= 200) nd->venc_keyint_ds = (uint16_t)c; }
     else if (strcmp(k, "venc_bframes") == 0)   { int c = atoi(v); if (c >= 0 && c <= 3) nd->venc_bframes = (uint8_t)c; }
     else if (strcmp(k, "venc_profile") == 0)   { int c = atoi(v); if (c >= 0 && c < 3) nd->venc_profile = (uint8_t)c; }
+    else if (strcmp(k, "venc_color") == 0)     { int c = atoi(v); if (c >= 0 && c < 4) nd->venc_color = (uint8_t)c; }
+    else if (strcmp(k, "img_fmt") == 0)        { int c = atoi(v); if (c >= 0 && c < RATA_IMAGE_FORMAT_COUNT) nd->img_fmt = (uint8_t)c; }
+    else if (strcmp(k, "img_depth") == 0)      { int c = atoi(v); if (c >= 0 && c < RATA_IMAGE_DEPTH_COUNT) nd->img_depth = (uint8_t)c; }
     else if (strcmp(k, "venc_speed") == 0)     { int c = atoi(v); if (c >= 0 && c <= 100) nd->venc_speed = (uint8_t)c; }
     else if (strcmp(k, "venc_engine") == 0)    snprintf(nd->venc_engine, sizeof(nd->venc_engine), "%s", v);
     else if (strcmp(k, "aenc_offset") == 0)    { int c = atoi(v); if (c >= -1000 && c <= 1000) nd->aenc_offset_ms = (int16_t)c; }
@@ -900,6 +903,9 @@ void rata_config_clean_node(RataNode* nd) {
     nd->venc_rc     = (uint8_t)in_range(nd->venc_rc, RATA_VENC_RC_COUNT);
     nd->venc_bframes = (uint8_t)in_range(nd->venc_bframes, 4);
     nd->venc_profile = (uint8_t)in_range(nd->venc_profile, 3);
+    nd->venc_color  = (uint8_t)in_range(nd->venc_color, 4);
+    nd->img_fmt     = (uint8_t)in_range(nd->img_fmt, RATA_IMAGE_FORMAT_COUNT);
+    nd->img_depth   = (uint8_t)in_range(nd->img_depth, RATA_IMAGE_DEPTH_COUNT);
     nd->aenc_codec  = (RataAudioCodec)in_range((int)nd->aenc_codec, RATA_ACODEC_COUNT);
     if (nd->aenc_sample_rate < 8000u || nd->aenc_sample_rate > 192000u) nd->aenc_sample_rate = 48000u;
     nd->aenc_fmt    = (uint8_t)in_range(nd->aenc_fmt, 5);
@@ -1348,6 +1354,13 @@ static void save_node(FILE* f, int i, const RataNode* nd, const NodeSaveCtx* cx)
                 nd->scr_fps_den == 1001 ? 1001 : 1, (unsigned)nd->venc_rc, (unsigned)nd->venc_quality, (unsigned)nd->venc_max_kbps,
                 (unsigned)nd->venc_keyint_ds, (unsigned)nd->venc_bframes, (unsigned)nd->venc_profile, (unsigned)nd->venc_speed,
                 nd->venc_engine);
+        fprintf(f, "venc_color=%u\n", (unsigned)nd->venc_color);
+        break;
+
+    case RATA_NODE_IMAGE_ENC:
+        fprintf(f, "img_fmt=%u\nimg_depth=%u\nvenc_jpeg_q=%u\nvenc_jpeg_sub=%u\nscr_res=%d\nscr_w=%u\nscr_h=%u\nscr_aspect=%d\nscr_fit=%d\nscr_filter=%u\n",
+                (unsigned)nd->img_fmt, (unsigned)nd->img_depth, (unsigned)nd->venc_jpeg_q, (unsigned)nd->venc_jpeg_sub, (int)nd->scr_res,
+                (unsigned)nd->scr_w, (unsigned)nd->scr_h, (int)nd->scr_aspect, (int)nd->scr_fit, (unsigned)nd->scr_filter);
         break;
 
     case RATA_NODE_AUDIO_ENC:
@@ -2005,7 +2018,7 @@ static void scan_preset_info(RataPresetInfo* pi) {
             preset_header_line(line, &pi->cat, pi->tags, sizeof(pi->tags));
         } else if (in_node && strncmp(line, "kind=", 5) == 0) {
             int k = atoi(line + 5);
-            if (k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT || k == RATA_NODE_VIDEO_PROC || k == RATA_NODE_VIDEO_ENC) pi->media |= 2u;
+            if (k == RATA_NODE_SCREEN || k == RATA_NODE_LAYOUT || k == RATA_NODE_VIDEO_PROC || k == RATA_NODE_VIDEO_ENC || k == RATA_NODE_IMAGE_ENC) pi->media |= 2u;
             else if (k != RATA_NODE_EXPORT && k != RATA_NODE_STREAM) pi->media |= 1u;
         }
     }

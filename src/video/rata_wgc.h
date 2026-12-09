@@ -15,7 +15,7 @@
 typedef struct RataWgc RataWgc;
 
 typedef struct RataWgcPic {
-    void*    tex;         /* ID3D11Texture2D (BGRA) of the capture's device, valid until the next take or the close */
+    void*    tex;         /* ID3D11Texture2D (BGRA, or half floats) of the capture's device, valid until the next take or the close */
     int      w, h;        /* size of the picture, at the top left of the texture */
     int64_t  qpc;         /* when it was on screen */
     uint32_t seq;         /* 1, 2, ...: which picture it is */
@@ -31,8 +31,8 @@ bool rata_wgc_supported(bool cursor);
 bool rata_wgc_borderless(void);
 
 /* hw or, when that is NULL, monitor hm. dev: ID3D11Device the pictures are for; it must allow use from several threads (rata_gpu_device).
-   NULL: a device of its own, for rata_wgc_read. fps: pictures a second worth having. NULL when out of memory */
-RataWgc* rata_wgc_open(HWND hw, HMONITOR hm, void* dev, bool cursor, uint32_t fps);
+   NULL: a device of its own, for rata_wgc_read. hdr: RGBA half floats, linear light, 1 = 80 nits (not for rata_wgc_read). fps: pictures a second worth having. NULL when out of memory */
+RataWgc* rata_wgc_open(HWND hw, HMONITOR hm, void* dev, bool cursor, bool hdr, uint32_t fps);
 void     rata_wgc_close(RataWgc* w);
 bool     rata_wgc_failed(RataWgc* w);      /* could not be opened, or stopped working */
 

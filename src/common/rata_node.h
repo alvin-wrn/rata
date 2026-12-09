@@ -7,6 +7,7 @@
 #include "rata_types.h"
 #include "../audio/rata_eq.h"
 #include "rata_fx.h"
+#include "../media/rata_image.h"
 
 static inline bool rata_node_is_wasapi(RataNodeKind k) {
     return k == RATA_NODE_INPUT || k == RATA_NODE_LOOPBACK || k == RATA_NODE_APP || k == RATA_NODE_OUTPUT;
@@ -17,8 +18,9 @@ static inline bool rata_node_is_audio_source(RataNodeKind k) {
 }
 
 static inline bool rata_node_is_encoder(RataNodeKind k) {
-    return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC;
+    return k == RATA_NODE_AUDIO_ENC || k == RATA_NODE_VIDEO_ENC || k == RATA_NODE_IMAGE_ENC;
 }
+static inline bool rata_node_is_venc(RataNodeKind k) { return k == RATA_NODE_VIDEO_ENC || k == RATA_NODE_IMAGE_ENC; }
 
 /* A sound or video file as a source (rata_media.h) */
 static inline bool rata_node_is_media(const RataNode* nd) {
@@ -127,11 +129,11 @@ static inline const wchar_t* rata_audio_codec_ext(int c) {
 }
 
 static inline const char* rata_video_codec_name(int c) {
-    static const char* const names[RATA_VCODEC_COUNT] = { "H.264", "HEVC", "Motion JPEG", "Uncompressed", "GIF" };
+    static const char* const names[RATA_VCODEC_COUNT] = { "H.264", "HEVC", "Motion JPEG", "Uncompressed", "GIF", "AV1", "AV2" };
     return (c >= 0 && c < RATA_VCODEC_COUNT) ? names[c] : "H.264";
 }
 
-/* H.264 / HEVC go in MP4, Motion JPEG and uncompressed RGB in AVI (OpenDML), and GIF is a file of its own */
+/* H.264 / HEVC / AV1 / AV2 go in MP4, Motion JPEG and uncompressed RGB in AVI (OpenDML), and GIF is a file of its own */
 static inline bool rata_video_codec_is_avi(int c) { return c == RATA_VCODEC_MJPEG || c == RATA_VCODEC_RAW; }
 static inline const wchar_t* rata_video_codec_ext(int c) { return rata_video_codec_is_avi(c) ? L".avi" : (c == RATA_VCODEC_GIF ? L".gif" : L".mp4"); }
 
@@ -162,9 +164,32 @@ static inline const char* rata_venc_profile_name(int p) {
     static const char* const names[3] = { "High", "Main", "Baseline" };
     return (p >= 0 && p < 3) ? names[p] : "High";
 }
-/* The slider of a Video Encoder called Quality: each codec has its own */
+/* The slider of a Video or Image Encoder called Quality: each codec has its own */
 static inline uint8_t* rata_venc_quality(RataNode* nd) {
+    if (nd->kind == RATA_NODE_IMAGE_ENC) return &nd->venc_jpeg_q;
     return nd->venc_codec == RATA_VCODEC_MJPEG ? &nd->venc_jpeg_q : (nd->venc_codec == RATA_VCODEC_GIF ? &nd->venc_gif_q : &nd->venc_quality);
+}
+static inline const char* rata_venc_color_name(int c) {
+    static const char* const names[4] = { "8-bit", "10-bit", "HDR10 (PQ)", "HLG" };
+    return (c >= 0 && c < 4) ? names[c] : "8-bit";
+}
+/* Which list of encoders a Video Encoder chooses from (RataVideoList) */
+static inline int rata_venc_list(const RataNode* nd) { return nd->venc_codec == RATA_VCODEC_AV2 ? 5 : nd->venc_codec == RATA_VCODEC_AV1 ? (nd->venc_color ? 4 : 3) : nd->venc_codec != RATA_VCODEC_HEVC ? 0 : nd->venc_color ? 2 : 1; }
+
+static inline const char* rata_image_depth_name(int f, int d) {
+    if ((f == RATA_IMAGE_AVIF || f == RATA_IMAGE_AV2) && d == RATA_IMAGE_16) return "10-bit";
+    static const char* const names[RATA_IMAGE_DEPTH_COUNT] = { "8-bit", "16-bit", "HDR" };
+    return (d >= 0 && d < RATA_IMAGE_DEPTH_COUNT) ? names[d] : "8-bit";
+}
+static inline const char* rata_image_format_name(int f) {
+    static const char* const names[RATA_IMAGE_FORMAT_COUNT] = { "PNG", "JPEG", "WebP", "TIFF", "BMP", "EXR", "JPEG XL", "AVIF", "AV2" };
+    return (f >= 0 && f < RATA_IMAGE_FORMAT_COUNT) ? names[f] : "PNG";
+}
+/* Depth of the image it writes: the one chosen, or the nearest the format has */
+static inline RataImageDepth rata_image_depth(const RataNode* nd) {
+    const unsigned has = rata_image_depths((RataImageFormat)(nd->img_fmt < RATA_IMAGE_FORMAT_COUNT ? nd->img_fmt : 0));
+    for (int d = nd->img_depth; d >= 0; d--) if (has & 1u << d) return (RataImageDepth)d;
+    return has & 1u ? RATA_IMAGE_8 : RATA_IMAGE_HDR;
 }
 /* Exact frame rate of a Video Encoder as a fraction (59.94 = 60000 / 1001) */
 static inline void rata_node_fps(const RataNode* nd, uint32_t* num, uint32_t* den) {
@@ -304,6 +329,9 @@ static inline void rata_node_init_defaults(RataNode* nd) {
     nd->venc_keyint_ds    = 20u;     /* 2 s */
     nd->venc_bframes      = 0u;
     nd->venc_profile      = 0u;      /* High */
+    nd->venc_color        = 0u;
+    nd->img_fmt           = RATA_IMAGE_PNG;
+    nd->img_depth         = RATA_IMAGE_8;
     nd->venc_speed        = 50u;
     nd->venc_engine[0]    = '\0';
     nd->aenc_codec        = RATA_ACODEC_AAC;

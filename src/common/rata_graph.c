@@ -74,7 +74,8 @@ void rata_graph_pin_counts(const RataAppState* st, int node, int* out_in, int* o
         case RATA_NODE_SCREEN:     nout = 1; break;
         case RATA_NODE_LAYOUT:
         case RATA_NODE_VIDEO_PROC:
-        case RATA_NODE_VIDEO_ENC:  nin = nout = 1; break;
+        case RATA_NODE_VIDEO_ENC:
+        case RATA_NODE_IMAGE_ENC:  nin = nout = 1; break;
         case RATA_NODE_AUDIO_PROC: nin = rata_node_has_sidechain(&st->nodes[node]) ? 3 : 2; nout = 2; break;
         case RATA_NODE_AUDIO_ENC:
         case RATA_NODE_VOICE:      nin = nout = 2; break;
@@ -98,7 +99,8 @@ RataMedia rata_graph_pin_media(const RataAppState* st, int node, bool is_in, int
     case RATA_NODE_SCREEN:
     case RATA_NODE_LAYOUT:
     case RATA_NODE_VIDEO_PROC:
-    case RATA_NODE_VIDEO_ENC:  return RATA_MEDIA_VIDEO;
+    case RATA_NODE_VIDEO_ENC:
+    case RATA_NODE_IMAGE_ENC:  return RATA_MEDIA_VIDEO;
     case RATA_NODE_EXPORT:
     case RATA_NODE_STREAM:
     case RATA_NODE_VARIANT:
@@ -166,12 +168,13 @@ static bool wire_alone_ok(const RataAppState* st, int sn, int sp, int dn, int dp
     /* A variant's pins take port wires (rata_variant), never plain wires */
     if (sk == RATA_NODE_VARIANT || sk == RATA_NODE_VAR_IN || sk == RATA_NODE_VAR_OUT ||
         dk == RATA_NODE_VARIANT || dk == RATA_NODE_VAR_IN || dk == RATA_NODE_VAR_OUT) return false;
-    if (sk == RATA_NODE_AUDIO_ENC || sk == RATA_NODE_VIDEO_ENC) {
+    if (sk == RATA_NODE_IMAGE_ENC && dk != RATA_NODE_EXPORT) return false;  /* An image is a file */
+    if (rata_node_is_encoder(sk)) {
         if (dk != RATA_NODE_EXPORT && dk != RATA_NODE_STREAM) return false; /* Encoders only feed exports */
         if (sk == RATA_NODE_AUDIO_ENC && dp != sp + 1) return false; /* L -> pin 1, R -> pin 2 */
     }
     if (dk == RATA_NODE_EXPORT || dk == RATA_NODE_STREAM) {
-        if (dp == 0 && sk != RATA_NODE_VIDEO_ENC) return false;
+        if (dp == 0 && !rata_node_is_venc(sk)) return false;
         if (dp >= 1 && sk != RATA_NODE_AUDIO_ENC) return false;
     }
     return true;
@@ -232,7 +235,7 @@ static bool wire_fits(const RataAppState* st, EdgeSet* es, int sn, int sp, int d
     for (int i = es->in[dn]; i >= 0; i = es->e[i].next_in) {
         const GEdge* w = &es->e[i];
         if (w->sn == sn && w->sp == sp && w->dp == dp) return false;
-        if (dk == RATA_NODE_VIDEO_PROC || dk == RATA_NODE_VIDEO_ENC) return false;
+        if (dk == RATA_NODE_VIDEO_PROC || rata_node_is_venc(dk)) return false;
     }
     if (dk != RATA_NODE_BUS && dk != RATA_NODE_VOICE && reaches(st, es, dn, sn)) return false;
     if (rata_graph_pin_media(st, sn, false, sp) != RATA_MEDIA_VIDEO) return true;
@@ -347,7 +350,7 @@ void rata_graph_export_encoders(const RataAppState* st, int export_node,
             const RataWire* wr = &st->wires[w];
             if (!wr->used || wr->dst_node != export_node || !node_ok(st, wr->src_node)) continue;
             RataNodeKind sk = st->nodes[wr->src_node].kind;
-            if (wr->dst_pin == 0 && sk == RATA_NODE_VIDEO_ENC && out_venc) add_unique_sorted(out_venc, &nv, max_each, wr->src_node);
+            if (wr->dst_pin == 0 && rata_node_is_venc(sk) && out_venc) add_unique_sorted(out_venc, &nv, max_each, wr->src_node);
             if (wr->dst_pin >= 1 && sk == RATA_NODE_AUDIO_ENC && out_aenc) add_unique_sorted(out_aenc, &na, max_each, wr->src_node);
         }
     }

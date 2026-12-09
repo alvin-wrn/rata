@@ -375,7 +375,10 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
                 add_item(out, out_cnt, L"Processor", RATA_ICON_SLIDERS,  true, RATA_GRP_ADD_VIDEO_PROC, RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Analyzer",  RATA_ICON_AN_SCOPE, true, RATA_GRP_ADD_VIDEO_ANA, RATA_ACT_NONE, 0);
                 add_item(out, out_cnt, L"Layouts",   RATA_ICON_LAYOUT,   true, RATA_GRP_ADD_LAYOUTS,  RATA_ACT_NONE, 0);
-                if (!in_variant) add_item(out, out_cnt, L"Encoder", RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
+                if (!in_variant) {
+                    add_item(out, out_cnt, L"Video encoder", RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
+                    add_item(out, out_cnt, L"Image encoder", RATA_ICON_LAYERS,  true, -1, RATA_ACT_ADD_IMAGE_ENC, 0);
+                }
                 break;
             }
             add_item(out, out_cnt, L"Monitors",    RATA_ICON_SCREEN, true, RATA_GRP_ADD_MONITORS, RATA_ACT_NONE, 0);
@@ -393,7 +396,9 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             }
             add_item(out, out_cnt, L"Processor",   RATA_ICON_SLIDERS, true, RATA_GRP_ADD_VIDEO_PROC, RATA_ACT_NONE, 0);
             add_item(out, out_cnt, L"Analyzer",    RATA_ICON_AN_SCOPE, true, RATA_GRP_ADD_VIDEO_ANA, RATA_ACT_NONE, 0);
-            add_item(out, out_cnt, L"Encoder",     RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
+            add_item(out, out_cnt, L"Video encoder", RATA_ICON_ENCODER, true, -1, RATA_ACT_ADD_VIDEO_ENC, 0);
+            if (in_variant) out[*out_cnt - 1].disabled = true;
+            add_item(out, out_cnt, L"Image encoder", RATA_ICON_LAYERS, true, -1, RATA_ACT_ADD_IMAGE_ENC, 0);
             if (in_variant) out[*out_cnt - 1].disabled = true;
             break;
 
@@ -530,11 +535,19 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_SHOT_MAP:
         case RATA_GRP_SHOT_APP: {
-            int app = grp == RATA_GRP_SHOT_APP ? RATA_SHOT_FORMATS : 0;
-            *out_w = 168;
-            add_item(out, out_cnt, L"PNG \u00B7 Lossless",      0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_SHOT_PNG);
-            add_item(out, out_cnt, L"JPEG \u00B7 Best Quality", 0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_SHOT_JPEG);
-            add_item(out, out_cnt, L"WebP \u00B7 Lossless",     0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_SHOT_WEBP);
+            int app = grp == RATA_GRP_SHOT_APP ? RATA_IMAGE_FORMAT_COUNT : 0;
+            *out_w = 210;
+            add_item(out, out_cnt, L"PNG \u00B7 Lossless",      0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_PNG);
+            add_item(out, out_cnt, L"JPEG \u00B7 Best Quality", 0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_JPEG);
+            add_item(out, out_cnt, L"WebP \u00B7 Lossless",     0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_WEBP);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"JPEG XL \u00B7 Lossless",  0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_JXL);
+            add_item(out, out_cnt, L"AVIF \u00B7 Best Quality", 0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_AVIF);
+            add_item(out, out_cnt, L"AV2 \u00B7 Experimental",  0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_AV2);
+            add_sep(out, out_cnt);
+            add_item(out, out_cnt, L"TIFF \u00B7 Lossless",     0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_TIFF);
+            add_item(out, out_cnt, L"BMP \u00B7 Uncompressed",  0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_BMP);
+            add_item(out, out_cnt, L"EXR \u00B7 Linear Light",  0, false, -1, RATA_ACT_SCREENSHOT, app + RATA_IMAGE_EXR);
             break;
         }
 
@@ -1152,6 +1165,8 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
             *out_w = 168;
             add_item(out, out_cnt, L"H.264 (AVC)",  0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_H264);
             add_item(out, out_cnt, L"HEVC (H.265)", 0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_HEVC);
+            add_item(out, out_cnt, L"AV1",          0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_AV1);
+            add_item(out, out_cnt, L"AV2 (experimental)", 0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_AV2);
             add_sep(out, out_cnt);
             add_item(out, out_cnt, L"Motion JPEG (.avi)",  0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_MJPEG);
             add_item(out, out_cnt, L"Uncompressed (.avi)", 0, false, -1, RATA_ACT_VENC_CODEC, RATA_VCODEC_RAW);
@@ -1184,16 +1199,16 @@ static void build_group(int grp, const RataMenuState* m, const RataAppState* st,
 
         case RATA_GRP_VENC_ENGINE: {
             *out_w = 290;
-            bool hevc = st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES && st->nodes[m->target_idx].venc_codec == RATA_VCODEC_HEVC;
+            int list = st && m && m->target_idx >= 0 && m->target_idx < RATA_MAX_NODES ? rata_venc_list(&st->nodes[m->target_idx]) : RATA_VIDEO_LIST_H264;
             char names[8][RATA_VIDEO_ENGINE_NAME];
-            int n = rata_video_engine_list(hevc, 0, names, 8);
+            int n = rata_video_engine_list(list, 0, names, 8);
             add_item(out, out_cnt, L"Auto (hardware when there is one)", 0, false, -1, RATA_ACT_VENC_ENGINE, -1);
             for (int i = 0; i < n; ++i) {
                 wchar_t lbl[64];
                 utf8_to_wide(names[i], lbl, 64);
                 add_item(out, out_cnt, lbl, 0, false, -1, RATA_ACT_VENC_ENGINE, i);
             }
-            add_item(out, out_cnt, L"Software (processor)", 0, false, -1, RATA_ACT_VENC_ENGINE, -2);
+            if (list != RATA_VIDEO_LIST_HEVC10) add_item(out, out_cnt, L"Software (processor)", 0, false, -1, RATA_ACT_VENC_ENGINE, -2);
             break;
         }
 
@@ -1689,7 +1704,7 @@ static bool item_is_checked(const MenuItem* it, const RataMenuState* m, const Ra
             if (it->param == -1) return nd->venc_engine[0] == '\0';
             if (it->param == -2) return strcmp(nd->venc_engine, "software") == 0;
             char names[8][RATA_VIDEO_ENGINE_NAME];
-            return it->param < rata_video_engine_list(nd->venc_codec == RATA_VCODEC_HEVC, 0, names, 8) && strcmp(names[it->param], nd->venc_engine) == 0;
+            return it->param < rata_video_engine_list(rata_venc_list(nd), 0, names, 8) && strcmp(names[it->param], nd->venc_engine) == 0;
         }
         if (it->action == RATA_ACT_SCR_BITRATE) return (it->param >= 0 && (int)nd->scr_bitrate_kbps == it->param);
     }

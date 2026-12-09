@@ -1047,6 +1047,10 @@ static void render_nodes(RataSurface* s, RECT vp, const RataAppState* st, const 
             ic = RATA_ICON_ENCODER;
             kind_col = is_dark ? RGB(251, 113, 133) : RGB(190, 18, 60);
             kind_lbl = "VIDEO ENCODER";
+        } else if (nd->kind == RATA_NODE_IMAGE_ENC) {
+            ic = RATA_ICON_LAYERS;
+            kind_col = is_dark ? RGB(253, 186, 116) : RGB(194, 65, 12);
+            kind_lbl = "IMAGE ENCODER";
         } else if (nd->kind == RATA_NODE_EXPORT) {
             ic = RATA_ICON_EXPORT;
             kind_col = is_dark ? RGB(226, 232, 240) : RGB(51, 65, 85);

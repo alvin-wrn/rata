@@ -1,7 +1,5 @@
 #define COBJMACROS
 #include "ui/rata_shot.h"
-#include "media/rata_jpeg.h"
-#include "media/rata_webp.h"
 
 #include <objbase.h>
 #include <wincodec.h>
@@ -11,7 +9,7 @@
 
 struct RataShot {
     RataSurface s;
-    RataShotFormat fmt;
+    RataImageFormat fmt;
     wchar_t     path[MAX_PATH];
     HWND        hwnd;
     UINT        msg;
@@ -71,26 +69,13 @@ static bool write_png(const RataShot* j, UINT k, UINT w, UINT h) {
     return ok;
 }
 
-static bool write_jpeg(const RataShot* j, int w, int h) {
-    RataJpegEnc*   e = rata_jpeg_create(w, h, 100, RATA_JPEG_444, 0);
-    const uint8_t* b = NULL;
-    size_t         n = e ? rata_jpeg_encode_bgra(e, (const uint8_t*)j->s.px, w * 4, &b) : 0;
-    FILE*          f = n ? _wfopen(j->path, L"wb") : NULL;
-    bool           ok = f && fwrite(b, 1, n, f) == n;
-    if (f) {
-        ok = fclose(f) == 0 && ok;
-        if (!ok) DeleteFileW(j->path);
-    }
-    rata_jpeg_destroy(e);
-    return ok;
-}
-
 static DWORD WINAPI shot_thread(void* arg) {
     RataShot* j = (RataShot*)arg;
     const int k = j->s.scale > 1 ? j->s.scale : 1, w = j->s.w * k, h = j->s.h * k;
-    if (j->fmt == RATA_SHOT_WEBP)      j->ok = rata_webp_write(j->path, j->s.px, w, h);
-    else if (j->fmt == RATA_SHOT_JPEG) j->ok = write_jpeg(j, w, h);
-    else {
+    if (j->fmt != RATA_IMAGE_PNG) {
+        const RataImage im = { w, h, RATA_IMAGE_BGRA8, j->s.px, (size_t)w * 4u };
+        j->ok = rata_image_write(j->path, &im, j->fmt, j->fmt == RATA_IMAGE_EXR ? RATA_IMAGE_HDR : RATA_IMAGE_8, 100, RATA_JPEG_444);
+    } else {                       /* Windows' writer: it keeps the points per inch */
         HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
         j->ok = write_png(j, (UINT)k, (UINT)w, (UINT)h);
         if (SUCCEEDED(hr)) CoUninitialize();
@@ -99,7 +84,7 @@ static DWORD WINAPI shot_thread(void* arg) {
     return 0;
 }
 
-RataShot* rata_shot_save(RataSurface* s, RataShotFormat fmt, const wchar_t* path, HWND hwnd, UINT msg) {
+RataShot* rata_shot_save(RataSurface* s, RataImageFormat fmt, const wchar_t* path, HWND hwnd, UINT msg) {
     RataShot* j = (RataShot*)calloc(1, sizeof(*j));
     if (!j || wcslen(path) >= MAX_PATH) { free(j); rata_surface_free(s); return NULL; }
     GdiFlush();
