@@ -747,7 +747,7 @@ Recordings can be MP4 (H.264, HEVC, AV1, or AV2), AVI (Motion JPEG or uncompress
 RATA's own AV1 and AV2 encoders run on the processor, and each picture comes out in the same call it goes in. On a Ryzen 7 4800H, AV1 took 5 to 8 ms for a 1080p picture, and AV2 5 to 13 ms. A very noisy camera in 1080p60 at a high bitrate can be too much for AV2 there.
 
 > [!WARNING]
-> AV2 is experimental. The standard was published recently and hardly any player opens it yet. RATA's still pictures were compared with an independent decoder. Its moving pictures have only been checked with a decoder written for RATA itself. Don't use it for something you can't record again.
+> AV2 is experimental. The standard was published recently and hardly any player opens it yet. RATA's pictures and video were compared, pixel by pixel, with the reference decoder of the Alliance for Open Media (AVM 1.0.0), and were the same. Don't use it for something you can't record again: you may not have a player for it.
 
 The GIF encoder is part of RATA:
 

@@ -908,7 +908,7 @@ static void add_shape(uint16_t* d, const int16_t* s, int alpha, int w, int h, in
     }
 }
 
-typedef struct Uv { int mode, au, av, eob[2], type; int32_t lev[2][1024]; } Uv;
+typedef struct Uv { int mode, au, av, eob[2], type, plain; int32_t lev[2][1024]; } Uv;
 
 static void code_uv(Tile* t, int x, int y, int lw, int lh, int ymode, int yturn, Uv* o) {        /* x, y: colour pixels */
     RataAv2* v = t->v;
@@ -972,7 +972,7 @@ static void code_uv(Tile* t, int x, int y, int lw, int lh, int ymode, int yturn,
             if (m == M_CFL) add_shape(g[p], sh, num[p], w, h, bits);
             av1_kern.minus(sp[p]->p + y * sp[p]->stride + x, sp[p]->stride, g[p], 64, w, h, r);
             forward(r, lw, lh, ty, c);
-            j += choose(t, 1 + p, 0, lw, lh, c, p ? t->cost.zero_v[zc[1] + (eob[0] ? 6 : 0)] : t->cost.zero[0][sc][6 + zc[0]], 0, lev[p], &eob[p]);
+            j += choose(t, 1 + p, 0, lw, lh, c, p ? t->cost.zero_v[zc[1] + (eob[0] ? 6 : 0)] : t->cost.zero[o->plain][sc][6 + zc[0]], 0, lev[p], &eob[p]);
         }
         if (j >= best) continue;
         best = j;
@@ -1044,8 +1044,9 @@ static void look(Tile* t, const Rim* e, int x, int y, int lw, int lh, const uint
 #undef LOOK
 }
 
-/* The colour of a block; c, r, lw, lh: of the brightness under it */
-static void uv_choose(Tile* t, int c, int r, int lw, int lh, int joint, Uv* uv) {
+/* The colour of a block; c, r, lw, lh: of the brightness under it. plain: both go together and that one has no transform */
+static void uv_choose(Tile* t, int c, int r, int lw, int lh, int joint, int plain, Uv* uv) {
+    uv->plain = plain;
     smooth_near(t, c, r, 1);
     code_uv(t, c * 2, r * 2, lw - 1, lh - 1, joint_mode(joint), joint_turn(joint), uv);
     mark(t, 1, c * 2, r * 2, lw - 1, lh - 1, 1);
@@ -1081,7 +1082,7 @@ static void uv_body(Tile* t, int c, int r, int lw, int lh, const Uv* uv) {
     for (int p = 0; p < 2; p++) {
         near_ctx(t, 1 + p, cx, cy, ul, uh, true, &zc, &sg);
         if (p) S2(e, f->zero_v[zc + (uv->eob[0] ? 6 : 0)], uv->eob[1] == 0);
-        else S2(e, f->zero[size_ctx(ul, uh) * 10 + 6 + zc], uv->eob[0] == 0);
+        else S2(e, f->zero[uv->plain * 50 + size_ctx(ul, uh) * 10 + 6 + zc], uv->eob[0] == 0);
         if (uv->eob[p]) { put_eob(e, f, 1 + p, 0, ul, uh, uv->eob[p]); put_levels(e, f, 1 + p, ul, uh, uv->lev[p], uv->eob[p], 0); }
         keep_lev(t, 1 + p, cx, cy, ul, uh, uv->lev[p], uv->eob[p]);
     }
@@ -1570,7 +1571,7 @@ static void block(Tile* t, int c, int r, int lw, int lh) {
     b.joint = (uint8_t)joint;
     b.plain = best->plain;
     Uv uv;
-    if (!t->apart) uv_choose(t, c, r, lw, lh, joint, &uv);
+    if (!t->apart) uv_choose(t, c, r, lw, lh, joint, best->plain, &uv);
 
     /* ---- and written */
     if (!v->key) put_inter(t, c, r, lw, lh, 0);
@@ -1948,7 +1949,7 @@ static void walk(Tile* t, int c, int r, int lw, int lh, bool uv, int known) {
         else {
             Uv o;
             const int joint = mb->joint;
-            uv_choose(t, c, r, lw, lh, joint, &o);
+            uv_choose(t, c, r, lw, lh, joint, 0, &o);
             uv_head(t, c, r, joint, &o);
             uv_body(t, c, r, lw, lh, &o);
         }
