@@ -123,12 +123,13 @@ typedef enum RataAudioProcType {
     RATA_APROC_GATE       = 21, /* Noise gate / downward expander */
     RATA_APROC_MODULATION = 22, /* Chorus, flanger, doubler, phaser, tremolo, auto-pan */
     RATA_APROC_FILTER     = 23, /* Resonant filter moved by an LFO and the playing (wah, wobble, bubble) */
-    RATA_APROC_DENOISE    = 24, /* Noise reduction: spectral, hum removal */
+    RATA_APROC_DENOISE    = 24, /* Noise reduction: spectral, fixed hum notches */
     RATA_APROC_PITCH      = 25, /* Spectral shifter, formants */
     RATA_APROC_DIAGNOSIS  = 26, /* Analyzer: what is wrong with the sound, and the chain that repairs it */
     RATA_APROC_MATCH      = 27, /* Analyzer: the chain that gives one sound the tone of another */
     RATA_APROC_VOCODER    = 28, /* An instrument with the mouth of a voice */
-    RATA_APROC_COUNT      = 29
+    RATA_APROC_HUM        = 29, /* Hum removal: the mains and its harmonics, followed (single-coil pickups) */
+    RATA_APROC_COUNT      = 30
 } RataAudioProcType;
 
 typedef enum RataVideoProcType {

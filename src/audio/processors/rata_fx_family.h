@@ -127,6 +127,12 @@ void  rata_voc_reset(void* p);
 uint32_t rata_voc_latency(const RataFxSettings* fx, uint32_t sr);
 void  rata_voc_status(const void* p, RataNoteStatus* o);
 
+void* rata_hum_create(uint32_t sr);
+void  rata_hum_destroy(void* p);
+void  rata_hum_process(void* p, const RataFxSettings* fx, float* lr, uint32_t step);
+void  rata_hum_reset(void* p);
+void  rata_hum_status(const void* p, float* hz, float* db, bool* hold);
+
 void* rata_dns_create(uint32_t sr);
 void  rata_dns_destroy(void* p);
 void  rata_dns_update(void* p, const RataFxSettings* fx, uint32_t sr);

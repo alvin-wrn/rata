@@ -1537,7 +1537,7 @@ static int loose_group(const RataNode* nd) {
 static int loose_key(const RataNode* nd) {
     static const uint8_t audio[RATA_APROC_COUNT] = {
         [RATA_APROC_GATE] = 1, [RATA_APROC_COMPRESSOR] = 2, [RATA_APROC_LIMITER] = 3, [RATA_APROC_TRANSIENT] = 4,
-        [RATA_APROC_NORMALIZE] = 5, [RATA_APROC_GAIN] = 6, [RATA_APROC_DENOISE] = 7,
+        [RATA_APROC_NORMALIZE] = 5, [RATA_APROC_GAIN] = 6, [RATA_APROC_DENOISE] = 7, [RATA_APROC_HUM] = 7,
         [RATA_APROC_EQ] = 8, [RATA_APROC_FILTER] = 9, [RATA_APROC_MIC] = 10,
         [RATA_APROC_OVERDRIVE] = 11, [RATA_APROC_DISTORTION] = 12, [RATA_APROC_FUZZ] = 13,
         [RATA_APROC_MODULATION] = 14, [RATA_APROC_DELAY] = 15, [RATA_APROC_REVERB] = 16,

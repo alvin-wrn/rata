@@ -247,6 +247,10 @@ enum {
 enum { RATA_DNSP_FOLLOW = 0, RATA_DNSP_LEARN, RATA_DNSP_HOLD };
 enum { RATA_DNS_C_WEIGHT = 0, RATA_DNS_C_COUNT };
 
+/* Hum Removal: the mains (found or chosen) and its harmonics up to Up To, followed and subtracted */
+enum { RATA_HUM_MAINS = 0, RATA_HUM_AMOUNT, RATA_HUM_UPTO, RATA_HUM_FOLLOW, RATA_HUM_HOLD, RATA_HUM_LISTEN, RATA_HUM_COUNT };
+enum { RATA_HUMM_AUTO = 0, RATA_HUMM_50, RATA_HUMM_60 };      /* the same as RATA_DEHUM_* (audio/rata_dehum.h) */
+
 /* Pitch: moves the partials of the spectrum; formants can stay or move on their own */
 enum { RATA_PTX_SHIFT = 0, RATA_PTX_KEEP, RATA_PTX_FORMANT, RATA_PTX_DELAY, RATA_PTX_MIX, RATA_PTX_COUNT };
 

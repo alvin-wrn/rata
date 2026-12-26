@@ -1,5 +1,5 @@
 /* Dispatcher of the table-driven processors (Overdrive, Distortion, Fuzz, Delay, Reverb, Mic,
-   Transient Shaper, dynamics, Modulation, Filter, EQ, Gain, Normalize, Noise Reduction, Pitch, Auto-Tune, Vocoder). One heap instance per node, created outside the audio thread for the
+   Transient Shaper, dynamics, Modulation, Filter, EQ, Gain, Normalize, Noise Reduction, Hum Removal, Pitch, Auto-Tune, Vocoder). One heap instance per node, created outside the audio thread for the
    engine's sample rate; in the audio thread a change of the node's settings is detected with
    one memcmp per graph and only then are coefficients recomputed. */
 
@@ -61,6 +61,7 @@ static void impl_reset(RataFxDsp* f)
     case RATA_APROC_NORMALIZE:  rata_norm_reset(f->impl);    break;
     case RATA_APROC_DENOISE:    rata_dns_reset(f->impl);     break;
     case RATA_APROC_PITCH:      rata_ptx_reset(f->impl);     break;
+    case RATA_APROC_HUM:        rata_hum_reset(f->impl);     break;
     case RATA_APROC_AUTOTUNE:   rata_atn_reset(f->impl);     break;
     case RATA_APROC_VOCODER:    rata_voc_reset(f->impl);     break;
     default: break;
@@ -94,6 +95,7 @@ RataFxDsp* rata_fx_dsp_create(int proc_type, uint32_t sr, const RataFxSettings* 
     case RATA_APROC_NORMALIZE:  f->impl = rata_norm_create(sr);            break;
     case RATA_APROC_DENOISE:    f->impl = rata_dns_create(sr);             break;
     case RATA_APROC_PITCH:      f->impl = rata_ptx_create(sr);             break;
+    case RATA_APROC_HUM:        f->impl = rata_hum_create(sr);             break;
     case RATA_APROC_AUTOTUNE:   f->impl = rata_atn_create(sr);             break;
     case RATA_APROC_VOCODER:    f->impl = rata_voc_create(sr);             break;
     default: break;
@@ -133,6 +135,7 @@ void rata_fx_dsp_destroy(RataFxDsp* f)
     case RATA_APROC_NORMALIZE:  rata_norm_destroy(f->impl);    break;
     case RATA_APROC_DENOISE:    rata_dns_destroy(f->impl);     break;
     case RATA_APROC_PITCH:      rata_ptx_destroy(f->impl);     break;
+    case RATA_APROC_HUM:        rata_hum_destroy(f->impl);     break;
     case RATA_APROC_AUTOTUNE:   rata_atn_destroy(f->impl);     break;
     case RATA_APROC_VOCODER:    rata_voc_destroy(f->impl);     break;
     default: break;
@@ -202,6 +205,7 @@ void rata_fx_dsp_process(RataFxDsp* f, const RataNode* nd, float* lr, uint32_t s
     case RATA_APROC_NORMALIZE:  rata_norm_process(f->impl, fx, lr, step);     break;
     case RATA_APROC_DENOISE:    rata_dns_process(f->impl, fx, lr, step);      break;
     case RATA_APROC_PITCH:      rata_ptx_process(f->impl, fx, lr, step);      break;
+    case RATA_APROC_HUM:        rata_hum_process(f->impl, fx, lr, step);      break;
     case RATA_APROC_AUTOTUNE:   rata_atn_process(f->impl, nd, lr, step, ctx); break;
     case RATA_APROC_VOCODER:    rata_voc_process(f->impl, nd, lr, step, ctx); break;
     default: break;
@@ -224,6 +228,12 @@ bool rata_fx_dsp_notes(const RataFxDsp* f, RataNoteStatus* o)
 {
     if (f && f->type == RATA_APROC_AUTOTUNE) { rata_atn_status(f->impl, o); return true; }
     if (f && f->type == RATA_APROC_VOCODER)  { rata_voc_status(f->impl, o); return true; }
+    if (f && f->type == RATA_APROC_HUM) {        /* the mains in in, the hum heard in out, holding in playing */
+        *o = (RataNoteStatus){ 0 };
+        o->note = -1;
+        rata_hum_status(f->impl, &o->in, &o->out, &o->playing);
+        return true;
+    }
     return false;
 }
 

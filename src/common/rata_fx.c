@@ -392,6 +392,18 @@ static const RataFxParamDesc kDnsParams[] = {
 static const RataFxCurveDesc kDnsCurves[] = {
     { "weight", "Reduction by Frequency", RATA_FXC_EQ, -1, 0 },
 };
+/* ---- Hum Removal ---------------------------------------------------------------------------- */
+static const char* const kHumMains[] = { "Auto", "50 Hz", "60 Hz" };
+static const RataFxParamDesc kHumParams[] = {
+    CHO("mains", "Mains", kHumMains, 0, -1, 0, "Hum"),
+    NUM("amount", "Amount", "%", 0, 0, 100.0f, 0.0f, 100.0f, 0.0f, 100.0f, -1, 0, NULL),
+    NUM("up_to", "Harmonics Up To", "Hz", 0, 1, 8000.0f, 500.0f, 16000.0f, 200.0f, 20000.0f, -1, 0, NULL),
+    NUM("follow", "Follows Changes In", "ms", 0, 1, 150.0f, 30.0f, 1000.0f, 10.0f, 5000.0f, -1, 0, "Movement"),
+    TOG("hold", "Leave the Notes Alone While Playing", 1, -1, 0, NULL),
+    TOG("listen", "Hear Only What Is Removed", 0, -1, 0, "Output"),
+};
+typedef char kChkHum[(NCH(kHumParams) == RATA_HUM_COUNT && NCH(kHumMains) == 3) ? 1 : -1];
+
 /* ---- Pitch ---------------------------------------------------------------------------------- */
 static const RataFxParamDesc kPtxParams[] = {
     NUM("shift", "Shift", "st", 2, 0, 0.0f, -12.0f, 12.0f, -48.0f, 48.0f, -1, 0, NULL),
@@ -712,6 +724,7 @@ static const RataFxDef kDefs[] = {
     { RATA_APROC_PITCH,      RATA_PTX_COUNT, kPtxParams,  0, NULL },
     { RATA_APROC_AUTOTUNE,   RATA_ATN_COUNT, kAtnParams,  0, NULL },
     { RATA_APROC_VOCODER,    RATA_VOC_P_COUNT, kVocParams, 0, NULL },
+    { RATA_APROC_HUM,        RATA_HUM_COUNT, kHumParams,  0, NULL },
 };
 
 /* ---- Video: Color -------------------------------------------------------------------------

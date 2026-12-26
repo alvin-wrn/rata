@@ -2391,7 +2391,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (sni >= 0 && (ws->underlay || rata_node_is_media(&ws->app->nodes[sni]) ||
                                  rata_node_is_wasapi(ws->app->nodes[sni].kind) || ws->app->nodes[sni].kind == RATA_NODE_BUS || ws->app->nodes[sni].kind == RATA_NODE_VOICE ||
                                  (dyn_is_graph_node(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on) ||
-                                 (rata_node_has_notes(&ws->app->nodes[sni]) && ws->app->nodes[sni].fx.on))) {
+                                 ((rata_node_has_notes(&ws->app->nodes[sni]) || (ws->app->nodes[sni].kind == RATA_NODE_AUDIO_PROC && ws->app->nodes[sni].proc_type == RATA_APROC_HUM)) && ws->app->nodes[sni].fx.on))) {
                     redraw_insp = true;
                 }
                 DWORD now_ms = GetTickCount();

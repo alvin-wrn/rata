@@ -981,6 +981,7 @@ static bool audio_fixed(const Step* s)
     switch (s->nd.proc_type) {
     case RATA_APROC_AUTOTUNE:   return s->nd.at_mode >= RATA_AT_MIDI_FILE;
     case RATA_APROC_VOCODER:    return true;
+    case RATA_APROC_HUM:        return true;      /* it follows the hum it hears where it is */
     case RATA_APROC_DENOISE:    return lroundf(v[RATA_DNS_PROFILE]) != RATA_DNSP_FOLLOW || v[RATA_DNS_LISTEN] >= 0.5f;
     case RATA_APROC_DELAY:      return v[RATA_DLY_FREEZE] >= 0.5f;
     case RATA_APROC_REVERB:     return v[RATA_RVB_FREEZE] >= 0.5f;

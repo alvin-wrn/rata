@@ -1420,6 +1420,40 @@ static int render_notes_now(RataWinState* ws, const RataTheme* th, const RataNod
     return y + 20;
 }
 
+/* Hum Removal: the mains it follows and how loud the hum it hears is, on a -90..0 dBFS scale */
+static int render_hum(RataWinState* ws, const RataTheme* th, const RataNode* nd, int px, int pw, int y) {
+    RataSurface* s = &ws->surf;
+    RataNoteStatus q;
+    rata_audio_get_node_notes(ws->audio, get_active_insp_node(ws), &q);
+    const bool on = nd->fx.on, heard = on && q.in > 0.0f;
+    wchar_t l[64] = L"", r[64] = L"";
+    if (!on) wcscpy(l, L"Off");
+    else if (!heard) wcscpy(l, lroundf(nd->fx.val[RATA_HUM_MAINS]) == RATA_HUMM_AUTO ? L"Listening for 50 or 60 Hz hum" : L"Starting");
+    else {
+        swprintf(l, 64, L"Mains %.2f Hz", (double)q.in);
+        if (q.out > -150.0f) swprintf(r, 64, q.playing ? L"Hum %.0f dBFS  \u00B7  notes left alone" : L"Hum %.0f dBFS", (double)q.out);
+    }
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ px + 12, y, px + pw / 2 + 10, y + 18 }, l, heard ? th->accent_hi : th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    rata_draw_text(s->hdc, (RECT){ px + pw / 2 - 30, y, px + pw - 14, y + 18 }, r, th->text_soft, ws->f_sm, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+    y += 20;
+    const int x0 = px + 14, x1 = px + pw - 16;
+    rata_fill_rect(s, (RECT){ x0, y + 4, x1, y + 10 }, th->border, 0.9f);
+    for (int k = 0; k <= 6; ++k) {
+        const int x = x0 + (x1 - x0) * k / 6;
+        rata_fill_rect(s, (RECT){ x, y + 11, x + 1, y + 14 }, th->border_strong, 1.0f);
+    }
+    if (heard && q.out > -90.0f) {
+        const float f = clampf_ui((q.out + 90.0f) / 90.0f, 0.0f, 1.0f);
+        rata_fill_rect(s, (RECT){ x0, y + 4, x0 + (int)((float)(x1 - x0) * f), y + 10 }, th->accent_hi, 1.0f);
+    }
+    GdiFlush();
+    rata_draw_text(s->hdc, (RECT){ x0, y + 14, x0 + 60, y + 28 }, L"-90", th->text_muted, ws->f_sm, DT_LEFT | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ (x0 + x1) / 2 - 30, y + 14, (x0 + x1) / 2 + 30, y + 28 }, L"-45 dBFS", th->text_muted, ws->f_sm, DT_CENTER | DT_VCENTER);
+    rata_draw_text(s->hdc, (RECT){ x1 - 60, y + 14, x1, y + 28 }, L"0", th->text_muted, ws->f_sm, DT_RIGHT | DT_VCENTER);
+    return y + 34;
+}
+
 static void draw_at_channel(RataWinState* ws, const RataTheme* th, const RataNode* nd, RECT r, POINT mpt) {
     wchar_t t[16];
     if (nd->at_midi_ch) swprintf(t, 16, L"Ch %d ▾", nd->at_midi_ch);
@@ -1697,6 +1731,7 @@ int render_fx_inspector(RataWinState* ws, const RataTheme* th, const RataNode* n
         y += 30;
     }
     if (rata_node_has_notes(nd) && !(nd->proc_type == RATA_APROC_VOCODER && fx->val[RATA_VOC_P_CARRIER] > 2.5f)) y = render_notes(ws, th, nd, px, pw, y, mpt);
+    if (nd->kind == RATA_NODE_AUDIO_PROC && nd->proc_type == RATA_APROC_HUM) y = render_hum(ws, th, nd, px, pw, y);
     if (eq_is_band_node(nd)) y = render_fx_curve(ws, th, nd, RATA_EQ_C_DRAWN, true, px, pw, y, mpt) + 6;
     if (dyn_is_graph_node(nd)) y = render_dyn_graph(ws, th, nd, px, pw, y, mpt, col);
     if (rvb_is_room_node(nd)) y = render_rvb_room(ws, th, nd, px, pw, y, mpt, col);

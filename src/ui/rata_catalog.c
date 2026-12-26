@@ -3,7 +3,7 @@
 
 static const int kAudioProc[] = {
     RATA_APROC_GATE, RATA_APROC_COMPRESSOR, RATA_APROC_LIMITER, RATA_APROC_TRANSIENT,
-    RATA_APROC_NORMALIZE, RATA_APROC_GAIN, RATA_APROC_DENOISE,
+    RATA_APROC_NORMALIZE, RATA_APROC_GAIN, RATA_APROC_DENOISE, RATA_APROC_HUM,
     RATA_APROC_EQ, RATA_APROC_FILTER, RATA_APROC_MIC,
     RATA_APROC_OVERDRIVE, RATA_APROC_DISTORTION, RATA_APROC_FUZZ,
     RATA_APROC_MODULATION, RATA_APROC_DELAY, RATA_APROC_REVERB,
@@ -42,7 +42,7 @@ int rata_catalog_family_id(RataNodeKind kind, int t) {
         switch (t) {
         case RATA_APROC_GATE:
         case RATA_APROC_COMPRESSOR: case RATA_APROC_LIMITER: case RATA_APROC_TRANSIENT: return 1;
-        case RATA_APROC_NORMALIZE:  case RATA_APROC_GAIN: case RATA_APROC_DENOISE:      return 2;
+        case RATA_APROC_NORMALIZE:  case RATA_APROC_GAIN: case RATA_APROC_DENOISE: case RATA_APROC_HUM: return 2;
         case RATA_APROC_EQ:         case RATA_APROC_FILTER: case RATA_APROC_MIC:        return 3;
         case RATA_APROC_OVERDRIVE:  case RATA_APROC_DISTORTION: case RATA_APROC_FUZZ:   return 4;
         case RATA_APROC_MODULATION: case RATA_APROC_DELAY: case RATA_APROC_REVERB:      return 5;
@@ -68,7 +68,7 @@ const wchar_t* rata_catalog_family(RataNodeKind kind, int t) {
         case RATA_APROC_COMPRESSOR: case RATA_APROC_LIMITER: case RATA_APROC_TRANSIENT: return L"Dynamics";
         case RATA_APROC_NORMALIZE:  case RATA_APROC_GAIN:                               return L"Level";
         case RATA_APROC_EQ:         case RATA_APROC_FILTER: case RATA_APROC_MIC:        return L"Tone";
-        case RATA_APROC_DENOISE:                                                         return L"Cleanup";
+        case RATA_APROC_DENOISE: case RATA_APROC_HUM:                                    return L"Cleanup";
         case RATA_APROC_MODULATION:                                                      return L"Motion";
         case RATA_APROC_OVERDRIVE:  case RATA_APROC_DISTORTION: case RATA_APROC_FUZZ:   return L"Drive";
         case RATA_APROC_DELAY:                                                           return L"Time";

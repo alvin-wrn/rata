@@ -107,7 +107,7 @@ static inline const char* rata_audio_proc_name(int t) {
         "Tuner", "Auto-Tune", "Vibrato", "Pitch", "EQ", "Compressor", "Limiter", "Normalize", "Gain",
         "Overdrive", "Distortion", "Fuzz", "Delay", "Reverb", "Mic Placement", "Transient Shaper",
         "Waveform", "Spectrum", "Stereo", "Loudness", "Tonality",
-        "Gate", "Modulation", "Filter", "Noise Reduction", "Pitch", "Diagnosis", "Match", "Vocoder"
+        "Gate", "Modulation", "Filter", "Noise Reduction", "Pitch", "Diagnosis", "Match", "Vocoder", "Hum Removal"
     };
     return (t >= 0 && t < RATA_APROC_COUNT) ? names[t] : "Processor";
 }
