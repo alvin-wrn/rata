@@ -3,9 +3,13 @@
  * Three spectra follow the sound, with long frames for the low notes and short ones for the high
  * ones. Each frame ends at the newest sample and only a short piece at its end is ever heard: the
  * detail comes from the frame and the delay only from that piece, which Delay chooses.
- * Around each peak the spectrum keeps its shape and moves as one, by the exact (fractional)
- * distance; its phase goes on from the last frame. Both channels share the peaks and the phases,
- * so the stereo image stays. At 0 semitones the frames add up to the input again (within -55 to -65 dB).
+ * A steady partial moves whole: its amplitude is fitted, the exact spectrum the window gives it
+ * (spread wide by the short fall at the end, which is what is heard) is taken out, and put back at its
+ * new place. Moving only the bins around its peak would carry its neighbours' tails at its own distance,
+ * and on a low string those beat against the note as partials of another one. What is left (noise,
+ * attacks, the rest of the tails) keeps its shape around each peak and moves as one, by the exact
+ * (fractional) distance. Phases go on from the last frame. Both channels share the peaks and the
+ * phases, so the stereo image stays. At 0 semitones the frames add up to the input again (within -55 to -65 dB).
  *
  * Formants: the outline of the spectrum is the power averaged over the width of one harmonic,
  * which leaves no trace of the harmonics themselves; every peak is raised or lowered from the
@@ -25,11 +29,17 @@
 #define OUTN   2048             /* output ring */
 #define QSIN   4096             /* a quarter of a sine, for the windows */
 
+#define KOV    16               /* points of the lobe table a bin */
+#define KMAX   32               /* bins of a lobe on each side, at most */
+
 typedef struct Peak {
     int   pk, start, end;
     float hz;                   /* cycles a sample */
+    float f;                    /* the same, in bins */
     float th, dw;               /* phase to turn by; shift in radians a sample */
     float g;
+    bool  tone;                 /* a steady partial: it moves whole, with its lobe */
+    float al, ali, ar, ari;     /* its amplitude at time 0, L and R */
 } Peak;
 typedef struct Res {
     int    n;                   /* frame length */
@@ -44,6 +54,8 @@ typedef struct Res {
     int    npk;
     float *th;                  /* phase turned so far, by bin */
     float *dw;                  /* frequency shift of the last frame, by bin (radians a sample) */
+    float *kt;                  /* spectrum of the analysis window, KOV points a bin, re/im */
+    int    km;                  /* bins of it kept on each side */
 } Res;
 
 struct RataPitchX {
@@ -57,6 +69,7 @@ struct RataPitchX {
     Res      r[NRES];
     float   *zr, *zi, *xr, *xi; /* work */
     float   *yl, *yli, *yr, *yri;
+    float   *ul, *uli, *ur, *uri; /* what is left of a frame once the steady partials are out */
     Res      per;               /* only its FFT tables are used */
     float   *qs;
     bool     fresh;             /* nothing heard yet */
@@ -165,6 +178,80 @@ static inline float qsin(const RataPitchX* p, float x)                      /* o
     return p->qs[i] + (x - (float)i) * (p->qs[i + 1] - p->qs[i]);
 }
 
+/* An angle that grows by the same step at every point, turned instead of computed (exact again every
+   64 points) */
+typedef struct Turn { double x0, dx, cr, ci, sr, si; } Turn;
+
+static void turn_at(Turn* t, int q)
+{
+    const double x = t->x0 + t->dx * q;
+    t->cr = cos(x); t->ci = sin(x);
+}
+
+static inline void turn_next(Turn* t)
+{
+    const double r = t->cr * t->sr - t->ci * t->si;
+    t->ci = t->cr * t->si + t->ci * t->sr; t->cr = r;
+}
+
+/* What a steady partial leaves in the spectrum: K(v) = sum of wa[i] e^(i 2 pi v (i - c) / n), v in bins
+   from the partial. The fast fall at the end spreads it far, and that spread is what is heard: a partial
+   that moves has to take all of it with it, or it brings the tails of its neighbours along at its own
+   distance, which beat against it. The window is two quarter sines, so each piece is a sum of two
+   runs of turns: sum over m < L of e^(i(a + t m)) = e^(i(a + t (L - 1) / 2)) sin(t L / 2) / sin(t / 2).
+   As wide as the spread, and narrower when the frames come so often that it would cost too much. */
+static void lobe(Res* r, int up, int fall, int c, int cap)
+{
+    const int n = r->n;
+    int m = 2 * n / fall;
+    if (m > cap) m = cap;
+    r->km = m < 8 ? 8 : m > KMAX ? KMAX : m;
+    const int    cnt = 2 * (r->km + 2) * KOV + 1;
+    const double al = 1.5707963267948966 / up, be = 1.5707963267948966 / fall;
+    const double f0 = -6.283185307179586 * (r->km + 2) / n, df = 6.283185307179586 / ((double)KOV * n);
+    /* the four runs: start of a, its step; start of t; length; for the rise e+ and e-, for the fall e+ and e- */
+    const double a0[4] = { 0.5 * al - f0 * c, -0.5 * al - f0 * c, 0.5 * be + f0 * (up - c), -0.5 * be + f0 * (up - c) };
+    const double a1[4] = { -df * c, -df * c, df * (up - c), df * (up - c) };
+    const double t0[4] = { f0 + al, f0 - al, f0 + be, f0 - be };
+    const int    L[4]  = { up, up, fall, fall };
+    Turn num[4], den[4], ph[4];
+    for (int k = 0; k < 4; ++k) {
+        num[k] = (Turn){ 0.5 * t0[k] * L[k], 0.5 * df * L[k], 0, 0, 0, 0 };
+        den[k] = (Turn){ 0.5 * t0[k], 0.5 * df, 0, 0, 0, 0 };
+        ph[k]  = (Turn){ a0[k] + 0.5 * t0[k] * (L[k] - 1), a1[k] + 0.5 * df * (L[k] - 1), 0, 0, 0, 0 };
+        Turn* all[3] = { &num[k], &den[k], &ph[k] };
+        for (int j = 0; j < 3; ++j) { all[j]->sr = cos(all[j]->dx); all[j]->si = sin(all[j]->dx); }
+    }
+    for (int q = 0; q <= cnt; ++q) {
+        double vr[4], vi[4];
+        for (int k = 0; k < 4; ++k) {
+            if ((q & 63) == 0) { turn_at(&num[k], q); turn_at(&den[k], q); turn_at(&ph[k], q); }
+            else { turn_next(&num[k]); turn_next(&den[k]); turn_next(&ph[k]); }
+            const double d = den[k].ci, v = fabs(d) < 1e-9 ? (double)L[k] : num[k].ci / d;
+            vr[k] = v * ph[k].cr; vi[k] = v * ph[k].ci;
+        }
+        r->kt[2 * q]     = (float)(0.5 * (vi[0] - vi[1]) + 0.5 * (vr[2] + vr[3]));       /* sin = (e+ - e-) / 2i */
+        r->kt[2 * q + 1] = (float)(-0.5 * (vr[0] - vr[1]) + 0.5 * (vi[2] + vi[3]));      /* cos = (e+ + e-) / 2 */
+    }
+}
+
+/* Where the lobe at f has bin j: point i of the table and the fraction t, the same for every j */
+static inline const float* kern_at(const Res* r, float f, int j0, float* t)
+{
+    const float x = (f - (float)j0 + (float)(r->km + 2)) * (float)KOV;
+    const int   i = (int)x;
+    *t = x - (float)i;
+    return r->kt + 2 * i;
+}
+
+static inline void kern(const Res* r, float v, float* re, float* im)
+{
+    float t;
+    const float* k = kern_at(r, v, 0, &t);
+    *re = k[0] + t * (k[2] - k[0]);
+    *im = k[1] + t * (k[3] - k[1]);
+}
+
 static void windows(RataPitchX* p)
 {
     /* With a short piece a fall of half of it loses about 3 dB of the low notes */
@@ -179,6 +266,7 @@ static void windows(RataPitchX* p)
             const float x = ((float)i + 0.5f) * ks, h = qsin(p, x < 1.0f ? x : 2.0f - x);
             r->ws[i] = h * h / r->wa[n - s + i] * g;
         }
+        lobe(r, up, fall, n - s / 2, p->hop / 2);
     }
 }
 
@@ -203,7 +291,8 @@ RataPitchX* rata_pitchx_create(uint32_t sr)
         r->wa = fa((size_t)n); r->ws = fa((size_t)(1024 * mul));
         r->th = fa(h); r->dw = fa(h); r->pw = fa(h);
         r->pkv = (Peak*)calloc(h, sizeof(Peak));
-        ok = ok && tables(r, n) && spectrum(&r->pr, n) && spectrum(&r->pi, n) && spectrum(&r->qr, n) && spectrum(&r->qi, n) &&
+        r->kt = fa((size_t)(4 * (KMAX + 2) * KOV + 4));
+        ok = ok && r->kt && tables(r, n) && spectrum(&r->pr, n) && spectrum(&r->pi, n) && spectrum(&r->qr, n) && spectrum(&r->qi, n) &&
              spectrum(&r->lr, n) && spectrum(&r->li, n) && spectrum(&r->rr, n) && spectrum(&r->ri, n) &&
              r->wa && r->ws && r->gw && r->th && r->dw && r->pw && r->pkv;
         if (!ok) break;
@@ -226,7 +315,8 @@ RataPitchX* rata_pitchx_create(uint32_t sr)
     p->env = fa(ENV + 1u); p->cum = fa(ENV + 1u);
     p->zr = fa(n); p->zi = fa(n); p->xr = fa(n); p->xi = fa(n);
     p->yl = fa(n); p->yli = fa(n); p->yr = fa(n); p->yri = fa(n);
-    if (!ok || !p->hl || !p->hr || !p->ol || !p->or_ || !p->env || !p->cum || !p->zr || !p->zi || !p->xr || !p->xi || !p->yl || !p->yli || !p->yr || !p->yri) {
+    if (ok) ok = spectrum(&p->ul, p->nmax) && spectrum(&p->uli, p->nmax) && spectrum(&p->ur, p->nmax) && spectrum(&p->uri, p->nmax);
+    if (!ok ||!p->hl || !p->hr || !p->ol || !p->or_ || !p->env || !p->cum || !p->zr || !p->zi || !p->xr || !p->xi || !p->yl || !p->yli || !p->yr || !p->yri) {
         rata_pitchx_destroy(p);
         return NULL;
     }
@@ -245,8 +335,9 @@ void rata_pitchx_destroy(RataPitchX* p)
         free(r->wa); free(r->ws); free(r->gw); free(r->twr); free(r->twi);
         spectrum_free(r->pr); spectrum_free(r->pi); spectrum_free(r->qr); spectrum_free(r->qi);
         spectrum_free(r->lr); spectrum_free(r->li); spectrum_free(r->rr); spectrum_free(r->ri);
-        free(r->pw); free(r->th); free(r->dw); free(r->pkv);
+        free(r->pw); free(r->th); free(r->dw); free(r->pkv); free(r->kt);
     }
+    spectrum_free(p->ul); spectrum_free(p->uli); spectrum_free(p->ur); spectrum_free(p->uri);
     free(p->per.twr); free(p->per.twi); free(p->qs);
     free(p->hl); free(p->hr); free(p->ol); free(p->or_); free(p->env); free(p->cum); free(p->zr); free(p->zi); free(p->xr); free(p->xi);
     free(p->yl); free(p->yli); free(p->yr); free(p->yri);
@@ -337,6 +428,7 @@ static void analyse(RataPitchX* p, int b, float ratio)
         if (dv > lim) dv = lim; else if (dv < -lim) dv = -lim;
         q->pk = pk; q->start = start; q->end = end;
         q->hz  = (w0 + dv) / PI2;
+        q->f   = q->hz * (float)n;
         q->dw  = (ratio - 1.0f) * (w0 + dv);
         q->th  = wrap(r->th[pk] + 0.5f * (q->dw + r->dw[pk]) * H);
         q->g   = 1.0f;
@@ -439,12 +531,127 @@ static void formants(RataPitchX* p, float ratio, float shift)
 }
 /* ---- Every peak with its surroundings to its new place, and back to time ---- */
 
+/* Takes a lobe of amplitude (lre, lim) (rre, rim) at f bins out of the spectrum, between lo and hi.
+   Below 0 Hz it comes back mirrored; bin 0 holds both halves. */
+static void take(const Res* r, RataPitchX* p, int lo, int hi, float f, float lre, float lim, float rre, float rim)
+{
+    const int j0 = (int)ceilf(f - (float)r->km), j1 = (int)floorf(f + (float)r->km);
+    float u;
+    const float* k0 = kern_at(r, f, j0, &u);
+    const int a = j0 > 1 ? (j0 > lo ? j0 : lo) : (lo > 1 ? lo : 1), b = j1 < hi ? j1 : hi;
+    const float* restrict k = k0 - 2 * KOV * (a - j0);
+    float* restrict ul = p->ul; float* restrict uli = p->uli; float* restrict ur = p->ur; float* restrict uri = p->uri;
+    for (int j = a; j <= b; ++j, k -= 2 * KOV) {
+        const float kr = k[0] + u * (k[2] - k[0]), ki = k[1] + u * (k[3] - k[1]);
+        ul[j] -= lre * kr - lim * ki; uli[j] -= lre * ki + lim * kr;
+        ur[j] -= rre * kr - rim * ki; uri[j] -= rre * ki + rim * kr;
+    }
+    /* below 0 Hz it comes back mirrored; bin 0 holds both halves */
+    for (int j = j0; j <= 0 && j <= j1; ++j) {
+        const int t = -j;
+        if (t < lo || t > hi) continue;
+        const float* q = k0 - 2 * KOV * (j - j0);
+        const float kr = q[0] + u * (q[2] - q[0]), ki = q[1] + u * (q[3] - q[1]);
+        const float zlr = lre * kr - lim * ki, zli = lre * ki + lim * kr, zrr = rre * kr - rim * ki, zri = rre * ki + rim * kr;
+        if (j == 0) { ul[0] -= 2.0f * zlr; ur[0] -= 2.0f * zrr; }
+        else        { ul[t] -= zlr; uli[t] += zli; ur[t] -= zrr; uri[t] += zri; }
+    }
+}
+
+/* Puts the whole lobe, moved sh bins, at f + sh into the output spectrum (bin 0 holds half, as in the
+   regions). Each bin keeps the share of the crossing where it comes from, as the regions do: what this
+   resolution leaves out the other one has. */
+static void put(const Res* r, RataPitchX* p, int h, float f, float sh, float lre, float lim, float rre, float rim)
+{
+    const float to = f + sh, km = (float)r->km;
+    const int   j0 = (int)ceilf(to - km), j1 = (int)floorf(to + km);
+    float u;
+    const float* k0 = kern_at(r, to, j0, &u);
+    float* restrict yl = p->yl; float* restrict yli = p->yli; float* restrict yr = p->yr; float* restrict yri = p->yri;
+    const int a = j0 > 1 ? j0 : 1, b = j1 < h - 1 ? j1 : h - 1;
+    if ((r->k0 == 0 || f - km >= (float)r->e0) && f + km <= (float)r->e1) {
+        /* all of it where this resolution has it all */
+        const float* restrict k = k0 - 2 * KOV * (a - j0);
+        for (int j = a; j <= b; ++j, k -= 2 * KOV) {
+            const float kr = k[0] + u * (k[2] - k[0]), ki = k[1] + u * (k[3] - k[1]);
+            yl[j] += lre * kr - lim * ki; yli[j] += lre * ki + lim * kr;
+            yr[j] += rre * kr - rim * ki; yri[j] += rre * ki + rim * kr;
+        }
+        if (j0 > 0) return;
+    }
+    else if (j0 > 0) {
+        const float* restrict k = k0 - 2 * KOV * (a - j0);
+        for (int j = a; j <= b; ++j, k -= 2 * KOV) {
+            const float x = fabsf((float)j - sh);
+            if (x >= (float)r->k1) continue;
+            const int   i = (int)x;
+            const float w = r->gw[i] + (x - (float)i) * (r->gw[i + 1] - r->gw[i]);
+            const float kr = w * (k[0] + u * (k[2] - k[0])), ki = w * (k[1] + u * (k[3] - k[1]));
+            yl[j] += lre * kr - lim * ki; yli[j] += lre * ki + lim * kr;
+            yr[j] += rre * kr - rim * ki; yri[j] += rre * ki + rim * kr;
+        }
+        return;
+    }
+    /* Close to 0 Hz, bin by bin: below it the lobe comes back mirrored */
+    const bool all = (r->k0 == 0 || f - km >= (float)r->e0) && f + km <= (float)r->e1;
+    for (int j = j0; j <= j1; ++j) {
+        const int t = j < 0 ? -j : j;
+        if (t >= h || (all && j >= 1)) continue;
+        float x = (float)j - sh;
+        x = x < 0.0f ? -x : x;
+        if (x >= (float)r->k1) continue;
+        const int   i = (int)x;
+        const float w = r->gw[i] + (x - (float)i) * (r->gw[i + 1] - r->gw[i]);
+        const float* k = k0 - 2 * KOV * (j - j0);
+        const float kr = w * (k[0] + u * (k[2] - k[0])), ki = w * (k[1] + u * (k[3] - k[1]));
+        const float zlr = lre * kr - lim * ki, zli = lre * ki + lim * kr, zrr = rre * kr - rim * ki, zri = rre * ki + rim * kr;
+        if (j > 0)       { yl[t] += zlr; yli[t] += zli; yr[t] += zrr; yri[t] += zri; }
+        else if (j == 0) { yl[0] += zlr; yr[0] += zrr; }
+        else             { yl[t] += zlr; yli[t] -= zli; yr[t] += zrr; yri[t] -= zri; }
+    }
+}
+
+/* The steady partials out of the frame: each one's amplitude from its own bin, less what the others
+   leave there (two rounds, one after the other), and its whole lobe taken out of what is left */
+static void partials(RataPitchX* p, int b)
+{
+    Res* r = &p->r[b];
+    const int h = r->n / 2, ka = r->k0 > 4 ? r->k0 - 4 : 1, kb = r->k1 + 4 < h ? r->k1 + 4 : h, lo = r->k0 == 0 ? 0 : ka;
+    const size_t sz = (size_t)(kb - lo + 1) * sizeof(float);
+    memcpy(p->ul + lo, r->lr + lo, sz); memcpy(p->uli + lo, r->li + lo, sz);
+    memcpy(p->ur + lo, r->rr + lo, sz); memcpy(p->uri + lo, r->ri + lo, sz);
+    for (int i = 0; i < r->npk; ++i) {
+        Peak* v = &r->pkv[i];
+        v->tone = v->f >= 1.0f && fabsf(v->f - (float)v->pk) <= 0.75f && v->pk >= lo && v->pk <= kb;
+        v->al = v->ali = v->ar = v->ari = 0.0f;
+    }
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = 0; i < r->npk; ++i) {
+            Peak* v = &r->pkv[i];
+            if (!v->tone) continue;
+            float kr, ki;
+            kern(r, v->f - (float)v->pk, &kr, &ki);
+            const float d = kr * kr + ki * ki;
+            if (d < 1e-12f) { v->tone = false; continue; }
+            const float l = p->ul[v->pk], li = p->uli[v->pk], rr = p->ur[v->pk], ri = p->uri[v->pk];
+            const float dlr = (l * kr + li * ki) / d, dli = (li * kr - l * ki) / d, drr = (rr * kr + ri * ki) / d, dri = (ri * kr - rr * ki) / d;
+            v->al += dlr; v->ali += dli; v->ar += drr; v->ari += dri;
+            take(r, p, lo, kb, v->f, dlr, dli, drr, dri);
+        }
+    if (b == 0)
+        for (int k = 1; k <= 3; ++k) {
+            p->ul[-k] = p->ul[k]; p->uli[-k] = -p->uli[k];
+            p->ur[-k] = p->ur[k]; p->uri[-k] = -p->uri[k];
+        }
+}
+
 static void synth(RataPitchX* p, int b)
 {
     Res* r = &p->r[b];
     const int n = r->n, h = n / 2, s = p->s;
     size_t sz = ((size_t)h + 1u) * sizeof(float);
     memset(p->yl, 0, sz); memset(p->yli, 0, sz); memset(p->yr, 0, sz); memset(p->yri, 0, sz);
+    partials(p, b);
 
     for (int i = 0; i < r->npk; ++i) {
         Peak* v = &r->pkv[i];
@@ -469,10 +676,10 @@ static void synth(RataPitchX* p, int b)
                 if (q < -1 || j <= -h) continue;
                 float g = q < 1 ? (float)q + f + 0.5f : 1.0f;
                 g = g < 0.0f ? 0.0f : g > 1.0f ? 1.0f : g;
-                float ar = c0 * r->lr[q - 1] + c1 * r->lr[q] + c2 * r->lr[q + 1] + c3 * r->lr[q + 2];
-                float ai = c0 * r->li[q - 1] + c1 * r->li[q] + c2 * r->li[q + 1] + c3 * r->li[q + 2];
-                float br = c0 * r->rr[q - 1] + c1 * r->rr[q] + c2 * r->rr[q + 1] + c3 * r->rr[q + 2];
-                float bi = c0 * r->ri[q - 1] + c1 * r->ri[q] + c2 * r->ri[q + 1] + c3 * r->ri[q + 2];
+                float ar = c0 * p->ul[q - 1] + c1 * p->ul[q] + c2 * p->ul[q + 1] + c3 * p->ul[q + 2];
+                float ai = c0 * p->uli[q - 1] + c1 * p->uli[q] + c2 * p->uli[q + 1] + c3 * p->uli[q + 2];
+                float br = c0 * p->ur[q - 1] + c1 * p->ur[q] + c2 * p->ur[q + 1] + c3 * p->ur[q + 2];
+                float bi = c0 * p->uri[q - 1] + c1 * p->uri[q] + c2 * p->uri[q + 1] + c3 * p->uri[q + 2];
                 int   t = j < 0 ? -j : j;                /* below 0 Hz it comes back mirrored */
                 float m = j < 0 ? -g : g;
                 p->yl[t]  += g * (ar * cs - ai * sn); p->yli[t] += m * (ar * sn + ai * cs);
@@ -481,7 +688,7 @@ static void synth(RataPitchX* p, int b)
         }
         if (j < is + 2) j = is + 2;
         if (j < 1) j = 1;
-        const float *lr = r->lr - is - 1, *li = r->li - is - 1, *rr = r->rr - is - 1, *ri = r->ri - is - 1, *gw = r->gw - is - 1;
+        const float *lr = p->ul - is - 1, *li = p->uli - is - 1, *rr = p->ur - is - 1, *ri = p->uri - is - 1, *gw = r->gw - is - 1;
         for (; j < j1; ++j) {
             float g  = gw[j] + f * (gw[j + 1] - gw[j]);
             float ar = c0 * lr[j - 1] + c1 * lr[j] + c2 * lr[j + 1] + c3 * lr[j + 2];
@@ -491,6 +698,8 @@ static void synth(RataPitchX* p, int b)
             p->yl[j]  += g * (ar * cs - ai * sn); p->yli[j] += g * (ar * sn + ai * cs);
             p->yr[j]  += g * (br * cs - bi * sn); p->yri[j] += g * (br * sn + bi * cs);
         }
+        if (v->tone)
+            put(r, p, h, v->f, sh, v->al * cs - v->ali * sn, v->al * sn + v->ali * cs, v->ar * cs - v->ari * sn, v->ar * sn + v->ari * cs);
     }
     /* Through the forward transform with real and imaginary exchanged */
     p->zi[0] = 2.0f * p->yl[0]; p->zr[0] = 2.0f * p->yr[0];
